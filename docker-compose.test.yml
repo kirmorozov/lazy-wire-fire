@@ -3,7 +3,7 @@
 # are tested and why: README "Supported servers".
 #
 #   make servers             # the default set: MySQL 8.4, MariaDB 10.11 and the targets
-#   make test-e2e-all        # the integration tests on both
+#   make test-e2e-all        # the integration tests on both, and the unit tests that need a server
 #   make test-matrix         # every other required line (profile `matrix`), one at a time
 #   make test-prerelease     # the advisory MariaDB RC and preview (profile `prerelease`)
 #   docker compose -f docker-compose.test.yml --profile search up -d --wait    # + OpenSearch, Elasticsearch 8 / 7

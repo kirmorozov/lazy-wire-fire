@@ -75,3 +75,11 @@ mod alloc_measure;
 #[cfg(test)]
 #[path = "tests/poison.rs"]
 mod poison;
+
+/// The one gate a unit test that needs the suite's server passes through: `LAZYWF_TEST_DSN`, and
+/// the `LAZYWF_TEST_REQUIRE_DSN` switch that turns a skip on a run which promised a server into a
+/// failure. Every DSN-gated test of the lib takes it, so no run can let one pass by skipping
+/// quietly (see the file for why the copies it replaced were invisible on CI).
+#[cfg(test)]
+#[path = "tests/test_dsn.rs"]
+mod test_dsn;

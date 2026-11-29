@@ -6,9 +6,11 @@
 //! produce are written out, including the two cases the handover could plausibly disturb — a key
 //! no select answered, and a key the select answered as a delete.
 //!
-//! These run against a real server (`LAZYWF_TEST_DSN`), the way `load_docs` actually runs: it
-//! prepares, selects and merges. Without the variable they skip. They own their current-thread
-//! runtime so the counted call runs on the counting thread (`alloc_measure` counts one thread).
+//! These run against a real server — through [`crate::test_dsn`], the one gate the lib's DSN-gated
+//! tests share — the way `load_docs` actually runs: it prepares, selects and merges. Without a DSN
+//! they skip: quietly under `make test`, and as a failure under `make test-e2e-all`, the run that
+//! starts the servers and the only one CI has a DSN for. They own their current-thread runtime so
+//! the counted call runs on the counting thread (`alloc_measure` counts one thread).
 
 use super::*;
 use crate::alloc_measure;
@@ -19,12 +21,6 @@ use serde_json::json;
 /// suite may hold the lock's server at the same time), and drops it again at the end.
 fn schema(tag: &str) -> String {
     format!("lwf_hotpath_f_{tag}")
-}
-
-fn dsn() -> Option<String> {
-    std::env::var("LAZYWF_TEST_DSN")
-        .ok()
-        .filter(|d| !d.is_empty())
 }
 
 /// The same dsn-to-options conversion the engine itself uses, so the client here is the client
@@ -152,8 +148,7 @@ fn rendered(ds: &[Doc]) -> Vec<String> {
 /// answered — the merger's verdict, which the flush's own re-shaping may not move.
 #[test]
 fn a_chunk_renders_the_pinned_docs() {
-    let Some(dsn) = dsn() else {
-        eprintln!("LAZYWF_TEST_DSN not set: skipping");
+    let Some(dsn) = crate::test_dsn::dsn_or_skip("the load_docs chunk tests") else {
         return;
     };
     let rt = runtime();
@@ -181,8 +176,7 @@ fn a_chunk_renders_the_pinned_docs() {
 /// selects, and a select run re-reads them rather than mutating them.
 #[test]
 fn a_second_run_of_the_same_chunk_renders_the_same_docs() {
-    let Some(dsn) = dsn() else {
-        eprintln!("LAZYWF_TEST_DSN not set: skipping");
+    let Some(dsn) = crate::test_dsn::dsn_or_skip("the load_docs chunk tests") else {
         return;
     };
     let rt = runtime();
@@ -205,8 +199,7 @@ fn a_second_run_of_the_same_chunk_renders_the_same_docs() {
 #[test]
 fn a_load_docs_chunk_reports_its_allocation_cost() {
     let n = 1000; // SELECT_CHUNK: the flush's own chunk size
-    let Some(dsn) = dsn() else {
-        eprintln!("LAZYWF_TEST_DSN not set: skipping");
+    let Some(dsn) = crate::test_dsn::dsn_or_skip("the load_docs chunk tests") else {
         return;
     };
     let rt = runtime();
