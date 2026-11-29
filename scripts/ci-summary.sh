@@ -4,9 +4,10 @@
 #   scripts/ci-summary.sh versions SERVICE...           server versions (table rows) on stdout
 #   scripts/ci-summary.sh report TITLE LOG [VERSIONS]   the summary: versions, one row per test run
 #
-# LOG is the output of a make test-e2e* / test-matrix target: each cargo run is preceded by its
-# command line (LAZYWF_TEST_DSN=…:PORT … cargo test --test e2e [FILTER], or --lib for the unit
-# tests that need a server) or `=== SERVICE`.
+# LOG is the output of a make test-e2e* / test-matrix target: each cargo run is preceded by a
+# `=== NAME` line (`test-matrix` names its server, `test-e2e-all` names `mysql84-unit`,
+# `mysql84-e2e`, `mariadb1011-unit`, `mariadb1011-e2e`), or by the run's own command line
+# (LAZYWF_TEST_DSN=…:PORT … cargo test --test e2e [FILTER]) when a caller ran cargo itself.
 set -euo pipefail
 
 compose=(docker compose -f docker-compose.test.yml)
@@ -47,10 +48,6 @@ case ${1:-} in
              run = ""
              if (match($0, /127\.0\.0\.1:[0-9]+/)) { p = substr($0, RSTART + 10, RLENGTH - 10); run = (p in svc) ? svc[p] : p }
              if (match($0, /--test e2e [a-z0-9_]+/)) run = run " " substr($0, RSTART + 11, RLENGTH - 11)
-             # `make test-e2e-all` also runs the lib tests, on the same server and so on the same
-             # port: without this the two rows of one server carry one name and a reader cannot say
-             # which of them is the unit binary.
-             if (match($0, /test --lib/)) run = run " (unit)"
              next
            }
            /^test result:/ { sub(/^test result: /, ""); printf "| %s | %s |\n", (run == "" ? "e2e" : run), $0; n++ }

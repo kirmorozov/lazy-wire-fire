@@ -166,15 +166,22 @@ test-e2e:
 # rather than another skip: `crate::test_dsn` turns "no DSN" into a failed test under that flag, while
 # `make test` (which sets nothing) keeps skipping quietly. A test that skips by choice because the
 # server is the other flavor keeps its skip — only a missing DSN fails.
+# The four `===` lines name each cargo run for the log and for `scripts/ci-summary.sh`, which prints
+# its second word as the run's name (`test-matrix` marks its runs the same way): without them the
+# summary's four rows would be indistinguishable, the recipe being silent.
 test-e2e-all:
 	@set -e; \
 	$(SUITE_GUARD); \
 	trap '[ -n "$(KEEP_SERVERS)" ] || $(COMPOSE) rm -sfv mysql84 mariadb1011 $(E2E_TARGETS) >/dev/null 2>&1 || true' EXIT; \
 	trap 'exit 1' INT TERM; \
 	$(COMPOSE) up -d --wait mysql84 mariadb1011 $(E2E_TARGETS); \
+	echo "=== mysql84-unit"; \
 	LAZYWF_TEST_DSN=$(E2E_DSN) LAZYWF_TEST_REQUIRE_DSN=1 $(CARGO) test --lib; \
+	echo "=== mysql84-e2e"; \
 	LAZYWF_TEST_DSN=$(E2E_DSN) $(CARGO) test --test e2e -- --test-threads=$(E2E_THREADS); \
+	echo "=== mariadb1011-unit"; \
 	LAZYWF_TEST_DSN=$(E2E_DSN_MARIADB) LAZYWF_TEST_REQUIRE_DSN=1 $(CARGO) test --lib; \
+	echo "=== mariadb1011-e2e"; \
 	LAZYWF_TEST_DSN=$(E2E_DSN_MARIADB) $(CARGO) test --test e2e -- --test-threads=$(E2E_THREADS)
 
 # The chaos seeds (tests/chaos.rs): the engine as a child, in-process fault proxies between it
