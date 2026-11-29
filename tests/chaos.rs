@@ -4,7 +4,9 @@
 //! wall-clock sleep. S1 `source_cut_mid_stream`, T1 `target_down` (with a healthy sibling rule
 //! that must keep advancing) and P1 `sigkill_mid_flush` exercise P1–P5 jointly; S2–S5 add the
 //! rest of the source class (stall, flapping, a cut inside a 50 000-row group, and an XA whose
-//! COMMIT lands across a cut and across a kill); T2–T6 add the target class. P2
+//! COMMIT lands across a cut and across a kill); T2–T7 add the target class (T7
+//! `target_hung` the endpoint that accepts, reads and never answers, and the sibling that has to
+//! keep moving anyway). P2
 //! `sigkill_during_reset` interrupts a snapshot reset mid-step and requires it to start over
 //! after the restart, P2b `sigkill_during_requested_reset_resumes_the_saved_step` kills a
 //! requested reset at a later step and requires the restarted child to resume there — the
@@ -1270,6 +1272,202 @@ async fn t6_target_one_of_two_endpoints_down() {
         1000,
         "T6: endpoint b received {} distinct keys, not the 1000 the rule sent",
         b.keys_received().len()
+    );
+    assert_no_undelivered(&lazy);
+    lazy.kill();
+    sp.stop();
+}
+
+// ------------------------------------------------------------------- T7 target hung
+
+/// T7 (the lazyview #265 mirror): the target accepts the connection, reads the request in full
+/// and never answers. That is neither T1's dead port nor T2's late answer — `refuse` resets the
+/// connect so the request is never read at all, and `delay` does answer, which is what
+/// `late_answers` exists to refuse. A hang gives the engine nothing but its own per-request
+/// budget on the target row (3 000 ms in `Db::target`), and the seed's claim is that this budget
+/// bounds the damage and nothing beyond it: the sibling rule shares this child's runtime, its
+/// binlog reader, its query pool and its status plane, so the neighbour's four flushes must each
+/// reach their checkpoint (a status row moves only after its flush's fence has passed) while a
+/// send of the stuck rule sits frozen at the mock, and `/status` must keep answering throughout.
+///
+/// The freeze is armed before the child starts, so every flush the stuck rule ever makes is a
+/// hung one, and the seed gates on it firing (the mock's own record of the request, and `/status`
+/// showing the rule's lane `firing`) before it claims anything about the overlap. Its requests
+/// are the proof of that overlap: the mock records a request the moment it has read the head and
+/// the whole body, and it answers none of them, so requests read before the neighbour's last wait
+/// began with `delivery_count() == 0` and `late_answers() == 0` — two counters that only ever
+/// grow — means the hung endpoint was holding live requests throughout the window in which the
+/// sibling crossed its last checkpoint. The
+/// sampler holds the stuck rule below its first checkpoint for the whole outage; `last_error`
+/// must name the client's own timeout, because an outage that arrives as a connect refusal is a
+/// different fault and a different bug. After `heal()` the backlog drains inside the bound, with
+/// all 1 000 keys on both mocks and no key struck.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn t7_target_hung() {
+    let root = need_db!();
+    let db = Db::fresh(&root, "chaos_t7").await;
+    chaos_shop(&db).await;
+    let log = FaultLog::new();
+    let hung = Mock::start().await;
+    hung.set_fault_log(log.clone());
+    hung.tag("t7-hung");
+    let up = Mock::start().await;
+    up.set_fault_log(log.clone());
+    up.tag("t7-up");
+    let host = server_addr(&root);
+    let mainp = FaultProxy::start(&host, "main", Some(log.clone())).await;
+    let binp = FaultProxy::start(&host, "binlog", Some(log.clone())).await;
+    let qp = FaultProxy::start(&host, "query", Some(log.clone())).await;
+    db.target("hung", "http", &hung.url(), None, "{}").await;
+    db.target("free", "http", &up.url(), None, "{}").await;
+    join_rule(&db, "stuck", "hung", "orders").await;
+    join_rule(&db, "free", "free", "orders").await;
+    // Armed while the child does not exist yet: the first send the stuck rule ever makes is a
+    // frozen one. This is P1's freeze asked a different question — P1 SIGKILLs the child while a
+    // send is held, this seed touches nothing and asks who else is still moving.
+    hung.hold_after(0);
+    let (dsn_main, dsn_bin, dsn_q) = (
+        via(&root, mainp.addr(), &db.schema),
+        via(&root, binp.addr(), &db.schema),
+        via(&root, qp.addr(), &db.schema),
+    );
+    let mut lazy = Lazy::start(
+        "t7_target_hung",
+        &db,
+        &proxy_env(&dsn_main, &dsn_bin, &dsn_q),
+        Some(log.clone()),
+    );
+    ready_or_skip!(lazy, 60);
+    let sp = Sampler::start(&db, log.clone());
+    sp.add_proxy(&mainp);
+    sp.add_proxy(&binp);
+    sp.add_proxy(&qp);
+    sp.add_log(&lazy.log_path);
+
+    let mut cps: Vec<(String, u64)> = Vec::new();
+    for phase in 0..4u32 {
+        let (from, to) = (1 + phase * 250, (phase + 1) * 250);
+        bulk_orders(&db, from, to).await;
+        let cp = binlog_end(&db).await;
+        db.tick().await;
+        sp.add_phase(
+            "stuck",
+            &format!("phase {} (hung target)", phase + 1),
+            cp.clone(),
+            keyset(from, to),
+            &hung,
+        );
+        sp.add_phase(
+            "free",
+            &format!("phase {} (sibling)", phase + 1),
+            cp.clone(),
+            keyset(from, to),
+            &up,
+        );
+        cps.push(cp);
+    }
+
+    // Gate on the freeze itself before anything is claimed about it: the mock's own record of a
+    // request whose head and whole body it read and will never answer. `hold_after(0)` is armed,
+    // but an armed mode is not a fired one (T2's lesson).
+    wait_for(
+        Duration::from_secs(60),
+        "T7: the hung target freezing a request of the stuck rule",
+        || async {
+            (log.count("hold_after fired") > 0 && !hung.requests().is_empty()).then_some(())
+        },
+    )
+    .await;
+    // The stuck rule's lane is holding that send: `/status` says it is firing, which is an
+    // observed event rather than a sleep, and it is the state in which the seed now demands that
+    // everyone else keep moving.
+    wait_for(
+        Duration::from_secs(60),
+        "T7: the stuck rule's lane showing a send in flight",
+        || async {
+            let s = lazy.status().await;
+            (s["rules"]["stuck"]["firing"] == true).then_some(())
+        },
+    )
+    .await;
+    // Sampled here, before the neighbour's wait: `Mock`'s delivery list only ever grows, so the
+    // `delivery_count() == 0` asserted below says these requests were still unanswered at every
+    // moment after this one — including the whole window in which the sibling fenced its four
+    // flushes on and past `cps[3]`.
+    let held = hung.requests().len();
+
+    // The sibling rule on the answering target keeps advancing through the whole hang, and does
+    // it past the last checkpoint: four flushes fenced and confirmed while the other rule had a
+    // send frozen. Rules, lanes and targets never wait for each other.
+    wait_row_past(&db, "free", &cps[3], 30).await;
+    // The stuck rule is *visibly* stuck (an observed condition, then the heal): keys it has read
+    // and cannot confirm, and the fault named as the client's own budget rather than as a
+    // refusal — a hang that showed up as `refused to connect` would be T1 again, and would prove
+    // nothing about the timeout.
+    wait_pending(&lazy, "stuck", 30).await;
+    let err = wait_rule_error(&db, "stuck", "no complete response within 3000 ms", 60).await;
+    let (f, p, _, _) = db.status("stuck").await.expect("stuck rule row");
+    assert!(
+        (f.clone(), p) < cps[0],
+        "the stuck rule reached {f}:{p} while its first checkpoint {}:{} is unmet: an endpoint \
+         that answered nothing was credited with a delivery",
+        cps[0].0,
+        cps[0].1
+    );
+
+    // The overlap, which is the whole seed: a request the hung endpoint read in full before the
+    // neighbour's last wait began, and none of the endpoint's requests ever answered (below,
+    // where both counters are pinned at zero), so the neighbour fenced and advanced while an
+    // endpoint of this child was holding a request it would never complete.
+    assert!(
+        held >= 1,
+        "the hung target held no request while the sibling advanced: the seed proved only that a \
+         rule with nothing in flight stays out of everyone's way"
+    );
+    assert_eq!(
+        hung.delivery_count(),
+        0,
+        "a hung target delivered before the heal: nothing may arrive from a request that was \
+         never answered"
+    );
+    assert_eq!(
+        hung.late_answers(),
+        0,
+        "the hung target answered after the engine had gone: an answer of that kind is a fault \
+         event, never a delivery (design §1 P4)"
+    );
+    // The status plane kept answering the whole way (every wait above went through it), and the
+    // pool came through: a hung endpoint costs one lane, not the child.
+    let s = lazy.status().await;
+    assert!(
+        s["rules"]["free"].is_object() && s["rules"]["stuck"].is_object(),
+        "/status must keep naming both rules while one target hangs: {s}"
+    );
+    sp.check();
+    log.add(format!(
+        "hang observed: {held} requests read and none answered, stuck pinned at {f}:{p}, healing \
+         the target"
+    ));
+
+    hung.heal();
+    // Drain bound: the retry backoff is capped at 800 ms here and every frozen attempt had to run
+    // out its 3 000 ms budget first, so the backlog starts moving a timeout after the heal.
+    drain(&sp, &lazy, &db, "stuck", cps[3].clone(), 120).await;
+    sp.check();
+
+    assert_all_keys(&hung, 1, 1000, "T7 hung target");
+    assert_all_keys(&up, 1, 1000, "T7 sibling");
+    let (delivered_hung, repeated_hung) = delivery_report(&hung);
+    let (delivered_up, repeated_up) = delivery_report(&up);
+    eprintln!(
+        "T7: 1000 write-once keys per rule, the hung endpoint froze {held} request(s) and \
+         answered none of them while the sibling fenced its way to {}:{}, then delivered \
+         {delivered_hung} after the heal (repeated {repeated_hung}); sibling \
+         deliveries={delivered_up} (repeated {repeated_up}), held firings={}, \
+         last_error={err}",
+        cps[3].0,
+        cps[3].1,
+        log.count("hold_after fired"),
     );
     assert_no_undelivered(&lazy);
     lazy.kill();
