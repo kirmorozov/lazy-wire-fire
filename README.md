@@ -161,6 +161,11 @@ Environment variables:
 
 Rules, triggers and targets: [docs/reference.md](docs/reference.md).
 
+Running it in production — one active instance and its standby, the source server's settings and
+timeouts, what to alert on, what a restart costs: [docs/deployment.md](docs/deployment.md). What a
+release may change without a new major version, and how the tool's tables are created at start:
+[docs/compatibility.md](docs/compatibility.md).
+
 ## Upgrading to 0.3.0
 
 0.3.0 hardens four defaults. What each one changes, what you meet if you do nothing, and the
@@ -210,6 +215,10 @@ triggers. To filter for dropped keys in a log pipeline, match the top-level `tar
 
 ## Operations
 
+* The production lines are together in [docs/deployment.md](docs/deployment.md): one active instance
+  per schema and instance name and what a standby does while it waits, the source server's binlog
+  settings and timeouts and what a half-open session costs, what to alert on from `/metrics` and
+  `/status`, and what survives a restart.
 * SIGTERM stops gracefully: running actions finish (up to `LAZYWF_STOP_GRACE_MS`), positions are
   saved, exit 0. A non-zero exit means a real failure (bad configuration, lost instance lock,
   missing privileges), and two of them name themselves as they happen: a SIGTERM handler that
@@ -279,7 +288,9 @@ docker buildx imagetools inspect ghcr.io/kirmorozov/lazy-wire-fire:edge --format
 
 Releases: bump `version` in `Cargo.toml`, merge, push a `vX.Y.Z` tag. CI publishes it once every
 blocking job passes, the search engines included, and fails it when `lazywf --version` does not
-match the tag. Pre-release tags (`v1.2.0-rc.1`) publish only `1.2.0-rc.1`.
+match the tag. Pre-release tags (`v1.2.0-rc.1`) publish only `1.2.0-rc.1`. What a release may change
+without a new major version, and what an operator does by hand at an upgrade because the tool runs
+no migration, is the contract in [docs/compatibility.md](docs/compatibility.md).
 
 ## Supported servers
 

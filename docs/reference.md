@@ -1767,14 +1767,21 @@ anything:
   escape it;
 * **no action fires while the lock is unconfirmed**: a due flush parks before its fence, its keys go
   back to the buffer and no position moves — no strike is counted either. A node that is healing
-  streams and delivers nothing, and everything it held back arrives once the take succeeds.
+  streams and delivers nothing, and everything it held back arrives once the take succeeds. The gate
+  is read at two moments so a fault cannot slip between them: when the flush is spawned (one that
+  starts parked does not even ask for its fence) and again at the last instant before its first send,
+  after the fence and the `keys_sql` query have answered — and both of those ride the pools, not the
+  control connection, so either can answer for a node the control plane has already left behind. The
+  window that remains is the one no check can shut: a stall that begins after that read, with the
+  action already on its way, lets this flush through, because a check is never atomic with the send.
+  Both parks are the same shape and say the line below.
 
 The lines an operator sees, the first once per episode and the last when the wait ends:
 
 | line | meaning |
 |---|---|
 | `control statement \`…\` did not answer within 10s: treating it as a broken control connection (the stream loop keeps streaming; the connection is replaced on the heal path)` | one of the statements above hit its bound; the connection is being replaced |
-| `the control connection is stalled: firing waits for the heal path to confirm this node still holds the lock` | a flush parked: its keys stay in the buffer, nothing is sent, no position moves |
+| `the control connection is stalled: firing waits for the heal path to confirm this node still holds the lock` | a flush parked — before its fence, or before its first send: its keys stay in the buffer, nothing is sent, no position moves |
 | `the instance lock is still held and the holder is no peer this node knows: streaming without firing until the take succeeds` (fields `denies`, `of`, `holder`, `own`) | a refusal that names no peer is being waited out; the node streams and fires nothing |
 | `the instance lock is taken again: deliveries resume` | the take succeeded: the parked keys fire and deliveries go on |
 
