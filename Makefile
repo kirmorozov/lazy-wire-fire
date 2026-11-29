@@ -152,12 +152,14 @@ test-e2e:
 # teardown would take them away from the second. The MySQL run goes first and a failure of it stops
 # the MariaDB run, as before.
 #
-# Each server's run also covers the UNIT tests that need a live server (2026-11-29). A handful of
-# lib tests build a real `Engine` and skip without `LAZYWF_TEST_DSN` — the fire gate's last-instant
-# read (`src/tests/engine_fire_gate_tests.rs`, #228's E-2 proof), the bound on a flush's allocations
-# (`engine_flush_alloc_tests.rs`), the `load_docs` chunk (`loaddocs_chunk_tests.rs`), and #240's XA
-# commit fence (`src/tests/engine.rs`). `make test` and CI's unit job have no DSN, so those skips
-# were the only answer they ever gave: on CI every one of them regressed silently. They belong to the
+# Each server's run also covers the UNIT tests that need a live server (2026-11-29). Twelve of them
+# build a real `Engine` and skip without `LAZYWF_TEST_DSN` — the fire gate's last-instant read
+# (`src/tests/engine_fire_gate_tests.rs`, #228's E-2 proof), the bound on a flush's allocations
+# (`engine_flush_alloc_tests.rs`), the `load_docs` chunk (`loaddocs_chunk_tests.rs`), and the four XA
+# commit-fence tests (`src/tests/engine.rs`: each names the flavor whose fence arm it observes and
+# says so on the other server, and the rollback one runs on both). `make test` and CI's unit job
+# have no DSN, so those skips were the only answer they ever gave: on CI every one of them regressed
+# silently. They belong to the
 # run that has a server, and this is the target CI's integration job runs with both servers up, so
 # each server gets the lib tests on its own DSN before its own e2e run — inside the same suite lock,
 # and under `set -e`, so each set has to pass. `LAZYWF_TEST_REQUIRE_DSN=1` is what makes it a proof

@@ -1002,7 +1002,8 @@ fn a_rule_that_lost_continuity_on_this_boot_restarts_its_carry_over_run() {
 /// the fence asks the server. So these tests hand it a GTID the server has never executed (and,
 /// on the consistent-snapshot arm, a position it has not reached) and require the fence's own
 /// failure to name it. Like the other engine tests that build a real `Engine`, they need the
-/// suite's server (`LAZYWF_TEST_DSN`) and say so when it is absent.
+/// suite's server and take it from [`crate::test_dsn`], the one gate: absent, they skip under
+/// `make test` and fail under `make test-e2e-all`, the run that starts the servers.
 struct XaEngine {
     e: Engine,
     rx: mpsc::UnboundedReceiver<Done>,
@@ -1098,16 +1099,7 @@ fn xa_server_id() -> u32 {
 /// observes no fence arm and runs on either server. The dump connection speaks the server's
 /// flavor (it exists only to satisfy `on_item`'s signature).
 async fn xa_engine(fence_flavor: Option<crate::source::Flavor>) -> Option<XaEngine> {
-    let Some(dsn) = std::env::var("LAZYWF_TEST_DSN")
-        .ok()
-        .filter(|d| !d.is_empty())
-    else {
-        eprintln!(
-            "LAZYWF_TEST_DSN not set: the XA commit-fence tests build a real `Engine`, so they \
-             skip (the same gate `engine_flush_alloc_tests.rs` uses)"
-        );
-        return None;
-    };
+    let dsn = crate::test_dsn::dsn_or_skip("the XA commit-fence tests")?;
     let opts = crate::binlog::replica_opts(&dsn).expect("replica opts");
     let server_id = xa_server_id();
     let mut probe = mysql_async::Conn::new(opts.clone())

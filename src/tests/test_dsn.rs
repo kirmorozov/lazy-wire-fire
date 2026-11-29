@@ -1,9 +1,10 @@
 //! The one gate a unit test that needs the suite's server passes through (2026-11-29).
 //!
-//! Three files built a real `Engine` against `LAZYWF_TEST_DSN` and skipped without one — the fire
+//! Four files built a real `Engine` against `LAZYWF_TEST_DSN` and skipped without one — the fire
 //! gate's last-instant read (`engine_fire_gate_tests.rs`, #228's E-2 proof), the bound on a flush's
-//! allocations (`engine_flush_alloc_tests.rs`), the `load_docs` chunk (`loaddocs_chunk_tests.rs`) —
-//! and each carried its own copy of `fn dsn()` and its own `eprintln!("LAZYWF_TEST_DSN not set:
+//! allocations (`engine_flush_alloc_tests.rs`), the `load_docs` chunk (`loaddocs_chunk_tests.rs`)
+//! and the XA commit fence (`src/tests/engine.rs`, whose gate sat inline in `xa_engine()`) — and each
+//! carried its own read of the variable and its own `eprintln!("LAZYWF_TEST_DSN not set:
 //! skipping")`. Copies drift, and here they had something worse to hide: CI never ran one of them.
 //! The unit job runs `make test`, which has no DSN, and the integration job runs `make test-e2e-all`,
 //! which set a DSN for `--test e2e` only. So the gate that was meant to say "no server here today"
