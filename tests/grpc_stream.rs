@@ -36,7 +36,7 @@ const TOKEN: &str = "lwf-grpc-test-token-6f2a";
 fn secrets_dir() -> std::path::PathBuf {
     static DIR: OnceLock<std::path::PathBuf> = OnceLock::new();
     DIR.get_or_init(|| {
-        let dir = std::env::temp_dir().join(format!("lazywf-grpc-e2e-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("lazywf-grpc-e2e-{}", common::run_suffix()));
         std::fs::create_dir_all(&dir).unwrap();
         std::env::set_var("LAZYWF_SECRET_DIRS", &dir);
         std::fs::write(dir.join("token"), format!("{TOKEN}\n")).unwrap();

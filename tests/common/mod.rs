@@ -208,6 +208,47 @@ pub fn test_server_id() -> u32 {
     (LO + h.finish() % SPAN) as u32
 }
 
+/// A short lowercase suffix, unique per run and per call site, for the name of a resource that
+/// outlives the test process on a shared emulator: an S3 bucket, a queue, a stream, a topic, an
+/// index — anything on a container that a later run of the suite finds again (the two halves of
+/// `make test-e2e-all` keep one versitygw, and a `KEEP_SERVERS=1` run leaves every service up).
+/// The pid alone is not a unique name: on this host cargo runs each test binary through the
+/// box-queue shim, in its own pid namespace, so every run of a suite carries the same small pid
+/// and `lwf<std::process::id()>` collided between the two halves (2026-11-29, `s3_target`'s
+/// `409 BucketAlreadyExists`). So the suffix hashes the pid together with the nanoseconds since
+/// the epoch and a per-process sequence number, under the key of a fresh `RandomState` (a random
+/// key per process, the same source [`test_server_id`] uses): two processes that hit the same
+/// pid in the same nanosecond still differ, and two call sites of one process never share a
+/// suffix. The result is base36 lower case, at most 13 characters, which every naming rule the
+/// emulators enforce accepts at the end of a name: S3 buckets (lower case letters and digits,
+/// 3–63 characters), SQS queue names (80 characters, a trailing `.fifo` staying last), Kinesis
+/// streams (`[a-zA-Z0-9._-]`, 128) and the index, topic and queue names of the other kinds.
+pub fn run_suffix() -> String {
+    use std::hash::{BuildHasher, Hasher};
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let mut h = std::collections::hash_map::RandomState::new().build_hasher();
+    h.write_u64(u64::from(std::process::id()));
+    h.write_u128(
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0),
+    );
+    h.write_u64(SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
+    const DIGITS: &[u8; 36] = b"0123456789abcdefghijklmnopqrstuvwxyz";
+    let mut v = h.finish();
+    let mut s = Vec::with_capacity(13);
+    loop {
+        s.push(DIGITS[(v % 36) as usize]);
+        v /= 36;
+        if v == 0 {
+            break;
+        }
+    }
+    s.reverse();
+    String::from_utf8(s).unwrap()
+}
+
 pub fn config(db: &Db, extra: &[(&str, &str)]) -> Config {
     let mut vars: Vec<(String, String)> = vec![
         ("LAZYWF_DSN".into(), db.dsn.clone()),
