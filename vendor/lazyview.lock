@@ -1,7 +1,7 @@
 # Files copied byte for byte from lazyview (https://github.com/kirmorozov/lazyview, MIT,
 # Copyright (c) 2026 Kirill Morozov). Written by scripts/sync-lazyview.sh: never edit the files
 # it lists, change lazyview and sync instead.
-commit 4ff7441bba50f49cbae376cb6ea1461d60a0c402
+commit 9d6086a82e66f53561c4a433026c77d5d97c46e8
 glob src/access.rs
 glob src/access/**
 glob src/analyze.rs
@@ -23,13 +23,13 @@ glob src/source/**
 file src/access.rs 0641b8d05703ae8b8bf616893a6eea8b8a79663e9173ce22bf2baf7be0e85e39
 file src/access/tests.rs 1bb3b9537ff85db33482be0cc6712098e6b484894acd0d2c4e006914c65e5101
 file src/analyze.rs 98c2dc3d0306abeb6210418f268fa2b2fc3aa4203cd4d430c24ed35b42d5b93f
-file src/analyze/build.rs a82a8d2f56d681daf3eda6f56b1100f44b79eebadd34023737fcddb8c9d3a5ac
+file src/analyze/build.rs a303465f474746930beaddb6c684207a4c84f00cc65240eaf1ce266714b152d4
 file src/analyze/columns.rs 4606f8fad131f75f28fdfc686cc5ba612dda14d34c641ca3595f2dcafdab21c6
 file src/analyze/expr.rs a7f497303cb0a39a57f7827131e2d047eddaabc39348e3fb7a86aa8f452629df
 file src/analyze/parse.rs d5f30009eb52fab1959b5d2cb3184dc5f6c1277561a9162231d6c5d3018761af
-file src/analyze/plan.rs 4c186fa2d62dfcc93a83e94b2ea16050ad9079d40ac8fa8602369329a48858d9
-file src/analyze/routes.rs c7f1f9e59258e7a804826c5af13d981abbd8d1e47dbc02a014311b49ec718047
-file src/analyze/tests.rs aadd44a7e2782f705ec45a1be07d73a6b8072a97b85425fd90cce526bcef8c99
+file src/analyze/plan.rs 37c10a4cdeca3626e7d2c2ea3af2ed5a4f38d19a656f3302821594b9e7af3c5a
+file src/analyze/routes.rs 55cc6ce553a1dbd089da0c0be387302aa5b90e8f85528eee01a6d878bfbe83d5
+file src/analyze/tests.rs ac530ec446114a548be14481fee6f094ca3f2703fe8214012fee6785cd37bcd7
 file src/analyze/vocab.rs 8714013d8f22c3c8cc6f5c9f808ed2e28dc2e2dcafff46402e4409836695bb49
 file src/analyzer/ast.rs 1b8bde5fe03cce9ae5fa0961d833b87cf858fd7737a54c94371f4df3180cf04d
 file src/analyzer/build.rs f084d9d6b9f87c661b06bd1fb06a4aef096366a397e5df2119c45dc0e695290b
@@ -61,7 +61,7 @@ file src/binlog/connect.rs efa6519cd0d00193c7a78e8d56aae31e696a8cbf2366178408031
 file src/binlog/probe.rs cddd8e488ca4ef7a8c622c591e1eba286bd3641092cb70b09aedeb1d39bc6a07
 file src/binlog/stream.rs 354199cf8bca605088d20e565a795eab86ebca0c53ea8d7c974454e898ae7f25
 file src/binlog/tests.rs 66962693fbfad38bb911c37cb8066610b543df7b18f4cbef20afa20dda9ec57f
-file src/cascade.rs 265f8116fb989b3e433c2789d9aff68ad67aca0e18b3056ee29338a3ef7e1f90
+file src/cascade.rs b79537910934f291bce2cf454a482729b1d24a2d71fb78df1f0d0d70ca6de9ac
 file src/catalog.rs 5edd1278eeebe1d41a08244435ac9fdbd5007b127d287c30f5f78c3bee79e0e1
 file src/catalog/tests.rs c86912eb300a779f3b1a55b4ed335f1db0eb9befaeee4aaf3edb158229646626
 file src/datum.rs c6088b9dc4b92e0bc7b76105c207b179debb28cdd54301e081d014cd56771def
