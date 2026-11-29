@@ -2,8 +2,9 @@
 //! flush costs, and that a job which dies still brings its keys and its queries back.
 //!
 //! `spawn_flush`, `spawn_job` and `on_done` are the production functions here, unmodified. They
-//! need a real `Engine`, and an `Engine` needs a connected `control`, so these run against a
-//! server (`LAZYWF_TEST_DSN`) and skip without one — the same gate the integration suite uses.
+//! need a real `Engine`, and an `Engine` needs a connected `control`, so these ask
+//! [`crate::test_dsn`] for the suite's server and skip without one — the same gate the integration
+//! suite uses, and the one `make test-e2e-all` requires, since it is the only CI run with a DSN.
 //! The numbers they print are the numbers the PR body quotes, taken on the commit the branch
 //! started from and on the branch.
 
@@ -58,20 +59,17 @@ fn rule() -> Arc<Rule> {
     })
 }
 
-fn dsn() -> Option<String> {
-    std::env::var("LAZYWF_TEST_DSN")
-        .ok()
-        .filter(|d| !d.is_empty())
-}
-
 /// An engine with one rule whose buffer holds `n_keys` keys and `n_queries` pending queries,
 /// ready for `schedule` to flush: the state `spawn_flush` is called in. The receiver of the
 /// done channel is handed back so a test can deliver an outcome to `on_done` itself.
+///
+/// The gate is called here rather than in each test so the three of them cannot drift apart; the
+/// `who` is what names these tests when a run that promised a server has no DSN.
 async fn engine_with_flush_ready(
     n_keys: usize,
     n_queries: usize,
 ) -> Option<(Engine, mpsc::UnboundedReceiver<Done>)> {
-    let dsn = dsn()?;
+    let dsn = crate::test_dsn::dsn_or_skip("the flush-allocation tests")?;
     let opts = crate::binlog::replica_opts(&dsn).expect("replica opts");
     let control = mysql_async::Conn::new(opts.clone())
         .await
@@ -229,7 +227,6 @@ async fn engine_with_flush_ready(
 #[tokio::test(flavor = "current_thread")]
 async fn starting_a_flush_reports_its_allocation_cost() {
     let Some((mut e, _rx)) = engine_with_flush_ready(200, 20).await else {
-        eprintln!("LAZYWF_TEST_DSN not set: skipping");
         return;
     };
     let ((), n) = alloc_measure::count(|| e.spawn_flush(RULE));
@@ -260,7 +257,6 @@ async fn starting_a_flush_reports_its_allocation_cost() {
 #[tokio::test(flavor = "current_thread")]
 async fn a_panicked_job_still_reports_its_keys() {
     let Some((_e, _rx)) = engine_with_flush_ready(1, 0).await else {
-        eprintln!("LAZYWF_TEST_DSN not set: skipping");
         return;
     };
     let keys = flush_keys(3);
@@ -327,7 +323,6 @@ async fn a_panicked_job_still_reports_its_keys() {
 #[tokio::test(flavor = "current_thread")]
 async fn a_failed_flush_goes_back_to_the_buffer_with_its_position() {
     let Some((mut e, _rx)) = engine_with_flush_ready(50, 6).await else {
-        eprintln!("LAZYWF_TEST_DSN not set: skipping");
         return;
     };
     let keys = flush_keys(50);

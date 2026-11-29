@@ -11,8 +11,10 @@
 //! spawn-time snapshot says confirmed, the live cell says otherwise. It was unreachable before
 //! this change, which is why no test held it. The target of flesh and TCP (the
 //! `flush_keys_alloc_tests` pattern) makes the negative visible: a send that never happened is
-//! an accepted connection that never arrived. The fence needs a live server, so these run
-//! against `LAZYWF_TEST_DSN` and skip without one, like the flush allocation tests.
+//! an accepted connection that never arrived. The fence needs a live server, so these ask
+//! [`crate::test_dsn`] for one: without it they skip, and `make test-e2e-all` — the run that
+//! starts the servers and is the only one CI has a DSN for — sets the flag that makes a skip here
+//! a failure, so this proof runs there rather than never.
 
 use super::*;
 use crate::model::{RawTarget, TargetDef};
@@ -22,12 +24,6 @@ use crate::template::{Templates, ACTION_ROOTS};
 use serde_json::{json, Value};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
-
-fn dsn() -> Option<String> {
-    std::env::var("LAZYWF_TEST_DSN")
-        .ok()
-        .filter(|d| !d.is_empty())
-}
 
 /// A target of flesh and TCP that counts the connections it accepts: every request gets 200,
 /// and the count is the witness — a flush that parked never let one through.
@@ -160,8 +156,7 @@ async fn flush(dsn: &str, rule: &Rule, lock_confirmed: bool, gate: Arc<FireGate>
 /// gate is still clear at the send, and the batch reaches the target.
 #[tokio::test]
 async fn a_clear_gate_lets_the_flush_send() {
-    let Some(dsn) = dsn() else {
-        eprintln!("LAZYWF_TEST_DSN not set: skipping");
+    let Some(dsn) = crate::test_dsn::dsn_or_skip("the fire-gate tests") else {
         return;
     };
     let (addr, hits) = mock_target();
@@ -184,8 +179,7 @@ async fn a_clear_gate_lets_the_flush_send() {
 /// the resolution rode the database, the wire is where the gate must hold.
 #[tokio::test]
 async fn a_loss_after_the_spawn_parks_the_batch_before_the_first_send() {
-    let Some(dsn) = dsn() else {
-        eprintln!("LAZYWF_TEST_DSN not set: skipping");
+    let Some(dsn) = crate::test_dsn::dsn_or_skip("the fire-gate tests") else {
         return;
     };
     for stalled in [true, false] {

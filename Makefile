@@ -151,13 +151,37 @@ test-e2e:
 # than `test-e2e-all: test-e2e`: both runs need the same target services, and the first one's
 # teardown would take them away from the second. The MySQL run goes first and a failure of it stops
 # the MariaDB run, as before.
+#
+# Each server's run also covers the UNIT tests that need a live server (2026-11-29). Twelve of them
+# build a real `Engine` and skip without `LAZYWF_TEST_DSN` — the fire gate's last-instant read
+# (`src/tests/engine_fire_gate_tests.rs`, #228's E-2 proof), the bound on a flush's allocations
+# (`engine_flush_alloc_tests.rs`), the `load_docs` chunk (`loaddocs_chunk_tests.rs`), and the four XA
+# commit-fence tests (`src/tests/engine.rs`: each names the flavor whose fence arm it observes and
+# says so on the other server, and the rollback one runs on both). `make test` and CI's unit job
+# have no DSN, so those skips were the only answer they ever gave: on CI every one of them regressed
+# silently. They belong to the
+# run that has a server, and this is the target CI's integration job runs with both servers up, so
+# each server gets the lib tests on its own DSN before its own e2e run — inside the same suite lock,
+# and under `set -e`, so each set has to pass. `LAZYWF_TEST_REQUIRE_DSN=1` is what makes it a proof
+# rather than another skip: `crate::test_dsn` turns "no DSN" into a failed test under that flag, while
+# `make test` (which sets nothing) keeps skipping quietly. A test that skips by choice because the
+# server is the other flavor keeps its skip — only a missing DSN fails.
+# The four `===` lines name each cargo run for the log and for `scripts/ci-summary.sh`, which prints
+# its second word as the run's name (`test-matrix` marks its runs the same way): without them the
+# summary's four rows would be indistinguishable, the recipe being silent.
 test-e2e-all:
 	@set -e; \
 	$(SUITE_GUARD); \
 	trap '[ -n "$(KEEP_SERVERS)" ] || $(COMPOSE) rm -sfv mysql84 mariadb1011 $(E2E_TARGETS) >/dev/null 2>&1 || true' EXIT; \
 	trap 'exit 1' INT TERM; \
 	$(COMPOSE) up -d --wait mysql84 mariadb1011 $(E2E_TARGETS); \
+	echo "=== mysql84-unit"; \
+	LAZYWF_TEST_DSN=$(E2E_DSN) LAZYWF_TEST_REQUIRE_DSN=1 $(CARGO) test --lib; \
+	echo "=== mysql84-e2e"; \
 	LAZYWF_TEST_DSN=$(E2E_DSN) $(CARGO) test --test e2e -- --test-threads=$(E2E_THREADS); \
+	echo "=== mariadb1011-unit"; \
+	LAZYWF_TEST_DSN=$(E2E_DSN_MARIADB) LAZYWF_TEST_REQUIRE_DSN=1 $(CARGO) test --lib; \
+	echo "=== mariadb1011-e2e"; \
 	LAZYWF_TEST_DSN=$(E2E_DSN_MARIADB) $(CARGO) test --test e2e -- --test-threads=$(E2E_THREADS)
 
 # The chaos seeds (tests/chaos.rs): the engine as a child, in-process fault proxies between it

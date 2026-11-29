@@ -4,8 +4,10 @@
 #   scripts/ci-summary.sh versions SERVICE...           server versions (table rows) on stdout
 #   scripts/ci-summary.sh report TITLE LOG [VERSIONS]   the summary: versions, one row per test run
 #
-# LOG is the output of a make test-e2e* / test-matrix target: each cargo run is preceded by its
-# command line (LAZYWF_TEST_DSN=…:PORT … cargo test --test e2e [FILTER]) or `=== SERVICE`.
+# LOG is the output of a make test-e2e* / test-matrix target: each cargo run is preceded by a
+# `=== NAME` line (`test-matrix` names its server, `test-e2e-all` names `mysql84-unit`,
+# `mysql84-e2e`, `mariadb1011-unit`, `mariadb1011-e2e`), or by the run's own command line
+# (LAZYWF_TEST_DSN=…:PORT … cargo test --test e2e [FILTER]) when a caller ran cargo itself.
 set -euo pipefail
 
 compose=(docker compose -f docker-compose.test.yml)
