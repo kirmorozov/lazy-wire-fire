@@ -1371,23 +1371,59 @@ the old image and with the new one. `keys_sql` runs at flush time, once per dist
 parameters, after the changes are visible. It reads the current state: for a delete, rows already
 gone are not found (have a trigger on that table too).
 
-On MariaDB 11.4 and newer an `UPDATE` or `DELETE` row image leaves `VIRTUAL` generated columns out
-(the server's own behaviour) while the table map still names them, and the reader pairs an image's
-values with the columns by position: such a column and every column after it would read as its
-neighbour's value, so a trigger reading one would mark keys that do not describe the row. lazywf
-refuses those triggers instead — the ones reading a column at or after the table's first `VIRTUAL`
-one (in `changed_columns`, in the key or as a `keys_sql` parameter) and, on a table that has such a
-column, the ones whose key is a Handlebars template, since that key may name any column of the row.
-The other triggers of the table keep running; a refused one marks nothing, is warned about once,
-and the rule carries the reason as its `last_error` (so on `/status` and in `lazy_wire_fire_status`):
+A key names one document at the target, so the columns it is built from must be ones lazywf can
+read exactly: `CHAR`/`VARCHAR`/`TEXT` in the utf8mb4 family or `ascii` (their bytes are valid
+UTF-8 by the server's promise, so they decode byte for byte) and in `latin1` — MySQL's own
+`latin1`, which is Windows cp1252, decoded by its table, so a `VARCHAR CHARACTER SET latin1` key
+of `É` matches the row it names — the integer types, `DECIMAL`, `FLOAT` and `DOUBLE`,
+`DATE`/`TIME`/`DATETIME`/`TIMESTAMP`/`YEAR`, `BIT` (rendered as the integer it holds), `JSON`,
+`ENUM` and `SET`. A key column the catalog answers otherwise is refused before it can mark a
+wrong key, two ways:
 
-- a column at or after the first `VIRTUAL` one: `trigger <id>: \`<schema>\`.\`<table>\` reads \`<column>\`; this MariaDB leaves the VIRTUAL generated column \`<virtual>\` out of its UPDATE and DELETE row images, and every column after it moves up a place, so lazywf cannot read \`<column>\` and refuses the trigger (make \`<virtual>\` STORED, or read only columns before it)`
-- a Handlebars key template on a table that has such a column, where the whole row is unreadable: `trigger <id>: \`<schema>\`.\`<table>\` uses a Handlebars key template, which can read any column of the row, including the VIRTUAL generated column \`<virtual>\` and the columns after it that this MariaDB's UPDATE and DELETE row images shift; lazywf refuses the trigger (make \`<virtual>\` STORED, or use a plain {{new.col}} key over columns before it)`
+- A column of the `binary` charset — `BINARY`, `VARBINARY`, the `BLOB` family, a text type declared
+  `BINARY` — or an opaque type (the `GEOMETRY` family, `VECTOR`) cannot carry a key at all: its
+  bytes are not text, and the lossy UTF-8 decode makes every impossible byte a replacement
+  character, so two rows can share a key and one row's `DELETE` removes another row's document. The
+  trigger is refused when the table's route is built: it marks nothing — no document, no delete —
+  and is warned about once; the rule's `last_error` names rule, table, column and type, and the
+  way out: a plain text column the application keeps, written as hex — `code_hex CHAR(64)` filled
+  with `HEX(code)`, and a key over it. Where the server's images do carry generated columns (MySQL,
+  Percona, MariaDB before 11.4) a `STORED` `HEX` projection works too —
+  `code_hex CHAR(32) AS (HEX(code)) STORED`.
+- A key column whose bytes are in a charset lazywf has no table for (`latin2`, `gbk`, `ujis`, …),
+  or in none the catalog named at all (a privilege gap, a table the catalog does not list, a race
+  with DDL), is refused per row at its decode: such a row marks nothing — neither a lookup, a
+  document nor a delete goes out for it — while the rest of the table is unaffected; the refusal is
+  warned about once per rule and trigger, and the rule carries the reason as its `last_error`. A
+  value that really holds a replacement character keeps its own key: its bytes are valid UTF-8, so
+  the character is the row's, not the decoder's.
 
-Both name what is read and the way out: make the column `STORED`, or read only columns before it.
-MySQL, Percona and MariaDB before 11.4 write those columns into their images and refuse nothing; on
-every server a `STORED` generated column, and every column standing before the first `VIRTUAL` one,
-are read as usual.
+These two refusals ask the key's columns only — the `Seg::Col` names of a `Simple` key, the names a
+Handlebars key makes inside its `{{ }}` tags, and the columns `keys_sql` binds (its bound values
+reach the statement as decoded text and can answer with another row's `_key`) — since
+`changed_columns` only compare two images of the same row and never decide a key. Both fire only on
+what the catalog answered: a column whose charset or type was never read passes, rather than have a
+guess stop a working rule.
+
+On MariaDB 11.4 and newer an `UPDATE` or `DELETE` row image leaves generated columns out, `VIRTUAL`
+and `STORED` alike (the server's own behaviour) while the table map still names them, and the
+reader pairs an image's values with the columns by position: such a column and every column after
+it would read as its neighbour's value, so a trigger reading one would mark keys that do not
+describe the row. lazywf refuses those triggers instead — the ones reading a column at or after the
+table's first generated column, of either kind (in `changed_columns`, in the key or as a `keys_sql`
+parameter) and, on a table that has such a column, the ones whose key is a Handlebars template,
+since that key may name any column of the row. The other triggers of the table keep running; a
+refused one marks nothing, is warned about once, and the rule carries the reason as its
+`last_error` (so on `/status` and in `lazy_wire_fire_status`):
+
+- a column at or after the first generated column: `trigger <id>: \`<schema>\`.\`<table>\` reads \`<column>\`; this MariaDB leaves the generated column \`<generated>\` (VIRTUAL or STORED) out of its UPDATE and DELETE row images, and every column after it moves up a place, so lazywf cannot read \`<column>\` and refuses the trigger (move \`<generated>\` after every column this trigger reads, or read a plain column the application keeps)`
+- a Handlebars key template on a table that has such a column, where the whole row is unreadable: `trigger <id>: \`<schema>\`.\`<table>\` uses a Handlebars key template, which can read any column of the row, including the generated column \`<generated>\` and the columns after it that this MariaDB's UPDATE and DELETE row images shift; lazywf refuses the trigger (move \`<generated>\` after every column the template reads, or use a plain {{new.col}} key over columns before it)`
+
+Both name what is read and the two ways out: stand the generated column after every column the rule
+reads, or read a plain column the application keeps — making it `STORED` is not one of them, since
+this MariaDB leaves it out of those images like a `VIRTUAL` one. MySQL, Percona and MariaDB before
+11.4 write the generated columns into their images and refuse nothing; there a `STORED` generated
+column, and every column standing before the first generated one, are read as usual.
 
 ### Foreign key cascades
 

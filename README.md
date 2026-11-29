@@ -322,15 +322,17 @@ RDS for MySQL's default parameter group, so it also tests the commit fence.
 On a MySQL-family server without GTIDs (Oracle MySQL and Percona Server) the visibility fence is
 the commit fence — one write to lazywf's own table, exact when commits are in binlog order, with a
 `LAZYWF_VISIBILITY_DELAY_MS` fallback ([server setup](docs/server-setup.md#binlog-settings)).
-MariaDB 11.4 and newer leave `VIRTUAL` generated columns out of their `UPDATE` and `DELETE` row
-images — the server's own behaviour — while the table map still names them, and the reader pairs
-an image's values with the columns by position, so such a column and every column after it would
-read as its neighbour's value. A trigger that reads one of them (`changed_columns`, the key or a
-`keys_sql` parameter) is therefore refused, and so is one whose key is a Handlebars template, which
-may name any column; the rule carries the reason as its `last_error`. Columns before the first
-`VIRTUAL` column and `STORED` generated columns are unaffected, as are MySQL, Percona and MariaDB
-before 11.4, whose images carry those columns. The restriction lifts when the reader learns to
-decode the short images ([reference → Triggers](docs/reference.md#triggers)).
+MariaDB 11.4 and newer leave generated columns of either kind (`VIRTUAL` or `STORED`) out of their
+`UPDATE` and `DELETE` row images — the server's own behaviour — while the table map still names
+them, and the reader pairs an image's values with the columns by position, so such a column and
+every column after it would read as its neighbour's value. A trigger that reads one of them
+(`changed_columns`, the key or a `keys_sql` parameter) is therefore refused, and so is one whose
+key is a Handlebars template, which may name any column; the rule carries the reason as its
+`last_error`. Columns standing before the first generated column are unaffected on every server;
+on MariaDB 11.4 and newer a `STORED` column is left out like a `VIRTUAL` one, so a rule cannot key
+on it there either. MySQL, Percona and MariaDB before 11.4 are unaffected: their images carry
+those columns. The restriction lifts when the reader learns to decode the short images
+([reference → Triggers](docs/reference.md#triggers)).
 Dropped as end of life: Percona Server 8.0 (no RDS edition). MariaDB 10.6 leaves the matrix after
 2026-12-31.
 
