@@ -17455,7 +17455,9 @@ async fn a_stored_hex_projection_carries_the_key() {
 /// The workaround every server can use: a plain column the application keeps, written as
 /// `HEX(code)`, carries the key exactly — no generated column involved, so the row image holds
 /// it wherever the run happens. The refused rule of `binary_key_is_refused_at_load` works as
-/// soon as it keys on this column instead of on the `BINARY(4)` one.
+/// soon as it keys on this column instead of on the `BINARY(4)` one. The column is the
+/// application's, so the test moves it too: an UPDATE to another hex value moves the document,
+/// which is proven both ways — the new key's document arrives, and the old key's goes out.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_plain_hex_column_carries_the_key() {
     let root = need_db!();
@@ -17488,18 +17490,26 @@ async fn a_plain_hex_column_carries_the_key() {
     )
     .await;
     db.tick().await;
-    let upsert = |qty: i64| {
+    // One closure for both upsert waits, and it takes the KEY it waits for: a closure that read
+    // one hard-coded key would let the wait after the UPDATE pass on the document of the FIRST
+    // upsert, so the test would prove nothing about the key the row had just moved to.
+    // `permitted` is what the row's history allows to have been deleted so far — nothing while
+    // the row holds `key`, and once the UPDATE has moved it, the key the row left behind.
+    let upsert = |key: &'static str, qty: i64, permitted: &'static [&'static str]| {
         let mock = &mock;
         move || async move {
             let reqs = mock.requests();
+            let allowed: Vec<String> = permitted.iter().map(|k| k.to_string()).collect();
             let dels = deleted_keys(&reqs);
+            let wrong: Vec<&String> = dels.iter().filter(|d| !allowed.contains(d)).collect();
             assert!(
-                dels.is_empty(),
-                "a live row's document was deleted: {dels:?} (keys seen: {:?})",
+                wrong.is_empty(),
+                "a live row's document was deleted: {wrong:?} (only {permitted:?} may go out, \
+                 keys seen: {:?})",
                 bulk_keys(&reqs)
             );
             last_docs(&reqs)
-                .get("F09F9880")
+                .get(key)
                 .cloned()
                 .flatten()
                 .filter(|v| v["qty"] == json!(qty))
@@ -17508,7 +17518,7 @@ async fn a_plain_hex_column_carries_the_key() {
     wait_for(
         Duration::from_secs(15),
         "the upsert under F09F9880",
-        upsert(5),
+        upsert("F09F9880", 5, &[]),
     )
     .await;
     // The column is the application's, so an update of it moves the document: the old key goes
@@ -17519,12 +17529,31 @@ async fn a_plain_hex_column_carries_the_key() {
     )
     .await;
     db.tick().await;
+    // The new key's document, and no delete but the one the move owes: an UPDATE marks both
+    // images' keys (`Engine::row_keys`), the select finds no live row under the old key, and the
+    // merger reads that as a delete. Whenever that flush lands — before the first poll of the
+    // wait or after it — the closure above holds, which is what made this test flaky.
     wait_for(
         Duration::from_secs(15),
         "the upsert under 00112233",
-        upsert(5),
+        upsert("00112233", 5, &["F09F9880"]),
     )
     .await;
+    // and it really did go out, once: the wait that passed says nothing about the OLD key, so
+    // the delete is waited for and counted rather than left to whatever the flush sent.
+    let dels = wait_for(
+        Duration::from_secs(15),
+        "the delete of the key the row moved away from",
+        || async {
+            let d: Vec<String> = deleted_keys(&mock.requests())
+                .into_iter()
+                .filter(|k| k == "F09F9880")
+                .collect();
+            (!d.is_empty()).then_some(d)
+        },
+    )
+    .await;
+    assert_eq!(dels, vec!["F09F9880".to_string()]);
     db.exec("DELETE FROM codes WHERE id = 1").await;
     db.tick().await;
     let dels = wait_for(
@@ -17540,6 +17569,13 @@ async fn a_plain_hex_column_carries_the_key() {
     )
     .await;
     assert_eq!(dels, vec!["00112233".to_string()]);
+    // The whole log of the target holds exactly the two deletes the row's history owes, in the
+    // order they were owed: the key it moved away from, then the key it died with.
+    assert_eq!(
+        deleted_keys(&mock.requests()),
+        vec!["F09F9880".to_string(), "00112233".to_string()],
+        "the deletes the target saw"
+    );
     let status = db.status("codes").await.expect("the rule's status row");
     assert!(status.3.is_none(), "the rule reports {:?}", status.3);
     inst.stop().await;
