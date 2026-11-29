@@ -1460,7 +1460,7 @@ async fn s3_target() {
         &TlsSpec::parse(None).unwrap(),
     )
     .unwrap();
-    let bucket = format!("lwf{}", std::process::id());
+    let bucket = format!("lwf{}", common::run_suffix());
     let s3 = |method: &str, path: String| {
         let mut r = RawRequest::parse(&format!("{method} {path} HTTP/1.1\n\n"))
             .unwrap()
@@ -1540,6 +1540,38 @@ async fn s3_target() {
     })
     .await;
     inst.stop().await;
+    // The bucket outlives this process on the shared versitygw container (the two halves of
+    // `make test-e2e-all` answer to one and the same one), so the test empties and deletes it:
+    // object 7 is already gone (the rule's delete, waited for above), a second DELETE of it is
+    // the idempotent 204 S3 promises. These calls sit after the last assertion, so a refusal
+    // fails the run without hiding a real failure; a run that died before here still leaves the
+    // bucket, and it is the unique name (`run_suffix()`) that keeps that from breaking the next
+    // run — the `409 BucketAlreadyExists` of 2026-11-29.
+    for id in [7, 8] {
+        let r = client
+            .send(
+                &s3("DELETE", format!("/{bucket}/customers/{id}.json")),
+                Duration::from_secs(5),
+            )
+            .await
+            .unwrap();
+        assert!(
+            (200..300).contains(&r.status),
+            "delete object {id}: {} {}",
+            r.status,
+            r.body_snippet()
+        );
+    }
+    let gone = client
+        .send(&s3("DELETE", format!("/{bucket}")), Duration::from_secs(5))
+        .await
+        .unwrap();
+    assert!(
+        (200..300).contains(&gone.status),
+        "delete bucket: {} {}",
+        gone.status,
+        gone.body_snippet()
+    );
 }
 
 /// An http target whose template sends the document as a YAML body (`{{yaml doc}}`, with the
@@ -3397,7 +3429,7 @@ async fn search_resync(root: &str, e: Search) {
         .await
         .unwrap();
     assert_eq!(health.status, 200, "{}: {}", e.name, health.body_snippet());
-    let index = format!("lwf_items_{}_{}", e.name, std::process::id());
+    let index = format!("lwf_items_{}_{}", e.name, common::run_suffix());
     let t = Duration::from_secs(10);
     // The index admin calls and the setup documents get more than the per-call 10 s.
     let admin = Duration::from_secs(60);
@@ -4937,6 +4969,10 @@ impl Sqs {
             resp.status,
             resp.body_snippet()
         );
+        if resp.body.is_empty() {
+            // DeleteQueue answers 200 with no body.
+            return Value::Null;
+        }
         serde_json::from_slice(&resp.body).unwrap()
     }
 
@@ -4962,6 +4998,14 @@ impl Sqs {
         )
         .await;
         format!("{}/000000000000/{name}", self.root)
+    }
+
+    /// Deletes the queue. A test calls it after its last assert, so a failed delete fails the
+    /// test but hides no real one; a run that panicked before the delete leaves the queue, and
+    /// the unique name (the caller's `run_suffix()`) is what keeps that from breaking the next
+    /// run: a rerun must never read another run's messages.
+    async fn delete(&self, url: &str) {
+        self.call("DeleteQueue", json!({"QueueUrl": url})).await;
     }
 
     async fn count(&self, url: &str) -> u64 {
@@ -5039,7 +5083,7 @@ async fn sqs_standard_queue_every_key_once() {
     let sqs = Sqs::new(&need_sqs!());
     let db = Db::fresh(&root, "sqs_std").await;
     let url = sqs
-        .create(&format!("lwf_std_{}", std::process::id()), false)
+        .create(&format!("lwf_std_{}", common::run_suffix()), false)
         .await;
     sqs_rule(
         &db,
@@ -5071,6 +5115,7 @@ async fn sqs_standard_queue_every_key_once() {
     ids.sort();
     assert_eq!(ids, vec![1, 2, 3, 4, 5]);
     inst.stop().await;
+    sqs.delete(&url).await;
 }
 
 /// FIFO: the group id is the key, the dedupe id is the rule's `version` column (key and
@@ -5081,7 +5126,7 @@ async fn sqs_fifo_group_is_the_key_and_dedupe_is_the_version() {
     let sqs = Sqs::new(&need_sqs!());
     let db = Db::fresh(&root, "sqs_fifo").await;
     let url = sqs
-        .create(&format!("lwf_fifo_{}.fifo", std::process::id()), true)
+        .create(&format!("lwf_fifo_{}.fifo", common::run_suffix()), true)
         .await;
     sqs_rule(
         &db,
@@ -5128,6 +5173,7 @@ async fn sqs_fifo_group_is_the_key_and_dedupe_is_the_version() {
         ]
     );
     inst.stop().await;
+    sqs.delete(&url).await;
 }
 
 /// A batch with one bad entry: the refused key is retried and then dropped (a strike per
@@ -5138,7 +5184,7 @@ async fn sqs_batch_with_one_bad_entry_retries_only_that_key() {
     let sqs = Sqs::new(&need_sqs!());
     let db = Db::fresh(&root, "sqs_bad").await;
     let url = sqs
-        .create(&format!("lwf_bad_{}.fifo", std::process::id()), true)
+        .create(&format!("lwf_bad_{}.fifo", common::run_suffix()), true)
         .await;
     sqs_rule(
         &db,
@@ -5184,6 +5230,7 @@ async fn sqs_batch_with_one_bad_entry_retries_only_that_key() {
     ids.sort();
     assert_eq!(ids, vec![1, 2, 3]);
     inst.stop().await;
+    sqs.delete(&url).await;
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -5571,6 +5618,37 @@ impl Kinesis {
         }
     }
 
+    /// Deletes the stream. A test calls it after its last assert, like `Sqs::delete`. Unlike
+    /// `call` this accepts any 2xx: AWS answers `DeleteStream` with a 202 and kinesis-mock
+    /// follows it, and an empty body would fail the JSON parse `call` does.
+    async fn delete_stream(&self, name: &str) {
+        let mut req = lazy_wire_fire::http::RawRequest {
+            method: "POST".into(),
+            target: "/".into(),
+            headers: Vec::new(),
+            body: json!({"StreamName": name}).to_string().into_bytes(),
+        };
+        req.set_header("Host", self.root.trim_start_matches("http://").to_string());
+        req.set_header("Content-Type", "application/x-amz-json-1.1".into());
+        req.set_header("X-Amz-Target", "Kinesis_20131202.DeleteStream".into());
+        req.set_header("X-Amz-Date", "20260101T000000Z".into());
+        req.set_header(
+            "Authorization",
+            "AWS4-HMAC-SHA256 Credential=lazywf/20260101/us-east-1/kinesis/aws4_request, SignedHeaders=host;x-amz-date, Signature=00".into(),
+        );
+        let resp = self
+            .client
+            .send(&req, Duration::from_secs(5))
+            .await
+            .unwrap();
+        assert!(
+            (200..300).contains(&resp.status),
+            "DeleteStream: {} {}",
+            resp.status,
+            resp.body_snippet()
+        );
+    }
+
     /// Every record of the stream, shard by shard, in the order they were put: the partition
     /// key and the decoded `Data`.
     async fn records(&self, stream: &str) -> Vec<(String, Vec<u8>)> {
@@ -5663,7 +5741,7 @@ async fn kinesis_every_changed_key_arrives_as_a_record() {
     let root = need_db!();
     let endpoint = need_kinesis!();
     let kin = Kinesis::new(&endpoint);
-    let stream = format!("lwf_kin_every_{}", std::process::id());
+    let stream = format!("lwf_kin_every_{}", common::run_suffix());
     kin.create_stream(&stream).await;
     let db = Db::fresh(&root, "kin_every").await;
     kinesis_rule(
@@ -5699,6 +5777,7 @@ async fn kinesis_every_changed_key_arrives_as_a_record() {
         assert_eq!(doc, json!({"id": i + 1, "name": names[i]}), "the document");
     }
     inst.stop().await;
+    kin.delete_stream(&stream).await;
 }
 
 /// A deleted row arrives as `op` delete (`{"op":"delete"}`), under its key.
@@ -5707,7 +5786,7 @@ async fn kinesis_delete_arrives_as_op_delete() {
     let root = need_db!();
     let endpoint = need_kinesis!();
     let kin = Kinesis::new(&endpoint);
-    let stream = format!("lwf_kin_delete_{}", std::process::id());
+    let stream = format!("lwf_kin_delete_{}", common::run_suffix());
     kin.create_stream(&stream).await;
     let db = Db::fresh(&root, "kin_delete").await;
     kinesis_rule(
@@ -5749,6 +5828,7 @@ async fn kinesis_delete_arrives_as_op_delete() {
     assert_eq!(upserts.len(), 2);
     assert!(upserts.iter().all(|(k, _)| k == "1" || k == "2"));
     inst.stop().await;
+    kin.delete_stream(&stream).await;
 }
 
 // ——— the verdict of one record of a `PutRecords` answer ————————————————————————————
@@ -7128,7 +7208,7 @@ async fn smtp_target() {
         return eprintln!("LAZYWF_TEST_SMTP not set: skipping");
     };
     let mp = Mailpit::new(&host, port);
-    let suffix = format!("-tg{}", std::process::id());
+    let suffix = format!("-tg{}", common::run_suffix());
     let db = Db::fresh(&root, "smtp_target").await;
     db.exec("CREATE TABLE orders (id INT PRIMARY KEY, sku VARCHAR(20), qty INT)")
         .await;
@@ -7216,7 +7296,7 @@ async fn smtp_refusal() {
         return eprintln!("LAZYWF_TEST_SMTP not set: skipping");
     };
     let mp = Mailpit::new(&host, port);
-    let suffix = format!("-rf{}", std::process::id());
+    let suffix = format!("-rf{}", common::run_suffix());
     let db = Db::fresh(&root, "smtp_refusal").await;
     db.exec("CREATE TABLE orders (id INT PRIMARY KEY, sku VARCHAR(20), qty INT)")
         .await;
@@ -7690,7 +7770,7 @@ async fn kafka_every_key_arrives_once() {
     let broker = need_kafka!();
     let _lock = KAFKA_LOCK.lock().await;
     let k = Kafka::new(&broker).await;
-    let topic = format!("lwf-kafka-every-{}", std::process::id());
+    let topic = format!("lwf-kafka-every-{}", common::run_suffix());
     k.topic(&topic, 4).await;
     let db = Db::fresh(&root, "kafka_every").await;
     db.exec("CREATE TABLE orders (id INT PRIMARY KEY, sku VARCHAR(20), qty INT)")
@@ -7762,7 +7842,7 @@ async fn kafka_every_key_arrives_once() {
     // the same keys, produced by `rpk` with no partition chosen, land on the partitions
     // `partition_of` picks — so a key lazywf writes is where any other client's default
     // partitioner would put it.
-    let ptopic = format!("lwf-kafka-parts-{}", std::process::id());
+    let ptopic = format!("lwf-kafka-parts-{}", common::run_suffix());
     k.topic(&ptopic, 4).await;
     let keys = ["1", "2", "3", "4", "5"];
     let pids = k.partitions(&ptopic).await;
@@ -7840,7 +7920,7 @@ async fn kafka_ordering() {
     let broker = need_kafka!();
     let _lock = KAFKA_LOCK.lock().await;
     let k = Kafka::new(&broker).await;
-    let topic = format!("lwf-kafka-order-{}", std::process::id());
+    let topic = format!("lwf-kafka-order-{}", common::run_suffix());
     k.topic(&topic, 1).await;
     let db = Db::fresh(&root, "kafka_order").await;
     db.exec("CREATE TABLE orders (id INT PRIMARY KEY, sku VARCHAR(20), qty INT)")
@@ -7918,7 +7998,7 @@ async fn kafka_refusal() {
     let broker = need_kafka!();
     let _lock = KAFKA_LOCK.lock().await;
     let k = Kafka::new(&broker).await;
-    let topic = format!("lwf-kafka-refusal-{}", std::process::id());
+    let topic = format!("lwf-kafka-refusal-{}", common::run_suffix());
     k.topic(&topic, 1).await;
     // The topic takes 50000 bytes per record set (the target itself assumes the broker's
     // default 1 MiB, which is why the batch is produced at all): a record of 190000 is refused.
@@ -8005,7 +8085,7 @@ async fn kafka_restart() {
     let _lock = KAFKA_LOCK.lock().await;
     let mut restart = BrokerRestart::new();
     let k = Kafka::new(&broker).await;
-    let topic = format!("lwf-kafka-restart-{}", std::process::id());
+    let topic = format!("lwf-kafka-restart-{}", common::run_suffix());
     k.topic(&topic, 1).await;
     let db = Db::fresh(&root, "kafka_restart").await;
     db.exec("CREATE TABLE orders (id INT PRIMARY KEY, sku VARCHAR(20), qty INT)")
@@ -9185,7 +9265,7 @@ async fn servicebus_every_key_arrives_once() {
     let broker = need_servicebus!();
     let _lock = SB_LOCK.lock().await;
     let sb = Sbus::new(&broker);
-    let queue = format!("lwf-sb-every-{}", std::process::id());
+    let queue = format!("lwf-sb-every-{}", common::run_suffix());
     sb.declare(&queue).await;
     let db = Db::fresh(&root, "sb_every").await;
     db.exec("CREATE TABLE orders (id INT PRIMARY KEY, sku VARCHAR(20), qty INT)")
@@ -9279,7 +9359,7 @@ async fn servicebus_refusal() {
     let broker = need_servicebus!();
     let _lock = SB_LOCK.lock().await;
     let sb = Sbus::new(&broker);
-    let queue = format!("lwf-sb-refusal-{}", std::process::id());
+    let queue = format!("lwf-sb-refusal-{}", common::run_suffix());
     sb.declare(&queue).await;
     let db = Db::fresh(&root, "sb_refusal").await;
     db.exec("CREATE TABLE orders (id INT PRIMARY KEY, sku VARCHAR(20), payload TEXT)")
@@ -9341,7 +9421,7 @@ async fn servicebus_restart() {
     let _lock = SB_LOCK.lock().await;
     let mut restart = SbRestart::new();
     let sb = Sbus::new(&broker);
-    let queue = format!("lwf-sb-restart-{}", std::process::id());
+    let queue = format!("lwf-sb-restart-{}", common::run_suffix());
     sb.declare(&queue).await;
     let db = Db::fresh(&root, "sb_restart").await;
     db.exec("CREATE TABLE orders (id INT PRIMARY KEY, sku VARCHAR(20), qty INT)")
@@ -11678,7 +11758,7 @@ async fn pubsub_every_key_arrives_with_data_and_attributes() {
     let root = need_db!();
     let ps = Pubsub::new(&need_pubsub!());
     let db = Db::fresh(&root, "pubsub_all").await;
-    let topic = format!("lwf_all_{}", std::process::id());
+    let topic = format!("lwf_all_{}", common::run_suffix());
     pubsub_rule(&db, &ps, &topic, "all-s", false, PUBSUB_SELECT).await;
     let inst = Instance::ready(config(&db, &[])).await;
     db.exec("INSERT INTO customers (id, name, rev) VALUES (1,'Ann',1),(2,'Bob',1),(3,'Cy',1)")
@@ -11719,7 +11799,7 @@ async fn pubsub_update_and_delete_arrive_as_ops() {
     let root = need_db!();
     let ps = Pubsub::new(&need_pubsub!());
     let db = Db::fresh(&root, "pubsub_upd").await;
-    let topic = format!("lwf_upd_{}", std::process::id());
+    let topic = format!("lwf_upd_{}", common::run_suffix());
     pubsub_rule(&db, &ps, &topic, "upd-s", false, PUBSUB_SELECT).await;
     let inst = Instance::ready(config(&db, &[])).await;
     db.exec("INSERT INTO customers (id, name, rev) VALUES (1,'Ann',1)")
@@ -11752,7 +11832,7 @@ async fn pubsub_ordering_keeps_the_order_of_a_key() {
     let root = need_db!();
     let ps = Pubsub::new(&need_pubsub!());
     let db = Db::fresh(&root, "pubsub_ord").await;
-    let topic = format!("lwf_ord_{}", std::process::id());
+    let topic = format!("lwf_ord_{}", common::run_suffix());
     pubsub_rule(&db, &ps, &topic, "ord-s", true, PUBSUB_SELECT).await;
     let inst = Instance::ready(config(&db, &[])).await;
     db.exec("INSERT INTO customers (id, name, rev) VALUES (1,'v1',1)")
@@ -11784,7 +11864,7 @@ async fn pubsub_retry_after_an_outage_loses_nothing() {
     );
     let flaky = Flaky::start(upstream).await;
     let db = Db::fresh(&root, "pubsub_retry").await;
-    let topic = format!("lwf_retry_{}", std::process::id());
+    let topic = format!("lwf_retry_{}", common::run_suffix());
     ps.topic(&topic).await;
     ps.subscription(&topic, "retry-s", false).await;
     db.exec("CREATE TABLE customers (id INT PRIMARY KEY, name VARCHAR(50), rev INT NULL)")
@@ -11836,7 +11916,7 @@ async fn pubsub_oversized_key_is_refused_alone() {
     let root = need_db!();
     let ps = Pubsub::new(&need_pubsub!());
     let db = Db::fresh(&root, "pubsub_big").await;
-    let topic = format!("lwf_big_{}", std::process::id());
+    let topic = format!("lwf_big_{}", common::run_suffix());
     let selects = "SELECT c.id AS _key, c.id, CASE WHEN c.id = 99 THEN REPEAT('x', 10500000) ELSE c.name END AS name, c.rev, NULL AS _op FROM customers c WHERE c.id IN (:keys)";
     pubsub_rule(&db, &ps, &topic, "big-s", false, selects).await;
     let inst = Instance::ready(config(&db, &[])).await;
@@ -11979,7 +12059,7 @@ async fn pubsub_ordering_survives_a_transient_failure_in_order() {
     // The second publish request of the rule fails once (the second update of the key).
     let proxy = PubsubInject::start(upstream, 2).await;
     let db = Db::fresh(&root, "pubsub_ordfail").await;
-    let topic = format!("lwf_ordfail_{}", std::process::id());
+    let topic = format!("lwf_ordfail_{}", common::run_suffix());
     ps.topic(&topic).await;
     ps.subscription(&topic, "ordfail-s", true).await;
     db.exec("CREATE TABLE customers (id INT PRIMARY KEY, name VARCHAR(50), rev INT NULL)")
@@ -12500,7 +12580,7 @@ async fn eventbridge_every_changed_key_arrives_as_an_event() {
     let root = need_db!();
     let endpoint = need_eventbridge!();
     let moto = Moto::new(&endpoint).await;
-    let bus = format!("lwf-eb-every-{}", std::process::id());
+    let bus = format!("lwf-eb-every-{}", common::run_suffix());
     let db = Db::fresh(&root, "eb_every").await;
     let url = moto.pipe(&bus, &bus.replace('-', "_")).await;
     eventbridge_rule(
@@ -12554,7 +12634,7 @@ async fn eventbridge_refuses_a_bad_entry_and_delivers_the_good_ones() {
     let root = need_db!();
     let endpoint = need_eventbridge!();
     let moto = Moto::new(&endpoint).await;
-    let bus = format!("lwf-eb-bad-{}", std::process::id());
+    let bus = format!("lwf-eb-bad-{}", common::run_suffix());
     let db = Db::fresh(&root, "eb_bad").await;
     let url = moto.pipe(&bus, &bus.replace('-', "_")).await;
     eventbridge_rule(
@@ -12847,7 +12927,7 @@ async fn sns_every_changed_key_arrives_as_a_message() {
     let root = need_db!();
     let endpoint = need_sns!();
     let moto = Moto::new(&endpoint).await;
-    let topic = format!("lwf-sns-every-{}", std::process::id());
+    let topic = format!("lwf-sns-every-{}", common::run_suffix());
     let queue = topic.replace('-', "_");
     let db = Db::fresh(&root, "sns_every").await;
     let (_arn, url) = moto.pipe_topic(&topic, &queue, false).await;
@@ -12898,7 +12978,7 @@ async fn sns_batch_with_one_message_too_long_refuses_only_that_key() {
     let root = need_db!();
     let endpoint = need_sns!();
     let moto = Moto::new(&endpoint).await;
-    let topic = format!("lwf-sns-long-{}", std::process::id());
+    let topic = format!("lwf-sns-long-{}", common::run_suffix());
     let queue = topic.replace('-', "_");
     let db = Db::fresh(&root, "sns_long").await;
     let (_arn, url) = moto.pipe_topic(&topic, &queue, false).await;
@@ -12948,7 +13028,7 @@ async fn sns_fifo_topic_delivers_each_key_once() {
     let root = need_db!();
     let endpoint = need_sns!();
     let moto = Moto::new(&endpoint).await;
-    let topic = format!("lwf-sns-fifo-{}.fifo", std::process::id());
+    let topic = format!("lwf-sns-fifo-{}.fifo", common::run_suffix());
     let queue = topic.replace('-', "_");
     let db = Db::fresh(&root, "sns_fifo").await;
     let (_arn, url) = moto.pipe_topic(&topic, &queue, true).await;
@@ -13013,7 +13093,7 @@ async fn sns_fifo_entry_without_a_group_id_is_refused_before_it_is_sent() {
     let root = need_db!();
     let endpoint = need_sns!();
     let moto = Moto::new(&endpoint).await;
-    let topic = format!("lwf-sns-nogroup-{}.fifo", std::process::id());
+    let topic = format!("lwf-sns-nogroup-{}.fifo", common::run_suffix());
     let queue = topic.replace('-', "_");
     let db = Db::fresh(&root, "sns_nogroup").await;
     let (_arn, url) = moto.pipe_topic(&topic, &queue, true).await;
