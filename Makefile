@@ -203,13 +203,19 @@ test-chaos:
 # The same on both servers of the default set. Self-contained rather than `test-chaos-all:
 # test-chaos`, as with `test-e2e-all`: the first run's teardown would take MySQL away from the
 # second. The MySQL run goes first and a failure of it stops the MariaDB run, as before.
+# The two `===` lines name each run for the log and for `scripts/ci-summary.sh`, which prints
+# its second word as the run's name (`test-e2e-all` and `test-matrix` mark their runs the same
+# way): the recipe is silent, so without them the summary's two rows carry the fallback name and
+# the two servers are indistinguishable — .github/workflows/chaos.yml prints that summary.
 test-chaos-all:
 	@set -e; \
 	$(SUITE_GUARD); \
 	trap '[ -n "$(KEEP_SERVERS)" ] || $(COMPOSE) rm -sfv mysql84 mariadb1011 >/dev/null 2>&1 || true' EXIT; \
 	trap 'exit 1' INT TERM; \
 	$(COMPOSE) up -d --wait mysql84 mariadb1011; \
+	echo "=== mysql84-chaos"; \
 	LAZYWF_TEST_DSN=$(E2E_DSN) $(CARGO) test --test chaos -- --test-threads=2; \
+	echo "=== mariadb1011-chaos"; \
 	LAZYWF_TEST_DSN=$(E2E_DSN_MARIADB) $(CARGO) test --test chaos -- --test-threads=2
 
 # The search re-sync against OpenSearch 2.19, Elasticsearch 7.17 and 8.17 (compose profile

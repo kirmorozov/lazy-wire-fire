@@ -1,0 +1,16 @@
+# cargo-deny configuration: the daily advisory scan of
+# .github/workflows/security-advisories.yml (`cargo-deny check advisories`, pinned binary,
+# daily schedule + workflow_dispatch). It reports; it gates no pull request and is in no
+# publish `needs` (ci.yml). The weekly dependency bumps are Dependabot's
+# (.github/dependabot.yml); this job is the one that reads RustSec every day.
+#
+# Deliberately minimal: `[advisories]` only. `[licenses]` and `[bans]` come later, by the
+# owner, when this repo decides what it will and will not ship — cargo-deny skips a check
+# whose section is absent, so nothing here fails a build for a rule nobody has written.
+#
+# `ignore` is the owner's decision, never a worker's: an entry says a known advisory stays
+# unpatched, so it goes in with a dated reason and comes out when the lockfile moves
+# (lazyview's deny.toml is the worked example). An empty list means every advisory RustSec
+# reports for this lockfile fails the daily job, which is the point of it.
+[advisories]
+ignore = []
