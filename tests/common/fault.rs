@@ -761,7 +761,10 @@ fn free_port() -> u16 {
 /// They are marked close-on-exec rather than closed: the parent must keep its own reference (the
 /// lock lives on the shared open file description), and closing descriptors by number is what made
 /// the child abort with Rust's "owned file descriptor already closed" IO-safety check.
-fn close_inherited_lock_fds() {
+///
+/// `pub` because any test that spawns a child from inside the suite owes the same care — the
+/// health-bind startup test in `tests/e2e.rs` calls it before its `Command`, not only `Lazy`.
+pub fn close_inherited_lock_fds() {
     // Declared here rather than pulled from `libc`: the test harness must not need a dependency.
     extern "C" {
         fn fcntl(fd: i32, cmd: i32, ...) -> i32;
@@ -1115,6 +1118,20 @@ impl Lazy {
                 .as_mut()
                 .and_then(|c| c.try_wait().ok().flatten());
             if let Some(st) = gone {
+                // A startup whose health port was taken from under it now exits at once with
+                // the refused-bind ERROR line (2026-11-29: the bind is fatal, not retried) —
+                // the same race `free_port` can create, and it is still answered the way this
+                // harness always answered it: one respawn on a fresh port. The verdict is
+                // asked only after the log says the death was a refused listen; every other
+                // early exit is judged as before ready, the product failure it is.
+                if !respawned
+                    && st.code() == Some(1)
+                    && !self.log_lines_matching("cannot listen").is_empty()
+                {
+                    respawned = true;
+                    self.spawn();
+                    continue;
+                }
                 // Same classifier as `term`: the child that vanished before it was ever ready
                 // can have been taken by the kernel too, and that is an environment fact, not a
                 // product failure. Everything else about a child that will not start stays a

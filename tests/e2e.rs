@@ -17934,3 +17934,120 @@ async fn bit_key_follows_the_row() {
     );
     inst.stop().await;
 }
+
+/// A health port another process holds is a startup ERROR, not an endless retry (owner ruling,
+/// 2026-11-29). The `src/main.rs` unit twin drives `start()` in-process; this is the same ruling
+/// against the real binary against a real server: the child must exit 1, leave the one `error!`
+/// line naming `LAZYWF_HEALTH_ADDR`, the address and the OS's reason, and read nothing from the
+/// binlog — the tool's tables never even appear in the schema, because the engine does not start
+/// until every listener the configuration asked for has bound (so the status table can get no
+/// position: there is nothing to get one in).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_health_port_held_by_another_process_stops_the_child_before_the_binlog() {
+    let root = need_db!();
+    let db = Db::fresh(&root, "health_bind_held").await;
+    // The port the child will not get: held by this process for the whole run of the child.
+    let held = std::net::TcpListener::bind("127.0.0.1:0").expect("a free port to hold");
+    let addr = held.local_addr().expect("its address");
+    let tail = |t: &str| t.lines().rev().take(20).collect::<Vec<_>>().join("\n");
+    let log_path = std::env::temp_dir().join(format!(
+        "lwf-health-bind-held-{}-{}.log",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.subsec_micros())
+            .unwrap_or(0)
+    ));
+    let file = std::fs::File::create(&log_path).expect("create the child's log");
+    // The suite holds the heavy-suite lock on an inherited descriptor; a child must not
+    // inherit it (tests/common/fault.rs: a leaked child held the host-wide lock for 12 min).
+    common::fault::close_inherited_lock_fds();
+    let mut cmd = tokio::process::Command::new(env!("CARGO_BIN_EXE_lazywf"));
+    // The parent's environment must not leak configuration into the child.
+    for (k, _) in std::env::vars().filter(|(k, _)| k.starts_with("LAZYWF_")) {
+        cmd.env_remove(k);
+    }
+    cmd.env("LAZYWF_DSN", &db.dsn)
+        .env("LAZYWF_HEALTH_ADDR", addr.to_string())
+        .env("LAZYWF_INSTANCE", "health_bind_held")
+        .env("LAZYWF_SERVER_ID", test_server_id().to_string())
+        .env("RUST_LOG", "info")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::from(
+            file.try_clone().expect("clone the log file"),
+        ))
+        .stderr(std::process::Stdio::from(file));
+    let mut child = cmd.spawn().expect("spawn lazywf");
+    let status = tokio::time::timeout(Duration::from_secs(60), child.wait()).await;
+    let status = match status {
+        Ok(Ok(st)) => st,
+        Ok(Err(e)) => panic!("waiting for the child: {e} (log {})", log_path.display()),
+        Err(_) => {
+            // A child of this test alone — stop it before reporting. The timeout is itself the
+            // regression: a refused bind that retries instead of stopping.
+            let _ = child.start_kill();
+            panic!(
+                "the child kept running 60 s on a refused health port: a bind failure must \
+                 stop the startup, not retry it (log {})",
+                log_path.display()
+            );
+        }
+    };
+    let text = std::fs::read_to_string(&log_path).expect("read the child's log");
+    assert_eq!(
+        status.code(),
+        Some(1),
+        "the fatal startup error's exit 1 (tail:\n{})",
+        tail(&text)
+    );
+    assert!(
+        text.contains(&format!("LAZYWF_HEALTH_ADDR={addr}: cannot listen:")),
+        "the one error line naming the variable and the address (tail:\n{})",
+        tail(&text)
+    );
+    assert!(
+        text.contains("Address already in use"),
+        "the line names the OS's own reason (tail:\n{})",
+        tail(&text)
+    );
+    assert!(
+        text.contains(
+            "(the port is in use or not permitted; choose a free address, or set it to `off`)"
+        ),
+        "and the plain hint (tail:\n{})",
+        tail(&text)
+    );
+    assert!(
+        text.contains("ERROR"),
+        "an error, not a warning (tail:\n{})",
+        tail(&text)
+    );
+    assert_eq!(
+        text.matches("cannot listen").count(),
+        1,
+        "the refusal is made once, not every 5 s (tail:\n{})",
+        tail(&text)
+    );
+    assert!(
+        !text.contains("health endpoint on"),
+        "the endpoint line belongs to a bind that worked:\n{text}"
+    );
+    assert!(
+        !text.contains("streaming the binlog"),
+        "nothing was read from the binlog before the bind:\n{text}"
+    );
+    // Nothing consumed, nothing committed, nothing written: the engine never ran, so the tool's
+    // tables were never created — "the status table gets no position" in its strongest form.
+    let tables: Vec<(String,)> = db
+        .query(
+            "SELECT TABLE_NAME FROM information_schema.TABLES \
+             WHERE TABLE_SCHEMA = DATABASE() ORDER BY TABLE_NAME",
+        )
+        .await;
+    assert!(
+        tables.is_empty(),
+        "the engine touched the schema although the bind refused: {:?}",
+        tables
+    );
+    let _ = std::fs::remove_file(&log_path);
+}

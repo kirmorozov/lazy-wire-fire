@@ -273,17 +273,31 @@ pub(crate) fn token_of(token: Option<String>) -> Option<String> {
         .filter(|t| !t.is_empty())
 }
 
-/// Serves until the process ends; a bind failure is logged and retried.
-pub async fn serve(addr: SocketAddr, h: Arc<Health>) {
-    let listener = loop {
-        match TcpListener::bind(addr).await {
-            Ok(l) => break l,
-            Err(e) => {
-                tracing::warn!("health endpoint: cannot listen on {addr}: {e}; retrying in 5 s");
-                tokio::time::sleep(Duration::from_secs(5)).await;
-            }
-        }
-    };
+/// Binds one of the two endpoint listeners for the startup path in `main`: once, no retry.
+///
+/// An address the operator named that cannot be listened on means another process holds the
+/// port or it is not permitted — misconfiguration on their end (owner ruling, 2026-11-29), and
+/// the probes sent to that address are answered by whoever else is listening there while our
+/// engine runs, so nothing fails loudly. A background WARN-and-retry hides exactly that. The
+/// failure is therefore one `error!` line — the variable, the address, what the OS said, and
+/// what to do about it — and the caller stops the startup with the fatal-error code.
+///
+/// `var` names the variable (`LAZYWF_HEALTH_ADDR` or `LAZYWF_METRICS_ADDR`) so the line reads
+/// as the refusal of a setting, the way the configuration's own refusals do.
+pub async fn bind_endpoint(var: &str, addr: SocketAddr) -> std::io::Result<TcpListener> {
+    TcpListener::bind(addr).await.map_err(|e| {
+        tracing::error!(
+            "{var}={addr}: cannot listen: {e} (the port is in use or not permitted; \
+             choose a free address, or set it to `off`)"
+        );
+        e
+    })
+}
+
+/// Serves until the process ends, over a listener [`bind_endpoint`] bound at startup — the
+/// bind belongs to `main`, before the engine reads anything. The `health endpoint on` line is
+/// printed only after that bind succeeded, as it always meant.
+pub async fn serve(listener: TcpListener, addr: SocketAddr, h: Arc<Health>) {
     let token = h.with(|i| i.health_token.is_some());
     let needs = if token {
         ", /status needs Authorization: Bearer"
