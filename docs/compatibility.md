@@ -74,11 +74,19 @@ as the rule's `last_error`:
   `ujis`, or none named at all: the decode invents a replacement character the row never held, so
   that key marks nothing and its delete can carry another row's key. Such a row is refused at its
   decode (`Layout::key_is_lossy`) and the rest of the table is unaffected;
-* **a key column of the `binary` charset or an opaque type** — `BINARY`, `VARBINARY`, the `BLOB`
-  family, the `GEOMETRY` family, `VECTOR` — for the same reason: `Layout::key_unsafe` answers it
-  when the table's route is built and `refuse_binary_keys` refuses the trigger, the way out being a
-  plain text column the application keeps, written as hex. This is the one the hex-keys work is to
-  retire.
+* **a key column of an opaque type** — the `GEOMETRY` family, `VECTOR` — whose bytes do not survive
+  the binlog at all: `Layout::key_unsafe` answers it when the table's route is built and
+  `refuse_binary_keys` refuses the trigger, the way out being a plain text column the application
+  keeps, written as hex. The `binary` charset family this list used to name beside it — `BINARY`,
+  `VARBINARY`, the `BLOB`s — is no longer refused: such a column now carries its key as the
+  UPPERCASE hex text of its bytes, the very text `HEX()` returns, which is what makes its `:keys`
+  bind back through `UNHEX(?)` and match the row it came from (a rule that was refused there before
+  runs now, and the documents it publishes are keyed by that hex text);
+* **a key that mixes the two kinds, or a trigger whose keys are of the other kind from another
+  trigger of the same rule** — one flush binds a rule's whole batch of `:keys` one way, `UNHEX(?)`
+  or plain text, so the half of a mixed batch that does not fit its answer matches no row and its
+  delete can carry another row's key: `refuse_binary_keys` refuses the contradicting trigger when
+  the route is built, and the trigger that keeps marking is always one its own table is right about;
 
 A refusal of that kind is a fix when a release adds one, and is written up as one: what it stops was
 producing output that was wrong. The same goes for an added check that only refuses what could not

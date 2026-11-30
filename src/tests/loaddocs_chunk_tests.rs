@@ -99,6 +99,7 @@ async fn server(dsn: &str, tag: &str, n_rows: usize) -> (Env, Rule) {
                 sql: format!(
                     "SELECT id AS _key, sku, price FROM `{schema}`.items WHERE id IN (:keys)"
                 ),
+                key_hex: false,
             },
             Select {
                 name: "op".into(),
@@ -106,6 +107,7 @@ async fn server(dsn: &str, tag: &str, n_rows: usize) -> (Env, Rule) {
                     "SELECT id AS _key, CASE WHEN sku = 'gone' THEN 'delete' ELSE 'upsert' END \
                      AS _op FROM `{schema}`.items WHERE id IN (:keys)"
                 ),
+                key_hex: false,
             },
         ],
         triggers: Vec::new(),
@@ -154,7 +156,9 @@ fn a_chunk_renders_the_pinned_docs() {
     let rt = runtime();
     let (env, rule) = rt.block_on(server(&dsn, "pinned", 4));
     let ks = keys(&["1", "2", "3", "4"]);
-    let docs = rt.block_on(load_docs(&env, &rule, &ks)).expect("loads");
+    let docs = rt
+        .block_on(load_docs(&env, &rule, &ks, false))
+        .expect("loads");
     let got: Vec<(String, bool, serde_json::Value)> = docs
         .iter()
         .map(|d| (d.key.clone(), d.delete, d.doc.clone()))
@@ -183,10 +187,10 @@ fn a_second_run_of_the_same_chunk_renders_the_same_docs() {
     let (env, rule) = rt.block_on(server(&dsn, "twice", 4));
     let ks = keys(&["1", "2", "3", "4"]);
     let once = rt
-        .block_on(load_docs(&env, &rule, &ks))
+        .block_on(load_docs(&env, &rule, &ks, false))
         .expect("first load");
     let twice = rt
-        .block_on(load_docs(&env, &rule, &ks))
+        .block_on(load_docs(&env, &rule, &ks, false))
         .expect("second load");
     assert_eq!(rendered(&once), rendered(&twice), "same keys, same bytes");
     assert_eq!(rendered(&once).len(), 4);
@@ -206,9 +210,10 @@ fn a_load_docs_chunk_reports_its_allocation_cost() {
     let (env, rule) = rt.block_on(server(&dsn, "cost", n));
     let ks: Vec<String> = (1..=n).map(|i| i.to_string()).collect();
     // one run to warm the pool and the server's prepared statements, then count a chunk
-    rt.block_on(load_docs(&env, &rule, &ks)).expect("warms up");
+    rt.block_on(load_docs(&env, &rule, &ks, false))
+        .expect("warms up");
     let (docs, m) = alloc_measure::count(|| {
-        rt.block_on(load_docs(&env, &rule, &ks))
+        rt.block_on(load_docs(&env, &rule, &ks, false))
             .expect("counts a chunk")
     });
     assert_eq!(docs.len(), n, "the chunk rendered every key");

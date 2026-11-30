@@ -157,6 +157,8 @@ impl Skip {
                 triggers,
                 any_full: false,
                 any_on,
+                key_hexes: Vec::new(),
+                hex_keys_sql: Vec::new(),
             },
             marks: HashMap::new(),
             rules: states,

@@ -575,16 +575,22 @@ fn layout_from_names_keeps_the_charsets() {
     assert_eq!(l.value(&row, 1), Value::String("\u{fffd}".into()));
     assert_eq!(l.value(&row, 2), Value::String("\u{fffd}".into()));
     assert_eq!(l.value(&row, 3), Value::String("\u{fffd}".into()));
-    // the types travel with them — the key refusal reads them from the derived layout too
+    // the types travel with them — the key's own rendering reads them from the derived layout too
     assert_eq!(l.column_type(0), Some("varchar"));
     assert_eq!(l.column_type(1), Some("int"));
-    // a key may stand on the decoded latin1 and the number, and on the unknown name (no
-    // refusal on a guess); the blob is unsafe wherever it stands
+    // a key may stand on the decoded latin1, the number, and the unknown name (no refusal on a
+    // guess); the blob names itself by the hex of its bytes
     assert_eq!(l.key_unsafe(0), None);
     assert_eq!(l.key_unsafe(1), None);
     assert_eq!(l.column_type(2), Some(""));
     assert_eq!(l.key_unsafe(2), None);
-    assert!(l.key_unsafe(3).is_some(), "the blob is unsafe by name");
+    assert_eq!(l.key_unsafe(3), None, "a blob carries a key");
+    assert!(l.key_is_hex(3), "the blob is hex by name");
+    assert_eq!(
+        l.key_value(&row, 3),
+        Value::String("FF".into()),
+        "and its key is the hex of the bytes the row holds"
+    );
 }
 
 /// Two latin1 payloads that differ stay different (cp1252 is one-to-one), so the changed
@@ -824,9 +830,16 @@ fn a_charset_that_names_its_bytes_is_never_read_by_the_guard() {
             "{charset:?}: a charset lazywf decodes cannot owe the guard a look"
         );
     }
-    // the `binary` family is refused as a key at load, and the guard holds the line too
+    // The `binary` family keys on the hex text of its bytes, which no decoder made: the guard
+    // holds the line for it too, both for the text `value` renders and for `key_value`.
     let l = typed("c", Charset::Binary, "binary");
-    assert!(l.key_is_lossy(&row, 0, &l.value(&row, 0)));
+    assert!(!l.key_is_lossy(&row, 0, &l.value(&row, 0)));
+    assert_eq!(
+        l.key_value(&row, 0),
+        Value::String("FFFE".into()),
+        "the key is the hex of the row's own bytes"
+    );
+    assert!(!l.key_is_lossy(&row, 0, &l.key_value(&row, 0)));
     // a number under an unknown charset: no bytes, so nothing to read
     let n = row_of(Some(BinlogValue::Value(My::Int(7))));
     let l = typed("n", Charset::Unknown, "int");
@@ -866,12 +879,13 @@ fn a_column_no_read_names_is_unknown_to_the_guard() {
     assert!(!l.key_is_lossy(&row, 0, &l.value(&row, 0)));
 }
 
-/// The `binary`-charset family — BINARY, VARBINARY and the BLOBs on both servers, and the
-/// text types with the BINARY attribute — cannot carry a key: no charset defines their bytes,
-/// so the key text is whatever `from_utf8_lossy` leaves. The type alone refuses too, for a
-/// server that reports the charset as `NULL`.
+/// The `binary` family — BINARY, VARBINARY and the BLOBs on both servers — carries a key as
+/// the hex text of its bytes: no charset defines them, so hex is the only text that says them
+/// exactly (lazyview #394, which this follows; #232 refused them). The type answers as well as
+/// the charset, for a server that reports the charset as `NULL`, and a text type reported in
+/// the `binary` charset is bytes whatever its name says.
 #[test]
-fn binary_charset_columns_cannot_carry_a_key() {
+fn binary_columns_carry_a_hex_key() {
     for t in [
         "binary",
         "varbinary",
@@ -881,12 +895,17 @@ fn binary_charset_columns_cannot_carry_a_key() {
         "longblob",
     ] {
         let l = typed("c", Charset::Binary, t);
-        assert!(l.key_unsafe(0).is_some(), "{t} must be refused");
+        assert_eq!(l.key_unsafe(0), None, "{t} keys on its hex");
+        assert!(l.key_is_hex(0), "{t} names itself by hex");
     }
-    // `VARCHAR(16) BINARY`: a varchar in the binary charset is bytes too
-    assert!(typed("c", Charset::Binary, "varchar")
-        .key_unsafe(0)
-        .is_some());
+    // `VARCHAR(16) BINARY` as a server that reports the `binary` charset for it names it: bytes
+    // are bytes whatever the type says. (Neither test server does: measured 2026-11-30, both
+    // call that column utf8mb4 with a binary collation, and it keys as text.)
+    let l = typed("c", Charset::Binary, "varchar");
+    assert_eq!(l.key_unsafe(0), None);
+    assert!(l.key_is_hex(0));
+    // The type alone answers for a server that leaves the charset NULL: the blob's
+    // `CHARACTER_SET_NAME` is NULL on both servers, so the charset is never asked.
     for t in [
         "binary",
         "varbinary",
@@ -895,8 +914,20 @@ fn binary_charset_columns_cannot_carry_a_key() {
         "mediumblob",
         "longblob",
     ] {
-        let l = typed("c", Charset::Utf8, t);
-        assert!(l.key_unsafe(0).is_some(), "{t} is refused by type as well");
+        let l = typed("c", Charset::Unknown, t);
+        assert_eq!(l.key_unsafe(0), None, "{t} keys on its hex");
+        assert!(l.key_is_hex(0), "{t} is hex by type as well");
+    }
+    // Text is not hex: it has a charset, and its bytes are text in it.
+    for (charset, t) in [
+        (Charset::Utf8, "varchar"),
+        (Charset::Utf8, "text"),
+        (Charset::Utf8, "char"),
+        (Charset::Utf8, "json"),
+        (Charset::Latin1, "varchar"),
+    ] {
+        let l = typed("c", charset, t);
+        assert!(!l.key_is_hex(0), "{t} in {charset:?} keys as text");
     }
 }
 
@@ -953,7 +984,9 @@ fn text_and_number_columns_carry_a_key() {
         Layout::new(vec!["c".into()], vec![ColKind::Plain]).key_unsafe(0),
         None
     );
-    // and were a server ever to report the `binary` charset on one of them, the charset
-    // rule answers first: bytes are bytes whatever the type says
-    assert!(typed("c", Charset::Binary, "json").key_unsafe(0).is_some());
+    // and were a server ever to report the `binary` charset on one of them, the charset rule
+    // answers first: bytes are bytes whatever the type says, and bytes key on their hex
+    let l = typed("c", Charset::Binary, "json");
+    assert_eq!(l.key_unsafe(0), None);
+    assert!(l.key_is_hex(0));
 }

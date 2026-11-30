@@ -95,6 +95,7 @@ fn flush_rule(urls: &[String], batch_max_keys: Option<usize>, error: Option<Stri
             .map(|i| Select {
                 name: format!("s{i}"),
                 sql: "SELECT id, sku, qty, note, meta FROM items WHERE id IN (:keys)".into(),
+                key_hex: false,
             })
             .collect(),
         triggers: Vec::new(),
@@ -194,7 +195,15 @@ fn a_flush_that_goes_well_copies_no_key() {
     let fire = |docs: Vec<Doc>| {
         let rule = rule.clone();
         let env = env.clone();
-        rt.block_on(fire_keys(&env, &rule, &ks, ACTION, Value::Null, Some(docs)))
+        rt.block_on(fire_keys(
+            &env,
+            &rule,
+            &ks,
+            ACTION,
+            Value::Null,
+            Some(docs),
+            false,
+        ))
     };
     // Warm: the connection up, the caches warm, so the counted run is not the first.
     let warm = fire(docs(1000));
@@ -244,7 +253,15 @@ fn a_flush_that_stops_returns_the_keys_that_wait() {
     let rt = runtime();
     let ks = keys(250);
     let ds = docs(250);
-    let fired = rt.block_on(fire_keys(&env, &rule, &ks, ACTION, Value::Null, Some(ds)));
+    let fired = rt.block_on(fire_keys(
+        &env,
+        &rule,
+        &ks,
+        ACTION,
+        Value::Null,
+        Some(ds),
+        false,
+    ));
     assert_eq!(fired.ok, 1, "the first group went out");
     assert_eq!(fired.keys_done, 100, "and its keys are done");
     assert!(fired.target_error, "the target, not the data, is unwell");
@@ -334,6 +351,7 @@ fn a_rule_that_cannot_fire_returns_every_key_it_was_given() {
             ACTION,
             Value::Null,
             Some(docs(3)),
+            false,
         ));
         assert!(fired.error.is_some(), "the rule says why it did not fire");
         assert_eq!(

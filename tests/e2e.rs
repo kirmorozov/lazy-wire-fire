@@ -17284,18 +17284,210 @@ async fn utf8mb4_key_follows_the_row() {
     inst.stop().await;
 }
 
-/// A `BINARY(16)` key: no charset decodes these bytes, and the lossy render turned 0xF0..0xFF
-/// into sixteen replacement characters — the key marked nothing, its select matched no row,
-/// and the DELETE removed a live row's document (measured on both servers on main, 2026-11-27).
-/// The trigger is now refused when the route is built: the rule carries the reason on
-/// `/status`, naming the rule, the table, the column and its type, and the trigger marks
-/// nothing at all — neither the row's document nor its delete ever reaches the target.
+/// The bytes of a `BINARY(16)` key, named the way SQL names them: the key is the column's
+/// bytes as the UPPERCASE hex text `HEX()` returns, and that text is the key everywhere
+/// downstream — the dedup buffer, the target's document key, the template's `keys` and
+/// `docs[].key`. Its `:keys` go to the user's statement through `UNHEX(?)`, so
+/// `WHERE code IN (:keys)` matches the binary column as the user wrote it and the `_key` the
+/// statement returns comes back as the same hex text. #232 refused such a key (the lossy
+/// render made 0xF0..0xFF replacement characters: the key marked nothing, its select matched
+/// no row, and a DELETE removed a live row's document); lazyview #394 answered the same bytes
+/// as hex, and this is lazywf following it. A UUID is the shape this column really holds,
+/// written on each server's own spelling of the function.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn binary_key_is_refused_at_load() {
+async fn binary_key_keys_as_hex() {
     let root = need_db!();
-    let db = Db::fresh(&root, "keybinref").await;
+    let db = Db::fresh(&root, "keybinhex").await;
     db.exec(
         "CREATE TABLE items (code BINARY(16) NOT NULL PRIMARY KEY, qty INT NOT NULL) ENGINE=InnoDB",
+    )
+    .await;
+    tables(&db).await;
+    let mariadb = {
+        let mut c = db.conn().await;
+        let v: String = c.query_first("SELECT VERSION()").await.unwrap().unwrap();
+        common::quit(c).await;
+        v.contains("MariaDB")
+    };
+    // The same UUID on both servers: MySQL has `UUID_TO_BIN` and MariaDB has not, so there
+    // the bytes are `UNHEX(REPLACE(UUID(),'-',''))`. Which spelling built them must not
+    // matter — the key is the bytes, and the bytes are the UUID's.
+    let bin = |u: &str| {
+        if mariadb {
+            format!("UNHEX(REPLACE('{u}','-',''))")
+        } else {
+            format!("UUID_TO_BIN('{u}')")
+        }
+    };
+    let hex_of = |u: &str| u.replace('-', "").to_uppercase();
+    let mock = Mock::start().await;
+    mock.respond(|_| (200, r#"{"errors":false,"items":[]}"#.into()));
+    charset_rule(
+        &db,
+        &mock,
+        "SELECT code AS _key, HEX(code) AS hex_id, qty AS qty, IF(qty < 0, 'delete', NULL) AS _op \
+         FROM items WHERE code IN (:keys)",
+    )
+    .await;
+    let inst = Instance::ready(config(&db, &[])).await;
+
+    let uuid = "12345678-9abc-4def-a123-456789abcdef";
+    db.exec(&format!("INSERT INTO items VALUES ({}, 3)", bin(uuid)))
+        .await;
+    db.tick().await;
+    let key = hex_of(uuid);
+    // The key is what the SERVER's `HEX` says, not what this file happens to expect: one
+    // spelling of the bytes, on either server, in either direction.
+    let server_hex: String = db
+        .query("SELECT HEX(code) FROM items WHERE qty = 3")
+        .await
+        .remove(0);
+    assert_eq!(
+        server_hex, key,
+        "the key must be SQL's own HEX() of the column"
+    );
+    // The upsert of the hex key, with nothing deleted yet: `permitted` is what the row's
+    // history allows to have been deleted (empty while the row holds `key`, and once it has
+    // moved, the key it left behind — the shape of `a_plain_hex_column_carries_the_key`).
+    let permitted: Vec<String> = Vec::new();
+    wait_for(
+        Duration::from_secs(15),
+        "the upsert under the UUID's hex key",
+        || async {
+            let reqs = mock.requests();
+            let dels = deleted_keys(&reqs);
+            let wrong: Vec<&String> = dels.iter().filter(|d| !permitted.contains(d)).collect();
+            assert!(
+                wrong.is_empty(),
+                "a live row's document was deleted: {wrong:?} (only {permitted:?} may go out, \
+                 keys seen: {:?})",
+                bulk_keys(&reqs)
+            );
+            last_docs(&reqs)
+                .get(&key)
+                .cloned()
+                .flatten()
+                .filter(|v| v["qty"] == json!(3))
+        },
+    )
+    .await;
+    // The row was FOUND by that key, not merely named by it: a document whose `hex_id` is the
+    // key's own bytes is one the select returned for `WHERE code IN (UNHEX(?))`, which is the
+    // half that the lossy path could never answer (it matched no row and so deleted the
+    // document of a live row).
+    let doc = last_docs(&mock.requests())
+        .get(&key)
+        .cloned()
+        .flatten()
+        .expect("the document of the UUID row");
+    assert_eq!(doc["qty"], json!(3), "the document of the hex key");
+    assert_eq!(
+        doc["hex_id"],
+        json!(key),
+        "the select matched the BINARY(16) key: its own HEX(code) is the key the target got"
+    );
+
+    // The row moves to another UUID: the old hex key goes out once as a delete, the new one
+    // arrives. Both keys are hex text, and the only thing that changed is the bytes.
+    let moved = "abcdef00-1122-3344-5566-778899aabbcc";
+    let new_key = hex_of(moved);
+    db.exec(&format!(
+        "UPDATE items SET code = {}, qty = 4 WHERE qty = 3",
+        bin(moved)
+    ))
+    .await;
+    db.tick().await;
+    let permitted: Vec<String> = vec![key.clone()];
+    wait_for(
+        Duration::from_secs(15),
+        "the upsert under the moved key",
+        || async {
+            let reqs = mock.requests();
+            let dels = deleted_keys(&reqs);
+            let wrong: Vec<&String> = dels.iter().filter(|d| !permitted.contains(d)).collect();
+            assert!(
+                wrong.is_empty(),
+                "a live row's document was deleted: {wrong:?} (only {permitted:?} may go out, \
+                 keys seen: {:?})",
+                bulk_keys(&reqs)
+            );
+            last_docs(&reqs)
+                .get(&new_key)
+                .cloned()
+                .flatten()
+                .filter(|v| v["qty"] == json!(4))
+        },
+    )
+    .await;
+    // and the key the row left behind really did go out, once: the wait above says nothing
+    // about the old key, so the delete is waited for and counted rather than assumed.
+    let gone = key.clone();
+    let dels = wait_for(
+        Duration::from_secs(15),
+        "the delete of the key the row moved away from",
+        || async {
+            let d: Vec<String> = deleted_keys(&mock.requests())
+                .into_iter()
+                .filter(|k| *k == gone)
+                .collect();
+            (!d.is_empty()).then_some(d)
+        },
+    )
+    .await;
+    assert_eq!(
+        dels,
+        vec![key.clone()],
+        "the old hex key is deleted exactly once"
+    );
+    let doc = last_docs(&mock.requests())
+        .get(&new_key)
+        .cloned()
+        .flatten()
+        .expect("the document under the moved key");
+    assert_eq!(
+        doc["hex_id"],
+        json!(new_key),
+        "the moved row is found by its new hex key too"
+    );
+
+    // The row's delete carries the hex text of the key it held.
+    db.exec("DELETE FROM items WHERE qty = 4").await;
+    db.tick().await;
+    let dels = wait_for(
+        Duration::from_secs(15),
+        "the delete of the row's hex key",
+        || async {
+            let d: Vec<String> = deleted_keys(&mock.requests())
+                .into_iter()
+                .filter(|k| *k == new_key)
+                .collect();
+            (!d.is_empty()).then_some(d)
+        },
+    )
+    .await;
+    assert_eq!(dels, vec![new_key]);
+    // A key it can name exactly is a key it may mark: nothing was refused on the way.
+    let status = db.status("items").await.expect("the rule's status row");
+    assert!(
+        status.3.is_none(),
+        "the rule that keys on hex reports {:?}",
+        status.3
+    );
+    inst.stop().await;
+}
+
+/// A `VARBINARY` key whose bytes are not valid UTF-8 at all: `0xC9` (a latin1 `É`, broken
+/// UTF-8 on its own), `0xE282` (the first two bytes of a three-byte character) and
+/// `0xF09F9880` (😀). Under the lossy render all three became replacement characters — two of
+/// them the SAME text, so two rows shared a key and one row's DELETE could carry the other's.
+/// As hex they are three distinct keys, each the server's own `HEX()` of its bytes, and each
+/// row's document follows its own row; deleting one deletes only it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn varbinary_key_keys_as_hex() {
+    let root = need_db!();
+    let db = Db::fresh(&root, "keyvarbin").await;
+    db.exec(
+        "CREATE TABLE items (code VARBINARY(32) NOT NULL PRIMARY KEY, qty INT NOT NULL) ENGINE=InnoDB",
     )
     .await;
     tables(&db).await;
@@ -17310,32 +17502,184 @@ async fn binary_key_is_refused_at_load() {
     .await;
     let inst = Instance::ready(config(&db, &[])).await;
 
-    db.exec("INSERT INTO items VALUES (UNHEX('F0F1F2F3F4F5F6F7F8F9FAFBFCFDFEFF'), 1)")
-        .await;
+    for (hex, qty) in [("C9", 1i64), ("E282", 2), ("F09F9880", 3)] {
+        db.exec(&format!("INSERT INTO items VALUES (UNHEX('{hex}'), {qty})"))
+            .await;
+    }
     db.tick().await;
-    let err = wait_for(
-        Duration::from_secs(15),
-        "the refusal of the BINARY(16) key",
-        || async { db.status("items").await.and_then(|s| s.3) },
+    // Each of the three rows is upserted under its own hex key, with the document its own
+    // select returned: three keys that the lossy render could have made two.
+    for (hex, qty) in [("C9", 1i64), ("E282", 2), ("F09F9880", 3)] {
+        let key = hex.to_string();
+        wait_for(
+            Duration::from_secs(15),
+            &format!("the upsert under {hex}"),
+            || async {
+                last_docs(&mock.requests())
+                    .get(&key)
+                    .cloned()
+                    .flatten()
+                    .filter(|v| v["qty"] == json!(qty) && v["hex_id"] == json!(hex))
+            },
+        )
+        .await;
+    }
+    let seen = bulk_keys(&mock.requests());
+    assert_eq!(
+        seen.len(),
+        3,
+        "three rows must hold three distinct keys, keys seen: {seen:?}"
+    );
+    assert!(
+        deleted_keys(&mock.requests()).is_empty(),
+        "three live rows: nothing may be deleted"
+    );
+    // Deleting one row deletes its hex key alone, once.
+    db.exec("DELETE FROM items WHERE qty = 2").await;
+    db.tick().await;
+    let dels = wait_for(Duration::from_secs(15), "the delete of E282", || async {
+        let d: Vec<String> = deleted_keys(&mock.requests())
+            .into_iter()
+            .filter(|k| k == "E282")
+            .collect();
+        (!d.is_empty()).then_some(d)
+    })
+    .await;
+    assert_eq!(dels, vec!["E282".to_string()]);
+    assert_eq!(
+        deleted_keys(&mock.requests()),
+        vec!["E282".to_string()],
+        "the two live rows keep their documents: no delete but the one the row owes"
+    );
+    let status = db.status("items").await.expect("the rule's status row");
+    assert!(
+        status.3.is_none(),
+        "the rule that keys on hex reports {:?}",
+        status.3
+    );
+    inst.stop().await;
+}
+
+/// A `keys_sql` that binds a binary column and returns it as `_key`: the bound value goes out
+/// as hex text through `UNHEX(?)`, so the statement matches the row the user wrote, and the
+/// `_key` it answers comes back as the same hex text, so the key it finds is a key the flush
+/// can fire. The proof is the SIBLING row: `grp` is what the query binds, and the only way a
+/// row that never changed can have its document arrive in this flush is that its own bytes
+/// were bound exactly and returned exactly.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn keys_sql_over_a_binary_column_returns_the_hex_key() {
+    let root = need_db!();
+    let db = Db::fresh(&root, "keyqsbin").await;
+    db.exec(
+        "CREATE TABLE items (code BINARY(4) NOT NULL PRIMARY KEY, grp BINARY(4) NOT NULL, \
+         qty INT NOT NULL) ENGINE=InnoDB",
     )
     .await;
-    for want in ["items", "code", "binary", "generated column", "HEX"] {
-        assert!(
-            err.to_lowercase().contains(&want.to_lowercase()),
-            "the refusal must name {want}: {err}"
-        );
-    }
-    // The refused trigger marks nothing: neither the row's write nor its delete can reach
-    // the target — the whole point of refusing at load rather than mangling at flush.
-    db.exec("DELETE FROM items WHERE qty = 1").await;
+    tables(&db).await;
+    let mock = Mock::start().await;
+    mock.respond(|_| (200, r#"{"errors":false,"items":[]}"#.into()));
+    db.target(
+        "search",
+        "http",
+        &mock.url(),
+        Some("JSON_CONTAINS(body, 'false', '$.errors')"),
+        "{}",
+    )
+    .await;
+    let selects = json!([
+        "SELECT code AS _key, HEX(code) AS hex_id, qty AS qty, IF(qty < 0, 'delete', NULL) AS _op \
+         FROM items WHERE code IN (:keys)"
+    ]);
+    db.exec_params(
+        "INSERT INTO lazy_wire_fire_rule (name, target, selects, template, debounce_ms, max_delay_ms) \
+         VALUES ('items', 'search', ?, ?, 500, 2000)",
+        (selects.to_string(), BULK),
+    )
+    .await;
+    db.trigger(
+        "items",
+        "items",
+        Some("{{new.code}}"),
+        Some("SELECT code AS _key FROM items WHERE grp = :new.grp"),
+    )
+    .await;
+    let inst = Instance::ready(config(&db, &[])).await;
+
+    // Two rows of one group (`grp` = AABBCCDD) and a row of another: only the group's two keys
+    // may arrive together.
+    db.exec("INSERT INTO items VALUES (UNHEX('F09F9880'), UNHEX('AABBCCDD'), 1)")
+        .await;
+    db.exec("INSERT INTO items VALUES (UNHEX('00112233'), UNHEX('AABBCCDD'), 2)")
+        .await;
+    db.exec("INSERT INTO items VALUES (UNHEX('DEADBEEF'), UNHEX('11223344'), 3)")
+        .await;
     db.tick().await;
-    sleep_ms(2_000).await;
-    let reqs = mock.requests();
+    for (hex, qty) in [("F09F9880", 1i64), ("00112233", 2), ("DEADBEEF", 3)] {
+        let key = hex.to_string();
+        wait_for(
+            Duration::from_secs(15),
+            &format!("the upsert under {hex}"),
+            || async {
+                last_docs(&mock.requests())
+                    .get(&key)
+                    .cloned()
+                    .flatten()
+                    .filter(|v| v["qty"] == json!(qty) && v["hex_id"] == json!(hex))
+            },
+        )
+        .await;
+    }
+    // Now move one row of the group: its own key is marked by the template, and its `grp` binds
+    // the keys_sql, which must answer the SIBLING's bytes as `00112233`. The sibling's row did
+    // not change, so the flush that refreshes its document can only have found it through the
+    // bound bytes and the hex `_key`.
+    db.exec("UPDATE items SET qty = 7 WHERE code = UNHEX('F09F9880')")
+        .await;
+    db.tick().await;
+    wait_for(
+        Duration::from_secs(15),
+        "the moved row's own document",
+        || async {
+            last_docs(&mock.requests())
+                .get("F09F9880")
+                .cloned()
+                .flatten()
+                .filter(|v| v["qty"] == json!(7))
+        },
+    )
+    .await;
+    wait_for(
+        Duration::from_secs(15),
+        "the sibling the keys_sql found by its bound bytes",
+        || async {
+            let reqs = mock.requests();
+            let docs = last_docs(&reqs);
+            // the flush that moved F09F9880 also named 00112233: both are in one request
+            let together = reqs.iter().any(|r| {
+                let k = bulk_keys(std::slice::from_ref(r));
+                k.contains("F09F9880") && k.contains("00112233")
+            });
+            together
+                .then(|| {
+                    docs.get("00112233")
+                        .cloned()
+                        .flatten()
+                        .filter(|v| v["qty"] == json!(2))
+                })
+                .flatten()
+        },
+    )
+    .await;
     assert!(
-        reqs.is_empty(),
-        "the refused trigger still fired {} request(s), keys {:?} (status said: {err})",
-        reqs.len(),
-        mock.keys_received(),
+        deleted_keys(&mock.requests()).is_empty(),
+        "three live rows: nothing may be deleted, deletes {:?}",
+        deleted_keys(&mock.requests())
+    );
+    let status = db.status("items").await.expect("the rule's status row");
+    assert!(
+        status.3.is_none(),
+        "the rule that keys on hex reports {:?}",
+        status.3
     );
     inst.stop().await;
 }
@@ -17532,12 +17876,13 @@ async fn a_stored_hex_projection_carries_the_key() {
     inst.stop().await;
 }
 
-/// The workaround every server can use: a plain column the application keeps, written as
+/// The workaround a rule can still choose: a plain column the application keeps, written as
 /// `HEX(code)`, carries the key exactly — no generated column involved, so the row image holds
-/// it wherever the run happens. The refused rule of `binary_key_is_refused_at_load` works as
-/// soon as it keys on this column instead of on the `BINARY(4)` one. The column is the
-/// application's, so the test moves it too: an UPDATE to another hex value moves the document,
-/// which is proven both ways — the new key's document arrives, and the old key's goes out.
+/// it wherever the run happens. It is the same text the engine now renders for the `BINARY(4)`
+/// column itself (see `binary_key_keys_as_hex`), which is why the two keys agree; the column is
+/// the application's, so the test moves it too: an UPDATE to another hex value moves the
+/// document, which is proven both ways — the new key's document arrives, and the old key's goes
+/// out.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_plain_hex_column_carries_the_key() {
     let root = need_db!();

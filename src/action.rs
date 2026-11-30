@@ -391,10 +391,17 @@ fn keys_of(rows: Vec<Row>) -> Vec<String> {
     let Some(i) = rows.first().and_then(key_column) else {
         return Vec::new();
     };
+    // The `_key` column decides how its own values are named: the bytes of a `binary`-family
+    // column have no text but their hex (see [`docs::key_is_hex_column`]), which is the same
+    // text the engine marks a binary key with and binds back through `UNHEX(?)`.
+    let hex = rows
+        .first()
+        .map(|r| docs::key_is_hex_column(r.columns_ref().get(i)))
+        .unwrap_or(false);
     let mut bad = 0;
     let keys: Vec<String> = rows
         .into_iter()
-        .filter_map(|mut r| r.take::<My, _>(i).and_then(|v| docs::key_text(&v)))
+        .filter_map(|mut r| r.take::<My, _>(i).and_then(|v| docs::key_text(&v, hex)))
         .filter(|k| {
             let ok = crate::template::valid_key(k);
             bad += usize::from(!ok && !k.is_empty());
@@ -439,7 +446,20 @@ fn padded(n: usize) -> usize {
 }
 
 /// Documents for `keys`: every select runs concurrently on its own connection.
-pub async fn load_docs(env: &Env, rule: &Rule, keys: &[String]) -> Result<Vec<Doc>> {
+///
+/// `keys_hex` says these keys are the hex text of a `binary`-family column, as the route that
+/// marked them answered (see [`crate::rows::Layout::key_is_hex`]): every `:keys` parameter then
+/// goes out as [`crate::catalog::HEX_PARAM`], so the user's `WHERE code IN (:keys)` matches the
+/// binary column the key came from. The bytes travel as ASCII hex, which no character set can
+/// shorten or mangle on the way (lazyview #394 measured what binding them as text costs on
+/// MariaDB); the `_key` the statement answers is read back as hex text too, by its own column's
+/// type ([`docs::key_is_hex_column`]), so it is the key this flush is firing.
+pub async fn load_docs(
+    env: &Env,
+    rule: &Rule,
+    keys: &[String],
+    keys_hex: bool,
+) -> Result<Vec<Doc>> {
     if rule.selects.is_empty() {
         return Ok(keys
             .iter()
@@ -466,8 +486,19 @@ pub async fn load_docs(env: &Env, rule: &Rule, keys: &[String]) -> Result<Vec<Do
                 // own `Vec` is the positional list below, which `Params::Positional` owns.
                 let params = &params;
                 async move {
-                    // Each `:keys` becomes `n` parameters.
-                    let (sql, slots) = crate::sql::expand(&s.sql, |_| n);
+                    // Each `:keys` becomes `n` parameters — of the bytes themselves when the
+                    // rule's keys are hex (see [`load_docs`]).
+                    let (sql, slots) = crate::sql::expand_with(
+                        &s.sql,
+                        |_| n,
+                        |_| {
+                            if keys_hex {
+                                crate::catalog::HEX_PARAM
+                            } else {
+                                "?"
+                            }
+                        },
+                    );
                     let mut conn = env.query.get_conn().await?;
                     let stmt = conn
                         .prep(sql.as_str())
@@ -480,6 +511,10 @@ pub async fn load_docs(env: &Env, rule: &Rule, keys: &[String]) -> Result<Vec<Do
                     let names: Vec<String> =
                         cols.iter().map(|c| c.name_str().into_owned()).collect();
                     let plan = Plan::new(&names).with_context(|| s.name.clone())?;
+                    // The `_key` column's own type decides how its value is named: the bytes of
+                    // a `binary`-family column come back as their hex text, which is the key the
+                    // flush holds (`HEX(col) AS _key` is text and stays text).
+                    let key_at = names.iter().position(|n| n == "_key");
                     let p = if slots.is_empty() {
                         Params::Empty
                     } else {
@@ -498,7 +533,13 @@ pub async fn load_docs(env: &Env, rule: &Rule, keys: &[String]) -> Result<Vec<Do
                             r.unwrap()
                                 .into_iter()
                                 .enumerate()
-                                .map(|(i, v)| docs::to_json(v, cols.get(i)))
+                                .map(|(i, v)| {
+                                    if Some(i) == key_at {
+                                        docs::to_json_key(v, cols.get(i))
+                                    } else {
+                                        docs::to_json(v, cols.get(i))
+                                    }
+                                })
                                 .collect()
                         })
                         .collect();
@@ -985,6 +1026,11 @@ pub async fn fire_keys(
     template: &str,
     reset: Value,
     docs_override: Option<Vec<Doc>>,
+    // Whether these keys name themselves as the hex text of a `binary`-family column: the route
+    // that marked them answers for a flush (the engine's `Buffer::keys_hex`) and the rule's own
+    // statements answer for the keys of a reset step, which no route marked (see
+    // [`Rule::keys_hex`]). Every `:keys` of this call binds that one way (see [`load_docs`]).
+    keys_hex: bool,
 ) -> Fired {
     let mut f = Fired::default();
     let Some(target) = rule.target.clone() else {
@@ -1022,7 +1068,7 @@ pub async fn fire_keys(
                     })
                 })
                 .collect()),
-            None => load_docs(env, rule, unit).await,
+            None => load_docs(env, rule, unit, keys_hex).await,
         };
         f.select_time += t0.elapsed();
         let docs: Vec<Doc> = match docs {

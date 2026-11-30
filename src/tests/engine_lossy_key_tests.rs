@@ -73,6 +73,7 @@ fn trigger(
         keys_sql: ks.map(|(_, cols)| crate::rule::KeysSql {
             sql: "SELECT ?".into(),
             columns: cols.iter().map(|c| c.to_string()).collect(),
+            key_hex: false,
         }),
     }
 }
@@ -178,6 +179,8 @@ impl Guard {
                 triggers,
                 any_full,
                 any_on,
+                key_hexes: Vec::new(),
+                hex_keys_sql: Vec::new(),
             },
             marks: HashMap::new(),
             rules,

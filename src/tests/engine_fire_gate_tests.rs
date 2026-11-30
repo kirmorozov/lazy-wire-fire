@@ -145,7 +145,7 @@ async fn flush(dsn: &str, rule: &Rule, lock_confirmed: bool, gate: Arc<FireGate>
         Duration::ZERO,
         1,
     );
-    let out = flush_job(&env, rule, spec(), keys(), &[], lock_confirmed, gate).await;
+    let out = flush_job(&env, rule, spec(), keys(), &[], false, lock_confirmed, gate).await;
     let Outcome::Flush { fired, .. } = out else {
         panic!("a flush answers with a flush outcome");
     };

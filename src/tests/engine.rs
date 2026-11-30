@@ -1049,6 +1049,7 @@ impl XaEngine {
             ids,
             queries: IndexMap::new(),
             rows: keys.len() as u64,
+            keys_hex: Some(false),
         };
         self.e.txn_marks.insert(XA_RULE.to_string(), m);
     }
@@ -1260,6 +1261,7 @@ async fn xa_engine(fence_flavor: Option<crate::source::Flavor>) -> Option<XaEngi
         generated_first: HashMap::new(),
         generated_refusals: HashSet::new(),
         binary_refusals: HashSet::new(),
+        key_kinds: HashMap::new(),
         lossy_refusals: HashSet::new(),
         tx,
         last_persist: now,

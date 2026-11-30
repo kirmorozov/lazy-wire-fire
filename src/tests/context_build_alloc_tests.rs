@@ -100,6 +100,7 @@ fn rule_with(n_selects: usize, n_vars: usize, urls: &[String]) -> Arc<Rule> {
             .map(|i| Select {
                 name: format!("s{i}"),
                 sql: "SELECT id, sku, qty, note, meta FROM items WHERE id IN (:keys)".into(),
+                key_hex: false,
             })
             .collect(),
         triggers: Vec::new(),

@@ -1335,7 +1335,9 @@ cannot exceed the target's entity message size, 262144 (256 KiB) by default, rai
 
 `:keys` becomes a list of parameters (padded to a power of two with the last key, so use it
 inside `IN (…)`). Keys are strings; MySQL compares them with integer columns as numbers and still
-uses the index.
+uses the index. The key of a `binary`-family column is the UPPERCASE hex text of its bytes and each
+of those parameters goes out as `UNHEX(?)`, so `WHERE code IN (:keys)` matches the binary column the
+key came from ([key columns](#triggers)).
 
 Unqualified table names in `selects`, `keys_sql` and `snapshot_keys_sql` resolve in the DSN's
 schema; when the source tables live in another schema, qualify them (`FROM app.orders o`).
@@ -1377,33 +1379,52 @@ UTF-8 by the server's promise, so they decode byte for byte) and in `latin1` —
 `latin1`, which is Windows cp1252, decoded by its table, so a `VARCHAR CHARACTER SET latin1` key
 of `É` matches the row it names — the integer types, `DECIMAL`, `FLOAT` and `DOUBLE`,
 `DATE`/`TIME`/`DATETIME`/`TIMESTAMP`/`YEAR`, `BIT` (rendered as the integer it holds), `JSON`,
-`ENUM` and `SET`. A key column the catalog answers otherwise is refused before it can mark a
-wrong key, two ways:
+`ENUM` and `SET`; and the `binary` family, which keys on the hex text of its bytes (the first
+bullet below). A key column the catalog answers otherwise is refused before it can mark a wrong
+key:
 
-- A column of the `binary` charset — `BINARY`, `VARBINARY`, the `BLOB` family, a text type declared
-  `BINARY` — or an opaque type (the `GEOMETRY` family, `VECTOR`) cannot carry a key at all: its
-  bytes are not text, and the lossy UTF-8 decode makes every impossible byte a replacement
-  character, so two rows can share a key and one row's `DELETE` removes another row's document. The
-  trigger is refused when the table's route is built: it marks nothing — no document, no delete —
-  and is warned about once; the rule's `last_error` names rule, table, column and type, and the
-  way out: a plain text column the application keeps, written as hex — `code_hex CHAR(64)` filled
-  with `HEX(code)`, and a key over it. Where the server's images do carry generated columns (MySQL,
-  Percona, MariaDB before 11.4) a `STORED` `HEX` projection works too —
+- A column of the `binary` charset — `BINARY`, `VARBINARY` or the `BLOB` family, which is also what
+  a text type declared `CHARACTER SET binary` becomes on both servers — carries its key as the
+  UPPERCASE hex text of its bytes, exactly what SQL's `HEX()` returns for it. No charset defines
+  those bytes, so hex is the only text that names them exactly, and it is the key everywhere
+  downstream: the dedup buffer, the document key at the target, what a key template renders, and the
+  `keys` and `docs[].key` of the payload. Every `:keys` of the rule's statements goes out as
+  `UNHEX(?)`, so the user's own `WHERE code IN (:keys)` matches the column the key came from and the
+  `_key` the statement returns comes back as the same hex text. The columns a `keys_sql` BINDS travel
+  the same way: the `?` of a `binary`-family parameter becomes `UNHEX(?)` when the route is built.
+  The bytes are asked about as a KEY only — a binary column inside a document renders as it always
+  did, as lossy UTF-8 text — since that value is the row's payload, not its name.
+- An opaque type (the `GEOMETRY` family, `VECTOR`) cannot carry a key at all: its bytes do not
+  survive the trip over the binlog at all, and the lossy UTF-8 decode turns every impossible byte
+  into a replacement character, so two rows can share a key and one row's `DELETE` removes another
+  row's document. The trigger is refused when the table's route is built: it marks nothing — no
+  document, no delete — and is warned about once; the rule's `last_error` names rule, table, column
+  and type, and the way out: a plain text column the application keeps, written as hex —
+  `code_hex CHAR(64)` filled with `HEX(code)`, and a key over it. Where the server's images do carry
+  generated columns (MySQL, Percona, MariaDB before 11.4) a `STORED` `HEX` projection works too —
   `code_hex CHAR(32) AS (HEX(code)) STORED`.
+- A key that is half such bytes and half text is refused the same way, and so is a trigger whose
+  keys are of the other kind from another trigger of the SAME rule, on this table or another one:
+  one flush hands a rule's whole batch of keys to one statement, which binds every `:keys` of it
+  either as `UNHEX(?)` or as plain text, and the half that does not fit its answer matches no row
+  — so its `DELETE` removes another row's document. A rule therefore keys on bytes, or on text,
+  never on both; `last_error` names the refused trigger beside the one whose answer it contradicts,
+  and the trigger that keeps marking keys is always one its own table is right about.
 - A key column whose bytes are in a charset lazywf has no table for (`latin2`, `gbk`, `ujis`, …),
   or in none the catalog named at all (a privilege gap, a table the catalog does not list, a race
   with DDL), is refused per row at its decode: such a row marks nothing — neither a lookup, a
   document nor a delete goes out for it — while the rest of the table is unaffected; the refusal is
   warned about once per rule and trigger, and the rule carries the reason as its `last_error`. A
   value that really holds a replacement character keeps its own key: its bytes are valid UTF-8, so
-  the character is the row's, not the decoder's.
+  the character is the row's, not the decoder's. A `binary`-family key is never asked this: its hex
+  text no decoder made.
 
-These two refusals ask the key's columns only — the `Seg::Col` names of a `Simple` key, the names a
-Handlebars key makes inside its `{{ }}` tags, and the columns `keys_sql` binds (its bound values
-reach the statement as decoded text and can answer with another row's `_key`) — since
-`changed_columns` only compare two images of the same row and never decide a key. Both fire only on
-what the catalog answered: a column whose charset or type was never read passes, rather than have a
-guess stop a working rule.
+These refusals ask the key's own columns only — the `Seg::Col` names of a `Simple` key, the names a
+Handlebars key makes inside its `{{ }}` tags, and the `_key` column a `keys_sql` returns, since that
+key joins the same buffer — while `changed_columns` are never asked (they only compare two images of
+the same row) and the columns a `keys_sql` BINDS are not asked either (each is a parameter, sent
+through the placeholder of its own kind). Both fire only on what the catalog answered: a column whose
+charset or type was never read passes, rather than have a guess stop a working rule.
 
 On MariaDB 11.4 and newer an `UPDATE` or `DELETE` row image leaves generated columns out, `VIRTUAL`
 and `STORED` alike (the server's own behaviour) while the table map still names them, and the
