@@ -110,6 +110,10 @@ impl FlushOutcome {
 pub struct RuleHandle {
     /// `lazywf_pending_keys{rule}`: the dedup buffer's pending count, pushed at status time.
     pending_keys: AtomicU64,
+    /// `lazywf_source_lag_seconds{rule}`: the rule's distance from the source on the **source's**
+    /// clock, pushed at status time next to `pending_keys` (0 when a heartbeat has proven the
+    /// stream at its head and the rule has applied everything). See `SourceClock` in the engine.
+    source_lag: AtomicU64,
     /// `lazywf_flush_duration_seconds{rule}`: per-bucket counts (the bucket whose `le` first
     /// covers the observation), summed cumulatively only at render.
     buckets: Vec<AtomicU64>,
@@ -121,6 +125,7 @@ impl RuleHandle {
     fn new() -> Self {
         RuleHandle {
             pending_keys: AtomicU64::new(0),
+            source_lag: AtomicU64::new(0),
             buckets: (0..BUCKETS.len()).map(|_| AtomicU64::new(0)).collect(),
             sum_bits: AtomicU64::new(0),
             count: AtomicU64::new(0),
@@ -130,6 +135,12 @@ impl RuleHandle {
     /// Publishes the rule's pending key count (read from the dedup buffer at status time).
     pub fn set_pending(&self, n: u64) {
         self.pending_keys.store(n, Ordering::Relaxed);
+    }
+
+    /// Publishes the rule's source lag in seconds (the engine's `SourceClock` reading, pushed at
+    /// status time next to the pending count).
+    pub fn set_source_lag(&self, secs: u64) {
+        self.source_lag.store(secs, Ordering::Relaxed);
     }
 
     /// Records one flush's wall time. Atomic only: one bucket bump, a sum CAS and a count bump.
@@ -205,6 +216,13 @@ pub struct Metrics {
     /// per event; the WARN line is rate limited by the engine's `note_statement_dml` to one per
     /// table per interval. No labels: the table belongs to the log line, not to the surface.
     statement_events_ignored: AtomicU64,
+    /// `lazywf_binlog_undecodable_total`: events the reader could not decode with this build
+    /// (review A-02) — the stream is stuck at the position one of them sits at until a build that
+    /// decodes it ships. Counted at both stream sites: the mapping failure the engine backs off
+    /// from, and the refused rows of a watched table, which exits the process (so the number a
+    /// restart starts back at 0 is itself the crash-loop's signal, next to the ERROR line).
+    /// No labels: the position and the decoder's words belong to the log line.
+    undecodable: AtomicU64,
 }
 
 impl Metrics {
@@ -273,6 +291,13 @@ impl Metrics {
             .fetch_add(1, Ordering::Relaxed);
     }
 
+    /// Counts one event the reader could not decode with this build
+    /// (`lazywf_binlog_undecodable_total`). One `fetch_add`, no lookup and no lock, on an event the
+    /// stream either backs off from or dies on — never the hot path.
+    pub fn undecodable_event(&self) {
+        self.undecodable.fetch_add(1, Ordering::Relaxed);
+    }
+
     /// Renders the exposition (`text/plain; version=0.0.4`). Allocates freely: only a scrape
     /// calls this. The order is deterministic (rules and pairs sorted, outcomes and buckets in
     /// fixed order) so a scrape snapshot is hand-checkable.
@@ -288,7 +313,9 @@ impl Metrics {
             &mut out,
             self.statement_events_ignored.load(Ordering::Relaxed),
         );
+        undecodable(&mut out, self.undecodable.load(Ordering::Relaxed));
         pending_keys(&mut out, &r.rules);
+        source_lag(&mut out, &r.rules);
         flush_total(&mut out, &r.pairs);
         dropped_keys(&mut out, &r.pairs);
         flush_duration(&mut out, &r.rules);
@@ -358,6 +385,17 @@ fn statement_events_ignored(out: &mut String, n: u64) {
     out.push('\n');
 }
 
+/// The instance-wide count of the events this build could not decode. No label for the position or
+/// the table: those are on the log line the reader writes once per stuck position, and the label
+/// sets are frozen.
+fn undecodable(out: &mut String, n: u64) {
+    out.push_str("# HELP lazywf_binlog_undecodable_total Binlog events this build could not decode: the reader keeps coming back to the position one of them sits at until a build that decodes it ships.\n");
+    out.push_str("# TYPE lazywf_binlog_undecodable_total counter\n");
+    out.push_str("lazywf_binlog_undecodable_total ");
+    out.push_str(&n.to_string());
+    out.push('\n');
+}
+
 fn pending_keys(out: &mut String, rules: &BTreeMap<String, Arc<RuleHandle>>) {
     out.push_str(
         "# HELP lazywf_pending_keys Keys pending in a rule's dedup buffer, not yet delivered.\n",
@@ -368,6 +406,20 @@ fn pending_keys(out: &mut String, rules: &BTreeMap<String, Arc<RuleHandle>>) {
         label_str(out, "rule", name);
         out.push_str("} ");
         out.push_str(&h.pending_keys.load(Ordering::Relaxed).to_string());
+        out.push('\n');
+    }
+}
+
+fn source_lag(out: &mut String, rules: &BTreeMap<String, Arc<RuleHandle>>) {
+    out.push_str(
+        "# HELP lazywf_source_lag_seconds How far behind the source a rule is, on the source's own clock: 0 only when a heartbeat proved the stream at its head and the rule applied everything read. Not lazywf_binlog_lag_seconds, which is the reader's own distance.\n",
+    );
+    out.push_str("# TYPE lazywf_source_lag_seconds gauge\n");
+    for (name, h) in rules {
+        out.push_str("lazywf_source_lag_seconds{");
+        label_str(out, "rule", name);
+        out.push_str("} ");
+        out.push_str(&h.source_lag.load(Ordering::Relaxed).to_string());
         out.push('\n');
     }
 }
@@ -538,19 +590,18 @@ async fn handle(mut s: TcpStream, m: Arc<Metrics>, token: Option<String>) {
     let _ = s.shutdown().await;
 }
 
-/// Serves `/metrics` until the process ends; a bind failure is logged and retried (like health).
-/// `token` is `LAZYWF_HEALTH_TOKEN` — the same token that gates `/status`: set, it admits only a
-/// request carrying `Authorization: Bearer <token>`; unset, the listener stays open.
-pub async fn serve(addr: SocketAddr, m: Arc<Metrics>, token: Option<String>) {
-    let listener = loop {
-        match TcpListener::bind(addr).await {
-            Ok(l) => break l,
-            Err(e) => {
-                tracing::warn!("metrics endpoint: cannot listen on {addr}: {e}; retrying in 5 s");
-                tokio::time::sleep(Duration::from_secs(5)).await;
-            }
-        }
-    };
+/// Serves `/metrics` until the process ends, over a listener the startup bound through
+/// [`crate::health::bind_endpoint`] — the bind belongs to `main`, before the engine reads
+/// anything, and a refused bind is one ERROR line and a failed startup, not a retry (like
+/// health). `token` is `LAZYWF_HEALTH_TOKEN` — the same token that gates `/status`: set, it
+/// admits only a request carrying `Authorization: Bearer <token>`; unset, the listener stays
+/// open.
+pub async fn serve(
+    listener: TcpListener,
+    addr: SocketAddr,
+    m: Arc<Metrics>,
+    token: Option<String>,
+) {
     // The gate the log promises must be the gate the listener applies, so both read the token
     // through the same normalization.
     let token = crate::health::token_of(token);
@@ -596,8 +647,10 @@ mod tests {
             p.flush(FlushOutcome::Refused);
         }
         p.dropped(1);
-        // 5 pending keys; three flushes timed at 0.5 s, 1 s and 2 s (exact in f64).
+        // 5 pending keys; the rule reads 7 s behind the source (a fixed reading of the clock);
+        // three flushes timed at 0.5 s, 1 s and 2 s (exact in f64).
         r.set_pending(5);
+        r.set_source_lag(7);
         r.observe_flush(Duration::from_millis(500)); // <= 0.5 s bucket
         r.observe_flush(Duration::from_secs(1)); // <= 1 s bucket
         r.observe_flush(Duration::from_secs(2)); // <= 5 s bucket
@@ -621,9 +674,15 @@ mod tests {
             "# HELP lazywf_statement_events_ignored_total DML that arrived as a statement-format QUERY event (a session switched its own binlog_format away from ROW): its rows are not in the binlog, so the rules on its table missed those changes until they are rebuilt.",
             "# TYPE lazywf_statement_events_ignored_total counter",
             "lazywf_statement_events_ignored_total 0",
+            "# HELP lazywf_binlog_undecodable_total Binlog events this build could not decode: the reader keeps coming back to the position one of them sits at until a build that decodes it ships.",
+            "# TYPE lazywf_binlog_undecodable_total counter",
+            "lazywf_binlog_undecodable_total 0",
             "# HELP lazywf_pending_keys Keys pending in a rule's dedup buffer, not yet delivered.",
             "# TYPE lazywf_pending_keys gauge",
             "lazywf_pending_keys{rule=\"orders\"} 5",
+            "# HELP lazywf_source_lag_seconds How far behind the source a rule is, on the source's own clock: 0 only when a heartbeat proved the stream at its head and the rule applied everything read. Not lazywf_binlog_lag_seconds, which is the reader's own distance.",
+            "# TYPE lazywf_source_lag_seconds gauge",
+            "lazywf_source_lag_seconds{rule=\"orders\"} 7",
             "# HELP lazywf_flush_total Flushes by outcome: success (expect met), retry (transient, kept pending), refused (permanent refusal).",
             "# TYPE lazywf_flush_total counter",
             "lazywf_flush_total{rule=\"orders\",target=\"search\",outcome=\"success\"} 12",
@@ -693,6 +752,24 @@ mod tests {
         assert!(m
             .render()
             .contains("lazywf_statement_events_ignored_total 5"));
+        assert_eq!(m.entry_count(), (0, 0), "no labels, so no registry entry");
+    }
+
+    /// An event the reader could not decode is counted per event, at both stream sites: the mapping
+    /// failure the engine backs off from, and the refused rows event that exits the process. The
+    /// line is rate limited (one per stuck position) and the process may not survive the second
+    /// case, so the counter is what an alert reads — and a scrape of a stuck instance must show it.
+    #[test]
+    fn undecodable_counts_every_event_the_reader_refused() {
+        let m = Metrics::default();
+        assert!(
+            m.render().contains("lazywf_binlog_undecodable_total 0"),
+            "a counter a scrape has never seen still shows"
+        );
+        for _ in 0..4 {
+            m.undecodable_event();
+        }
+        assert!(m.render().contains("lazywf_binlog_undecodable_total 4"));
         assert_eq!(m.entry_count(), (0, 0), "no labels, so no registry entry");
     }
 

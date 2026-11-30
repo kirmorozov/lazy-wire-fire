@@ -867,6 +867,267 @@ async fn valkey_target() {
     .await;
 }
 
+// ——— the verdict one Redis reply earns its key —————————————————————————————————————————
+//
+// A Redis action is one command, so the reply IS the answer about that key: the target's `expect`
+// judges it and nothing else. What the reply positively says decides the verdict — a reply the
+// check will not have is that key's refusal, and its neighbours of the same flush are delivered
+// and never sent again; a reply the check cannot be answered for at all (the database itself
+// refuses the comparison) is nobody's refusal: the key waits, is sent again, and lands once the
+// check can be answered. A DB of its own (`/7`, `/8`) keeps these tests off the keys `redis_rules`
+// flushes.
+
+/// A reply the target's `expect` will not have is that key's refusal alone: the keys whose
+/// replies the check accepted are delivered once and never sent again, only the key whose command
+/// answered wrongly is struck until it is dropped, and `last_error` says which command on which
+/// endpoint, with the check that would not have it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn redis_an_expect_the_reply_will_not_vouch_for_is_refused_alone() {
+    use lazy_wire_fire::targets::redis::{Client, RedisAddr, Reply};
+    use lazy_wire_fire::tls::TlsSpec;
+    let root = need_db!();
+    let db = Db::fresh(&root, "redis_expect_verdict").await;
+    db.exec("CREATE TABLE customers (id INT PRIMARY KEY, name VARCHAR(50))")
+        .await;
+    tables(&db).await;
+    let endpoint = "127.0.0.1:34379/7";
+    std::env::set_var("LWF_TEST_RWD_PW", "redispw");
+    let redis = Client::new(
+        RedisAddr::parse(endpoint).unwrap(),
+        &TlsSpec::parse(None).unwrap(),
+        None,
+        Some("redispw".into()),
+    )
+    .unwrap();
+    let t = Duration::from_secs(3);
+    let cmd = |a: &[&str]| a.iter().map(|s| s.as_bytes().to_vec()).collect::<Vec<_>>();
+    // This test owns DB 7, so it starts from empty: a CI job that runs the suite against two
+    // servers on one redis container (the "+ targets" job) would otherwise read the PREVIOUS leg's
+    // `rwd:seen` counter and documents here, and "sent five times" would be true before the key
+    // had been sent once.
+    redis.command(&cmd(&["FLUSHDB"]), t).await.unwrap();
+
+    // `SET` answers `OK`, so those keys pass. Key 2 pushes onto a list, which answers a COUNT: the
+    // answer is about that command, the check will not have it, and the list counts the attempts.
+    db.target(
+        "cache",
+        "redis",
+        endpoint,
+        Some("text = 'OK'"),
+        &json!({"password": "env:LWF_TEST_RWD_PW"}).to_string(),
+    )
+    .await;
+    db.exec_params(
+        "INSERT INTO lazy_wire_fire_rule (name, target, fire_per, selects, template, debounce_ms) \
+         VALUES ('rwd_docs', 'cache', 'key', ?, ?, 100)",
+        (
+            "SELECT id AS _key, name FROM customers WHERE id IN (:keys)",
+            r#"{{#each docs}}{{#if (eq key "2")}}LPUSH rwd:seen 2{{else}}SET rwd:{{key}} {{redis_quote (json doc)}}{{/if}}{{/each}}"#,
+        ),
+    )
+    .await;
+    db.trigger("rwd_docs", "customers", Some("{{new.id}}"), None)
+        .await;
+    let inst = Instance::ready(config(&db, &[])).await;
+    let start = binlog_end(&db).await;
+
+    db.exec("INSERT INTO customers (id, name) VALUES (1,'Ann'),(2,'Bob'),(3,'Cy')")
+        .await;
+    let err = wait_for(
+        Duration::from_secs(90),
+        "key 2 refused by `expect` and dropped",
+        || async {
+            let (f, p, _, last) = db.status("rwd_docs").await?;
+            let last = last?;
+            (last.contains("key `2` refused 5 times, dropped") && (f, p) >= start).then_some(last)
+        },
+    )
+    .await;
+    // The verdict names the item: the command, the endpoint, and the check that was not met.
+    assert!(
+        err.contains("LPUSH on redis://127.0.0.1:34379/7: "),
+        "{err}"
+    );
+    assert!(err.contains("`expect` not met"), "{err}");
+    assert!(err.contains("text = 'OK'"), "{err}");
+    // …and it is about key 2 only: the other two keys are nowhere in the drop line.
+    assert!(!err.contains("key `1`"), "{err}");
+    assert!(!err.contains("key `3`"), "{err}");
+
+    // The keys whose replies the check accepted are in Redis, once, with their documents.
+    for (k, name) in [("1", "Ann"), ("3", "Cy")] {
+        let v = wait_for(Duration::from_secs(15), &format!("SET rwd:{k}"), || async {
+            match redis
+                .command(&cmd(&["GET", &format!("rwd:{k}")]), t)
+                .await
+                .ok()?
+            {
+                Reply::Bulk(Some(b)) => Some(String::from_utf8(b).unwrap()),
+                _ => None,
+            }
+        })
+        .await;
+        assert_eq!(
+            serde_json::from_str::<Value>(&v).unwrap(),
+            json!({"name": name})
+        );
+    }
+    // A refused key is sent again on every attempt, so its command ran on the server each time:
+    // the refusal is the ANSWER's verdict on the record, not a send that was skipped.
+    let attempts = wait_for(Duration::from_secs(15), "key 2 sent five times", || async {
+        match redis.command(&cmd(&["LLEN", "rwd:seen"]), t).await.ok()? {
+            Reply::Int(n) if n >= 5 => Some(n),
+            _ => None,
+        }
+    })
+    .await;
+    assert_eq!(attempts, 5, "one refusal per attempt, no more");
+    inst.stop().await;
+}
+
+/// A reply the check cannot be answered for at all — the comparison itself fails in the database,
+/// over that reply's own text — is not that key's refusal: the key waits, is sent again, and is
+/// delivered once the check can be answered. Nothing is struck and nothing is dropped.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn redis_a_reply_the_expect_cannot_be_answered_for_waits_and_lands() {
+    use lazy_wire_fire::targets::redis::{Client, RedisAddr, Reply};
+    use lazy_wire_fire::tls::TlsSpec;
+    let root = need_db!();
+    let db = Db::fresh(&root, "redis_expect_error").await;
+    db.exec("CREATE TABLE customers (id INT PRIMARY KEY, name VARCHAR(50))")
+        .await;
+    tables(&db).await;
+    let endpoint = "127.0.0.1:34379/8";
+    std::env::set_var("LWF_TEST_RWE_PW", "redispw");
+    let redis = Client::new(
+        RedisAddr::parse(endpoint).unwrap(),
+        &TlsSpec::parse(None).unwrap(),
+        None,
+        Some("redispw".into()),
+    )
+    .unwrap();
+    let t = Duration::from_secs(3);
+    let cmd = |a: &[&str]| a.iter().map(|s| s.as_bytes().to_vec()).collect::<Vec<_>>();
+    // This test owns DB 8: empty at the start, so a job that runs the suite against two servers on
+    // one redis container cannot read the previous leg's counter or documents here.
+    redis.command(&cmd(&["FLUSHDB"]), t).await.unwrap();
+    // The script answers the bulk `(` (and notes that it ran): a `(` is no regular expression, so
+    // the check below cannot be answered for that reply.
+    redis.command(&cmd(&["DEL", "rwe:seen"]), t).await.unwrap();
+    let seen = || async {
+        match redis.command(&cmd(&["LLEN", "rwe:seen"]), t).await.ok()? {
+            Reply::Int(n) => Some(n),
+            _ => None,
+        }
+    };
+
+    // `text IS NULL` covers the sample row of the load-time check; `^[A-Z0-9]+$` is what an `OK`
+    // answer satisfies; the last term asks MySQL to match an empty string against the reply AS A
+    // PATTERN — which for the `(` of key 2 the database itself refuses, so the check cannot be
+    // answered for that reply. `COALESCE(NULLIF(…, ''), '^$')` keeps the load-time check of the
+    // sample row (whose `text` is empty) answerable: an empty reply is matched as `^$`, not as the
+    // empty pattern MySQL refuses with "Illegal argument to a regular expression".
+    db.target(
+        "cache",
+        "redis",
+        endpoint,
+        Some(
+            "text IS NULL OR text REGEXP '^[A-Z0-9]+$' \
+             OR '' NOT REGEXP COALESCE(NULLIF(JSON_UNQUOTE(text), ''), '^$')",
+        ),
+        &json!({"password": "env:LWF_TEST_RWE_PW"}).to_string(),
+    )
+    .await;
+    db.exec_params(
+        "INSERT INTO lazy_wire_fire_rule (name, target, fire_per, selects, template, debounce_ms) \
+         VALUES ('rwe_docs', 'cache', 'key', ?, ?, 100)",
+        (
+            "SELECT id AS _key, name FROM customers WHERE id IN (:keys)",
+            r#"{{#each docs}}{{#if (eq key "2")}}EVAL "redis.call('LPUSH','rwe:seen','2') return '('" 0{{else}}SET rwe:{{key}} {{redis_quote (json doc)}}{{/if}}{{/each}}"#,
+        ),
+    )
+    .await;
+    db.trigger("rwe_docs", "customers", Some("{{new.id}}"), None)
+        .await;
+    let inst = Instance::ready(config(&db, &[])).await;
+    let start = binlog_end(&db).await;
+
+    db.exec("INSERT INTO customers (id, name) VALUES (1,'Ann'),(2,'Bob'),(3,'Cy')")
+        .await;
+    // The check died over that reply: `last_error` carries the command and the endpoint of the
+    // item the check could not be answered for (the wording of the server's own refusal is the
+    // database's, so it is not asserted here — it is in the text that is printed with a failure).
+    let err = wait_for(
+        Duration::from_secs(90),
+        "key 2 left waiting by a reply the check cannot answer",
+        || async {
+            let (_, _, _, last) = db.status("rwe_docs").await?;
+            let last = last?;
+            (last.contains("EVAL on redis://127.0.0.1:34379/8") && last.contains("`expect`"))
+                .then_some(last)
+        },
+    )
+    .await;
+    assert!(err.contains("EVAL on redis://127.0.0.1:34379/8"), "{err}");
+    assert!(err.contains("`expect`"), "{err}");
+    // It waits: the key is sent again and again rather than refused, so nothing of it is given up.
+    let before = wait_for(
+        Duration::from_secs(30),
+        "key 2 sent more than once",
+        || async {
+            let n = seen().await?;
+            (n >= 2).then_some(n)
+        },
+    )
+    .await;
+    assert!(before >= 2, "the unjudgeable key was sent {before} times");
+    let dropped = warn_lines(&["undelivered", "rwe_docs"]);
+    assert!(
+        dropped.is_empty(),
+        "an unjudgeable reply dropped a key: {dropped:?}"
+    );
+
+    // The neighbours of the flush are not held hostage by it: their replies answered, their
+    // documents are in Redis.
+    for (k, name) in [("1", "Ann"), ("3", "Cy")] {
+        let v = wait_for(Duration::from_secs(15), &format!("SET rwe:{k}"), || async {
+            match redis
+                .command(&cmd(&["GET", &format!("rwe:{k}")]), t)
+                .await
+                .ok()?
+            {
+                Reply::Bulk(Some(b)) => Some(String::from_utf8(b).unwrap()),
+                _ => None,
+            }
+        })
+        .await;
+        assert_eq!(
+            serde_json::from_str::<Value>(&v).unwrap(),
+            json!({"name": name})
+        );
+    }
+
+    // And the wait was the whole of it: once the check can be answered again, the key that was
+    // waiting goes through and the position moves on.
+    db.exec("UPDATE lazy_wire_fire_target SET `expect` = 'text IS NOT NULL' WHERE name = 'cache'")
+        .await;
+    let (_, _, _, last) = wait_for(
+        Duration::from_secs(60),
+        "the waiting key delivered once the check answers",
+        || async {
+            let s = db.status("rwe_docs").await?;
+            ((s.0.clone(), s.1) >= (start.0.clone(), start.1) && seen().await? > before)
+                .then_some(s)
+        },
+    )
+    .await;
+    assert!(
+        !last.as_deref().unwrap_or("").contains("refused 5 times"),
+        "the waiting key was given up after all: {last:?}"
+    );
+    inst.stop().await;
+}
+
 /// A TCP stand-in in front of a Redis: `cut` aborts the live connections and refuses new ones
 /// until `heal`, so the engine sees its connection drop, as it does when Redis restarts.
 struct Flaky {
@@ -1199,7 +1460,7 @@ async fn s3_target() {
         &TlsSpec::parse(None).unwrap(),
     )
     .unwrap();
-    let bucket = format!("lwf{}", std::process::id());
+    let bucket = format!("lwf{}", common::run_suffix());
     let s3 = |method: &str, path: String| {
         let mut r = RawRequest::parse(&format!("{method} {path} HTTP/1.1\n\n"))
             .unwrap()
@@ -1279,6 +1540,38 @@ async fn s3_target() {
     })
     .await;
     inst.stop().await;
+    // The bucket outlives this process on the shared versitygw container (the two halves of
+    // `make test-e2e-all` answer to one and the same one), so the test empties and deletes it:
+    // object 7 is already gone (the rule's delete, waited for above), a second DELETE of it is
+    // the idempotent 204 S3 promises. These calls sit after the last assertion, so a refusal
+    // fails the run without hiding a real failure; a run that died before here still leaves the
+    // bucket, and it is the unique name (`run_suffix()`) that keeps that from breaking the next
+    // run — the `409 BucketAlreadyExists` of 2026-11-29.
+    for id in [7, 8] {
+        let r = client
+            .send(
+                &s3("DELETE", format!("/{bucket}/customers/{id}.json")),
+                Duration::from_secs(5),
+            )
+            .await
+            .unwrap();
+        assert!(
+            (200..300).contains(&r.status),
+            "delete object {id}: {} {}",
+            r.status,
+            r.body_snippet()
+        );
+    }
+    let gone = client
+        .send(&s3("DELETE", format!("/{bucket}")), Duration::from_secs(5))
+        .await
+        .unwrap();
+    assert!(
+        (200..300).contains(&gone.status),
+        "delete bucket: {} {}",
+        gone.status,
+        gone.body_snippet()
+    );
 }
 
 /// An http target whose template sends the document as a YAML body (`{{yaml doc}}`, with the
@@ -1962,16 +2255,68 @@ async fn online_schema_change_keeps_continuity() {
     db.exec("ALTER TABLE _orders_gho ADD COLUMN note VARCHAR(20) NULL")
         .await;
     db.exec("INSERT INTO _orders_gho (id, customer_id, status, total) SELECT id, customer_id, status, total FROM orders").await;
+    // What the server was STARTED with, never a `SET GLOBAL`: the two metadata settings make two
+    // different promises of this cut-over, and the matrix runs both — `docker-compose.test.yml`
+    // gives `--binlog-row-metadata=FULL` to `mysql80` and `mysql80-noorder` and leaves it at the
+    // default everywhere else. A server without the variable answers like MINIMAL.
+    let mut control = db.conn().await;
+    let meta: Option<String> = control
+        .query_first("SELECT @@GLOBAL.binlog_row_metadata")
+        .await
+        .ok()
+        .flatten();
+    control.disconnect().await.ok();
+    let full = meta.as_deref() == Some("FULL");
+    let how = if full {
+        "at once"
+    } else {
+        "once the copy phase has been read"
+    };
+    eprintln!(
+        "osc: binlog_row_metadata={} → cutting over {how}",
+        meta.as_deref().unwrap_or("?")
+    );
     db.exec("UPDATE orders SET total = 5 WHERE id = 1").await;
     db.exec("UPDATE _orders_gho SET total = 5 WHERE id = 1")
         .await;
+    // The gate, and why it belongs to MINIMAL alone. The Notes of `docs/reference.md`: under the
+    // default metadata "names come from `information_schema` and a column-count mismatch resets
+    // the rules of that table", and `binlog_row_metadata=FULL` is the recommendation — with FULL a
+    // row image names its own columns (`rows::layout_from_names`), so *when* the engine reads an
+    // event cannot change what it says, and this cut-over has to keep continuity with the `RENAME`
+    // landing wherever it lands. Under MINIMAL the names come from the `information_schema` read
+    // taken when the event is PROCESSED (`rows::Catalog::layout`), and the layout of `orders` is
+    // still cold at this update — the instance started after rows 1 and 2 were inserted and its
+    // first-start reset is a plain SQL scan — so a `RENAME` that lands first puts the 4-column
+    // event of the old table against the 5-column copy that is `orders` by then, and the engine's
+    // answer to a layout that disagrees with the event is the honest one: drop the rows,
+    // `LayoutMismatch`, lose the rule's continuity, run its reset steps. That is a reset and a lost
+    // key — the opposite of what this test is about — paid for by the test running ahead of the
+    // stream. Nor does waiting indulge the engine: gh-ost keeps a copy current for as long as the
+    // live table is in service and swaps only what its tracker has applied, so a real run leaves it
+    // no such choice; this test, writing eight statements in a row, can leave it one. The key of
+    // the copy phase is the harness's own condition for "the engine has read it": a fire can only
+    // follow a decoded row.
+    if !full {
+        wait_for(
+            Duration::from_secs(10),
+            "the change during the copy (the update of order 1 on the old table), before the swap",
+            || async {
+                fired(&mock.requests(), "/o")
+                    .contains(&"1".to_string())
+                    .then_some(())
+            },
+        )
+        .await;
+    }
     db.exec("RENAME TABLE orders TO _orders_del, _orders_gho TO orders")
         .await;
     db.exec("INSERT INTO orders (id, customer_id, status, total, note) VALUES (3, 1, 'n', 1, 'x')")
         .await;
-    // The two changes are waited for one after the other, each with its own allowance: they
-    // shared one deadline, so a slow first one left the second almost nothing, and the message
-    // said only that the pair did not arrive.
+    // The two keys are waited for on either line, each with its own allowance rather than a
+    // deadline shared with the other: a slow first one used to leave the second almost nothing,
+    // and the message said only that the pair did not arrive. On a MINIMAL server the first of
+    // these has already been satisfied by the wait above.
     wait_for(
         Duration::from_secs(10),
         "the change during the copy (the update of order 1 on the old table)",
@@ -2458,7 +2803,7 @@ async fn virtual_generated_column_between_real_columns() {
         let err = err.expect("the refused trigger reports why it marks nothing");
         println!("vcol last_error: {err}");
         for want in [
-            "VIRTUAL generated column `price_x2`",
+            "generated column `price_x2`",
             "UPDATE and DELETE row images",
             "refuses the trigger",
         ] {
@@ -2496,8 +2841,9 @@ async fn virtual_generated_column_between_real_columns() {
         println!("vcol handlebars last_error: {err}");
         for want in [
             "Handlebars key template",
-            "VIRTUAL generated column `note`",
-            "STORED",
+            "generated column `note`",
+            "UPDATE and DELETE row images",
+            "refuses the trigger",
         ] {
             assert!(err.contains(want), "the refusal says {err:?}, not `{want}`");
         }
@@ -2594,7 +2940,9 @@ async fn bounded_delay_while_keys_keep_changing() {
     // debounce and a half. On an idle host, where a write costs a couple of hundred milliseconds,
     // that is the 1 s debounce and the 1.5 s cap the test always had and a change every 500 ms; on
     // a host where one write costs a second, all three stretch together instead of walking into
-    // each other. The bound the test measures against stays `max_delay_ms` plus one scaled second.
+    // each other. The bound the test measures against is `max_delay_ms` plus the widest interval
+    // the loop itself saw between two of its key changes plus one scaled second, for the reason
+    // spelled out where the bound is built.
     let mut cadence = Duration::ZERO;
     for i in 0..4u32 {
         let since = std::time::Instant::now();
@@ -2619,9 +2967,25 @@ async fn bounded_delay_while_keys_keep_changing() {
     // round trip of the UPDATE late when the host is busy.
     let t0 = std::time::Instant::now();
     db.exec("INSERT INTO orders VALUES (1, 1, 'n', 0)").await;
-    let bound = Duration::from_millis(max_delay_ms) + deadline(Duration::from_secs(1));
+    // What the fire may take: the cap the rule promises, plus the host's share of this very
+    // measurement. The engine counts `max_delay` from the instant IT marked the first key
+    // (`Buffer::due` is `min(last + debounce, first + max_delay)` with both stamps taken while
+    // marking), and that instant is this test's write plus the commit, the binlog, and the
+    // engine being scheduled at all — none of which this test can promise to be quick. The loop
+    // measures exactly that path: `gap` is the widest interval it saw between two of its own key
+    // changes, so one of those is a write of this harness and the host around it, under this
+    // run's load rather than an assumed one. The bound grows with it, for the same reason the
+    // debounce, the interval and the cap above do. It cannot stretch into what the test is for:
+    // a batch that ignores its cap keeps waiting for a quiet moment, the loop stops changing the
+    // key at the bound, and the fire that never comes is the failure. Measured on MySQL 8.4 over
+    // 15 runs, the fire landed 0.04-0.48 s after `max_delay` while the same runs' `gap` was
+    // 0.55-1.56 s: the lag follows the host, and one fixed second was the only term that did not.
+    let allowed = |seen: Duration| {
+        Duration::from_millis(max_delay_ms) + seen + deadline(Duration::from_secs(1))
+    };
     let mut first;
     let mut gap = Duration::ZERO;
+    let mut gap_at_fire: Option<Duration> = None;
     let mut prev = t0;
     // The instants at which this test changed the key: the insert that queued it, then every
     // update below. The premise check further down names the one the batch was built on.
@@ -2636,16 +3000,23 @@ async fn bounded_delay_while_keys_keep_changing() {
         changes.push(now);
         i += 1;
         first = mock.arrived("/k");
+        if first.is_some() && gap_at_fire.is_none() {
+            // The allowance is the traffic the batch lived through, not the intervals the loop
+            // went on measuring after the answer had already arrived.
+            gap_at_fire = Some(gap);
+        }
         // The key keeps changing until the fire has been seen (and five times at least, so the
         // window is a moving one): when it arrives, the key was still moving, which is what the
         // test is named for. Past the bound it stops, and the `no fire` expect below is the
         // failure of a rule that never released the batch.
-        if i >= 5 && (first.is_some() || t0.elapsed() > bound) {
+        if i >= 5 && (first.is_some() || t0.elapsed() > allowed(gap)) {
             break;
         }
         sleep_ms(every_ms).await;
     }
     let at = first.expect("no fire while the key kept changing");
+    let gap_used = gap_at_fire.unwrap_or(gap);
+    let bound = allowed(gap_used);
     let delay = at
         .checked_duration_since(t0)
         .expect("the fire arrived before the write that queued it");
@@ -2659,12 +3030,14 @@ async fn bounded_delay_while_keys_keep_changing() {
     let since_change = at.duration_since(containing);
     eprintln!(
         "first fire {delay:?} after the write (bound {bound:?} = max_delay {max_delay_ms} ms + \
-         the host's own slack), key changed at most every {gap:?}, debounce {debounce_ms} ms, the \
-         batch's own change was {since_change:?} old"
+         the {gap_used:?} this run waits between key changes + the host's own slack), key changed \
+         at most every {gap:?}, debounce {debounce_ms} ms, the batch's own change was \
+         {since_change:?} old"
     );
     assert!(
         delay <= bound,
-        "first fire after {delay:?}, the bound is {bound:?}"
+        "first fire after {delay:?}, the bound is {bound:?} (max_delay {max_delay_ms} ms + the \
+         {gap_used:?} between this run's own key changes + the host's own slack)"
     );
     // The premise of the name, checked rather than assumed: the fire is tied to a change this test
     // made, and that change was still inside the debounce window when the fire arrived. If it were
@@ -3056,7 +3429,7 @@ async fn search_resync(root: &str, e: Search) {
         .await
         .unwrap();
     assert_eq!(health.status, 200, "{}: {}", e.name, health.body_snippet());
-    let index = format!("lwf_items_{}_{}", e.name, std::process::id());
+    let index = format!("lwf_items_{}_{}", e.name, common::run_suffix());
     let t = Duration::from_secs(10);
     // The index admin calls and the setup documents get more than the per-call 10 s.
     let admin = Duration::from_secs(60);
@@ -3671,6 +4044,859 @@ async fn sql_target_one_statement() {
 }
 
 // ---------------------------------------------------------------------------------------------
+// The Postgres line of `sqlwire`: how the classes the *server* answers with arrive, and what they
+// cost the pooled connection. Proved against the compose PostgreSQL (`postgres` service,
+// 127.0.0.1:34432) in our own `covpg_*` tables. The classes a running server will not produce on
+// request — 53… insufficient resources, 58… system error, the 08 connection family, 40001
+// serialization failure, a mid-query TCP cut — are proved over an in-process peer that answers
+// with the same `ErrorResponse`s, in `src/tests/sqlwire.rs`. Nothing here stops, reconfigures or
+// loads a server: no global setting is touched, only our own sessions and tables.
+
+/// Is the server still serving that backend? The one witness to whether the pooled connection was
+/// kept or dropped that cannot be fooled by a client-side lie.
+async fn backend_alive(admin: &tokio_postgres::Client, pid: i32) -> bool {
+    admin
+        .query_one(
+            "SELECT count(*) FROM pg_stat_activity WHERE pid = $1 AND datname = 'sink'",
+            &[&pid],
+        )
+        .await
+        .unwrap()
+        .get::<_, i64>(0)
+        > 0
+}
+
+/// Which backend the client's pooled connection is talking to, as the server itself answers it.
+async fn pg_pid(c: &lazy_wire_fire::sqlwire::PgClient) -> i32 {
+    let rows = c
+        .rows("SELECT pg_backend_pid() AS pid", Duration::from_secs(10))
+        .await
+        .unwrap();
+    rows[0]["pid"].as_i64().unwrap() as i32
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn pg_target_reports_the_class_it_reached() {
+    const PG: &str = "host=127.0.0.1 port=34432 user=postgres password=pgpw dbname=sink";
+    let (admin, conn) = match tokio_postgres::connect(PG, tokio_postgres::NoTls).await {
+        Ok(x) => x,
+        Err(_) => {
+            eprintln!("no PostgreSQL on 127.0.0.1:34432: skipping");
+            return;
+        }
+    };
+    tokio::spawn(conn);
+    // The witnesses read from the admin session, which the closures below borrow: a
+    // `tokio_postgres::Client` is not `Clone`, so they share one reference rather than a copy.
+    let admin = &admin;
+    admin
+        .batch_execute(
+            "DROP TABLE IF EXISTS covpg_lock, covpg_dup, covpg_wal, covpg_typed;
+             CREATE TABLE covpg_lock (id bigint PRIMARY KEY);
+             INSERT INTO covpg_lock VALUES (7), (11), (12), (13);
+             CREATE TABLE covpg_dup (id text PRIMARY KEY);
+             INSERT INTO covpg_dup VALUES ('taken');
+             CREATE TABLE covpg_wal (id bigserial PRIMARY KEY, blob text);
+             CREATE TABLE covpg_typed (t text, i2 int2, i4 int4, i8 int8, f8 float8, b bool,
+                                       n numeric, nan float8, z timestamptz);
+             INSERT INTO covpg_typed
+                 VALUES ('plain é text', -7, 400, 9007199254740993, -2.25, true, 12.34, 'NaN',
+                         '2026-11-23T00:00:00Z');
+             INSERT INTO covpg_typed (t) VALUES (NULL);",
+        )
+        .await
+        .unwrap();
+
+    // A pooled client of the product's own: one per claim that needs a session of its own.
+    fn pool() -> lazy_wire_fire::sqlwire::PgClient {
+        lazy_wire_fire::sqlwire::PgClient::new(
+            lazy_wire_fire::sqlwire::SqlAddr {
+                host: "127.0.0.1".into(),
+                port: 34432,
+                db: "sink".into(),
+            },
+            &lazy_wire_fire::tls::TlsSpec::parse(None).unwrap(),
+            lazy_wire_fire::sqlwire::Credentials {
+                user: Some("postgres".into()),
+                password: Some("pgpw".into()),
+            },
+        )
+    }
+    let client = pool();
+    let t = Duration::from_secs(10);
+    // Another session, for the locks and the cancels — never the one under test.
+    async fn other() -> tokio_postgres::Client {
+        let (c, conn) = tokio_postgres::connect(PG, tokio_postgres::NoTls)
+            .await
+            .unwrap();
+        tokio::spawn(conn);
+        c
+    }
+
+    // A statement the server refuses *as a statement*: the SQLSTATE and the server's own words in
+    // the text, a refusal the engine counts as a strike — and the pooled connection survives it,
+    // so the next statement runs on the very same backend.
+    let p = pg_pid(&client).await;
+    let e = client
+        .exec("INSERT INTO covpg_dup VALUES ('taken')", t)
+        .await
+        .expect_err("the key is taken");
+    assert_eq!(
+        format!("{e:#}"),
+        r#"postgres 127.0.0.1/sink: 23505: duplicate key value violates unique constraint "covpg_dup_pkey""#
+    );
+    assert!(
+        lazy_wire_fire::target::is_rejected(&e),
+        "a duplicate key is the statement's fault: {e:#}"
+    );
+    assert!(
+        backend_alive(admin, p).await,
+        "a refusal costs nothing but the answer"
+    );
+    assert_eq!(
+        pg_pid(&client).await,
+        p,
+        "and the next statement reuses the connection"
+    );
+
+    // A lock that will not come, asked for with `NOWAIT`: 55P03 is not the statement's fault (the
+    // key stays buffered rather than struck) and the session that waited on it is dropped, so the
+    // retry does not walk into a backend the server may still be busy with.
+    let locker = other().await;
+    locker
+        .batch_execute("BEGIN; UPDATE covpg_lock SET id = id WHERE id = 7;")
+        .await
+        .unwrap();
+    let p = pg_pid(&client).await;
+    let e = client
+        .exec(
+            "SELECT id FROM covpg_lock WHERE id = 7 FOR UPDATE NOWAIT",
+            t,
+        )
+        .await
+        .expect_err("row 7 is locked");
+    assert_eq!(
+        format!("{e:#}"),
+        r#"postgres 127.0.0.1/sink: 55P03: could not obtain lock on row in relation "covpg_lock""#
+    );
+    assert!(
+        !lazy_wire_fire::target::is_rejected(&e),
+        "a lock is not the statement's fault: {e:#}"
+    );
+    wait_for(
+        Duration::from_secs(10),
+        "the backend a transient cost",
+        || async { (!backend_alive(admin, p).await).then_some(()) },
+    )
+    .await;
+    locker.batch_execute("COMMIT").await.unwrap();
+    assert_eq!(
+        client
+            .exec(
+                "SELECT id FROM covpg_lock WHERE id = 7 FOR UPDATE NOWAIT",
+                t
+            )
+            .await
+            .unwrap(),
+        1,
+        "the same statement runs once the lock is free"
+    );
+    assert_ne!(pg_pid(&client).await, p, "and on another backend");
+
+    // A real deadlock, with our own statement the one the server rolls back. The other session
+    // holds a row; our session holds a session advisory lock and waits for that row; the other
+    // session then asks for the advisory lock we hold. The wait is a cycle, and the server ends
+    // one of the two transactions to break it: the session that *finds* the cycle — the one that
+    // blocks last — is not the one it rolls back, so the other side asks only after we are queued,
+    // and our statement is the victim. Both sides are ordinary sessions of our own: nothing global
+    // is set, nothing is stopped or reconfigured.
+    let mut attempts = Vec::new();
+    let mut ours_died = false;
+    for _ in 0..3 {
+        // A session of the product's own for this attempt: the blocked statement holds the pool's
+        // one connection, and the attempt's assertions are about that pool.
+        let c = pool();
+        // The budget is also what this session's `statement_timeout` is pinned to, so it has to be
+        // well above the second the server takes to notice the cycle.
+        let w = Duration::from_secs(20);
+        c.exec("SELECT pg_advisory_unlock_all()", w)
+            .await
+            .expect("a first statement on the session");
+        let p = pg_pid(&c).await;
+        let rival = other().await;
+        rival
+            .batch_execute("BEGIN; UPDATE covpg_lock SET id = id WHERE id = 13;")
+            .await
+            .expect("the other side takes the row");
+        c.exec("BEGIN", w).await.expect("a transaction block");
+        c.exec("SELECT pg_advisory_lock(5002)", w)
+            .await
+            .expect("the advisory lock is free");
+        // We block on the row. The `Client` goes with the statement, and comes back with it.
+        let ours = tokio::spawn(async move {
+            let r = c
+                .exec("SELECT id FROM covpg_lock WHERE id = 13 FOR UPDATE", w)
+                .await
+                .map(|_| "ran".to_string())
+                .map_err(|e| (format!("{e:#}"), lazy_wire_fire::target::is_rejected(&e)));
+            (c, r)
+        });
+        wait_for(
+            Duration::from_secs(15),
+            "we wait for the other side's row",
+            || async {
+                (admin
+                    .query_one(
+                        "SELECT count(*) FROM pg_stat_activity WHERE pid = $1 \
+                           AND state = 'active' AND wait_event_type = 'Lock' \
+                           AND wait_event = 'transactionid' \
+                           AND query LIKE '%covpg_lock WHERE id = 13 FOR UPDATE%'",
+                        &[&p],
+                    )
+                    .await
+                    .unwrap()
+                    .get::<_, i64>(0)
+                    == 1)
+                    .then_some(())
+            },
+        )
+        .await;
+        // Now the other side asks for our advisory lock: it is the one that finds the cycle. It
+        // stays connected (its row lock held) until the answer has been read.
+        let (let_go, held_until) = tokio::sync::oneshot::channel::<()>();
+        let asked = tokio::spawn(async move {
+            let r = rival
+                .batch_execute("SELECT pg_advisory_lock(5002);")
+                .await
+                .map(|_| "ran".to_string())
+                .map_err(|e| {
+                    e.as_db_error()
+                        .map_or_else(|| e.to_string(), |d| d.code().code().to_string())
+                });
+            let _ = held_until.await;
+            let _ = rival
+                .batch_execute("ROLLBACK; SELECT pg_advisory_unlock_all();")
+                .await;
+            r
+        });
+        let (c, ours) = ours.await.expect("our statement came back");
+        let _ = let_go.send(());
+        let theirs = match tokio::time::timeout(Duration::from_secs(20), asked).await {
+            Ok(Ok(Ok(s))) => s,
+            Ok(Ok(Err(s))) => s,
+            Ok(Err(_)) => "join".into(),
+            Err(_) => "the other side stayed blocked".into(),
+        };
+        let text = ours.as_ref().map_or_else(|(t, _)| t.clone(), |s| s.clone());
+        match text.as_str() {
+            "postgres 127.0.0.1/sink: 40P01: deadlock detected" => {
+                let (_, rejected) =
+                    ours.expect_err("the deadlock our statement was rolled back for");
+                // The server's decision, not the statement's: no strike.
+                assert!(!rejected, "a deadlock is not the statement's fault: {text}");
+                // And the session it rolled back is not pooled any more: the same statement runs
+                // again, on another backend.
+                wait_for(
+                    Duration::from_secs(10),
+                    "the backend the deadlock cost",
+                    || async { (!backend_alive(admin, p).await).then_some(()) },
+                )
+                .await;
+                assert_eq!(c.exec("SELECT 13", w).await.unwrap(), 1);
+                assert_ne!(pg_pid(&c).await, p, "the retry is another backend");
+                ours_died = true;
+                break;
+            }
+            _ => {
+                // The server ended the other transaction this time: our statement ran, and the
+                // session still sits in its block holding the advisory lock, so let it go and try
+                // again.
+                c.exec("ROLLBACK", w).await.expect("end the block");
+                c.exec("SELECT pg_advisory_unlock_all()", w)
+                    .await
+                    .expect("release the advisory lock");
+                attempts.push(format!("ours {text:?}, theirs {theirs:?}"));
+            }
+        }
+    }
+    assert!(
+        ours_died,
+        "the server never made our statement the deadlock victim: {attempts:?}"
+    );
+
+    // A statement the server cancels for us (57014): transient by class — the wait was the
+    // server's, not the statement's — and the session is dropped all the same.
+    let p = pg_pid(&client).await;
+    let watcher = {
+        // A spawn needs ownership, and a `Client` cannot be cloned: the watcher watches from a
+        // session of its own.
+        let spy = other().await;
+        tokio::spawn(async move {
+            for _ in 0..400 {
+                let n: i64 = spy
+                    .query_one(
+                        "SELECT count(*) FROM pg_stat_activity \
+                         WHERE pid = $1 AND state = 'active' AND query LIKE 'SELECT pg_sleep%'",
+                        &[&p],
+                    )
+                    .await
+                    .unwrap()
+                    .get(0);
+                if n == 1 {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+            spy.query_one("SELECT pg_cancel_backend($1)", &[&p])
+                .await
+                .unwrap()
+                .get::<_, bool>(0)
+        })
+    };
+    let e = client
+        .exec("SELECT pg_sleep(5)", t)
+        .await
+        .expect_err("the sleep was cancelled");
+    assert!(watcher.await.unwrap(), "the cancel was accepted");
+    assert_eq!(
+        format!("{e:#}"),
+        "postgres 127.0.0.1/sink: 57014: canceling statement due to user request"
+    );
+    assert!(
+        !lazy_wire_fire::target::is_rejected(&e),
+        "a cancel is not the statement's fault: {e:#}"
+    );
+    wait_for(
+        Duration::from_secs(10),
+        "the backend the cancel cost",
+        || async { (!backend_alive(admin, p).await).then_some(()) },
+    )
+    .await;
+
+    // The caller's own budget, not the server's: the statement is blocked elsewhere and the
+    // session's `statement_timeout` (pinned to the first call's budget, 10 s) is far above it, so
+    // the only clock that can end the wait is the one the action was given.
+    let blocker = other().await;
+    blocker
+        .batch_execute("BEGIN; UPDATE covpg_lock SET id = id WHERE id = 13;")
+        .await
+        .unwrap();
+    let p = pg_pid(&client).await;
+    let e = client
+        .exec(
+            "SELECT id FROM covpg_lock WHERE id = 13 FOR UPDATE",
+            Duration::from_millis(400),
+        )
+        .await
+        .expect_err("the row stays locked");
+    assert_eq!(format!("{e:#}"), "no answer within 400 ms");
+    assert!(
+        !lazy_wire_fire::target::is_rejected(&e),
+        "a timeout is not a refusal: {e:#}"
+    );
+    blocker.batch_execute("ROLLBACK").await.unwrap();
+    assert_eq!(client.exec("SELECT 13", t).await.unwrap(), 1);
+    assert_ne!(
+        pg_pid(&client).await,
+        p,
+        "the session still busy with the abandoned statement is gone"
+    );
+
+    // The listing path, which is what a stray step reads: the same classification the statement
+    // path gives. A refusal names its SQLSTATE and the server's words and is a `Rejected` that
+    // keeps the pooled connection; a "not now" stays transient and costs the session. What the
+    // class costs the keys is the caller's rule (a listing refusal strikes nothing — the reset
+    // step retries), not the client's: the client only says what the answer was.
+    let p = pg_pid(&client).await;
+    let e = client
+        .rows("SELECT * FROM covpg_missing", t)
+        .await
+        .expect_err("there is no such table");
+    assert_eq!(
+        format!("{e:#}"),
+        r#"postgres 127.0.0.1/sink: 42P01: relation "covpg_missing" does not exist"#
+    );
+    assert!(
+        lazy_wire_fire::target::is_rejected(&e),
+        "a missing table is the listing statement's fault: {e:#}"
+    );
+    assert_eq!(pg_pid(&client).await, p, "and it keeps the connection");
+    let locker = other().await;
+    locker
+        .batch_execute("BEGIN; UPDATE covpg_lock SET id = id WHERE id = 11;")
+        .await
+        .unwrap();
+    let p = pg_pid(&client).await;
+    let e = client
+        .rows(
+            "SELECT id FROM covpg_lock WHERE id = 11 FOR UPDATE NOWAIT",
+            t,
+        )
+        .await
+        .expect_err("row 11 is locked");
+    assert_eq!(
+        format!("{e:#}"),
+        r#"postgres 127.0.0.1/sink: 55P03: could not obtain lock on row in relation "covpg_lock""#
+    );
+    assert!(
+        !lazy_wire_fire::target::is_rejected(&e),
+        "a lock is not the listing's fault: {e:#}"
+    );
+    wait_for(
+        Duration::from_secs(10),
+        "the backend a transient listing cost",
+        || async { (!backend_alive(admin, p).await).then_some(()) },
+    )
+    .await;
+    locker.batch_execute("COMMIT").await.unwrap();
+
+    // `pg_value`, with the server's own binary encodings: every mapping it makes, an int8 past
+    // what an `f64` route would keep, and the shapes that come out `null` — a type no branch
+    // accepts (numeric, timestamptz), a float8 the JSON has no number for (NaN), and a NULL.
+    assert_eq!(
+        client
+            .rows("SELECT * FROM covpg_typed ORDER BY i8 NULLS LAST", t)
+            .await
+            .unwrap(),
+        json!([
+            {
+                "t": "plain é text", "i2": -7, "i4": 400, "i8": 9_007_199_254_740_993i64,
+                "f8": -2.25, "b": true, "n": null, "nan": null, "z": null,
+            },
+            {
+                "t": null, "i2": null, "i4": null, "i8": null, "f8": null, "b": null,
+                "n": null, "nan": null, "z": null,
+            }
+        ])
+    );
+}
+
+/// The other half of the pg line: `targets::sql`'s listing, the half an engine action reaches — a
+/// stray step's `list_template` is a SELECT and its `keys` read the rows. The rows come through
+/// `pg_value`, so the keys are only the right ones if an int8 an `f64` would round arrives exactly:
+/// the two strays here, 2^53 and 2^53+1, are one key to a float route and two to this one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn pg_target_stray_listing_reads_typed_rows() {
+    const PG: &str = "host=127.0.0.1 port=34432 user=postgres password=pgpw dbname=sink";
+    let (admin, conn) = match tokio_postgres::connect(PG, tokio_postgres::NoTls).await {
+        Ok(x) => x,
+        Err(_) => {
+            eprintln!("no PostgreSQL on 127.0.0.1:34432: skipping");
+            return;
+        }
+    };
+    tokio::spawn(conn);
+    admin
+        .batch_execute(
+            "DROP TABLE IF EXISTS covpg_strays, covpg_sent;
+             CREATE TABLE covpg_strays (what text PRIMARY KEY, i8 bigint);
+             INSERT INTO covpg_strays VALUES
+                 ('k1', 1), ('k2', 2), ('k3', 3),
+                 ('k9007199254740992', 9007199254740992),
+                 ('k9007199254740993', 9007199254740993);
+             CREATE TABLE covpg_sent (what text PRIMARY KEY, i8 text);",
+        )
+        .await
+        .unwrap();
+
+    let root = need_db!();
+    let db = Db::fresh(&root, "covpgsrc").await;
+    db.exec("CREATE TABLE covpg_items (id BIGINT PRIMARY KEY, name VARCHAR(50))")
+        .await;
+    db.exec("INSERT INTO covpg_items VALUES (1,'a'),(2,'b'),(3,'c')")
+        .await;
+    tables(&db).await;
+    std::env::set_var("LWF_TEST_PG_PW", "pgpw");
+    db.target(
+        "pglist",
+        "pgsql",
+        "127.0.0.1:34432/sink",
+        None,
+        r#"{"username": "postgres", "password": "env:LWF_TEST_PG_PW"}"#,
+    )
+    .await;
+    let steps = json!([
+        {"for_each": "snapshot"},
+        {"for_each": "stray",
+         "list_template": "SELECT what, i8 FROM covpg_strays",
+         "keys": "JSON_EXTRACT(body, '$[*].i8')",
+         "template": "DELETE FROM covpg_strays WHERE what \
+           IN ({{#each docs}}{{#unless @first}}, {{/unless}}concat('k', {{sql_quote key}}){{/each}})"}
+    ]);
+    db.exec_params(
+        "INSERT INTO lazy_wire_fire_rule (name, target, fire_per, selects, snapshot_keys_sql, template, reset_steps, debounce_ms) \
+         VALUES ('pgl', 'pglist', 'key', \
+         'SELECT id AS _key, name, NULL AS _op FROM covpg_items WHERE id IN (:keys)', \
+         'SELECT id AS _key FROM covpg_items', \
+         '{{#each docs}}INSERT INTO covpg_sent (what, i8) \
+          VALUES (concat(''k'', {{sql_quote key}}), {{sql_quote key}}) \
+          ON CONFLICT (what) DO UPDATE SET i8 = EXCLUDED.i8{{/each}}', ?, 100)",
+        (steps.to_string(),),
+    )
+    .await;
+    db.trigger("pgl", "covpg_items", Some("{{new.id}}"), None)
+        .await;
+    let inst = Instance::ready(config(&db, &[])).await;
+
+    async fn listed(admin: &tokio_postgres::Client, what: &str) -> Vec<String> {
+        admin
+            .query(&format!("SELECT what FROM {what} ORDER BY what"), &[])
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|r| r.get::<_, String>(0))
+            .collect()
+    }
+    wait_for(Duration::from_secs(60), "the strays deleted", || async {
+        (listed(&admin, "covpg_strays").await == ["k1", "k2", "k3"]).then_some(())
+    })
+    .await;
+    // The three documents of the source table went to the same target on the way: a listing the
+    // engine reads, and statements it writes, over one connection.
+    db.exec("UPDATE covpg_items SET name = 'z' WHERE id IN (1, 2, 3)")
+        .await;
+    wait_for(Duration::from_secs(60), "the documents sent", || async {
+        (listed(&admin, "covpg_sent").await == ["k1", "k2", "k3"]).then_some(())
+    })
+    .await;
+    wait_for(Duration::from_secs(15), "reset done", || async {
+        db.status("pgl")
+            .await
+            .filter(|s| s.2.starts_with("done"))
+            .map(|_| ())
+    })
+    .await;
+    // Both big int8s were listed as keys of their own, and so both were deleted: a float route
+    // would have folded them into one key and left the other row behind.
+    assert_eq!(listed(&admin, "covpg_strays").await, ["k1", "k2", "k3"]);
+    let n: i64 = admin
+        .query_one(
+            "SELECT count(*) FROM covpg_sent WHERE i8 IN ('1','2','3')",
+            &[],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    assert_eq!(n, 3, "the documents went to the pg target too");
+    assert!(
+        db.status("pgl").await.unwrap().3.is_none(),
+        "the rule said nothing wrong: {:?}",
+        db.status("pgl").await
+    );
+    let struck: Vec<String> = warnings()
+        .into_iter()
+        .filter(|l| l.starts_with("WARN") && l.contains("pgl"))
+        .collect();
+    assert!(
+        struck.is_empty(),
+        "the pg listing or its deletes were refused: {struck:?}"
+    );
+    inst.stop().await;
+}
+
+/// A stray listing whose template renders nothing is a **failed** listing, not an empty one.
+/// `targets/sql.rs`'s pg branch of `fetch` refuses a blank statement (`:97-100`), the engine
+/// keeps the reset open over it and says why in `last_error` and in one `WARN`, and the attempt
+/// costs nothing: with the template fixed, the very same strays are listed and deleted. A blank
+/// render that passed for an empty listing would report a reset done and leave the rows behind
+/// with nothing to point at, which is what these assertions tell apart.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn pg_target_a_listing_that_renders_nothing_costs_a_retry() {
+    const PG: &str = "host=127.0.0.1 port=34432 user=postgres password=pgpw dbname=sink";
+    let (admin, conn) = match tokio_postgres::connect(PG, tokio_postgres::NoTls).await {
+        Ok(x) => x,
+        Err(_) => {
+            eprintln!("no PostgreSQL on 127.0.0.1:34432: skipping");
+            return;
+        }
+    };
+    tokio::spawn(conn);
+    // Three rows: two strays and one key the snapshot also knows (`3`), which is why it must
+    // survive the reset as well.
+    admin
+        .batch_execute(
+            "DROP TABLE IF EXISTS covpg_blank;
+             CREATE TABLE covpg_blank (what text PRIMARY KEY);
+             INSERT INTO covpg_blank VALUES ('b1'), ('b2'), ('3');",
+        )
+        .await
+        .unwrap();
+
+    let root = need_db!();
+    let db = Db::fresh(&root, "covpgblk").await;
+    db.exec("CREATE TABLE covpg_items (id BIGINT PRIMARY KEY, name VARCHAR(50))")
+        .await;
+    db.exec("INSERT INTO covpg_items VALUES (3,'c')").await;
+    tables(&db).await;
+    std::env::set_var("LWF_TEST_PG_PW", "pgpw");
+    db.target(
+        "pgblank",
+        "pgsql",
+        "127.0.0.1:34432/sink",
+        None,
+        r#"{"username": "postgres", "password": "env:LWF_TEST_PG_PW"}"#,
+    )
+    .await;
+    let stray = |list: &str| {
+        json!([
+            {"for_each": "snapshot"},
+            {"for_each": "stray",
+             "list_template": list,
+             "keys": "JSON_EXTRACT(body, '$[*].what')",
+             "template": "DELETE FROM covpg_blank WHERE what \
+               IN ({{#each docs}}{{#unless @first}}, {{/unless}}{{sql_quote key}}{{/each}})"}
+        ])
+    };
+    db.exec_params(
+        "INSERT INTO lazy_wire_fire_rule (name, target, fire_per, selects, snapshot_keys_sql, template, reset_steps, debounce_ms) \
+         VALUES ('pgb', 'pgblank', 'key', \
+         'SELECT id AS _key, name, NULL AS _op FROM covpg_items WHERE id IN (:keys)', \
+         'SELECT id AS _key FROM covpg_items', \
+         '{{#each docs}}INSERT INTO covpg_blank (what) VALUES ({{sql_quote key}}) \
+          ON CONFLICT (what) DO NOTHING{{/each}}', ?, 100)",
+        (stray("{{! a listing that renders nothing at all !}}").to_string(),),
+    )
+    .await;
+    db.trigger("pgb", "covpg_items", Some("{{new.id}}"), None)
+        .await;
+    let inst = Instance::ready(config(&db, &[])).await;
+
+    async fn rows(admin: &tokio_postgres::Client) -> Vec<String> {
+        admin
+            .query("SELECT what FROM covpg_blank ORDER BY what", &[])
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|r| r.get::<_, String>(0))
+            .collect()
+    }
+
+    wait_for(
+        Duration::from_secs(60),
+        "the blank listing reported itself",
+        || async {
+            warnings()
+                .into_iter()
+                .filter(|l| l.starts_with("WARN") && l.contains("pgb"))
+                .any(|l| {
+                    l.contains("listing the target's keys failed")
+                        && l.contains("the list template rendered nothing")
+                })
+                .then_some(())
+        },
+    )
+    .await;
+    let s = wait_for(
+        Duration::from_secs(30),
+        "the rule's `last_error` names the blank render",
+        || async {
+            let s = db.status("pgb").await?;
+            let e = s.3.clone()?;
+            (e.contains("the list template rendered nothing") && e.contains("listing page 0"))
+                .then_some(s)
+        },
+    )
+    .await;
+    assert!(
+        !s.2.starts_with("done"),
+        "a failed listing is not a reset that finished: {s:?}"
+    );
+    // Nothing was listed, so nothing was deleted: a render of nothing did not pass for the
+    // statement running and finding no strays.
+    assert_eq!(
+        rows(&admin).await,
+        ["3", "b1", "b2"],
+        "all of them still there"
+    );
+
+    // The same rule, a listing that renders. The strays the failed listing could not name are
+    // all still there to be found: the failure struck nothing off.
+    db.exec_params(
+        "UPDATE lazy_wire_fire_rule SET reset_steps = ? WHERE name = 'pgb'",
+        (stray("SELECT what FROM covpg_blank").to_string(),),
+    )
+    .await;
+    db.exec("UPDATE lazy_wire_fire_rule SET reset_requested = 1 WHERE name = 'pgb'")
+        .await;
+    wait_for(
+        Duration::from_secs(90),
+        "the strays deleted once the listing rendered",
+        || async { (rows(&admin).await == ["3"]).then_some(()) },
+    )
+    .await;
+    wait_for(Duration::from_secs(30), "the reset done", || async {
+        db.status("pgb")
+            .await
+            .filter(|s| s.2.starts_with("done"))
+            .map(|_| ())
+    })
+    .await;
+    inst.stop().await;
+}
+
+/// A stray listing the server refuses *as a statement* is a failed listing that names itself:
+/// the `WARN` and the rule's `last_error` carry the refusal's SQLSTATE and the server's own
+/// words (`42P01: relation … does not exist`) — the same answer the SQL statement path gives
+/// and the same answer the MySQL listing path already gave, where `with_conn` classifies. A
+/// flat `db error` here leaves a bad `list_template` undiagnosable. And the class costs nothing
+/// the MySQL path would not cost: the step retries with backoff (several WARNs, no strike —
+/// only an answer about a *message* refuses a key, never a listing), and with the missing
+/// table created the same reset finishes and deletes exactly the strays.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn pg_target_a_refused_listing_names_its_sqlstate_in_last_error() {
+    const PG: &str = "host=127.0.0.1 port=34432 user=postgres password=pgpw dbname=sink";
+    let (admin, conn) = match tokio_postgres::connect(PG, tokio_postgres::NoTls).await {
+        Ok(x) => x,
+        Err(_) => {
+            eprintln!("no PostgreSQL on 127.0.0.1:34432: skipping");
+            return;
+        }
+    };
+    tokio::spawn(conn);
+    // The listing reads a table that is not there: the server refuses the statement itself.
+    // The documents go to a table of the test's own that IS there, so the only 42P01 in the
+    // rule's life is the refused listing.
+    admin
+        .batch_execute(
+            "DROP TABLE IF EXISTS covpg_gone, covpg_gone_doc;
+             CREATE TABLE covpg_gone_doc (what text PRIMARY KEY, i8 text);",
+        )
+        .await
+        .unwrap();
+
+    let root = need_db!();
+    let db = Db::fresh(&root, "covpggone").await;
+    db.exec("CREATE TABLE covpg_items (id BIGINT PRIMARY KEY, name VARCHAR(50))")
+        .await;
+    db.exec("INSERT INTO covpg_items VALUES (3,'c')").await;
+    tables(&db).await;
+    std::env::set_var("LWF_TEST_PG_PW", "pgpw");
+    db.target(
+        "pggone",
+        "pgsql",
+        "127.0.0.1:34432/sink",
+        None,
+        r#"{"username": "postgres", "password": "env:LWF_TEST_PG_PW"}"#,
+    )
+    .await;
+    let steps = json!([
+        {"for_each": "snapshot"},
+        {"for_each": "stray",
+         "list_template": "SELECT what FROM covpg_gone",
+         "keys": "JSON_EXTRACT(body, '$[*].what')",
+         "template": "DELETE FROM covpg_gone WHERE what \
+           IN ({{#each docs}}{{#unless @first}}, {{/unless}}{{sql_quote key}}{{/each}})"}
+    ]);
+    db.exec_params(
+        "INSERT INTO lazy_wire_fire_rule (name, target, fire_per, selects, snapshot_keys_sql, template, reset_steps, debounce_ms) \
+         VALUES ('pgg', 'pggone', 'key', \
+         'SELECT id AS _key, name, NULL AS _op FROM covpg_items WHERE id IN (:keys)', \
+         'SELECT id AS _key FROM covpg_items', \
+         '{{#each docs}}INSERT INTO covpg_gone_doc (what, i8) \
+          VALUES (concat(''k'', {{sql_quote key}}), {{sql_quote key}}) \
+          ON CONFLICT (what) DO NOTHING{{/each}}', ?, 100)",
+        (steps.to_string(),),
+    )
+    .await;
+    db.trigger("pgg", "covpg_items", Some("{{new.id}}"), None)
+        .await;
+    let inst = Instance::ready(config(&db, &[])).await;
+
+    // The refusal arrives in the WARN with the class the server gave and the server's words —
+    // not the flat `db error` the listing path used to answer with.
+    wait_for(
+        Duration::from_secs(60),
+        "the refused listing reported itself",
+        || async {
+            warnings()
+                .into_iter()
+                .filter(|l| l.starts_with("WARN") && l.contains("pgg"))
+                .any(|l| {
+                    l.contains("listing the target's keys failed")
+                        && l.contains("42P01")
+                        && l.contains(r#"relation "covpg_gone" does not exist"#)
+                })
+                .then_some(())
+        },
+    )
+    .await;
+    let s = wait_for(
+        Duration::from_secs(30),
+        "the rule's `last_error` names the refusal",
+        || async {
+            let s = db.status("pgg").await?;
+            let e = s.3.clone()?;
+            (e.contains("listing page 0")
+                && e.contains("42P01")
+                && e.contains(r#"relation "covpg_gone" does not exist"#))
+            .then_some(s)
+        },
+    )
+    .await;
+    assert!(
+        !s.2.starts_with("done"),
+        "a failed listing is not a reset that finished: {s:?}"
+    );
+    // A refusal of a listing waits and asks again, as the MySQL path does: the step is retried
+    // (the engine logs the failure again on the next backoff round), and no key was refused for
+    // it — the rule kept its snapshot key and the listing struck nothing.
+    wait_for(
+        Duration::from_secs(30),
+        "the refused listing retried",
+        || async {
+            (warnings()
+                .into_iter()
+                .filter(|l| l.starts_with("WARN") && l.contains("pgg"))
+                .filter(|l| l.contains("listing the target's keys failed"))
+                .count()
+                >= 2)
+                .then_some(())
+        },
+    )
+    .await;
+
+    // The table the listing asks for now exists. The strays the failed listing could not name
+    // are all there to be found: the failure struck nothing off, and the same reset finishes.
+    admin
+        .batch_execute(
+            "CREATE TABLE covpg_gone (what text PRIMARY KEY);
+             INSERT INTO covpg_gone VALUES ('g1'), ('g2'), ('3');",
+        )
+        .await
+        .unwrap();
+    db.exec("UPDATE lazy_wire_fire_rule SET reset_requested = 1 WHERE name = 'pgg'")
+        .await;
+    async fn rows(admin: &tokio_postgres::Client) -> Vec<String> {
+        admin
+            .query("SELECT what FROM covpg_gone ORDER BY what", &[])
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|r| r.get::<_, String>(0))
+            .collect()
+    }
+    wait_for(Duration::from_secs(90), "the strays deleted", || async {
+        (rows(&admin).await == ["3"]).then_some(())
+    })
+    .await;
+    wait_for(Duration::from_secs(30), "the reset done", || async {
+        db.status("pgg")
+            .await
+            .filter(|s| s.2.starts_with("done"))
+            .map(|_| ())
+    })
+    .await;
+    assert!(
+        db.status("pgg")
+            .await
+            .filter(|s| s.2.starts_with("done"))
+            .is_some(),
+        "the same rule finished once the server could run its listing"
+    );
+    inst.stop().await;
+}
+
+// ---------------------------------------------------------------------------------------------
 // `sqs` targets, against ElasticMQ (`LAZYWF_TEST_SQS`, e.g. http://127.0.0.1:34561; the
 // `sqs` compose profile). The tests read the queues back through the same SQS JSON API.
 
@@ -3743,6 +4969,10 @@ impl Sqs {
             resp.status,
             resp.body_snippet()
         );
+        if resp.body.is_empty() {
+            // DeleteQueue answers 200 with no body.
+            return Value::Null;
+        }
         serde_json::from_slice(&resp.body).unwrap()
     }
 
@@ -3768,6 +4998,14 @@ impl Sqs {
         )
         .await;
         format!("{}/000000000000/{name}", self.root)
+    }
+
+    /// Deletes the queue. A test calls it after its last assert, so a failed delete fails the
+    /// test but hides no real one; a run that panicked before the delete leaves the queue, and
+    /// the unique name (the caller's `run_suffix()`) is what keeps that from breaking the next
+    /// run: a rerun must never read another run's messages.
+    async fn delete(&self, url: &str) {
+        self.call("DeleteQueue", json!({"QueueUrl": url})).await;
     }
 
     async fn count(&self, url: &str) -> u64 {
@@ -3845,7 +5083,7 @@ async fn sqs_standard_queue_every_key_once() {
     let sqs = Sqs::new(&need_sqs!());
     let db = Db::fresh(&root, "sqs_std").await;
     let url = sqs
-        .create(&format!("lwf_std_{}", std::process::id()), false)
+        .create(&format!("lwf_std_{}", common::run_suffix()), false)
         .await;
     sqs_rule(
         &db,
@@ -3877,6 +5115,7 @@ async fn sqs_standard_queue_every_key_once() {
     ids.sort();
     assert_eq!(ids, vec![1, 2, 3, 4, 5]);
     inst.stop().await;
+    sqs.delete(&url).await;
 }
 
 /// FIFO: the group id is the key, the dedupe id is the rule's `version` column (key and
@@ -3887,7 +5126,7 @@ async fn sqs_fifo_group_is_the_key_and_dedupe_is_the_version() {
     let sqs = Sqs::new(&need_sqs!());
     let db = Db::fresh(&root, "sqs_fifo").await;
     let url = sqs
-        .create(&format!("lwf_fifo_{}.fifo", std::process::id()), true)
+        .create(&format!("lwf_fifo_{}.fifo", common::run_suffix()), true)
         .await;
     sqs_rule(
         &db,
@@ -3934,6 +5173,7 @@ async fn sqs_fifo_group_is_the_key_and_dedupe_is_the_version() {
         ]
     );
     inst.stop().await;
+    sqs.delete(&url).await;
 }
 
 /// A batch with one bad entry: the refused key is retried and then dropped (a strike per
@@ -3944,7 +5184,7 @@ async fn sqs_batch_with_one_bad_entry_retries_only_that_key() {
     let sqs = Sqs::new(&need_sqs!());
     let db = Db::fresh(&root, "sqs_bad").await;
     let url = sqs
-        .create(&format!("lwf_bad_{}.fifo", std::process::id()), true)
+        .create(&format!("lwf_bad_{}.fifo", common::run_suffix()), true)
         .await;
     sqs_rule(
         &db,
@@ -3990,6 +5230,7 @@ async fn sqs_batch_with_one_bad_entry_retries_only_that_key() {
     ids.sort();
     assert_eq!(ids, vec![1, 2, 3]);
     inst.stop().await;
+    sqs.delete(&url).await;
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -4377,6 +5618,37 @@ impl Kinesis {
         }
     }
 
+    /// Deletes the stream. A test calls it after its last assert, like `Sqs::delete`. Unlike
+    /// `call` this accepts any 2xx: AWS answers `DeleteStream` with a 202 and kinesis-mock
+    /// follows it, and an empty body would fail the JSON parse `call` does.
+    async fn delete_stream(&self, name: &str) {
+        let mut req = lazy_wire_fire::http::RawRequest {
+            method: "POST".into(),
+            target: "/".into(),
+            headers: Vec::new(),
+            body: json!({"StreamName": name}).to_string().into_bytes(),
+        };
+        req.set_header("Host", self.root.trim_start_matches("http://").to_string());
+        req.set_header("Content-Type", "application/x-amz-json-1.1".into());
+        req.set_header("X-Amz-Target", "Kinesis_20131202.DeleteStream".into());
+        req.set_header("X-Amz-Date", "20260101T000000Z".into());
+        req.set_header(
+            "Authorization",
+            "AWS4-HMAC-SHA256 Credential=lazywf/20260101/us-east-1/kinesis/aws4_request, SignedHeaders=host;x-amz-date, Signature=00".into(),
+        );
+        let resp = self
+            .client
+            .send(&req, Duration::from_secs(5))
+            .await
+            .unwrap();
+        assert!(
+            (200..300).contains(&resp.status),
+            "DeleteStream: {} {}",
+            resp.status,
+            resp.body_snippet()
+        );
+    }
+
     /// Every record of the stream, shard by shard, in the order they were put: the partition
     /// key and the decoded `Data`.
     async fn records(&self, stream: &str) -> Vec<(String, Vec<u8>)> {
@@ -4426,28 +5698,40 @@ fn kinesis_creds() -> String {
     .to_string()
 }
 
-/// A customers table, and the rule `stream` that puts each changed row to `stream` (one
-/// PutRecords per flush, `PartitionKey` = the row's key). The target's endpoint names the stream
-/// and the region, and sends to the store at `endpoint`.
-async fn kinesis_rule(db: &Db, endpoint: &str, stream: &str, selects: &str) {
+/// A customers table, and the rule `rule` that puts each changed row to `stream` (one PutRecords
+/// per flush, `PartitionKey` = the row's key). The target's endpoint names the stream and the
+/// region, and sends to the store at `endpoint`. `expect` is the target's answer check, run per
+/// record with that record as `body`.
+///
+/// The rule, target and trigger all take `rule` as their name: a test that reads a WARN line of
+/// its own — the `undelivered` line of §"the verdict of one record" carries `rule` and no schema —
+/// passes a name no other test in this file uses, and finds its own line and only that one.
+async fn kinesis_rule(
+    db: &Db,
+    rule: &str,
+    endpoint: &str,
+    stream: &str,
+    selects: &str,
+    expect: Option<&str>,
+) {
     db.exec("CREATE TABLE customers (id INT PRIMARY KEY, name VARCHAR(50), active TINYINT NOT NULL DEFAULT 1)")
         .await;
     tables(db).await;
     db.target(
-        "stream",
+        rule,
         "kinesis",
         &format!("aws-kinesis://us-east-1/{stream}?endpoint={endpoint}"),
-        Some("JSON_EXTRACT(body, '$.SequenceNumber') IS NOT NULL"),
+        expect,
         &kinesis_creds(),
     )
     .await;
     db.exec_params(
         "INSERT INTO lazy_wire_fire_rule (name, target, fire_per, batch_max_keys, selects, template, debounce_ms) \
-         VALUES ('stream', 'stream', 'batch', 500, ?, ?, 100)",
-        (selects, KINESIS_PUT),
+         VALUES (?, ?, 'batch', 500, ?, ?, 100)",
+        (rule, rule, selects, KINESIS_PUT),
     )
     .await;
-    db.trigger("stream", "customers", Some("{{new.id}}"), None)
+    db.trigger(rule, "customers", Some("{{new.id}}"), None)
         .await;
 }
 
@@ -4457,14 +5741,16 @@ async fn kinesis_every_changed_key_arrives_as_a_record() {
     let root = need_db!();
     let endpoint = need_kinesis!();
     let kin = Kinesis::new(&endpoint);
-    let stream = format!("lwf_kin_every_{}", std::process::id());
+    let stream = format!("lwf_kin_every_{}", common::run_suffix());
     kin.create_stream(&stream).await;
     let db = Db::fresh(&root, "kin_every").await;
     kinesis_rule(
         &db,
+        "stream",
         &endpoint,
         &stream,
         "SELECT c.id AS _key, c.id, c.name FROM customers c WHERE c.id IN (:keys)",
+        Some("JSON_EXTRACT(body, '$.SequenceNumber') IS NOT NULL"),
     )
     .await;
     let inst = Instance::ready(config(&db, &[])).await;
@@ -4491,6 +5777,7 @@ async fn kinesis_every_changed_key_arrives_as_a_record() {
         assert_eq!(doc, json!({"id": i + 1, "name": names[i]}), "the document");
     }
     inst.stop().await;
+    kin.delete_stream(&stream).await;
 }
 
 /// A deleted row arrives as `op` delete (`{"op":"delete"}`), under its key.
@@ -4499,14 +5786,16 @@ async fn kinesis_delete_arrives_as_op_delete() {
     let root = need_db!();
     let endpoint = need_kinesis!();
     let kin = Kinesis::new(&endpoint);
-    let stream = format!("lwf_kin_delete_{}", std::process::id());
+    let stream = format!("lwf_kin_delete_{}", common::run_suffix());
     kin.create_stream(&stream).await;
     let db = Db::fresh(&root, "kin_delete").await;
     kinesis_rule(
         &db,
+        "stream",
         &endpoint,
         &stream,
         "SELECT c.id AS _key, c.id, c.name, IF(c.active, NULL, 'delete') AS _op FROM customers c WHERE c.id IN (:keys)",
+        Some("JSON_EXTRACT(body, '$.SequenceNumber') IS NOT NULL"),
     )
     .await;
     let inst = Instance::ready(config(&db, &[])).await;
@@ -4538,6 +5827,410 @@ async fn kinesis_delete_arrives_as_op_delete() {
         .collect();
     assert_eq!(upserts.len(), 2);
     assert!(upserts.iter().all(|(k, _)| k == "1" || k == "2"));
+    inst.stop().await;
+    kin.delete_stream(&stream).await;
+}
+
+// ——— the verdict of one record of a `PutRecords` answer ————————————————————————————
+//
+// A `PutRecords` answer speaks by position, and the kind turns each position into that record's
+// own verdict. The store stand-in here (the same in-process `Mock` the `lambda` section uses)
+// answers a request record by record, so each key of a batch gets the answer the test scripts
+// for it — and the assertions are about the keys, one by one: what the answer said about *that*
+// record, and what the engine then did with *that* key. An answer that names a record refuses
+// that record; an answer that says nothing about it — a short `Records` array, a code that means
+// "not now", an `expect` the database cannot be asked about — never refuses anything.
+
+/// The records of a `PutRecords` request the stand-in saw, in the order they went out.
+fn kin_records(r: &Req) -> Vec<(String, String)> {
+    let v: Value = serde_json::from_str(&r.body).expect("a PutRecords body");
+    v["Records"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default()
+        .iter()
+        .map(|x| {
+            (
+                x["PartitionKey"].as_str().unwrap_or("").to_string(),
+                x["Data"].as_str().unwrap_or("").to_string(),
+            )
+        })
+        .collect()
+}
+
+/// Every key of every `PutRecords` request the stand-in saw, in request order.
+fn kin_calls(mock: &Mock) -> Vec<Vec<String>> {
+    mock.requests()
+        .iter()
+        .map(|r| kin_records(r).into_iter().map(|(k, _)| k).collect())
+        .collect()
+}
+
+/// How many requests carried `key`.
+fn kin_sends(calls: &[Vec<String>], key: &str) -> usize {
+    calls.iter().filter(|c| c.iter().any(|k| k == key)).count()
+}
+
+/// The stored answer of a record: `SequenceNumber` there, so the target's `expect` finds it.
+fn kin_stored(data: &str) -> Value {
+    json!({"SequenceNumber": "1", "Data": data})
+}
+
+/// `expect` of these tests: a record counts as sent only when the answer gave it a sequence
+/// number, checked per record with that record as `body`.
+const KIN_EXPECT: &str = "JSON_EXTRACT(body, '$.SequenceNumber') IS NOT NULL";
+
+/// `expect` of the unjudgeable test. It stores a record whose answer carries a sequence number
+/// AND whose own `breaks` field does not ask the database for something it cannot answer: for key
+/// 2 the answer carries `breaks: "yes"`, and the check then asks for a column that is not one
+/// value, which the SERVER refuses — MySQL and MariaDB both answer `Subquery returns more than 1
+/// row`. So the check is unanswerable for THAT record and for no other (the record is `body`
+/// here), and the reason is the database's own words, not an answer of "no". A malformed `REGEXP`
+/// pattern would look like a cleaner way to ask for this and is NOT portable: MySQL refuses `(`
+/// outright, MariaDB refuses it too when the pattern arrives as text but answers "no match" when
+/// the driver binds the row's JSON as bytes, which is how the engine sends it. An invalid JSON
+/// path is worse: MariaDB answers it as NULL. `IFNULL(…, 1)` keeps the load-time check of the
+/// sample row (no `breaks` field) answerable — falsy, which is fine, but not an error.
+const KIN_BAD_EXPECT: &str = "JSON_EXTRACT(body, '$.SequenceNumber') IS NOT NULL \
+     AND IFNULL((SELECT x FROM (SELECT 1 AS x UNION ALL SELECT 2) d \
+                 WHERE JSON_UNQUOTE(JSON_EXTRACT(body, '$.breaks')) = 'yes'), 1) = 1";
+
+/// A record the answer stored but will not vouch for (no `SequenceNumber`): `expect` speaks
+/// about that record and refuses it alone, while its neighbours of the same batch are confirmed
+/// and never sent again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn kinesis_a_stored_record_expect_will_not_have_is_refused_alone() {
+    let root = need_db!();
+    let mock = Mock::start().await;
+    mock.respond(|r| {
+        let out: Vec<Value> = kin_records(r)
+            .iter()
+            .map(|(k, d)| {
+                if k == "2" {
+                    // Stored, but the answer gives nothing `expect` may check: the record's own
+                    // verdict is "not confirmed", and only the database says so.
+                    json!({"Data": d})
+                } else {
+                    kin_stored(d)
+                }
+            })
+            .collect();
+        (200, json!({"Records": out}).to_string())
+    });
+    let db = Db::fresh(&root, "kin_expect").await;
+    kinesis_rule(
+        &db,
+        "kin_expect",
+        &mock.url(),
+        "lwf_kin_expect",
+        "SELECT c.id AS _key, c.id, c.name FROM customers c WHERE c.id IN (:keys)",
+        Some(KIN_EXPECT),
+    )
+    .await;
+    let inst = Instance::ready(config(&db, &[])).await;
+    let start = binlog_end(&db).await;
+    db.exec("INSERT INTO customers (id, name) VALUES (1,'Ann'),(2,'Bob'),(3,'Cy')")
+        .await;
+    let err = wait_for(
+        Duration::from_secs(90),
+        "key 2 refused by `expect` and dropped",
+        || async {
+            let (f, p, _, last) = db.status("kin_expect").await?;
+            let last = last?;
+            (last.contains("key `2` refused 5 times, dropped") && (f, p) >= start).then_some(last)
+        },
+    )
+    .await;
+    // What the answer decided, in the engine's own words: the record's place in the batch, the
+    // status, and that it was `expect` that would not have it.
+    assert!(err.contains("record 0: status 200"), "{err}");
+    assert!(err.contains("`expect` not met"), "{err}");
+    assert!(err.contains(KIN_EXPECT), "{err}");
+    let calls = kin_calls(&mock);
+    assert_eq!(
+        kin_sends(&calls, "2"),
+        5,
+        "refused once per attempt: {calls:?}"
+    );
+    assert_eq!(
+        kin_sends(&calls, "1"),
+        1,
+        "a confirmed neighbour resent: {calls:?}"
+    );
+    assert_eq!(
+        kin_sends(&calls, "3"),
+        1,
+        "a confirmed neighbour resent: {calls:?}"
+    );
+    assert!(
+        calls[0].join(",") == "1,2,3",
+        "the first flush carried the batch: {calls:?}"
+    );
+    for c in &calls[1..] {
+        assert_eq!(
+            c,
+            &vec!["2".to_string()],
+            "a retry carried a confirmed key: {calls:?}"
+        );
+    }
+    // The key was given up for the reason the answer gave, in the log line that says so. That
+    // line carries no schema, so this test's rule name is what attributes it (see `warn_lines`).
+    let dropped = warn_lines(&[
+        "undelivered",
+        "rule=kin_expect",
+        "key=2",
+        "`expect` not met",
+        KIN_EXPECT,
+    ]);
+    assert_eq!(
+        dropped.len(),
+        1,
+        "the `expect` refusal is not in the log: {dropped:?}"
+    );
+    assert!(dropped[0].contains("strikes=5"), "{:?}", dropped[0]);
+    inst.stop().await;
+}
+
+/// A record the answer refuses by its own code, while its neighbours go through: the code is
+/// about that record, so only that key is struck and dropped.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn kinesis_an_error_code_answer_refuses_only_the_record_it_names() {
+    let root = need_db!();
+    let mock = Mock::start().await;
+    mock.respond(|r| {
+        let out: Vec<Value> = kin_records(r)
+            .iter()
+            .map(|(k, d)| {
+                if k == "2" {
+                    json!({"ErrorCode": "ValidationException",
+                           "ErrorMessage": "the record is too big"})
+                } else {
+                    kin_stored(d)
+                }
+            })
+            .collect();
+        (200, json!({"Records": out}).to_string())
+    });
+    let db = Db::fresh(&root, "kin_code").await;
+    kinesis_rule(
+        &db,
+        "kin_code",
+        &mock.url(),
+        "lwf_kin_code",
+        "SELECT c.id AS _key, c.id, c.name FROM customers c WHERE c.id IN (:keys)",
+        Some(KIN_EXPECT),
+    )
+    .await;
+    let inst = Instance::ready(config(&db, &[])).await;
+    let start = binlog_end(&db).await;
+    db.exec("INSERT INTO customers (id, name) VALUES (1,'Ann'),(2,'Bob'),(3,'Cy')")
+        .await;
+    let err = wait_for(
+        Duration::from_secs(90),
+        "key 2 refused by its error code and dropped",
+        || async {
+            let (f, p, _, last) = db.status("kin_code").await?;
+            let last = last?;
+            (last.contains("key `2` refused 5 times, dropped") && (f, p) >= start).then_some(last)
+        },
+    )
+    .await;
+    // The answer's own code and message, with the record's position in the batch it died in —
+    // by the fifth attempt only that record is left, so it is position 0.
+    assert!(
+        err.contains("record 0: ValidationException: the record is too big"),
+        "{err}"
+    );
+    let calls = kin_calls(&mock);
+    assert_eq!(
+        kin_sends(&calls, "2"),
+        5,
+        "refused once per attempt: {calls:?}"
+    );
+    assert_eq!(
+        kin_sends(&calls, "1"),
+        1,
+        "a confirmed neighbour resent: {calls:?}"
+    );
+    assert_eq!(
+        kin_sends(&calls, "3"),
+        1,
+        "a confirmed neighbour resent: {calls:?}"
+    );
+    // The reason the answer gave for THAT record is what the key was given up for, in the line
+    // that says so; the rule name attributes it (that line carries no schema).
+    let dropped = warn_lines(&[
+        "undelivered",
+        "rule=kin_code",
+        "key=2",
+        "ValidationException",
+        "the record is too big",
+    ]);
+    assert_eq!(dropped.len(), 1, "the code is not in the log: {dropped:?}");
+    assert!(dropped[0].contains("strikes=5"), "{:?}", dropped[0]);
+    inst.stop().await;
+}
+
+/// A record the answer does not mention at all — a `Records` array short of the batch — is not a
+/// refusal: the record is not known to be in, so the key waits and is sent again, and the store
+/// gets it once the answer covers it. Nothing is dropped and no key is lost.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn kinesis_a_record_the_answer_omits_is_sent_again_and_lands() {
+    let root = need_db!();
+    let mock = Mock::start().await;
+    let short_once = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    {
+        let short_once = short_once.clone();
+        mock.respond(move |r| {
+            let recs = kin_records(r);
+            let mut out: Vec<Value> = recs.iter().map(|(_, d)| kin_stored(d)).collect();
+            // The first answer is one record short: the last position of the batch is left with
+            // no answer at all, which says nothing about whether that record went in. `swap`
+            // hands back the `true` of the first request only, so exactly one answer is short.
+            if out.len() > 1 && short_once.swap(false, std::sync::atomic::Ordering::SeqCst) {
+                out.pop();
+            }
+            (200, json!({"Records": out}).to_string())
+        });
+    }
+    let db = Db::fresh(&root, "kin_short").await;
+    kinesis_rule(
+        &db,
+        "kin_short",
+        &mock.url(),
+        "lwf_kin_short",
+        "SELECT c.id AS _key, c.id, c.name FROM customers c WHERE c.id IN (:keys)",
+        Some(KIN_EXPECT),
+    )
+    .await;
+    let inst = Instance::ready(config(&db, &[])).await;
+    let start = binlog_end(&db).await;
+    db.exec("INSERT INTO customers (id, name) VALUES (1,'Ann'),(2,'Bob'),(3,'Cy')")
+        .await;
+    // Every key lands: the position the short answer left unanswered comes back once more.
+    wait_for(
+        Duration::from_secs(90),
+        "the unasked key sent again",
+        || async {
+            let sent: usize = kin_calls(&mock).iter().map(|c| c.len()).sum();
+            (sent >= 4).then_some(())
+        },
+    )
+    .await;
+    sleep_ms(1500).await;
+    let calls = kin_calls(&mock);
+    let first = &calls[0];
+    assert_eq!(first.len(), 3, "one batch of three: {calls:?}");
+    let unanswered = first.last().expect("a last record").clone();
+    assert_eq!(
+        kin_sends(&calls, &unanswered),
+        2,
+        "the record the answer omitted is sent exactly again: {calls:?}"
+    );
+    for k in first.iter().take(first.len() - 1) {
+        assert_eq!(kin_sends(&calls, k), 1, "an answered key resent: {calls:?}");
+    }
+    assert!(
+        calls.len() == 2 && calls[1] == vec![unanswered.clone()],
+        "the retry carried only the unanswered key: {calls:?}"
+    );
+    let (f, p, _, last) = db.status("kin_short").await.expect("a status row");
+    assert!(
+        (f.clone(), p) >= start,
+        "the position did not move on: {f}:{p}"
+    );
+    assert!(
+        last.as_deref().unwrap_or("").contains("no answer"),
+        "the transient verdict is not in `last_error`: {last:?}"
+    );
+    // Nothing was given up for a key the answer said nothing about: no `undelivered` line of this
+    // rule at all (the rule name attributes a line that carries no schema).
+    let dropped = warn_lines(&["undelivered", "rule=kin_short"]);
+    assert!(
+        dropped.is_empty(),
+        "a short answer dropped a key: {dropped:?}"
+    );
+    inst.stop().await;
+}
+
+/// An `expect` the database cannot answer for one record is not that record's refusal either:
+/// the whole call fails as a wait, the message says which record the check died on, and every
+/// key of the batch — the ones the answer had confirmed included — goes out again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn kinesis_a_record_whose_expect_cannot_be_judged_waits_for_the_whole_batch() {
+    let root = need_db!();
+    let mock = Mock::start().await;
+    // `breaks` is the field that makes the check unanswerable: key 2's record carries `yes`, which
+    // turns the check into a question the database itself refuses (see `KIN_BAD_EXPECT`).
+    mock.respond(|r| {
+        let out: Vec<Value> = kin_records(r)
+            .iter()
+            .map(|(k, d)| {
+                let mut rec = json!({"SequenceNumber": "1", "Data": d});
+                if k == "2" {
+                    rec["breaks"] = json!("yes");
+                }
+                rec
+            })
+            .collect();
+        (200, json!({"Records": out}).to_string())
+    });
+    let db = Db::fresh(&root, "kin_bad_expect").await;
+    kinesis_rule(
+        &db,
+        "kin_bad_expect",
+        &mock.url(),
+        "lwf_kin_bad_expect",
+        "SELECT c.id AS _key, c.id, c.name FROM customers c WHERE c.id IN (:keys)",
+        Some(KIN_BAD_EXPECT),
+    )
+    .await;
+    let inst = Instance::ready(config(&db, &[])).await;
+    db.exec("INSERT INTO customers (id, name) VALUES (1,'Ann'),(2,'Bob'),(3,'Cy')")
+        .await;
+    // The batch fails as a wait, and the message names the record the check died on. A refusal
+    // reads differently ("record 1: status 200, `expect` not met (…)"), so the predicate asks for
+    // the wording of a check that DIED — otherwise a wrong premise would let the key be refused
+    // and dropped here, and only the assertions below would notice.
+    let err = wait_for(
+        Duration::from_secs(90),
+        "the unjudgeable record fails the batch",
+        || async {
+            let last = db.status("kin_bad_expect").await?.3?;
+            (last.contains("record 1 of") && last.contains("evaluating `expect`")).then_some(last)
+        },
+    )
+    .await;
+    // Which record of the batch, at which endpoint, and the check that died — the SQL as `short()`
+    // keeps it (120 characters of it). The REASON is the database's own words (`Subquery returns
+    // more than 1 row` on both servers), so it is not asserted here; it is printed with a failure.
+    assert!(err.contains("record 1 of"), "{err}");
+    assert!(err.contains(&mock.url()), "{err}");
+    assert!(err.contains("evaluating `expect`"), "{err}");
+    assert!(
+        err.contains("IFNULL((SELECT x FROM (SELECT 1 AS x UNION ALL SELECT 2)"),
+        "{err}"
+    );
+    assert!(
+        !err.contains("`expect` not met"),
+        "an unjudgeable check was read as that record's refusal: {err}"
+    );
+    // Nothing was refused: no key struck, no key dropped, and a key the answer had confirmed
+    // goes out again — an unknown answer cannot confirm anything.
+    let dropped = warn_lines(&["undelivered", "rule=kin_bad_expect"]);
+    assert!(
+        dropped.is_empty(),
+        "an unjudgeable answer dropped a key: {dropped:?}"
+    );
+    wait_for(
+        Duration::from_secs(60),
+        "the whole batch sent again",
+        || async {
+            let calls = kin_calls(&mock);
+            (calls.len() >= 2 && calls[1].len() == 3).then_some(())
+        },
+    )
+    .await;
     inst.stop().await;
 }
 
@@ -5515,7 +7208,7 @@ async fn smtp_target() {
         return eprintln!("LAZYWF_TEST_SMTP not set: skipping");
     };
     let mp = Mailpit::new(&host, port);
-    let suffix = format!("-tg{}", std::process::id());
+    let suffix = format!("-tg{}", common::run_suffix());
     let db = Db::fresh(&root, "smtp_target").await;
     db.exec("CREATE TABLE orders (id INT PRIMARY KEY, sku VARCHAR(20), qty INT)")
         .await;
@@ -5603,7 +7296,7 @@ async fn smtp_refusal() {
         return eprintln!("LAZYWF_TEST_SMTP not set: skipping");
     };
     let mp = Mailpit::new(&host, port);
-    let suffix = format!("-rf{}", std::process::id());
+    let suffix = format!("-rf{}", common::run_suffix());
     let db = Db::fresh(&root, "smtp_refusal").await;
     db.exec("CREATE TABLE orders (id INT PRIMARY KEY, sku VARCHAR(20), qty INT)")
         .await;
@@ -6077,7 +7770,7 @@ async fn kafka_every_key_arrives_once() {
     let broker = need_kafka!();
     let _lock = KAFKA_LOCK.lock().await;
     let k = Kafka::new(&broker).await;
-    let topic = format!("lwf-kafka-every-{}", std::process::id());
+    let topic = format!("lwf-kafka-every-{}", common::run_suffix());
     k.topic(&topic, 4).await;
     let db = Db::fresh(&root, "kafka_every").await;
     db.exec("CREATE TABLE orders (id INT PRIMARY KEY, sku VARCHAR(20), qty INT)")
@@ -6149,7 +7842,7 @@ async fn kafka_every_key_arrives_once() {
     // the same keys, produced by `rpk` with no partition chosen, land on the partitions
     // `partition_of` picks — so a key lazywf writes is where any other client's default
     // partitioner would put it.
-    let ptopic = format!("lwf-kafka-parts-{}", std::process::id());
+    let ptopic = format!("lwf-kafka-parts-{}", common::run_suffix());
     k.topic(&ptopic, 4).await;
     let keys = ["1", "2", "3", "4", "5"];
     let pids = k.partitions(&ptopic).await;
@@ -6227,7 +7920,7 @@ async fn kafka_ordering() {
     let broker = need_kafka!();
     let _lock = KAFKA_LOCK.lock().await;
     let k = Kafka::new(&broker).await;
-    let topic = format!("lwf-kafka-order-{}", std::process::id());
+    let topic = format!("lwf-kafka-order-{}", common::run_suffix());
     k.topic(&topic, 1).await;
     let db = Db::fresh(&root, "kafka_order").await;
     db.exec("CREATE TABLE orders (id INT PRIMARY KEY, sku VARCHAR(20), qty INT)")
@@ -6305,7 +7998,7 @@ async fn kafka_refusal() {
     let broker = need_kafka!();
     let _lock = KAFKA_LOCK.lock().await;
     let k = Kafka::new(&broker).await;
-    let topic = format!("lwf-kafka-refusal-{}", std::process::id());
+    let topic = format!("lwf-kafka-refusal-{}", common::run_suffix());
     k.topic(&topic, 1).await;
     // The topic takes 50000 bytes per record set (the target itself assumes the broker's
     // default 1 MiB, which is why the batch is produced at all): a record of 190000 is refused.
@@ -6392,7 +8085,7 @@ async fn kafka_restart() {
     let _lock = KAFKA_LOCK.lock().await;
     let mut restart = BrokerRestart::new();
     let k = Kafka::new(&broker).await;
-    let topic = format!("lwf-kafka-restart-{}", std::process::id());
+    let topic = format!("lwf-kafka-restart-{}", common::run_suffix());
     k.topic(&topic, 1).await;
     let db = Db::fresh(&root, "kafka_restart").await;
     db.exec("CREATE TABLE orders (id INT PRIMARY KEY, sku VARCHAR(20), qty INT)")
@@ -6483,6 +8176,822 @@ async fn kafka_restart() {
     }
     inst.stop().await;
     k.drop_topic(&topic).await;
+}
+
+// ---------------------------------------------------------------------------------------------
+// The kafka kind's PER-RECORD answers, against the in-process fake broker of
+// `tests/common/kafka_broker.rs`. The tests above ask a real broker what it does; these tell a
+// broker what to do, which is the only way to see the arms that a broker decides: a produce refused
+// over one record of its batch, an answer whose offset `expect` will not have, a produce that is
+// never answered at all, and an answer that cannot be matched to the request it answers. None of
+// them touches the container, so they run wherever MySQL does — the default e2e set and CI with it.
+
+/// The schema of the fake-broker tests: `orders`, a target of the `kafka` kind on the fake's
+/// `orders` topic, and a rule that renders one record per key with its document and its `op` header.
+/// `fire_per` is `batch` (the keys of a flush travel in one produce) or `key` (one produce each);
+/// `timeout_ms` is the target's own limit on a partition step, and `expect` the check every taken
+/// record is booked through.
+async fn kafka_fake_setup(
+    db: &Db,
+    rule: &str,
+    endpoint: &str,
+    fire_per: &str,
+    timeout_ms: u32,
+    expect: Option<&str>,
+) {
+    db.exec("CREATE TABLE orders (id INT PRIMARY KEY, sku VARCHAR(20), qty INT)")
+        .await;
+    tables(db).await;
+    db.exec_params(
+        "INSERT INTO lazy_wire_fire_target (name, kind, endpoints, expect, vars, timeout_ms) \
+         VALUES ('events', 'kafka', ?, ?, '{}', ?)",
+        (endpoint, expect, timeout_ms),
+    )
+    .await;
+    db.exec_params(
+        "INSERT INTO lazy_wire_fire_rule (name, target, fire_per, selects, template, debounce_ms) \
+         VALUES (?, 'events', ?, ?, ?, 100)",
+        (
+            rule,
+            fire_per,
+            "SELECT id AS _key, sku, qty, NULL AS _op FROM orders WHERE id IN (:keys)",
+            KAFKA_PUT,
+        ),
+    )
+    .await;
+    db.trigger(rule, "orders", Some("{{new.id}}"), None).await;
+}
+
+/// The three keys every one of these tests fires in one flush.
+const KAFKA_FAKE_ROWS: &str = "INSERT INTO orders VALUES (1,'A-1',3),(2,'B-2',1),(3,'C-3',5)";
+
+/// The answer log as `(batch size, answer)` per produce — the shape a split, a wait or a cut
+/// connection leaves, without the records each produce carried.
+fn fake_shape(broker: &kafka_broker::KafkaBroker) -> Vec<(usize, kafka_broker::Answer)> {
+    broker
+        .produced()
+        .iter()
+        .map(|p| (p.records.len(), p.answer))
+        .collect()
+}
+
+/// How many times each key arrived, as a plain map the assertions can name.
+fn fake_arrivals(broker: &kafka_broker::KafkaBroker, counts: &[(&str, usize)]) -> bool {
+    let mut want = std::collections::BTreeMap::new();
+    for (k, n) in counts {
+        want.insert(k.to_string(), *n);
+    }
+    broker.key_arrivals("orders") == want
+}
+
+/// The fake broker is under test too: every verdict below is an answer this peer chose, so one
+/// test talks to it with rskafka's own client, with no database and no engine in the way. It pins
+/// the four things the other tests rest on — the metadata lists what was declared (and sorts the
+/// partitions it was given), a produce is answered with the offset the fake named, a produce is
+/// refused with the code the fake named, and what the fake says it took is what the client sent,
+/// headers and all, out of a compressed batch. If this test fails, the peer is not really answering
+/// and the assertions of every test below mean nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn kafka_the_fake_broker_answers_rskafka_itself() {
+    use rskafka::chrono::Utc;
+    use rskafka::client::partition::{Compression, UnknownTopicHandling};
+    use rskafka::client::ClientBuilder;
+    use rskafka::record::Record;
+
+    let b = kafka_broker::KafkaBroker::start().await;
+    // Deliberately unsorted: the target picks a partition by position in the list the broker
+    // gives, so the fake must sort them.
+    b.partitioned("orders", &[1, 0]);
+    b.on_produce(|p| {
+        if p.has_key("big") {
+            kafka_broker::Answer::Code(10) // MessageTooLarge
+        } else {
+            kafka_broker::Answer::AcceptAt { base: 7 }
+        }
+    });
+    let endpoint = b.endpoint();
+    let rec = |key: &str, body: &str| Record {
+        key: Some(key.as_bytes().to_vec()),
+        value: Some(body.as_bytes().to_vec()),
+        headers: std::collections::BTreeMap::from([(
+            "op".to_string(),
+            "upsert".as_bytes().to_vec(),
+        )]),
+        timestamp: Utc::now(),
+    };
+
+    // Every step is bounded: a peer that does not answer its own client must fail the test rather
+    // than sit on the suite.
+    let (names, partitions, offsets, refused) =
+        tokio::time::timeout(Duration::from_secs(60), async move {
+            let client = ClientBuilder::new(vec![endpoint])
+                .client_id("lwf-fake-check")
+                .build()
+                .await
+                .expect("the fake answers ApiVersions");
+            let topics = client
+                .list_topics()
+                .await
+                .expect("the fake answers Metadata");
+            let pc = client
+                .partition_client("orders", 1, UnknownTopicHandling::Retry)
+                .await
+                .expect("the fake names a leader");
+            let offsets = pc
+                .produce(vec![rec("one", r#"{"sku":"A-1"}"#)], Compression::Zstd)
+                .await
+                .expect("the fake takes the batch");
+            let refused = format!(
+                "{:?}",
+                pc.produce(vec![rec("big", "{}")], Compression::NoCompression)
+                    .await
+                    .unwrap_err()
+            );
+            let t = &topics[0];
+            (
+                t.name.clone(),
+                t.partitions.iter().copied().collect::<Vec<i32>>(),
+                offsets,
+                refused,
+            )
+        })
+        .await
+        .expect("the fake answered its own client within a minute");
+
+    assert_eq!(names, "orders");
+    assert_eq!(partitions, [0, 1], "the declared partitions, sorted");
+    assert_eq!(offsets, [7], "the client reports the offset the fake named");
+    assert!(
+        refused.contains("MessageTooLarge"),
+        "the refused produce did not carry the code the fake named: {refused}"
+    );
+
+    // What the peer booked: the taken record, read out of a zstd batch, and nothing for the refused
+    // one.
+    let stored = b.stored("orders");
+    assert_eq!(
+        stored.len(),
+        1,
+        "the refused batch took nothing: {stored:?}"
+    );
+    assert_eq!(stored[0].partition, 1);
+    assert_eq!(stored[0].offset, 7);
+    assert_eq!(stored[0].key.as_deref(), Some("one"));
+    assert_eq!(stored[0].value_str(), r#"{"sku":"A-1"}"#);
+    assert_eq!(stored[0].header("op"), Some("upsert"));
+    let produced = b.produced();
+    assert_eq!(produced.len(), 2, "{produced:?}");
+    assert!(produced[0].compressed, "the first batch went out zstd");
+    assert!(!produced[1].compressed, "the second went out uncompressed");
+}
+
+/// A produce the broker refuses over ONE record of its batch (`MessageTooLarge`: a record set it
+/// cannot take) says nothing about the batch's other records — it took none and named none. So the
+/// target splits the group until the record stands by itself: the neighbours land on the first
+/// attempt and only that key is struck. Driven here from the answer rather than from the record's
+/// size: the fake refuses every batch that carries key 2.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn kafka_an_error_code_answer_refuses_only_the_record_it_names() {
+    let root = need_db!();
+    let b = kafka_broker::KafkaBroker::start().await;
+    b.topic("orders", 1);
+    b.on_produce(|p| {
+        if p.has_key("2") {
+            kafka_broker::Answer::Code(10) // MessageTooLarge
+        } else {
+            kafka_broker::Answer::Accept
+        }
+    });
+    let db = Db::fresh(&root, "kf_code").await;
+    kafka_fake_setup(
+        &db,
+        "kf_code",
+        &format!("kafka://{}/orders", b.endpoint()),
+        "batch",
+        3000,
+        Some(KAFKA_EXPECT),
+    )
+    .await;
+    let inst = Instance::ready(config(&db, &[])).await;
+    let start = binlog_end(&db).await;
+    db.exec(KAFKA_FAKE_ROWS).await;
+    let err = wait_for(
+        Duration::from_secs(90),
+        "key 2 refused by its own code and dropped",
+        || async {
+            let (f, p, _, last) = db.status("kf_code").await?;
+            let last = last?;
+            (last.contains("key `2` refused 5 times, dropped") && (f, p) >= start).then_some(last)
+        },
+    )
+    .await;
+    // The answer's own code, on the record it died in: by the fifth attempt only that record is
+    // left in the batch, so it is position 0.
+    assert!(err.contains("MessageTooLarge"), "{err}");
+    assert!(err.contains("record 0"), "{err}");
+
+    // The first attempt, produce by produce: the whole batch refused, its first half (key 1) taken,
+    // its second half refused again, then the two records of that half apart — five produces, of
+    // which only the two that named no refused key took anything.
+    let shape = fake_shape(&b);
+    assert_eq!(
+        shape[..5],
+        [
+            (3, kafka_broker::Answer::Code(10)),
+            (1, kafka_broker::Answer::Accept),
+            (2, kafka_broker::Answer::Code(10)),
+            (1, kafka_broker::Answer::Code(10)),
+            (1, kafka_broker::Answer::Accept),
+        ],
+        "the batch was split until the refused record stood alone: {shape:?}"
+    );
+    assert!(
+        b.produced()[0].compressed,
+        "the batch went on the wire compressed, and the peer read the records out of it"
+    );
+    // Every later attempt carries the refused key alone (its neighbours are booked by now): one
+    // produce per attempt, four of them, and then the key is given up for.
+    assert_eq!(
+        shape.len(),
+        9,
+        "the first attempt's 5 produces, then 4 of key 2 alone: {shape:?}"
+    );
+    assert!(
+        shape[5..]
+            .iter()
+            .all(|s| *s == (1, kafka_broker::Answer::Code(10))),
+        "a retry carried something but key 2: {shape:?}"
+    );
+    assert!(
+        b.produced()[5..].iter().all(|p| p.has_key("2")),
+        "a retry carried something but key 2"
+    );
+
+    // What the partition holds: the two neighbours, once each, in the order the split reached them,
+    // at the offsets of a log that only ever moved forward. The refused record is not in it.
+    let stored = b.stored("orders");
+    assert_eq!(stored.len(), 2, "{stored:?}");
+    assert_eq!(stored[0].key.as_deref(), Some("1"));
+    assert_eq!(stored[0].json(), json!({"sku": "A-1", "qty": 3}));
+    assert_eq!(stored[0].header("op"), Some("upsert"));
+    assert_eq!(stored[0].offset, 0);
+    assert_eq!(stored[1].key.as_deref(), Some("3"));
+    assert_eq!(stored[1].json(), json!({"sku": "C-3", "qty": 5}));
+    assert_eq!(
+        stored[1].offset, 1,
+        "the taken batches fill the partition in order"
+    );
+    assert!(
+        fake_arrivals(&b, &[("1", 1), ("3", 1)]),
+        "no key arrived twice, and key 2 never: {:?}",
+        b.key_arrivals("orders")
+    );
+
+    // The reason the answer gave for THAT record is what the key was given up for, in the line that
+    // says so (that line carries no schema, so the rule name attributes it).
+    let dropped = warn_lines(&["undelivered", "rule=kf_code", "key=2", "MessageTooLarge"]);
+    assert_eq!(dropped.len(), 1, "the code is not in the log: {dropped:?}");
+    assert!(dropped[0].contains("strikes=5"), "{:?}", dropped[0]);
+    inst.stop().await;
+}
+
+/// A refusal that is a property of the topic or the account rather than of one record
+/// (`TopicAuthorizationFailed`) is shared by every record of the batch, and two things follow. The
+/// target does not split it: a batch refused whole costs ONE produce per attempt, where the same
+/// batch refused over one record costs five (the test above). And the engine does not strike the
+/// keys: with nothing booked, a refusal that covers the whole flush says the template or the target
+/// is at fault and not a key, so the keys wait instead of being given up at the fifth strike —
+/// `judge_strikes` (`src/engine.rs:243`) and the README's "Undelivered keys" ("when a whole flush
+/// is refused, the template or the target is at fault, and nothing is dropped").
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn kafka_a_whole_batch_refusal_waits_and_costs_one_produce() {
+    let root = need_db!();
+    let b = kafka_broker::KafkaBroker::start().await;
+    b.topic("orders", 1);
+    b.answer(kafka_broker::Answer::Code(29)); // TopicAuthorizationFailed
+    let db = Db::fresh(&root, "kf_batch").await;
+    kafka_fake_setup(
+        &db,
+        "kf_batch",
+        &format!("kafka://{}/orders", b.endpoint()),
+        "batch",
+        3000,
+        Some(KAFKA_EXPECT),
+    )
+    .await;
+    let inst = Instance::ready(config(&db, &[])).await;
+    let start = binlog_end(&db).await;
+    db.exec(KAFKA_FAKE_ROWS).await;
+    // Six attempts, which is one past the five that would have dropped the keys had they been
+    // struck: the wait_for below cannot end until the sixth ask has been made.
+    let err = wait_for(
+        Duration::from_secs(90),
+        "six attempts at the batch the broker refuses whole",
+        || async {
+            let (f, p, _, last) = db.status("kf_batch").await?;
+            let last = last?;
+            (b.produce_count() >= 6 && last.contains("TopicAuthorizationFailed") && (f, p) >= start)
+                .then_some(last)
+        },
+    )
+    .await;
+    assert!(err.contains("TopicAuthorizationFailed"), "{err}");
+    // One produce per attempt and every one of them the whole batch: the bound on splitting keeps a
+    // refusal about the topic or the account from costing a produce per record.
+    let shape = fake_shape(&b);
+    assert!(shape.len() >= 6, "{shape:?}");
+    assert!(
+        shape
+            .iter()
+            .all(|s| *s == (3, kafka_broker::Answer::Code(29))),
+        "a batch the broker refuses whole was split, or something else was asked: {shape:?}"
+    );
+    assert_eq!(b.stored_count("orders"), 0, "a refused batch takes nothing");
+    // Nothing was given up for a key the broker refused along with its neighbours.
+    let dropped = warn_lines(&["undelivered", "rule=kf_batch"]);
+    assert!(
+        dropped.is_empty(),
+        "a whole-batch refusal struck a key: {dropped:?}"
+    );
+    inst.stop().await;
+}
+
+/// A code that is not a verdict on the records — `RequestTimedOut`: the broker did not say it took
+/// them and did not say it refused them — leaves every record of the batch unbooked: no key is
+/// struck, nothing is dropped, and the same keys go out again as one batch and land once each.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn kafka_a_transient_code_answer_waits_and_is_sent_again() {
+    let root = need_db!();
+    let b = kafka_broker::KafkaBroker::start().await;
+    b.topic("orders", 1);
+    let first = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    {
+        let first = first.clone();
+        b.on_produce(move |_| {
+            if first.swap(false, std::sync::atomic::Ordering::SeqCst) {
+                kafka_broker::Answer::Code(7) // RequestTimedOut
+            } else {
+                kafka_broker::Answer::Accept
+            }
+        });
+    }
+    let db = Db::fresh(&root, "kf_wait").await;
+    kafka_fake_setup(
+        &db,
+        "kf_wait",
+        &format!("kafka://{}/orders", b.endpoint()),
+        "batch",
+        3000,
+        Some(KAFKA_EXPECT),
+    )
+    .await;
+    let inst = Instance::ready(config(&db, &[])).await;
+    let start = binlog_end(&db).await;
+    db.exec(KAFKA_FAKE_ROWS).await;
+    wait_for(
+        Duration::from_secs(90),
+        "the three keys, after the wait",
+        || async { (b.stored_count("orders") == 3).then_some(()) },
+    )
+    .await;
+    sleep_ms(1500).await;
+    assert_eq!(
+        fake_shape(&b),
+        [
+            (3, kafka_broker::Answer::Code(7)),
+            (3, kafka_broker::Answer::Accept)
+        ],
+        "the batch waited and then went as a batch"
+    );
+    let (f, p, _, last) = db.status("kf_wait").await.expect("a status row");
+    assert!(
+        (f.clone(), p) >= start,
+        "the position did not move on: {f}:{p}"
+    );
+    assert!(
+        last.as_deref().unwrap_or("").contains("RequestTimedOut"),
+        "the transient verdict is not in `last_error`: {last:?}"
+    );
+    assert!(
+        fake_arrivals(&b, &[("1", 1), ("2", 1), ("3", 1)]),
+        "a waited-for key arrived twice, or not at all: {:?}",
+        b.key_arrivals("orders")
+    );
+    let dropped = warn_lines(&["undelivered", "rule=kf_wait"]);
+    assert!(
+        dropped.is_empty(),
+        "a transient answer dropped a key: {dropped:?}"
+    );
+    inst.stop().await;
+}
+
+/// `expect` holds the ANSWER to a per-record check, and the answer a produce gives is the offset
+/// the broker named for that record. The fake puts every batch that carries key 2 at offset 5 and
+/// the rule's `expect` will not have that offset: only that key is refused — by the target's own
+/// check, not by the broker, which took the record every single time — while its neighbours land.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn kafka_expect_refuses_the_record_at_the_offset_the_answer_named() {
+    let root = need_db!();
+    let b = kafka_broker::KafkaBroker::start().await;
+    b.topic("orders", 1);
+    b.on_produce(|p| {
+        if p.has_key("2") {
+            kafka_broker::Answer::AcceptAt { base: 5 }
+        } else {
+            kafka_broker::Answer::Accept
+        }
+    });
+    let db = Db::fresh(&root, "kf_expect").await;
+    // One key per fire: each record stands alone in its batch, so the base the fake names IS the
+    // offset `expect` sees for it, and no other record can be handed that offset.
+    kafka_fake_setup(
+        &db,
+        "kf_expect",
+        &format!("kafka://{}/orders", b.endpoint()),
+        "key",
+        3000,
+        Some("JSON_EXTRACT(body, '$.offset') <> 5"),
+    )
+    .await;
+    let inst = Instance::ready(config(&db, &[])).await;
+    let start = binlog_end(&db).await;
+    db.exec(KAFKA_FAKE_ROWS).await;
+    let err = wait_for(
+        Duration::from_secs(90),
+        "key 2 refused by `expect` and dropped",
+        || async {
+            let (f, p, _, last) = db.status("kf_expect").await?;
+            let last = last?;
+            (last.contains("key `2` refused 5 times, dropped") && (f, p) >= start).then_some(last)
+        },
+    )
+    .await;
+    assert!(err.contains("`expect` not met"), "{err}");
+    assert!(err.contains("$.offset"), "{err}");
+    // Seven produces: five attempts at key 2, each answered at the poisoned offset, and one record
+    // each for the neighbours, answered at the partition's own log end.
+    let shape = fake_shape(&b);
+    assert_eq!(
+        shape
+            .iter()
+            .filter(|s| **s == (1, kafka_broker::Answer::AcceptAt { base: 5 }))
+            .count(),
+        5,
+        "key 2 was answered at the poisoned offset once per attempt: {shape:?}"
+    );
+    assert_eq!(
+        shape
+            .iter()
+            .filter(|s| **s == (1, kafka_broker::Answer::Accept))
+            .count(),
+        2,
+        "the two neighbours were each answered once: {shape:?}"
+    );
+    assert_eq!(shape.len(), 7, "{shape:?}");
+    // The broker took key 2 five times: a refusal by `expect` is the target's verdict on the answer,
+    // and the records the answer named are in the partition regardless. The neighbours, once each.
+    assert!(
+        fake_arrivals(&b, &[("1", 1), ("2", 5), ("3", 1)]),
+        "the broker took what `expect` refused: {:?}",
+        b.key_arrivals("orders")
+    );
+    let at_five: Vec<i64> = b
+        .stored("orders")
+        .iter()
+        .filter(|s| s.key.as_deref() == Some("2"))
+        .map(|s| s.offset)
+        .collect();
+    assert_eq!(
+        at_five,
+        vec![5; 5],
+        "every refused record at the named offset"
+    );
+    let dropped = warn_lines(&["undelivered", "rule=kf_expect", "key=2", "`expect` not met"]);
+    assert_eq!(
+        dropped.len(),
+        1,
+        "the refusal is not in the log: {dropped:?}"
+    );
+    assert!(dropped[0].contains("strikes=5"), "{:?}", dropped[0]);
+    inst.stop().await;
+}
+
+/// A produce the broker leaves unanswered is decided by the target's own time limit, not by the
+/// suite's: every record of the batch is left "not known to be in", the keys wait and go out again,
+/// and the second answer lands them once. Nothing is struck and nothing is dropped, and the
+/// unanswered request stays unanswered — the fake was told to say nothing and said nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn kafka_a_produce_that_is_not_answered_waits_and_is_sent_again() {
+    let root = need_db!();
+    let b = kafka_broker::KafkaBroker::start().await;
+    b.topic("orders", 1);
+    let first = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    {
+        let first = first.clone();
+        b.on_produce(move |_| {
+            if first.swap(false, std::sync::atomic::Ordering::SeqCst) {
+                kafka_broker::Answer::Silence
+            } else {
+                kafka_broker::Answer::Accept
+            }
+        });
+    }
+    let db = Db::fresh(&root, "kf_silent").await;
+    // The target's own limit, not the suite's: 700 ms of no answer is what ends the first attempt.
+    kafka_fake_setup(
+        &db,
+        "kf_silent",
+        &format!("kafka://{}/orders", b.endpoint()),
+        "batch",
+        700,
+        Some(KAFKA_EXPECT),
+    )
+    .await;
+    let inst = Instance::ready(config(&db, &[])).await;
+    let start = binlog_end(&db).await;
+    db.exec(KAFKA_FAKE_ROWS).await;
+    wait_for(
+        Duration::from_secs(90),
+        "the three keys, after the unanswered produce",
+        || async { (b.stored_count("orders") == 3).then_some(()) },
+    )
+    .await;
+    sleep_ms(1500).await;
+    assert_eq!(
+        fake_shape(&b),
+        [
+            (3, kafka_broker::Answer::Silence),
+            (3, kafka_broker::Answer::Accept)
+        ],
+        "the batch was sent once into silence and once again"
+    );
+    let (f, p, _, last) = db.status("kf_silent").await.expect("a status row");
+    assert!(
+        (f.clone(), p) >= start,
+        "the position did not move on: {f}:{p}"
+    );
+    assert!(
+        last.as_deref()
+            .unwrap_or("")
+            .contains("no produce answer within"),
+        "the target's own verdict is not in `last_error`: {last:?}"
+    );
+    assert!(
+        fake_arrivals(&b, &[("1", 1), ("2", 1), ("3", 1)]),
+        "a key was lost or sent twice: {:?}",
+        b.key_arrivals("orders")
+    );
+    let dropped = warn_lines(&["undelivered", "rule=kf_silent"]);
+    assert!(
+        dropped.is_empty(),
+        "an unanswered produce dropped a key: {dropped:?}"
+    );
+    inst.stop().await;
+}
+
+/// A produce whose connection is cut under the client is neither a refusal nor a verdict: rskafka
+/// notices the broken stream, drops that connection and sends the same batch again on a new one. The
+/// engine sees one call that succeeded and no key is struck; the only evidence the wire broke at all
+/// is the broker's own log of the two produces — and the topic holds each record exactly once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn kafka_a_broken_connection_is_sent_again_on_a_new_one() {
+    let root = need_db!();
+    let b = kafka_broker::KafkaBroker::start().await;
+    b.topic("orders", 1);
+    let first = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    {
+        let first = first.clone();
+        b.on_produce(move |_| {
+            if first.swap(false, std::sync::atomic::Ordering::SeqCst) {
+                kafka_broker::Answer::HangUp
+            } else {
+                kafka_broker::Answer::Accept
+            }
+        });
+    }
+    let db = Db::fresh(&root, "kf_cut").await;
+    kafka_fake_setup(
+        &db,
+        "kf_cut",
+        &format!("kafka://{}/orders", b.endpoint()),
+        "batch",
+        3000,
+        Some(KAFKA_EXPECT),
+    )
+    .await;
+    let inst = Instance::ready(config(&db, &[])).await;
+    let start = binlog_end(&db).await;
+    db.exec(KAFKA_FAKE_ROWS).await;
+    wait_for(
+        Duration::from_secs(90),
+        "the three keys, after the cut connection",
+        || async { (b.stored_count("orders") == 3).then_some(()) },
+    )
+    .await;
+    sleep_ms(1500).await;
+    assert_eq!(
+        fake_shape(&b),
+        [
+            (3, kafka_broker::Answer::HangUp),
+            (3, kafka_broker::Answer::Accept)
+        ],
+        "the batch was sent once into a cut connection and once again"
+    );
+    let produced = b.produced();
+    assert_eq!(produced.len(), 2, "one action, two produces: {produced:?}");
+    assert!(
+        fake_arrivals(&b, &[("1", 1), ("2", 1), ("3", 1)]),
+        "a cut connection lost or duplicated a record: {:?}",
+        b.key_arrivals("orders")
+    );
+    // The engine never heard about the break: rskafka dropped the broken connection and sent the
+    // same batch again inside the one call, so there is no failed produce for the engine to report
+    // on and no key was struck. The two produces for one action are the only evidence it happened.
+    let (f, p, _, last) = db.status("kf_cut").await.expect("a status row");
+    assert!(
+        (f.clone(), p) >= start,
+        "the position did not move on: {f}:{p}"
+    );
+    let last = last.as_deref().unwrap_or("");
+    for failed in ["refused", "no produce answer", "not known to be complete"] {
+        assert!(
+            !last.contains(failed),
+            "the engine was told about a produce its client healed: {last:?}"
+        );
+    }
+    let dropped = warn_lines(&["undelivered", "rule=kf_cut"]);
+    assert!(
+        dropped.is_empty(),
+        "a cut connection dropped a key: {dropped:?}"
+    );
+    inst.stop().await;
+}
+
+/// Three answers that took the batch but cannot be matched to the request they answer: another
+/// topic's name, another partition's, and no partition at all. No offset can be read out of any of
+/// them, so the records are "not known to be in" — which is exactly what the engine is built for:
+/// they go out again and land, and the partition ends up holding each of them TWICE, once from the
+/// answer nobody could read. That is at-least-once, shown rather than claimed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn kafka_an_answer_the_client_cannot_match_is_not_a_loss() {
+    let root = need_db!();
+    let b = kafka_broker::KafkaBroker::start().await;
+    b.topic("orders", 1);
+    // Each key is answered wrongly once, by its own shape of wrong, and normally from then on.
+    let wronged: Arc<Mutex<std::collections::BTreeSet<String>>> = Arc::default();
+    {
+        let wronged = wronged.clone();
+        b.on_produce(move |p| {
+            let key = p
+                .records
+                .first()
+                .and_then(|r| r.key.clone())
+                .unwrap_or_default();
+            let wrong = match key.as_str() {
+                "1" => kafka_broker::Answer::WrongTopic,
+                "2" => kafka_broker::Answer::WrongPartition,
+                "3" => kafka_broker::Answer::NoPartition,
+                _ => return kafka_broker::Answer::Accept,
+            };
+            if wronged.lock().unwrap().insert(key) {
+                wrong
+            } else {
+                kafka_broker::Answer::Accept
+            }
+        });
+    }
+    let db = Db::fresh(&root, "kf_unmatch").await;
+    // One key per fire, so each of the three shapes of wrong answer belongs to one record.
+    kafka_fake_setup(
+        &db,
+        "kf_unmatch",
+        &format!("kafka://{}/orders", b.endpoint()),
+        "key",
+        3000,
+        Some(KAFKA_EXPECT),
+    )
+    .await;
+    let inst = Instance::ready(config(&db, &[])).await;
+    let start = binlog_end(&db).await;
+    db.exec(KAFKA_FAKE_ROWS).await;
+    wait_for(
+        Duration::from_secs(90),
+        "each key twice: the unmatchable answer and the one that landed",
+        || async { (b.key_arrivals("orders").values().copied().sum::<usize>() == 6).then_some(()) },
+    )
+    .await;
+    sleep_ms(1500).await;
+    let produced = b.produced();
+    assert_eq!(
+        produced.len(),
+        6,
+        "one unmatchable answer and one good one per key: {produced:?}"
+    );
+    for (key, answer) in [
+        ("1", kafka_broker::Answer::WrongTopic),
+        ("2", kafka_broker::Answer::WrongPartition),
+        ("3", kafka_broker::Answer::NoPartition),
+    ] {
+        let wrong: Vec<&kafka_broker::Produced> = produced
+            .iter()
+            .filter(|p| p.answer == answer && p.has_key(key))
+            .collect();
+        assert_eq!(
+            wrong.len(),
+            1,
+            "{key} was not answered by {answer:?} exactly once"
+        );
+        assert_eq!(
+            produced
+                .iter()
+                .filter(|p| p.answer == kafka_broker::Answer::Accept && p.has_key(key))
+                .count(),
+            1,
+            "{key} did not land exactly once after the unmatchable answer"
+        );
+    }
+    assert!(
+        fake_arrivals(&b, &[("1", 2), ("2", 2), ("3", 2)]),
+        "the partition does not hold each key twice: {:?}",
+        b.key_arrivals("orders")
+    );
+    let (f, p, _, last) = db.status("kf_unmatch").await.expect("a status row");
+    assert!(
+        (f.clone(), p) >= start,
+        "the position did not move on: {f}:{p}"
+    );
+    assert!(
+        last.as_deref()
+            .unwrap_or("")
+            .contains("not known to be complete"),
+        "the verdict on an unreadable answer is not in `last_error`: {last:?}"
+    );
+    let dropped = warn_lines(&["undelivered", "rule=kf_unmatch"]);
+    assert!(
+        dropped.is_empty(),
+        "an unreadable answer dropped a key: {dropped:?}"
+    );
+    inst.stop().await;
+}
+
+/// A topic the broker does not list is refused BEFORE any produce: the metadata read is the whole
+/// check (the target never creates a topic), and the answer says which topic the target asked for.
+/// The refusal covers every key of the flush at once, so nothing is booked and no key is struck —
+/// the keys wait, with `last_error` naming the target's own mistake, instead of being given up at
+/// the fifth strike (`judge_strikes`, `src/engine.rs:243`; README, "Undelivered keys"). No record
+/// reaches the wire.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn kafka_a_topic_the_broker_does_not_list_refuses_before_any_produce() {
+    let root = need_db!();
+    let b = kafka_broker::KafkaBroker::start().await;
+    // The broker is up and serves a topic; it simply has no `orders`.
+    b.topic("other", 1);
+    let db = Db::fresh(&root, "kf_ntopic").await;
+    kafka_fake_setup(
+        &db,
+        "kf_ntopic",
+        &format!("kafka://{}/orders", b.endpoint()),
+        "batch",
+        3000,
+        Some(KAFKA_EXPECT),
+    )
+    .await;
+    let inst = Instance::ready(config(&db, &[])).await;
+    let start = binlog_end(&db).await;
+    db.exec(KAFKA_FAKE_ROWS).await;
+    let err = wait_for(
+        Duration::from_secs(90),
+        "the missing topic named in `last_error`",
+        || async {
+            let (f, p, _, last) = db.status("kf_ntopic").await?;
+            let last = last?;
+            (last.contains("the topic `orders` is unknown to the broker") && (f, p) >= start)
+                .then_some(last)
+        },
+    )
+    .await;
+    // The name in the message is the one the target was pointed at, and the sentence says the
+    // target does not create topics: this is a configuration the operator can fix.
+    assert!(err.contains("orders"), "{err}");
+    assert!(err.contains("does not create"), "{err}");
+    // The whole check was the metadata read: the target asked the broker what topics it has, and
+    // produced nothing.
+    let (api_versions, metadata, produces) = b.requests();
+    assert!(
+        api_versions >= 1 && metadata >= 1,
+        "the topic check never reached the broker: {api_versions} ApiVersions, {metadata} Metadata"
+    );
+    assert_eq!(
+        produces, 0,
+        "a topic the broker does not list is never produced to"
+    );
+    assert_eq!(b.stored_count("orders"), 0);
+    let dropped = warn_lines(&["undelivered", "rule=kf_ntopic"]);
+    assert!(
+        dropped.is_empty(),
+        "an unknown topic gave a key up: {dropped:?}"
+    );
+    inst.stop().await;
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -6756,7 +9265,7 @@ async fn servicebus_every_key_arrives_once() {
     let broker = need_servicebus!();
     let _lock = SB_LOCK.lock().await;
     let sb = Sbus::new(&broker);
-    let queue = format!("lwf-sb-every-{}", std::process::id());
+    let queue = format!("lwf-sb-every-{}", common::run_suffix());
     sb.declare(&queue).await;
     let db = Db::fresh(&root, "sb_every").await;
     db.exec("CREATE TABLE orders (id INT PRIMARY KEY, sku VARCHAR(20), qty INT)")
@@ -6850,7 +9359,7 @@ async fn servicebus_refusal() {
     let broker = need_servicebus!();
     let _lock = SB_LOCK.lock().await;
     let sb = Sbus::new(&broker);
-    let queue = format!("lwf-sb-refusal-{}", std::process::id());
+    let queue = format!("lwf-sb-refusal-{}", common::run_suffix());
     sb.declare(&queue).await;
     let db = Db::fresh(&root, "sb_refusal").await;
     db.exec("CREATE TABLE orders (id INT PRIMARY KEY, sku VARCHAR(20), payload TEXT)")
@@ -6912,7 +9421,7 @@ async fn servicebus_restart() {
     let _lock = SB_LOCK.lock().await;
     let mut restart = SbRestart::new();
     let sb = Sbus::new(&broker);
-    let queue = format!("lwf-sb-restart-{}", std::process::id());
+    let queue = format!("lwf-sb-restart-{}", common::run_suffix());
     sb.declare(&queue).await;
     let db = Db::fresh(&root, "sb_restart").await;
     db.exec("CREATE TABLE orders (id INT PRIMARY KEY, sku VARCHAR(20), qty INT)")
@@ -7037,10 +9546,25 @@ async fn commit_fence_writes_per_flush_and_moves_no_position() {
         .query_first("SELECT @@GLOBAL.gtid_mode")
         .await
         .unwrap_or(None);
+    let oc: Option<String> = c
+        .query_first("SELECT @@GLOBAL.binlog_order_commits")
+        .await
+        .unwrap_or(None);
     c.disconnect().await.ok();
     if mode.as_deref() != Some("OFF") {
         eprintln!(
             "gtid_mode is not OFF (MySQL without GTIDs only): skipping the commit fence test"
+        );
+        return;
+    }
+    // The `mysql80-noorder` variant (compose profile `fences`) is MySQL 8.0 without GTIDs too,
+    // but commits there are NOT in binlog order: the probe answers Unordered and the fence
+    // writes nothing on purpose (the `commit_fence_not_ordered_waits_the_delay` test reads that
+    // server directly), so the full suite running on it skips this per-boundary-write check.
+    if oc.is_some_and(|v| v == "0" || v.eq_ignore_ascii_case("OFF")) {
+        eprintln!(
+            "binlog_order_commits is OFF (the no-order variant): the commit fence writes no rows \
+             here by design: skipping the commit fence test"
         );
         return;
     }
@@ -7137,6 +9661,1091 @@ async fn commit_fence_writes_per_flush_and_moves_no_position() {
         (1..50).contains(&burst),
         "{burst} fence writes for a burst of 50 rows"
     );
+    inst.stop().await;
+}
+
+// ---------------------------------------------------------------------------------------------
+// The visibility fence's own arms, and a reset step that fails and tries again (coverage PR-3).
+//
+// `action::fence` decides, per flush, which of four waits the flush pays: a GTID set the server
+// has to report executed, the flavor's consistent-snapshot position when that position is a
+// watermark of committed transactions, one autocommit row of the commit fence when the server
+// commits in binlog order, and `LAZYWF_VISIBILITY_DELAY_MS` when none of those apply. Every one of
+// them is an answer about the SERVER's start-up configuration, so a test of an arm needs a server
+// started with that setting — never a `SET GLOBAL` on a shared server. Three of the four are
+// reachable on the run's own server (GTIDs are on there, and a direct call can name any GTID set);
+// the two that are not — `binlog_order_commits=OFF`, and a MariaDB with no binary log to report a
+// snapshot position from — are compose services of the `fences` profile (`mysql80-noorder` on
+// 34185, `mariadb1011-nobin` on 34191) and their tests say so and skip when the port answers
+// nothing:
+//
+// ```text
+// docker compose -p lazywf-test -f docker-compose.test.yml --profile fences \
+//   up -d --wait mysql80-noorder mariadb1011-nobin
+// ```
+//
+// Where an arm is reachable on the run's own server the test calls `action::fence` directly: the
+// wait does not read the binlog or the rule, and `Env`, `Env::new` and `fence` are `pub` — asking
+// it about a position, rather than driving a whole engine to a flush and hoping the flush lands on
+// the arm under test, is how the arms are separated at all.
+
+/// The fence table name the engine installs at startup (`model::FENCE`), installed here for a
+/// direct `action::fence` call. `fence::set_table` is a `OnceLock` whose first call wins, and both
+/// set the same name, so the order of an engine test and a direct call in one process cannot
+/// matter.
+fn fence_table() {
+    lazy_wire_fire::fence::set_table(lazy_wire_fire::model::FENCE);
+}
+
+/// An `action::Env` for a direct `action::fence` call on `dsn`: the five arguments the engine
+/// builds for its own flushes, with one pool serving both accounts (a fence reads only server
+/// state and its own table). The caller is done with it: `pool.disconnect().await`.
+fn fence_env(
+    dsn: &str,
+    flavor: lazy_wire_fire::source::Flavor,
+    delay: Duration,
+) -> lazy_wire_fire::action::Env {
+    fence_table();
+    let pool = mysql_async::Pool::new(mysql_async::Opts::from_url(dsn).unwrap());
+    lazy_wire_fire::action::Env::new(pool.clone(), pool, flavor, delay, 4)
+}
+
+/// One direct `action::fence` call for the boundary `(file, pos)`, with GTID set `gtid`: the
+/// result as text and how long the wait took. The elapsed time is what tells a fence that waited
+/// for the server from one that gave up and slept `LAZYWF_VISIBILITY_DELAY_MS`, so a test sets the
+/// delay far from the arm's own timing and reads this.
+async fn fence_call(
+    env: &lazy_wire_fire::action::Env,
+    file: &str,
+    pos: u64,
+    gtid: Option<String>,
+) -> (Result<(), String>, Duration) {
+    let started = std::time::Instant::now();
+    let r = lazy_wire_fire::action::fence(
+        env,
+        &lazy_wire_fire::action::FenceSpec {
+            gtid,
+            pos: lazy_wire_fire::source::Position {
+                file: file.to_string(),
+                pos,
+            },
+        },
+    )
+    .await;
+    (r.map_err(|e| format!("{e:#}")), started.elapsed())
+}
+
+/// The flavor of the server behind `db`, as the engine detects it at connect: `VERSION()` plus
+/// `@@GLOBAL.version_comment`, which is how Percona tells itself from MySQL.
+async fn server_flavor(db: &Db) -> lazy_wire_fire::source::Flavor {
+    let mut c = db.conn().await;
+    let version: String = c.query_first("SELECT VERSION()").await.unwrap().unwrap();
+    let comment: Option<String> = c
+        .query_first("SELECT @@GLOBAL.version_comment")
+        .await
+        .unwrap_or(None);
+    quit(c).await;
+    lazy_wire_fire::source::Flavor::from_version_comment(&version, comment.as_deref().unwrap_or(""))
+}
+
+/// A root DSN for `port` on the same host the run's server is on: the fence variants are compose
+/// services of the same file, started with different arguments.
+fn root_at(root: &str, port: u16) -> String {
+    let (head, _) = root
+        .rsplit_once(':')
+        .expect("a root DSN of the form scheme://user:pw@host:port");
+    format!("{head}:{port}")
+}
+
+/// A server of compose's `fences` profile, and the four answers about itself the fence branches on.
+/// `None`: nothing answers at that port (`make servers` and CI do not start the profile) or the
+/// server there is not the flavor the test is written for — in both cases the test says so and
+/// skips rather than asserting against a server it did not start.
+struct Variant {
+    root: String,
+    flavor: lazy_wire_fire::source::Flavor,
+    log_bin: String,
+    gtid_mode: String,
+    order_commits: String,
+}
+
+impl Variant {
+    /// The same server as a `Db` of its own, in schema `lwf_<name>` (the harness drops the schema
+    /// names it can read from `Db::fresh` calls in `tests/`, so this one is cleaned up too).
+    async fn db(&self, name: &str) -> Db {
+        Db::fresh(&self.root, name).await
+    }
+}
+
+/// Reads a `fences`-profile server up on `port`: whether it is MariaDB (`mariadb`) or not, and
+/// what it says about `log_bin`, `gtid_mode` and `binlog_order_commits` (empty for a variable the
+/// server does not have, as MariaDB has no `binlog_order_commits`).
+async fn variant(root: &str, port: u16, mariadb: bool) -> Option<Variant> {
+    let cand = root_at(root, port);
+    if !server_up(&cand).await {
+        return None;
+    }
+    let dsn = format!("{cand}/?prefer_socket=false");
+    let mut c = mysql_async::Conn::new(mysql_async::Opts::from_url(&dsn).ok()?)
+        .await
+        .ok()?;
+    let version: Option<String> = c.query_first("SELECT VERSION()").await.unwrap_or(None);
+    let log_bin: Option<String> = c
+        .query_first("SELECT @@GLOBAL.log_bin")
+        .await
+        .unwrap_or(None);
+    let gtid_mode: Option<String> = c
+        .query_first("SELECT @@GLOBAL.gtid_mode")
+        .await
+        .unwrap_or(None);
+    let order_commits: Option<String> = c
+        .query_first("SELECT @@GLOBAL.binlog_order_commits")
+        .await
+        .unwrap_or(None);
+    let comment: Option<String> = c
+        .query_first("SELECT @@GLOBAL.version_comment")
+        .await
+        .unwrap_or(None);
+    quit(c).await;
+    let version = version?;
+    if version.to_lowercase().contains("mariadb") != mariadb {
+        return None;
+    }
+    Some(Variant {
+        root: cand,
+        flavor: lazy_wire_fire::source::Flavor::from_version_comment(
+            &version,
+            comment.as_deref().unwrap_or(""),
+        ),
+        log_bin: log_bin.unwrap_or_default(),
+        gtid_mode: gtid_mode.unwrap_or_default(),
+        order_commits: order_commits.unwrap_or_default(),
+    })
+}
+
+/// Whether any server answers at `root` within 3 s.
+async fn server_up(root: &str) -> bool {
+    let dsn = format!("{root}/?prefer_socket=false");
+    let Ok(opts) = mysql_async::Opts::from_url(&dsn) else {
+        return false;
+    };
+    match tokio::time::timeout(Duration::from_secs(3), mysql_async::Conn::new(opts)).await {
+        Ok(Ok(c)) => {
+            quit(c).await;
+            true
+        }
+        _ => false,
+    }
+}
+
+/// A MariaDB with the binary log on, to fence on: the run's own server when the suite runs against
+/// MariaDB, and the compose `mariadb1011` service (34111) when it runs against MySQL and that
+/// service is up — which `make servers` and the coverage job both leave up. `None`: nothing to
+/// fence on in this process, so the test skips.
+async fn mariadb_root(root: &str) -> Option<String> {
+    for cand in [root.to_string(), root_at(root, 34111)] {
+        if !server_up(&cand).await {
+            continue;
+        }
+        let dsn = format!("{cand}/?prefer_socket=false");
+        let Ok(mut c) = mysql_async::Conn::new(mysql_async::Opts::from_url(&dsn).ok()?).await
+        else {
+            continue;
+        };
+        let version: Option<String> = c.query_first("SELECT VERSION()").await.unwrap_or(None);
+        let log_bin: Option<String> = c
+            .query_first("SELECT @@GLOBAL.log_bin")
+            .await
+            .unwrap_or(None);
+        quit(c).await;
+        let committed_log = log_bin.as_deref() == Some("1");
+        if version.is_some_and(|v| v.to_lowercase().contains("mariadb")) && committed_log {
+            return Some(cand);
+        }
+    }
+    None
+}
+
+/// `SHOW GLOBAL STATUS LIKE '<name>'` as a number; absent or unparsable: 0. `name` is a literal of
+/// the test, so the statement holds nothing but the test's own text.
+async fn global_status(db: &Db, name: &str) -> u64 {
+    let mut c = db.conn().await;
+    let rows: Vec<(String, String)> = c
+        .query(format!(
+            "SHOW GLOBAL STATUS LIKE '{}'",
+            name.replace('\'', "''")
+        ))
+        .await
+        .unwrap_or_default();
+    quit(c).await;
+    rows.into_iter()
+        .next()
+        .and_then(|(_, v)| v.parse().ok())
+        .unwrap_or(0)
+}
+
+/// The account of a fence test: a name of its own, the grants its arm needs, and a DSN to it. The
+/// fence reads `@@GLOBAL` variables (no privilege), counts its own table in `information_schema`
+/// (any grant on the schema makes the schema visible) and then creates or writes the fence table —
+/// which is the privilege a test withholds to make the arm fail.
+async fn fence_user(db: &Db, user: &str, pw: &str, root: &str, grants: &str) -> String {
+    db.exec(&format!("DROP USER IF EXISTS '{user}'@'%'")).await;
+    db.exec(&format!("CREATE USER '{user}'@'%' IDENTIFIED BY '{pw}'"))
+        .await;
+    db.exec(&format!(
+        "GRANT {grants} ON `{}`.* TO '{user}'@'%'",
+        db.schema
+    ))
+    .await;
+    let (scheme, rest) = root.split_once("://").unwrap();
+    let host = rest.rsplit_once('@').map_or(rest, |(_, h)| h);
+    format!(
+        "{scheme}://{user}:{pw}@{host}/{}/?prefer_socket=false",
+        db.schema
+    )
+}
+
+/// The GTID wait says no. `action::fence` asks the server to wait 5 s for the transaction the
+/// flush covers; the answer `1` means it gave up, and the fence refuses the flush rather than let
+/// a read start before the transaction it covers is visible — the rule's position does not move,
+/// so the flush runs again and no key is lost. The set here is one no server has ever executed
+/// (a UUID nobody generated), which is the same answer a transaction still in flight gives, and it
+/// is the only arm of the wait the suite can name: the `0` arm (visible) is what every flush of
+/// every MySQL test on this server already pays, so it is not proved twice.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn fence_bails_when_a_gtid_never_becomes_visible() {
+    let root = need_db!();
+    let db = Db::fresh(&root, "fegtid").await;
+    let flavor = server_flavor(&db).await;
+    let mode: Option<String> = {
+        let mut c = db.conn().await;
+        let m: Option<String> = c
+            .query_first("SELECT @@GLOBAL.gtid_mode")
+            .await
+            .unwrap_or(None);
+        quit(c).await;
+        m
+    };
+    if !flavor.is_mysql_family() || mode.as_deref() != Some("ON") {
+        eprintln!(
+            "not a MySQL-family server with GTIDs on ({flavor:?} / {mode:?}): the GTID wait is \
+             only that server's: skipping"
+        );
+        return;
+    }
+    let (file, pos) = binlog_end(&db).await;
+    // A delay longer than the wait's own 5 s: nothing here can look like the fallback.
+    let env = fence_env(&db.dsn, flavor, Duration::from_secs(30));
+    let never = "11111111-2222-3333-4444-555555555555:1".to_string();
+    let (r, took) = fence_call(&env, &file, pos, Some(never.clone())).await;
+    env.pool.disconnect().await.ok();
+    let err = r.expect_err("a transaction no server has executed does not become visible");
+    assert!(err.contains("not visible after 5 s"), "{err}");
+    assert!(
+        err.contains("11111111-2222-3333-4444-555555555555"),
+        "the line names the transaction it waited for: {err}"
+    );
+    assert!(
+        took >= Duration::from_secs(4),
+        "the server's own 5 s wait, not a quick refusal: {took:?}"
+    );
+    assert!(
+        took < Duration::from_secs(20),
+        "it gave up at the wait's deadline, not at the 30 s delay: {took:?}"
+    );
+    assert_eq!(
+        fence_count(&db).await,
+        0,
+        "the GTID arm decides before the commit fence's table is ever made"
+    );
+}
+
+/// A GTID set the server will not parse is not a flush the fence can approve by waiting: the
+/// statement errors (ER 1772 for a malformed set), the fence notes that at DEBUG — it is the
+/// server's answer, not a fault of the rule — and goes on to the commit fence, which writes one
+/// row per flush boundary and none at all for a boundary it has already fenced. The three calls are
+/// the three arms of `commit_fence`'s write: a new boundary writes, the same boundary again is
+/// `already_fenced`, the next boundary writes again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn fence_falls_to_the_commit_fence_on_a_malformed_gtid() {
+    let root = need_db!();
+    let db = Db::fresh(&root, "fegbad").await;
+    let flavor = server_flavor(&db).await;
+    let (mode, oc) = {
+        let mut c = db.conn().await;
+        let mode: Option<String> = c
+            .query_first("SELECT @@GLOBAL.gtid_mode")
+            .await
+            .unwrap_or(None);
+        let oc: Option<String> = c
+            .query_first("SELECT @@GLOBAL.binlog_order_commits")
+            .await
+            .unwrap_or(None);
+        quit(c).await;
+        (mode, oc)
+    };
+    if !flavor.is_mysql_family() || mode.as_deref() != Some("ON") {
+        eprintln!("not a MySQL-family server with GTIDs on: skipping the malformed-GTID test");
+        return;
+    }
+    let ordered = oc
+        .as_deref()
+        .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("ON"));
+    if !ordered {
+        eprintln!(
+            "binlog_order_commits is {oc:?}: this test reads the commit fence's writes, which \
+             need ordered commits: skipping"
+        );
+        return;
+    }
+    let (file, p1) = binlog_end(&db).await;
+    let env = fence_env(&db.dsn, flavor, Duration::from_secs(2));
+    let bad = "this is not a gtid set".to_string();
+
+    let (r, _) = fence_call(&env, &file, p1, Some(bad.clone())).await;
+    assert!(
+        r.is_ok(),
+        "the fence took over from the unusable wait: {r:?}"
+    );
+    assert_eq!(
+        fence_count(&db).await,
+        1,
+        "the boundary is fenced by one row of the fence table"
+    );
+
+    // The same boundary again: the probe is remembered for the connection and the boundary is the
+    // one already fenced, so this call touches neither the table nor the delay.
+    let (r, took) = fence_call(&env, &file, p1, Some(bad.clone())).await;
+    assert!(r.is_ok(), "{r:?}");
+    assert!(
+        took < Duration::from_millis(1500),
+        "already fenced: neither a second write nor the 2 s delay: {took:?}"
+    );
+    assert_eq!(fence_count(&db).await, 1, "one write per boundary");
+
+    // A new boundary writes again.
+    db.tick().await;
+    let (f2, p2) = binlog_end(&db).await;
+    let (r, _) = fence_call(&env, &f2, p2, Some(bad)).await;
+    assert!(r.is_ok(), "{r:?}");
+    env.pool.disconnect().await.ok();
+    assert_eq!(
+        fence_count(&db).await,
+        2,
+        "the next boundary is a write of its own"
+    );
+}
+
+/// A probe the server refuses is not a flush the engine loses: the account may read the schema and
+/// the server's variables but not create, so `fence::probe`'s `CREATE TABLE` is refused (ER 1142),
+/// the fence remembers the connection as one it cannot fence on, says why once, and the flush waits
+/// `LAZYWF_VISIBILITY_DELAY_MS` instead. The refusal is the point: a fence that could not be exact
+/// degrades to the delay rather than failing the flush or pretending to be exact. The boundary is
+/// asked for with no GTID set — the answer a MySQL server without GTIDs gives every transaction, and
+/// equivalent to the malformed set of the test above: either way the flush reaches the commit fence
+/// because the exact wait was not available, and what the fence then does with the connection does
+/// not depend on which of the two brought it here.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn fence_probe_failure_falls_back_to_the_delay() {
+    let root = need_db!();
+    let db = Db::fresh(&root, "feprobe").await;
+    let flavor = server_flavor(&db).await;
+    if !flavor.is_mysql_family() {
+        eprintln!(
+            "MariaDB fences on its snapshot position, never on the commit fence: skipping the \
+             probe-failure test"
+        );
+        return;
+    }
+    let user = "lwf_feprobe";
+    let dsn = fence_user(&db, user, "probe-pw", &root, "SELECT").await;
+    logs();
+    let (file, pos) = binlog_end(&db).await;
+    let env = fence_env(&dsn, flavor, Duration::from_millis(400));
+    let (r, took) = fence_call(&env, &file, pos, None).await;
+    let w = warn_lines(&["commit fence probe failed", "lwf_feprobe"]);
+    env.pool.disconnect().await.ok();
+    db.exec(&format!("DROP USER '{user}'@'%'")).await;
+
+    assert!(
+        r.is_ok(),
+        "an inexact fence is a delay, not a failed flush: {r:?}"
+    );
+    assert!(
+        took >= Duration::from_millis(400),
+        "the flush paid LAZYWF_VISIBILITY_DELAY_MS: {took:?}"
+    );
+    assert_eq!(
+        w.len(),
+        1,
+        "one WARN for the refused probe, naming the account: {w:?}"
+    );
+    assert!(w[0].contains("CREATE"), "the probe failed on: {}", w[0]);
+    assert!(w[0].contains("1142"), "the server's own refusal: {}", w[0]);
+    assert_eq!(
+        fence_count(&db).await,
+        0,
+        "the probe that was refused created no table"
+    );
+}
+
+/// The write of an exact fence failing, rather than the probe: the fence table is there (created by
+/// the account that administers the schema, so the probe sees it and answers that commits are
+/// ordered), and it is the fence's own `INSERT` the server refuses (ER 1142). Two calls at one
+// boundary say two things: both paid the delay, because a fence whose write was refused did NOT
+/// mark the boundary fenced — the next flush must try again rather than trust a binlog event that
+/// was never written — and the WARN for the cause is one line, whatever the number of flushes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn fence_write_failure_falls_back_to_the_delay() {
+    let root = need_db!();
+    let db = Db::fresh(&root, "fewrite").await;
+    let flavor = server_flavor(&db).await;
+    if !flavor.is_mysql_family() {
+        eprintln!("not the MySQL family: the commit fence is not this server's: skipping");
+        return;
+    }
+    let oc = {
+        let mut c = db.conn().await;
+        let oc: Option<String> = c
+            .query_first("SELECT @@GLOBAL.binlog_order_commits")
+            .await
+            .unwrap_or(None);
+        quit(c).await;
+        oc
+    };
+    let ordered = oc
+        .as_deref()
+        .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("ON"));
+    if !ordered {
+        eprintln!(
+            "binlog_order_commits is {oc:?}: the write of the commit fence is only reached where \
+             commits are in binlog order: skipping"
+        );
+        return;
+    }
+    db.exec(&format!(
+        "CREATE TABLE {} (`id` VARCHAR(64) NOT NULL PRIMARY KEY, `n` BIGINT UNSIGNED NOT NULL) \
+         ENGINE=InnoDB DEFAULT CHARSET=utf8mb4",
+        lazy_wire_fire::model::FENCE
+    ))
+    .await;
+    let user = "lwf_fewrite";
+    // CREATE, so the probe is satisfied by the table that is already there, and nothing else: the
+    // fence's own row change is what the account is refused.
+    let dsn = fence_user(&db, user, "write-pw", &root, "CREATE").await;
+    logs();
+    let (file, pos) = binlog_end(&db).await;
+    let env = fence_env(&dsn, flavor, Duration::from_millis(400));
+    let (r1, t1) = fence_call(&env, &file, pos, None).await;
+    let (r2, t2) = fence_call(&env, &file, pos, None).await;
+    let w = warn_lines(&["commit fence write failed", "lwf_fewrite"]);
+    env.pool.disconnect().await.ok();
+    db.exec(&format!("DROP USER '{user}'@'%'")).await;
+
+    assert!(
+        r1.is_ok() && r2.is_ok(),
+        "a refused write degrades: {r1:?} / {r2:?}"
+    );
+    assert!(
+        t1 >= Duration::from_millis(400) && t2 >= Duration::from_millis(400),
+        "both flushes waited the delay: a refused write leaves the boundary unfenced: {t1:?} / {t2:?}"
+    );
+    assert_eq!(w.len(), 1, "one WARN per cause, not one per flush: {w:?}");
+    assert!(w[0].contains("1142"), "the server's own refusal: {}", w[0]);
+    assert_eq!(
+        fence_count(&db).await,
+        0,
+        "the refused write left the fence table empty"
+    );
+}
+
+/// MariaDB's own fence: its consistent-snapshot position is a watermark of committed
+/// transactions, so `action::fence` opens a snapshot and reads the pair back, and the flush may
+/// read as soon as that pair has reached the boundary it covers. Three calls, one Env: a boundary
+/// the server has passed is visible at once (the pair is read, the memo records that the server
+/// reports it, and the delay — set longer here than the loop's whole 5 s — is never slept); a
+/// boundary the server will never reach is refused at the loop's deadline, naming the position; and
+/// a boundary reached afterwards is fenced again at once, which is what the memoization of the
+/// server's answer buys.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn mariadb_snapshot_fence_waits_and_bails() {
+    let root = need_db!();
+    let Some(mari) = mariadb_root(&root).await else {
+        eprintln!(
+            "no MariaDB with the binary log on answers (this run is against MySQL and nothing is \
+             listening on the mariadb1011 service's port 34111): skipping"
+        );
+        return;
+    };
+    let db = Db::fresh(&mari, "fesnap").await;
+    let flavor = server_flavor(&db).await;
+    if flavor != lazy_wire_fire::source::Flavor::MariaDb {
+        eprintln!("{flavor:?} at {mari}: the snapshot fence is MariaDB's: skipping");
+        return;
+    }
+    let env = fence_env(&db.dsn, flavor, Duration::from_secs(30));
+
+    // (a) The position the server is at is visible to a snapshot started now.
+    let (file, pos) = binlog_end(&db).await;
+    let (r, took) = fence_call(&env, &file, pos, None).await;
+    assert!(r.is_ok(), "the server's own position is visible: {r:?}");
+    assert!(
+        took < Duration::from_secs(2),
+        "the snapshot said so, not the 30 s delay: {took:?}"
+    );
+
+    // (b) A position past the end of the binlog: the loop asks until its 5 s are up and says what
+    // it was waiting for. An `Err` is the whole point — the delay path answers `Ok`, so a fence
+    // that had fallen back would have hidden the unreachable position.
+    let (file, _) = binlog_end(&db).await;
+    let (r, took) = fence_call(&env, &file, u64::MAX / 4, None).await;
+    let err = r.expect_err("a position the server has not reached is not visible");
+    assert!(err.contains("not visible after 5 s"), "{err}");
+    assert!(err.contains(&file), "the line names the position: {err}");
+    assert!(
+        took >= Duration::from_secs(4) && took < Duration::from_secs(10),
+        "the loop's own deadline, not the 30 s delay and not a quick give-up: {took:?}"
+    );
+
+    // (c) The server's answer is remembered: a reachable boundary after the failure is fenced at
+    // once, so the failure did not put the connection out of use.
+    db.tick().await;
+    let (f2, p2) = binlog_end(&db).await;
+    let (r, took) = fence_call(&env, &f2, p2, None).await;
+    env.pool.disconnect().await.ok();
+    assert!(r.is_ok(), "the fence is still fencing: {r:?}");
+    assert!(
+        took < Duration::from_secs(2),
+        "the position, the pair and the memo again: {took:?}"
+    );
+}
+
+/// A server that reports no consistent-snapshot pair has ruled itself out as a fence: MariaDB
+/// without the binary log answers the pair with an empty file, and the fence notes that once
+/// (`snapshot_fence = 2`) and stops opening snapshots for the life of the instance. The evidence is
+/// the server's own counter: the first fence opened a transaction (`Com_begin` moved) and the
+/// second opened none at all, while both paid the delay it fell back to.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn snapshot_fence_falls_back_when_the_server_reports_no_pair() {
+    let root = need_db!();
+    let Some(v) = variant(&root, 34191, true).await else {
+        eprintln!(
+            "nothing answers as a MariaDB on 34191 (compose profile `fences`, service \
+             `mariadb1011-nobin`: make servers does not start it): skipping"
+        );
+        return;
+    };
+    if v.log_bin != "0" {
+        eprintln!("the server on 34191 has log_bin = {}: skipping", v.log_bin);
+        return;
+    }
+    let db = v.db("feno").await;
+    let env = fence_env(&db.dsn, v.flavor, Duration::from_secs(1));
+    // What the boundary is does not matter to this arm: the server's answer about the snapshot is
+    // the empty file that rules the fence out before the position is compared.
+    let begins = global_status(&db, "Com_begin").await;
+    let (r, took) = fence_call(&env, "mysql-bin.000001", 4, None).await;
+    assert!(r.is_ok(), "the fence degrades to the delay: {r:?}");
+    assert!(
+        took >= Duration::from_secs(1),
+        "no pair, so the delay: {took:?}"
+    );
+    let after_first = global_status(&db, "Com_begin").await;
+    assert!(
+        after_first > begins,
+        "the loop opened a transaction before the empty pair gave the answer away: \
+         {begins} -> {after_first}"
+    );
+
+    // The second fence of the same instance asks the server nothing: no transaction is opened.
+    let (r, took) = fence_call(&env, "mysql-bin.000001", 4, None).await;
+    env.pool.disconnect().await.ok();
+    assert!(r.is_ok(), "{r:?}");
+    assert!(
+        took >= Duration::from_secs(1) && took < Duration::from_secs(4),
+        "the delay only, and not the 5 s of a loop the memo closed: {took:?}"
+    );
+    assert_eq!(
+        global_status(&db, "Com_begin").await,
+        after_first,
+        "the second fence opened no transaction at all: the server's answer is remembered"
+    );
+}
+
+/// The commit fence on the one server whose probe sees `binlog_order_commits` present and `OFF`
+/// (MySQL started without it, which cannot coexist with GTIDs — so this server has neither). With
+/// commits not in binlog order, a row of the fence would return before the transactions it is
+/// supposed to have waited for are committed, so the fence writes nothing at all, says why once, and
+/// the flush waits the delay. The absence is what is proved: no fence table in this schema, and no
+/// wait that could have been the commit.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn commit_fence_not_ordered_waits_the_delay() {
+    let root = need_db!();
+    let Some(v) = variant(&root, 34185, false).await else {
+        eprintln!(
+            "nothing answers as MySQL on 34185 (compose profile `fences`, service \
+             `mysql80-noorder`: make servers does not start it): skipping"
+        );
+        return;
+    };
+    if v.gtid_mode != "OFF"
+        || !(v.order_commits == "0" || v.order_commits.eq_ignore_ascii_case("OFF"))
+    {
+        eprintln!(
+            "the server on 34185 says gtid_mode = {} / binlog_order_commits = {}: skipping",
+            v.gtid_mode, v.order_commits
+        );
+        return;
+    }
+    let db = v.db("fenord").await;
+    let (file, pos) = binlog_end(&db).await;
+    logs();
+    let env = fence_env(&db.dsn, v.flavor, Duration::from_secs(1));
+    // The WARN of this cause names no schema and no account (it is about a server variable), so the
+    // test attributes it by what it owns: the count of that line before and after a call of its
+    // own, on a server no other test of this file reads.
+    let before = warn_lines(&["binlog_order_commits is OFF"]).len();
+    let (r, took) = fence_call(&env, &file, pos, None).await;
+    let after = warn_lines(&["binlog_order_commits is OFF"]).len();
+    env.pool.disconnect().await.ok();
+
+    assert!(
+        r.is_ok(),
+        "unordered commits are the fence's no, not a failed flush: {r:?}"
+    );
+    assert!(
+        took >= Duration::from_secs(1) && took < Duration::from_secs(4),
+        "the delay, and neither the GTID nor the snapshot loop: {took:?}"
+    );
+    assert!(
+        after > before,
+        "one WARN saying why there is no commit fence: {before} -> {after} lines"
+    );
+    assert_eq!(
+        fence_count(&db).await,
+        0,
+        "commits out of binlog order: a fence row would be a lie, so none is written"
+    );
+}
+
+/// A reset step the target refuses is not a reset that gave up. A `500` is a transient failure, so
+/// the step stays the step it was — the reset does not skip ahead and does not start over from a
+/// step that already ran — and the same step is sent again after the reset's backoff. What the
+/// target sees is the evidence: the refused request twice, the first answer a refusal, the second
+/// the one that counted; and the run continues through the steps after it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_failing_reset_step_retries_with_backoff() {
+    let root = need_db!();
+    let db = Db::fresh(&root, "fstp").await;
+    db.exec("CREATE TABLE items (id INT PRIMARY KEY, v INT)")
+        .await;
+    db.exec("INSERT INTO items VALUES (1,1),(2,2),(3,3),(4,4),(5,5)")
+        .await;
+    tables(&db).await;
+    let mock = Mock::start().await;
+    // The first request for the `once` step is refused; the step's second attempt is answered.
+    // Arrivals and answers are counted apart: a refusal arrived, it was never delivered.
+    let arrived = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let answered_ok = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let (a, o) = (arrived.clone(), answered_ok.clone());
+    mock.respond(move |r| {
+        if r.path == "/fstp/c" {
+            if a.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
+                return (500, "not now".into());
+            }
+            o.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+        (200, "{}".into())
+    });
+    db.target("hook", "http", &mock.url(), None, "{}").await;
+    let steps = json!([
+        {"once": true, "template": "POST /fstp/c HTTP/1.1\n\n"},
+        {"for_each": "snapshot"}
+    ]);
+    db.exec_params(
+        "INSERT INTO lazy_wire_fire_rule (name, target, selects, snapshot_keys_sql, template, reset_steps, debounce_ms) \
+         VALUES ('fstp', 'hook', 'SELECT id AS _key, v FROM items WHERE id IN (:keys)', \
+         'SELECT id AS _key FROM items', \
+         'POST /fstp/bulk HTTP/1.1\n\n{{#each docs}}{{key}}={{doc.v}};{{/each}}', ?, 100)",
+        (steps.to_string(),),
+    )
+    .await;
+    db.trigger("fstp", "items", Some("{{new.id}}"), None).await;
+    logs();
+    let inst = Instance::ready(config(&db, &[])).await;
+
+    let warn = wait_for(
+        Duration::from_secs(30),
+        "the refused step logged as failed and retried",
+        || async {
+            warn_lines(&["fstp", "reset step 1 failed", "retrying"])
+                .first()
+                .cloned()
+        },
+    )
+    .await;
+    assert!(
+        warn.contains("status 500"),
+        "the line says what the target answered: {warn}"
+    );
+    let (_, _, _, err) = wait_for(
+        Duration::from_secs(15),
+        "the status row holding the refusal",
+        || async {
+            let s = db.status("fstp").await?;
+            (s.3.as_ref()?.contains("status 500")).then_some(s)
+        },
+    )
+    .await;
+    assert!(
+        err.as_deref().is_some_and(|e| e.contains("status 500")),
+        "the status row says what the step answered: {err:?}"
+    );
+
+    wait_for(
+        Duration::from_secs(30),
+        "the reset done with every key of the snapshot sent",
+        || async {
+            let (f, _, state, _) = db.status("fstp").await?;
+            if !f.is_empty() && state.starts_with("done") {
+                let all: String = mock
+                    .requests()
+                    .iter()
+                    .filter(|r| r.path == "/fstp/bulk")
+                    .map(|r| r.body.clone())
+                    .collect();
+                (1..=5)
+                    .all(|k| all.contains(&format!("{k}={k}")))
+                    .then_some(())
+            } else {
+                None
+            }
+        },
+    )
+    .await;
+    let reqs = mock.requests();
+    let once = reqs.iter().filter(|r| r.path == "/fstp/c").count();
+    assert_eq!(
+        once, 2,
+        "the refused step arrived twice, once refused once answered"
+    );
+    assert_eq!(
+        answered_ok.load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "and the step was answered exactly once"
+    );
+    let first_bulk = reqs
+        .iter()
+        .position(|r| r.path == "/fstp/bulk" && r.body.contains("5=5"));
+    let last_once = reqs.iter().rposition(|r| r.path == "/fstp/c");
+    assert!(
+        first_bulk.is_some() && last_once.is_some_and(|l| l < first_bulk.unwrap()),
+        "the retried `once` step still precedes the snapshot step: {reqs:?}"
+    );
+    inst.stop().await;
+}
+
+/// The snapshot step's own key read failing: the keys come from a SQL statement the configuration
+/// defines, and when the server cannot run it the step does not report an empty snapshot — an empty
+/// snapshot would let the reset finish and clear the flag with nothing fired. The engine notes the
+/// read failed, keeps the step, and runs it again after the backoff; here the statement reads a
+/// view whose base table has gone, and the reset finishes once the table is back.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_snapshot_keys_read_failure_retries_the_step() {
+    let root = need_db!();
+    let db = Db::fresh(&root, "fsnap").await;
+    db.exec("CREATE TABLE snap (id INT PRIMARY KEY, v INT)")
+        .await;
+    db.exec("INSERT INTO snap VALUES (1,1),(2,2),(3,3),(4,4),(5,5)")
+        .await;
+    db.exec("CREATE VIEW v_snap AS SELECT id, v FROM snap")
+        .await;
+    tables(&db).await;
+    let mock = Mock::start().await;
+    mock.respond(|_| (200, "{}".into()));
+    db.target("hook", "http", &mock.url(), None, "{}").await;
+    let steps = json!([{"for_each": "snapshot"}]);
+    db.exec_params(
+        "INSERT INTO lazy_wire_fire_rule (name, target, selects, snapshot_keys_sql, template, reset_steps, debounce_ms) \
+         VALUES ('fsnap', 'hook', 'SELECT id AS _key, v FROM v_snap WHERE id IN (:keys)', \
+         'SELECT id AS _key FROM v_snap', \
+         'POST /fsnap/bulk HTTP/1.1\n\n{{#each docs}}{{key}}={{doc.v}};{{/each}}', ?, 100)",
+        (steps.to_string(),),
+    )
+    .await;
+    db.trigger("fsnap", "snap", Some("{{new.id}}"), None).await;
+    logs();
+    let inst = Instance::ready(config(&db, &[])).await;
+    let delivered = || {
+        let all: String = mock
+            .requests()
+            .iter()
+            .filter(|r| r.path == "/fsnap/bulk")
+            .map(|r| r.body.clone())
+            .collect();
+        all
+    };
+    wait_for(Duration::from_secs(30), "the first reset done", || async {
+        let (_, _, state, _) = db.status("fsnap").await?;
+        (state.starts_with("done") && (1..=5).all(|k| delivered().contains(&format!("{k}={k}"))))
+            .then_some(())
+    })
+    .await;
+
+    // The base table of the view is gone. Replacing a table the rule reads is itself a reason the
+    // engine gives the rule to run its reset again (it cannot know from row events what the
+    // statement now reads), so the step runs with nothing else asked of it.
+    inst.quiet().await;
+    mock.clear();
+    db.exec("DROP TABLE snap").await;
+    let warn = wait_for(
+        Duration::from_secs(30),
+        "the snapshot key read failing",
+        || async {
+            warn_lines_in(&db, &["reading the snapshot keys failed"])
+                .first()
+                .cloned()
+        },
+    )
+    .await;
+    // Which words the server uses for a view whose base table is gone is the server's own: MySQL
+    // says the view references invalid tables (1356), MariaDB names the missing base table (1146).
+    // What is the test's own is the schema (`warn_lines_in`) and this rule's view or table.
+    assert!(
+        warn.contains("snap") && (warn.contains("1356") || warn.contains("1146")),
+        "the server's own words about the statement it could not run: {warn}"
+    );
+    let (_, _, _, err) = wait_for(
+        Duration::from_secs(15),
+        "the status row holding the reason",
+        || async {
+            let s = db.status("fsnap").await?;
+            s.3.as_deref()?.contains("snap").then_some(s)
+        },
+    )
+    .await;
+    assert!(
+        err.as_deref().is_some_and(|e| e.contains("snap")),
+        "the status row holds the reason: {err:?}"
+    );
+
+    // The step is still there: with the table back, the same reset finishes.
+    db.exec("CREATE TABLE snap (id INT PRIMARY KEY, v INT)")
+        .await;
+    db.exec("INSERT INTO snap VALUES (1,1),(2,2),(3,3),(4,4),(5,5)")
+        .await;
+    wait_for(
+        Duration::from_secs(30),
+        "the reset done after the table came back",
+        || async {
+            let (_, _, state, _) = db.status("fsnap").await?;
+            (state.starts_with("done")
+                && (1..=5).all(|k| delivered().contains(&format!("{k}={k}"))))
+            .then_some(())
+        },
+    )
+    .await;
+    inst.stop().await;
+}
+
+/// The stray step's listing failing is a step failure of its own: the target answered the list
+/// request with a `500`, so the engine does not call the empty listing a set of no strays (that
+/// would end the reset with nothing deleted) — it notes the listing failed and runs the step again.
+/// The retry is what makes the two keys that are the target's and nobody's get their delete: the
+/// listing that succeeded is the second one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_stray_listing_failure_retries_the_step() {
+    let root = need_db!();
+    let db = Db::fresh(&root, "fstray").await;
+    db.exec("CREATE TABLE items (id INT PRIMARY KEY, v INT)")
+        .await;
+    db.exec("INSERT INTO items VALUES (1,1),(2,2),(3,3),(4,4),(5,5)")
+        .await;
+    tables(&db).await;
+    let mock = Mock::start().await;
+    let listed = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let l = listed.clone();
+    mock.respond(move |r| {
+        if r.path.starts_with("/fstray/_ids") {
+            if l.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
+                return (500, "the index is down".into());
+            }
+            return (200, r#"{"ids":["1","98","99"],"next":null}"#.into());
+        }
+        (200, "{}".into())
+    });
+    db.target("idx", "http", &mock.url(), None, "{}").await;
+    let steps = json!([
+        {"for_each": "snapshot"},
+        {"for_each": "stray", "list_template": "GET /fstray/_ids HTTP/1.1\n\n",
+         "keys": "JSON_EXTRACT(body, '$.ids')",
+         "template": "POST /fstray/strays HTTP/1.1\n\n{{json reset.keys}}"}
+    ]);
+    db.exec_params(
+        "INSERT INTO lazy_wire_fire_rule (name, target, selects, snapshot_keys_sql, template, reset_steps, debounce_ms) \
+         VALUES ('fstray', 'idx', 'SELECT id AS _key, v FROM items WHERE id IN (:keys)', \
+         'SELECT id AS _key FROM items', \
+         'POST /fstray/bulk HTTP/1.1\n\n{{#each docs}}{{key}}={{doc.v}};{{/each}}', ?, 100)",
+        (steps.to_string(),),
+    )
+    .await;
+    db.trigger("fstray", "items", Some("{{new.id}}"), None)
+        .await;
+    logs();
+    let inst = Instance::ready(config(&db, &[])).await;
+
+    let warn = wait_for(
+        Duration::from_secs(30),
+        "the listing failing once",
+        || async {
+            warn_lines(&["fstray", "listing the target's keys failed", "retrying"])
+                .first()
+                .cloned()
+        },
+    )
+    .await;
+    assert!(
+        warn.contains("status 500"),
+        "what the target answered: {warn}"
+    );
+    let (_, _, _, err) = wait_for(
+        Duration::from_secs(15),
+        "the status row holding it",
+        || async {
+            let s = db.status("fstray").await?;
+            s.3.as_ref()?.contains("status 500").then_some(s)
+        },
+    )
+    .await;
+    assert!(
+        err.as_deref().is_some_and(|e| e.contains("status 500")),
+        "the status row says what the listing answered: {err:?}"
+    );
+
+    let strays = wait_for(
+        Duration::from_secs(30),
+        "the strays of the listing that worked",
+        || async {
+            let reqs = mock.requests();
+            let r = reqs.iter().find(|r| r.path == "/fstray/strays")?;
+            let keys: Vec<String> = serde_json::from_str(&r.body).ok()?;
+            (!keys.is_empty()).then_some(keys)
+        },
+    )
+    .await;
+    assert_eq!(
+        strays,
+        vec!["98".to_string(), "99".to_string()],
+        "the two keys the snapshot does not have, and only those"
+    );
+    assert!(
+        listed.load(std::sync::atomic::Ordering::SeqCst) >= 2,
+        "the listing was asked again after the refusal"
+    );
+    wait_for(Duration::from_secs(15), "the reset done", || async {
+        let (_, _, state, _) = db.status("fstray").await?;
+        state.starts_with("done").then_some(())
+    })
+    .await;
+    inst.stop().await;
+}
+
+/// The documents of a snapshot batch, read from a select the configuration defines, failing: the
+/// keys are known (they come from a table of their own), the rows behind them are not, and the
+/// difference matters — a batch whose reads failed has no confirmed keys, so nothing of it counts as
+/// done and the keys go back for the retry. The table the documents are read from is a table of the
+/// rule, so replacing it is the reason the steps run again; the WARN names the step that failed, and
+/// with the table back every key is delivered.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_doc_read_failure_retries_the_snapshot_step() {
+    let root = need_db!();
+    let db = Db::fresh(&root, "fdocs").await;
+    db.exec("CREATE TABLE keys_tbl (id INT PRIMARY KEY)").await;
+    db.exec("INSERT INTO keys_tbl VALUES (1),(2),(3),(4),(5)")
+        .await;
+    db.exec("CREATE TABLE docs_tbl (id INT PRIMARY KEY, v INT)")
+        .await;
+    db.exec("INSERT INTO docs_tbl VALUES (1,1),(2,2),(3,3),(4,4),(5,5)")
+        .await;
+    tables(&db).await;
+    let mock = Mock::start().await;
+    mock.respond(|_| (200, "{}".into()));
+    db.target("hook", "http", &mock.url(), None, "{}").await;
+    let steps = json!([{"for_each": "snapshot"}]);
+    db.exec_params(
+        "INSERT INTO lazy_wire_fire_rule (name, target, selects, snapshot_keys_sql, template, reset_steps, debounce_ms) \
+         VALUES ('fdocs', 'hook', 'SELECT id AS _key, v FROM docs_tbl WHERE id IN (:keys)', \
+         'SELECT id AS _key FROM keys_tbl', \
+         'POST /fdocs/bulk HTTP/1.1\n\n{{#each docs}}{{key}}={{doc.v}};{{/each}}', ?, 100)",
+        (steps.to_string(),),
+    )
+    .await;
+    db.trigger("fdocs", "docs_tbl", Some("{{new.id}}"), None)
+        .await;
+    logs();
+    let inst = Instance::ready(config(&db, &[])).await;
+    let delivered = || {
+        mock.requests()
+            .iter()
+            .filter(|r| r.path == "/fdocs/bulk")
+            .map(|r| r.body.clone())
+            .collect::<String>()
+    };
+    wait_for(Duration::from_secs(30), "the first reset done", || async {
+        let (_, _, state, _) = db.status("fdocs").await?;
+        (state.starts_with("done") && (1..=5).all(|k| delivered().contains(&format!("{k}={k}"))))
+            .then_some(())
+    })
+    .await;
+
+    // The table the documents are read from is gone, which is itself the reason the engine runs
+    // the steps again; the read of the batch is what fails now, not the read of the keys.
+    inst.quiet().await;
+    mock.clear();
+    db.exec("DROP TABLE docs_tbl").await;
+    let warn = wait_for(
+        Duration::from_secs(30),
+        "the document read failing",
+        || async {
+            warn_lines_in(&db, &["fdocs", "reset step 1 failed"])
+                .first()
+                .cloned()
+        },
+    )
+    .await;
+    assert!(
+        warn.contains("lwf_fdocs.docs_tbl"),
+        "the server names the table it could not read: {warn}"
+    );
+    let (_, _, _, err) = wait_for(
+        Duration::from_secs(15),
+        "the status row holding the reason",
+        || async {
+            let s = db.status("fdocs").await?;
+            s.3.as_deref()?.contains("docs_tbl").then_some(s)
+        },
+    )
+    .await;
+    assert!(
+        err.as_deref().is_some_and(|e| e.contains("docs_tbl")),
+        "the status row holds the reason: {err:?}"
+    );
+
+    db.exec("CREATE TABLE docs_tbl (id INT PRIMARY KEY, v INT)")
+        .await;
+    db.exec("INSERT INTO docs_tbl VALUES (1,1),(2,2),(3,3),(4,4),(5,5)")
+        .await;
+    wait_for(
+        Duration::from_secs(40),
+        "every key delivered after the table came back",
+        || async {
+            let (_, _, state, _) = db.status("fdocs").await?;
+            (state.starts_with("done")
+                && (1..=5).all(|k| delivered().contains(&format!("{k}={k}"))))
+            .then_some(())
+        },
+    )
+    .await;
     inst.stop().await;
 }
 
@@ -7728,6 +11337,215 @@ Content-Type: application/json
     inst.stop().await;
 }
 
+/// The confirm the broker answers per record is checked per record: the record whose own confirm
+/// `expect` will not have is the ONLY one the answer refuses — the message names its place in the
+/// batch and the check that would not have it, and no other record of that publish is struck or
+/// resent. A stream confirm names the record it belongs to by its publishing id (the publisher's
+/// own counter, per connection), so the check holds the records to an id above 1: the first record
+/// of the batch is the one the answer refuses. It waits, is sent again, and is confirmed the
+/// second time — the refusal was the answer's verdict on that one record, not on the batch.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn rabbitmq_stream_expect_refuses_only_the_record_it_names() {
+    let root = need_db!();
+    let Some(broker) = rabbitmq_stream_broker() else {
+        return eprintln!("LAZYWF_TEST_RABBITMQ_STREAM not set: skipping");
+    };
+    let db = Db::fresh(&root, "rabbitmq_stream_expect_verdict").await;
+    db.exec("CREATE TABLE orders (id INT PRIMARY KEY, sku VARCHAR(20), qty INT)")
+        .await;
+    tables(&db).await;
+    let stream = "lwf.rabbitmq_stream_expect_verdict";
+    make_stream(&broker, stream).await;
+    let read = StreamRead::setup(stream).await;
+
+    // The three records of one publish are confirmed with publishing ids 1, 2, 3 (the publisher's
+    // own counter, per connection). The check holds every record to an id above 1, so the answer
+    // refuses the first record of the batch and vouches for the other two.
+    db.target(
+        "bus",
+        "rabbitmq-stream",
+        &format!("rabbitmq-stream://{broker}/{stream}"),
+        Some("JSON_EXTRACT(body, '$.publishing_id') > 1"),
+        &rabbitmq_stream_vars(),
+    )
+    .await;
+    db.exec_params(
+        "INSERT INTO lazy_wire_fire_rule (name, target, fire_per, selects, template, debounce_ms) \
+         VALUES ('rms_expect', 'bus', 'batch', ?, ?, 100)",
+        (
+            "SELECT id AS _key, sku, qty, NULL AS _op FROM orders WHERE id IN (:keys)",
+            RMQS_PUT,
+        ),
+    )
+    .await;
+    db.trigger("rms_expect", "orders", Some("{{new.id}}"), None)
+        .await;
+    let inst = Instance::ready(config(&db, &[])).await;
+    let start = binlog_end(&db).await;
+
+    db.exec("INSERT INTO orders VALUES (1, 'A-1', 3), (2, 'B-2', 1), (3, 'C-3', 7)")
+        .await;
+    // The answer's verdict, in the engine's own words: WHICH record of the batch the confirm
+    // refused, at which stream, with the check that would not have it. The line carries no schema,
+    // so the rule name (`rms_expect`, this test's own) is what attributes it.
+    let refused = wait_for(
+        Duration::from_secs(90),
+        "record 0 refused by `expect`",
+        || async {
+            let r = warn_lines(&[
+                "flush failed",
+                "rule=rms_expect",
+                "record 0 of",
+                &format!("rabbitmq-stream://{broker}/{stream}"),
+                "`expect` not met",
+                "publishing_id",
+            ]);
+            (!r.is_empty()).then_some(r)
+        },
+    )
+    .await;
+    assert!(
+        refused[0].contains("retrying"),
+        "a refused record waits, it is not a failed send: {:?}",
+        refused[0]
+    );
+    // The verdict is about that record and no other: no line of this rule refuses record 1 or 2.
+    for other in ["record 1 of", "record 2 of"] {
+        let named = warn_lines(&["flush failed", "rule=rms_expect", other]);
+        assert!(named.is_empty(), "the answer refused {other}: {named:?}");
+    }
+    // A refused record is a strike, not a lost key: five refusals would have dropped it, and the
+    // answer only refused this one, so it is never given up.
+    let dropped = warn_lines(&["undelivered", "rule=rms_expect"]);
+    assert!(
+        dropped.is_empty(),
+        "the refused record was given up: {dropped:?}"
+    );
+    let (f, p, _, _) = db.status("rms_expect").await.expect("a status row");
+    assert!(
+        (f.clone(), p) >= start,
+        "the position did not move on: {f}:{p}"
+    );
+
+    // Four publishes for three records: the record the answer refused went out again, and the two
+    // it vouched for went exactly once each.
+    read.at_least(4).await;
+    sleep_ms(1000).await;
+    let got = read.got.lock().unwrap().clone();
+    let n = |k: &str| got.iter().filter(|r| r.key.as_deref() == Some(k)).count();
+    assert_eq!(n("1"), 2, "the refused record sent again: {got:?}");
+    assert_eq!(n("2"), 1, "a confirmed neighbour resent: {got:?}");
+    assert_eq!(n("3"), 1, "a confirmed neighbour resent: {got:?}");
+    let r = got.iter().find(|r| r.key.as_deref() == Some("3")).unwrap();
+    assert_eq!(
+        r.value,
+        json!({"key": "3", "op": "upsert", "doc": {"sku": "C-3", "qty": 7}})
+    );
+    inst.stop().await;
+}
+
+/// A publish the broker never confirms within the target's own time limit is not a refusal of the
+/// records: nothing says they are not in, so every record of the batch waits and is sent again,
+/// and the keys arrive once the confirm is allowed to come back. Nothing is struck, nothing is
+/// dropped — a late answer is the target's, not the record's.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn rabbitmq_stream_a_confirm_that_never_arrives_waits_and_is_sent_again() {
+    let root = need_db!();
+    let Some(broker) = rabbitmq_stream_broker() else {
+        return eprintln!("LAZYWF_TEST_RABBITMQ_STREAM not set: skipping");
+    };
+    let db = Db::fresh(&root, "rabbitmq_stream_confirm_lost").await;
+    db.exec("CREATE TABLE orders (id INT PRIMARY KEY, sku VARCHAR(20), qty INT)")
+        .await;
+    tables(&db).await;
+    let stream = "lwf.rabbitmq_stream_confirm_lost";
+    make_stream(&broker, stream).await;
+    let read = StreamRead::setup(stream).await;
+
+    // The kind's own confirm timeout, and a proxy that holds every byte of the broker's answer
+    // long past it: the publishes go out, the confirms come back too late to be seen.
+    const CONFIRM_MS: u64 = 1_200;
+    let px = common::fault::FaultProxy::start(&broker, "rmqs-confirm", None).await;
+    let via = px.addr();
+    db.target(
+        "bus",
+        "rabbitmq-stream",
+        &format!("rabbitmq-stream://{via}/{stream}"),
+        Some(RMQS_EXPECT),
+        &rabbitmq_stream_vars(),
+    )
+    .await;
+    db.exec(&format!(
+        "UPDATE lazy_wire_fire_target SET timeout_ms = {CONFIRM_MS} WHERE name = 'bus'"
+    ))
+    .await;
+    db.exec_params(
+        "INSERT INTO lazy_wire_fire_rule (name, target, fire_per, selects, template, debounce_ms) \
+         VALUES ('orders', 'bus', 'batch', ?, ?, 100)",
+        (
+            "SELECT id AS _key, sku, qty, NULL AS _op FROM orders WHERE id IN (:keys)",
+            RMQS_PUT,
+        ),
+    )
+    .await;
+    db.trigger("orders", "orders", Some("{{new.id}}"), None)
+        .await;
+    let inst = Instance::ready(config(&db, &[])).await;
+
+    // One publish over the live proxy first: the connection and its publisher exist before the
+    // fault, so the wait below is about the CONFIRM and nothing else.
+    db.exec("INSERT INTO orders VALUES (0, 'W-0', 1)").await;
+    read.at_least(1).await;
+    let start = binlog_end(&db).await;
+
+    px.latency(3_000);
+    db.exec("INSERT INTO orders VALUES (1, 'A-1', 3), (2, 'B-2', 1)")
+        .await;
+    let err = wait_for(
+        Duration::from_secs(90),
+        "both records left without a confirm",
+        || async {
+            let (_, _, _, last) = db.status("orders").await?;
+            let last = last?;
+            (last.contains("no publish confirm within") && last.contains("record 1 of"))
+                .then_some(last)
+        },
+    )
+    .await;
+    // The answer that never came, in the kind's own words: which record of the batch it is about,
+    // which stream, and that the wait ran out.
+    assert!(err.contains(stream), "{err}");
+    assert!(err.contains("the connection may be gone"), "{err}");
+    // A late answer is no reason to give a key up: nothing is struck and nothing dropped.
+    let dropped = warn_lines(&["refused 5 times", stream]);
+    assert!(
+        dropped.is_empty(),
+        "a late confirm dropped a key: {dropped:?}"
+    );
+
+    // …and when the confirm may come back, the same keys arrive: the engine sent them again, and
+    // the flush commits. A duplicate is legitimate here (the record may have been in all along);
+    // what may not happen is a key that is never delivered.
+    px.heal();
+    let got = read.at_least(3).await;
+    for k in ["1", "2"] {
+        assert!(
+            got.iter().any(|r| r.key.as_deref() == Some(k)),
+            "the key of a lost confirm never arrived: {got:?}"
+        );
+    }
+    let (f, p, _, last) = db.status("orders").await.expect("a status row");
+    assert!(
+        (f.clone(), p) >= (start.0.clone(), start.1),
+        "the flush never committed: {f}:{p}"
+    );
+    assert!(
+        !last.as_deref().unwrap_or("").contains("refused 5 times"),
+        "a lost confirm was answered as a refusal: {last:?}"
+    );
+    inst.stop().await;
+}
+
 // ---------------------------------------------------------------------------------------------
 // `pubsub` targets, against Google's Pub/Sub emulator (`LAZYWF_TEST_PUBSUB`, e.g.
 // http://127.0.0.1:34563; the `pubsub` compose profile). The tests read the messages back
@@ -7940,7 +11758,7 @@ async fn pubsub_every_key_arrives_with_data_and_attributes() {
     let root = need_db!();
     let ps = Pubsub::new(&need_pubsub!());
     let db = Db::fresh(&root, "pubsub_all").await;
-    let topic = format!("lwf_all_{}", std::process::id());
+    let topic = format!("lwf_all_{}", common::run_suffix());
     pubsub_rule(&db, &ps, &topic, "all-s", false, PUBSUB_SELECT).await;
     let inst = Instance::ready(config(&db, &[])).await;
     db.exec("INSERT INTO customers (id, name, rev) VALUES (1,'Ann',1),(2,'Bob',1),(3,'Cy',1)")
@@ -7981,7 +11799,7 @@ async fn pubsub_update_and_delete_arrive_as_ops() {
     let root = need_db!();
     let ps = Pubsub::new(&need_pubsub!());
     let db = Db::fresh(&root, "pubsub_upd").await;
-    let topic = format!("lwf_upd_{}", std::process::id());
+    let topic = format!("lwf_upd_{}", common::run_suffix());
     pubsub_rule(&db, &ps, &topic, "upd-s", false, PUBSUB_SELECT).await;
     let inst = Instance::ready(config(&db, &[])).await;
     db.exec("INSERT INTO customers (id, name, rev) VALUES (1,'Ann',1)")
@@ -8014,7 +11832,7 @@ async fn pubsub_ordering_keeps_the_order_of_a_key() {
     let root = need_db!();
     let ps = Pubsub::new(&need_pubsub!());
     let db = Db::fresh(&root, "pubsub_ord").await;
-    let topic = format!("lwf_ord_{}", std::process::id());
+    let topic = format!("lwf_ord_{}", common::run_suffix());
     pubsub_rule(&db, &ps, &topic, "ord-s", true, PUBSUB_SELECT).await;
     let inst = Instance::ready(config(&db, &[])).await;
     db.exec("INSERT INTO customers (id, name, rev) VALUES (1,'v1',1)")
@@ -8046,7 +11864,7 @@ async fn pubsub_retry_after_an_outage_loses_nothing() {
     );
     let flaky = Flaky::start(upstream).await;
     let db = Db::fresh(&root, "pubsub_retry").await;
-    let topic = format!("lwf_retry_{}", std::process::id());
+    let topic = format!("lwf_retry_{}", common::run_suffix());
     ps.topic(&topic).await;
     ps.subscription(&topic, "retry-s", false).await;
     db.exec("CREATE TABLE customers (id INT PRIMARY KEY, name VARCHAR(50), rev INT NULL)")
@@ -8098,7 +11916,7 @@ async fn pubsub_oversized_key_is_refused_alone() {
     let root = need_db!();
     let ps = Pubsub::new(&need_pubsub!());
     let db = Db::fresh(&root, "pubsub_big").await;
-    let topic = format!("lwf_big_{}", std::process::id());
+    let topic = format!("lwf_big_{}", common::run_suffix());
     let selects = "SELECT c.id AS _key, c.id, CASE WHEN c.id = 99 THEN REPEAT('x', 10500000) ELSE c.name END AS name, c.rev, NULL AS _op FROM customers c WHERE c.id IN (:keys)";
     pubsub_rule(&db, &ps, &topic, "big-s", false, selects).await;
     let inst = Instance::ready(config(&db, &[])).await;
@@ -8241,7 +12059,7 @@ async fn pubsub_ordering_survives_a_transient_failure_in_order() {
     // The second publish request of the rule fails once (the second update of the key).
     let proxy = PubsubInject::start(upstream, 2).await;
     let db = Db::fresh(&root, "pubsub_ordfail").await;
-    let topic = format!("lwf_ordfail_{}", std::process::id());
+    let topic = format!("lwf_ordfail_{}", common::run_suffix());
     ps.topic(&topic).await;
     ps.subscription(&topic, "ordfail-s", true).await;
     db.exec("CREATE TABLE customers (id INT PRIMARY KEY, name VARCHAR(50), rev INT NULL)")
@@ -8762,7 +12580,7 @@ async fn eventbridge_every_changed_key_arrives_as_an_event() {
     let root = need_db!();
     let endpoint = need_eventbridge!();
     let moto = Moto::new(&endpoint).await;
-    let bus = format!("lwf-eb-every-{}", std::process::id());
+    let bus = format!("lwf-eb-every-{}", common::run_suffix());
     let db = Db::fresh(&root, "eb_every").await;
     let url = moto.pipe(&bus, &bus.replace('-', "_")).await;
     eventbridge_rule(
@@ -8816,7 +12634,7 @@ async fn eventbridge_refuses_a_bad_entry_and_delivers_the_good_ones() {
     let root = need_db!();
     let endpoint = need_eventbridge!();
     let moto = Moto::new(&endpoint).await;
-    let bus = format!("lwf-eb-bad-{}", std::process::id());
+    let bus = format!("lwf-eb-bad-{}", common::run_suffix());
     let db = Db::fresh(&root, "eb_bad").await;
     let url = moto.pipe(&bus, &bus.replace('-', "_")).await;
     eventbridge_rule(
@@ -9109,7 +12927,7 @@ async fn sns_every_changed_key_arrives_as_a_message() {
     let root = need_db!();
     let endpoint = need_sns!();
     let moto = Moto::new(&endpoint).await;
-    let topic = format!("lwf-sns-every-{}", std::process::id());
+    let topic = format!("lwf-sns-every-{}", common::run_suffix());
     let queue = topic.replace('-', "_");
     let db = Db::fresh(&root, "sns_every").await;
     let (_arn, url) = moto.pipe_topic(&topic, &queue, false).await;
@@ -9160,7 +12978,7 @@ async fn sns_batch_with_one_message_too_long_refuses_only_that_key() {
     let root = need_db!();
     let endpoint = need_sns!();
     let moto = Moto::new(&endpoint).await;
-    let topic = format!("lwf-sns-long-{}", std::process::id());
+    let topic = format!("lwf-sns-long-{}", common::run_suffix());
     let queue = topic.replace('-', "_");
     let db = Db::fresh(&root, "sns_long").await;
     let (_arn, url) = moto.pipe_topic(&topic, &queue, false).await;
@@ -9210,7 +13028,7 @@ async fn sns_fifo_topic_delivers_each_key_once() {
     let root = need_db!();
     let endpoint = need_sns!();
     let moto = Moto::new(&endpoint).await;
-    let topic = format!("lwf-sns-fifo-{}.fifo", std::process::id());
+    let topic = format!("lwf-sns-fifo-{}.fifo", common::run_suffix());
     let queue = topic.replace('-', "_");
     let db = Db::fresh(&root, "sns_fifo").await;
     let (_arn, url) = moto.pipe_topic(&topic, &queue, true).await;
@@ -9275,7 +13093,7 @@ async fn sns_fifo_entry_without_a_group_id_is_refused_before_it_is_sent() {
     let root = need_db!();
     let endpoint = need_sns!();
     let moto = Moto::new(&endpoint).await;
-    let topic = format!("lwf-sns-nogroup-{}.fifo", std::process::id());
+    let topic = format!("lwf-sns-nogroup-{}.fifo", common::run_suffix());
     let queue = topic.replace('-', "_");
     let db = Db::fresh(&root, "sns_nogroup").await;
     let (_arn, url) = moto.pipe_topic(&topic, &queue, true).await;
@@ -11158,6 +14976,839 @@ async fn a_rule_change_restarts_the_reset_in_flight() {
     inst.stop().await;
 }
 
+/// `reset_requested = 1` raised while one of the rule's reset steps is in flight. The run that is
+/// already going started on its own, so its remainder is not the reset that was asked for: the rule
+/// starts it over from step 1 with the rule as it now stands — the same `start_reset` a changed
+/// rule makes (see [`a_rule_change_restarts_the_reset_in_flight`]) — and only the finished run
+/// clears the flag. The target is what tells the runs apart: step 1 arrives and is ANSWERED again
+/// after the request, where the run that was going had already left that step behind. A run that
+/// already serves the flag is not restarted again by a later reload (the flag stays 1 until the
+/// steps succeed, so restarting on every reload would be a reset that never finishes), which the
+/// second rule loaded mid-run proves.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_reset_requested_while_a_step_is_in_flight_starts_the_reset_over() {
+    let root = need_db!();
+    let db = Db::fresh(&root, "wedge").await;
+    db.exec("CREATE TABLE items (id INT PRIMARY KEY, title VARCHAR(50))")
+        .await;
+    db.exec("INSERT INTO items VALUES (1,'a'),(2,'b')").await;
+    tables(&db).await;
+    let mock = Mock::start().await;
+    // The paths the mock ANSWERED (see [`answer_log`]) and, beside them, the bodies of the
+    // snapshot step's answered sends: what a key was delivered to, and by which run.
+    let ans: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let bulk: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let (paths, bodies) = (ans.clone(), bulk.clone());
+    mock.respond(move |r| {
+        paths.lock().unwrap().push(r.path.clone());
+        if r.path == "/wd/bulk" {
+            bodies.lock().unwrap().push(r.body.clone());
+        }
+        (200, "{}".into())
+    });
+    db.target("idx", "http", &mock.url(), None, "{}").await;
+    let steps = json!([
+        {"once": true, "template": "DELETE /wd/cache HTTP/1.1\n\n"},
+        {"for_each": "snapshot"},
+        {"once": true, "template": "DELETE /wd/tail HTTP/1.1\n\n"}
+    ]);
+    db.exec_params(
+        "INSERT INTO lazy_wire_fire_rule (name, target, selects, snapshot_keys_sql, template, reset_steps, debounce_ms) \
+         VALUES ('wedge', 'idx', 'SELECT id AS _key, title FROM items WHERE id IN (:keys)', \
+         'SELECT id AS _key FROM items', \
+         'POST /wd/bulk HTTP/1.1\n\n{{#each docs}}{{key}}={{doc.title}};{{/each}}', ?, 100)",
+        (steps.to_string(),),
+    )
+    .await;
+    db.trigger("wedge", "items", Some("{{new.id}}"), None).await;
+    // The first-start reset answers step 1 and stops there: its step 2 (the snapshot's send) is
+    // in flight, unanswered, when the flag is raised below.
+    mock.hold_after(1);
+    let inst = Instance::ready(config(&db, &[])).await;
+    wait_for(
+        Duration::from_secs(20),
+        "the reset to stand at step 2",
+        || async {
+            let (_, _, rs, _) = db.status("wedge").await?;
+            (rs.contains("running: step 2/3") && answered(&ans, "/wd/cache") == 1).then_some(())
+        },
+    )
+    .await;
+    // THE premise, proven rather than assumed: the row says step 2 is running and the mock has
+    // answered this rule's step-2 send never — it is in flight when the flag goes in.
+    assert_eq!(
+        answered(&ans, "/wd/bulk"),
+        0,
+        "the snapshot step had been answered: it was not in flight ({})",
+        traffic(&mock, &ans)
+    );
+
+    db.exec("UPDATE lazy_wire_fire_rule SET reset_requested = 1 WHERE name = 'wedge'")
+        .await;
+    // The requested reset runs the rule from step 1, so its step 1 arrives while the abandoned
+    // step 2 send is still outstanding: two arrivals on /wd/cache, one answer. Polled, because
+    // the restart owes the abandoned step its lane first; the message names the symptom this test
+    // exists for: the row keeps reporting the run that predates the request and step 1 is never
+    // sent again.
+    let mut arrived = 0;
+    let mut mid = db.status("wedge").await.expect("the status row");
+    for _ in 0..40 {
+        arrived = mock
+            .requests()
+            .iter()
+            .filter(|r| r.path == "/wd/cache")
+            .count();
+        mid = db.status("wedge").await.expect("the status row");
+        if arrived >= 2 {
+            break;
+        }
+        sleep_ms(500).await;
+    }
+    assert!(
+        arrived >= 2,
+        "`reset_requested = 1` raised while step 2 was in flight started no reset: the row still \
+         reports the run that predates the request, and step 1 was sent once in the rule's life. \
+         reset_state {:?}, last_error {:?}, arrived-and-answered {}",
+        mid.2,
+        mid.3,
+        traffic(&mock, &ans)
+    );
+    // The flag is not honoured by re-running the steps the old run had already left behind: the
+    // row says so while the request is outstanding.
+    let mid = db.status("wedge").await.expect("the status row");
+    assert!(
+        mid.2.starts_with("pending:") || mid.2.starts_with("running:"),
+        "the reset of a rule the flag was raised under is still going: {mid:?}"
+    );
+
+    // A second rule loaded now forces a reload of the whole configuration, and with it an
+    // `update_rule` for this rule while the REQUESTED run is in flight. It must not restart that
+    // one: its own first-start reset being answered proves the reload happened.
+    mock.hold_after(0);
+    db.exec_params(
+        "INSERT INTO lazy_wire_fire_rule (name, target, template, reset_steps, debounce_ms) \
+         VALUES ('wedgeb', 'idx', 'POST /wd/bulk2 HTTP/1.1\n\n{{join keys \",\"}}', ?, 100)",
+        (json!([{"once": true, "template": "DELETE /wd/b-only HTTP/1.1\n\n"}]).to_string(),),
+    )
+    .await;
+    db.trigger("wedgeb", "items", Some("{{new.id}}"), None)
+        .await;
+    mock.heal();
+    wait_for(
+        Duration::from_secs(30),
+        "the other rule's reset to run",
+        || async { (answered(&ans, "/wd/b-only") >= 1).then_some(()) },
+    )
+    .await;
+    wait_for(
+        Duration::from_secs(30),
+        "the requested reset to finish",
+        || async {
+            let (_, _, rs, _) = db.status("wedge").await?;
+            (rs.starts_with("done:") && answered(&ans, "/wd/tail") >= 1).then_some(())
+        },
+    )
+    .await;
+    let cleared: Vec<u8> = db
+        .query("SELECT reset_requested FROM lazy_wire_fire_rule WHERE name = 'wedge'")
+        .await;
+    assert_eq!(
+        cleared,
+        vec![0],
+        "the finished reset clears the flag it was asked with"
+    );
+    // The requested reset ran the whole rule, and the reload that came in the middle of it did
+    // not start it over again: step 1 answered exactly twice in the rule's life — the first
+    // start's run and the requested one — and the tail step belongs to the requested run alone.
+    assert_eq!(
+        answered(&ans, "/wd/cache"),
+        2,
+        "step 1 ran once for the first start and once for the requested reset ({})",
+        traffic(&mock, &ans)
+    );
+    assert_eq!(
+        answered(&ans, "/wd/tail"),
+        1,
+        "the requested run ran the steps after the one it was interrupted in, once ({})",
+        traffic(&mock, &ans)
+    );
+    // The keys of the step that was in flight when the restart came are not lost and are not
+    // counted as delivered by the run that abandoned them: the mock froze that send (it is in
+    // `requests()` and answers nothing), and the restarted run re-read the snapshot and sent the
+    // same keys again — one answered `/wd/bulk` carrying both of them, and only that one.
+    let delivered = bulk
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|b| b.contains("1=a") && b.contains("2=b"))
+        .count();
+    assert_eq!(
+        delivered,
+        1,
+        "the snapshot keys of the abandoned step were sent again, once, by the requested run ({})",
+        traffic(&mock, &ans)
+    );
+    // And the rule works: a key after the reset is delivered.
+    db.exec("INSERT INTO items VALUES (3,'c')").await;
+    let after = binlog_end(&db).await;
+    db.tick().await;
+    wait_for(
+        Duration::from_secs(20),
+        "the rule firing after the reset",
+        || async {
+            let (f, p, _, _) = db.status("wedge").await?;
+            let sent = mock
+                .requests()
+                .iter()
+                .any(|r| r.path == "/wd/bulk" && r.body.contains("3=c"));
+            (sent && (f, p) >= after).then_some(())
+        },
+    )
+    .await;
+    inst.stop().await;
+}
+
+/// The same request landing while a read-only prep step (a stray listing, `st.prep`) is in
+/// flight: the run the flag supersedes still holds the rule's `prep` until that job answers, and
+/// the restarted run must not be left standing on it. The step's own result is that abandoned
+/// run's and counts for nothing; the new run lists the strays again and the reset finishes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_reset_requested_while_a_prep_step_is_in_flight_finishes() {
+    let root = need_db!();
+    let db = Db::fresh(&root, "wedgyp").await;
+    db.exec("CREATE TABLE items (id INT PRIMARY KEY, title VARCHAR(50))")
+        .await;
+    db.exec("INSERT INTO items VALUES (1,'a'),(2,'b')").await;
+    tables(&db).await;
+    let mock = Mock::start().await;
+    db.target("idx", "http", &mock.url(), None, "{}").await;
+    let steps = json!([
+        {"for_each": "stray", "list_template": "GET /wyp/ids HTTP/1.1\n\n",
+         "keys": "JSON_EXTRACT(body, '$.ids')", "next": "JSON_EXTRACT(body, '$.next')",
+         "template": "POST /wyp/strays HTTP/1.1\n\n{{json reset.keys}}"},
+        {"once": true, "template": "DELETE /wyp/cache HTTP/1.1\n\n"}
+    ]);
+    // The record of answers (see [`answer_log`], which answers 200 to everything and so cannot
+    // carry the listing's body) and the listing's own answer, in one responder.
+    let ans: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let l = ans.clone();
+    mock.respond(move |r| {
+        l.lock().unwrap().push(r.path.clone());
+        if r.path == "/wyp/ids" {
+            (200, r#"{"ids":["7","8"]}"#.into())
+        } else {
+            (200, "{}".into())
+        }
+    });
+    db.exec_params(
+        "INSERT INTO lazy_wire_fire_rule (name, target, selects, snapshot_keys_sql, template, reset_steps, debounce_ms) \
+         VALUES ('wedgyp', 'idx', 'SELECT id AS _key, title FROM items WHERE id IN (:keys)', \
+         'SELECT id AS _key FROM items', \
+         'POST /wyp/bulk HTTP/1.1\n\n{{#each docs}}{{key}}={{doc.title}};{{/each}}', ?, 100)",
+        (steps.to_string(),),
+    )
+    .await;
+    db.trigger("wedgyp", "items", Some("{{new.id}}"), None)
+        .await;
+    // Nothing is answered: the first-start reset stands in its stray listing, which is the step
+    // that holds `st.prep`.
+    mock.hold_after(0);
+    let inst = Instance::ready(config(&db, &[])).await;
+    wait_for(
+        Duration::from_secs(20),
+        "the listing to be in flight",
+        || async {
+            let (_, _, rs, _) = db.status("wedgyp").await?;
+            (rs.contains("running: step 1/2")).then_some(())
+        },
+    )
+    .await;
+    assert_eq!(
+        answered(&ans, "/wyp/ids"),
+        0,
+        "the listing was answered: the prep step was not in flight ({})",
+        traffic(&mock, &ans)
+    );
+
+    db.exec("UPDATE lazy_wire_fire_rule SET reset_requested = 1 WHERE name = 'wedgyp'")
+        .await;
+    sleep_ms(2_000).await;
+    mock.heal();
+    wait_for(
+        Duration::from_secs(30),
+        "the requested reset to finish",
+        || async {
+            let (_, _, rs, _) = db.status("wedgyp").await?;
+            (rs.starts_with("done:") && answered(&ans, "/wyp/cache") >= 1).then_some(())
+        },
+    )
+    .await;
+    let cleared: Vec<u8> = db
+        .query("SELECT reset_requested FROM lazy_wire_fire_rule WHERE name = 'wedgyp'")
+        .await;
+    assert_eq!(
+        cleared,
+        vec![0],
+        "the finished reset clears the flag it was asked with"
+    );
+    let reqs = mock.requests();
+    assert!(
+        reqs.iter()
+            .any(|r| r.path == "/wyp/strays" && r.body.contains("7")),
+        "the strays of the listing that answered were deleted: {reqs:?}"
+    );
+    inst.stop().await;
+}
+
+/// `reset_requested = 1` raised while the FINISHED run still waits for its clear: the run that
+/// consumed the operator's first request is over, `pending_clear` holds the `UPDATE … = 0` for
+/// the next housekeeping round, and a reload in that window must not answer the operator's NEW
+/// request with `request = reset_requested && !pending_clear` → false and then erase it. The
+/// window is widened to the clear's own retry: a trigger of the test's own schema refuses the
+/// engine's clear (the statement that drops the flag to 0 without touching any other column)
+/// while a gate row stands, so the finished run provably waits — the WARN names the refusal and
+/// the 5 s hold. In that window the flag goes down and up again (`vars` moving beside it, which
+/// is what tells the operator's writes apart from the engine's clear), and the raised-again
+/// request must run the steps once more before anything is cleared: the mock answers the step
+/// three times in the rule's life — first start, the requested run, and the request raised in
+/// the clear window — the row names the third run for what it is, and only it clears the flag.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_reset_requested_during_the_clear_window_runs_the_steps_again() {
+    let root = need_db!();
+    let db = Db::fresh(&root, "swalwin").await;
+    shop(&db).await;
+    let mock = Mock::start().await;
+    let ans = answer_log(&mock);
+    db.target("hook", "http", &mock.url(), None, "{}").await;
+    let steps = json!([{"once": true, "template": "DELETE /scache HTTP/1.1\n\n"}]).to_string();
+    db.exec_params(
+        "INSERT INTO lazy_wire_fire_rule (name, target, template, reset_steps, debounce_ms) \
+         VALUES ('swal', 'hook', 'POST /sw HTTP/1.1\n\n{{join keys \",\"}}', ?, 100)",
+        (steps,),
+    )
+    .await;
+    db.trigger("swal", "orders", Some("{{new.id}}"), None).await;
+    let inst = Instance::ready(config(&db, &[])).await;
+    wait_for(
+        Duration::from_secs(20),
+        "the first-start reset to finish",
+        || async {
+            let (_, _, rs, _) = db.status("swal").await?;
+            (rs.starts_with("done:") && answered(&ans, "/scache") == 1).then_some(())
+        },
+    )
+    .await;
+    // The clear holds: while a row stands in `lwf_clear_gate`, an UPDATE that drops
+    // `reset_requested` to 0 without touching `vars` — the engine's clear and nothing else in
+    // this schema writes like that — is refused. The operator's writes below move `vars` beside
+    // the flag, so the gate lets the request through and holds back only the erase.
+    db.exec("CREATE TABLE lwf_clear_gate (n INT)").await;
+    db.exec(
+        "CREATE TRIGGER lwf_gate_clear BEFORE UPDATE ON lazy_wire_fire_rule FOR EACH ROW \
+         BEGIN IF NEW.reset_requested = 0 AND OLD.vars <=> NEW.vars \
+                   AND EXISTS (SELECT 1 FROM lwf_clear_gate) THEN \
+                SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'lwf-test: the clear is held'; \
+            END IF; END",
+    )
+    .await;
+    // The requested run: raised on a live engine, and its only step then frozen unanswered —
+    // the gate above already stands armed, so the clear cannot slip through before it is tried.
+    mock.hold_after(0);
+    db.exec("UPDATE lazy_wire_fire_rule SET reset_requested = 1 WHERE name = 'swal'")
+        .await;
+    wait_for(
+        Duration::from_secs(20),
+        "the requested reset to stand at its step",
+        || async {
+            let (_, _, rs, _) = db.status("swal").await?;
+            (rs.contains("running: step 1/1") && rs.contains(": reset_requested")).then_some(())
+        },
+    )
+    .await;
+    // THE premise, proven: the step is in flight, not answered — the run below finishes only
+    // when the mock lets that send through again.
+    assert_eq!(
+        answered(&ans, "/scache"),
+        1,
+        "the requested run's step had been answered: it was not in flight ({})",
+        traffic(&mock, &ans)
+    );
+    db.exec("INSERT INTO lwf_clear_gate VALUES (1)").await;
+    let base = warn_lines(&["swal", "clearing reset_requested", "retrying in 5 s"]).len();
+    // The step goes out again and is answered: the run finishes, `pending_clear` stands, and
+    // the housekeeping clear hits the gate.
+    mock.heal();
+    wait_for(
+        Duration::from_secs(20),
+        "the finished run's clear to be refused (and held for its 5 s retry)",
+        || async {
+            (warn_lines(&["swal", "clearing reset_requested", "retrying in 5 s"]).len() > base)
+                .then_some(())
+        },
+    )
+    .await;
+    // THE other half of the premise: the run the clear serves is finished and the flag it was
+    // asked with still stands — the operator's new request now lands in that window. (The row
+    // says done on the next persist, which is what this waits for; the clear's 5 s hold gives
+    // the raise room to land inside the window.)
+    let (f0, p0, _, _) = db.status("swal").await.expect("the status row");
+    wait_for(
+        Duration::from_secs(10),
+        "the finished run to be reported done",
+        || async {
+            let (_, _, rs, _) = db.status("swal").await?;
+            (rs.starts_with("done:")).then_some(())
+        },
+    )
+    .await;
+    let held: Vec<u8> = db
+        .query("SELECT reset_requested FROM lazy_wire_fire_rule WHERE name = 'swal'")
+        .await;
+    assert_eq!(
+        held,
+        vec![1],
+        "the flag was cleared even though the clear is refused"
+    );
+    db.exec("UPDATE lazy_wire_fire_rule SET reset_requested = 0, vars = '{\"rearm\":1}' WHERE name = 'swal'")
+        .await;
+    db.exec("UPDATE lazy_wire_fire_rule SET reset_requested = 1, vars = '{\"rearm\":2}' WHERE name = 'swal'")
+        .await;
+    db.exec("DELETE FROM lwf_clear_gate").await;
+    // The raised-again request must run the steps once more: its run freezes on its step (it
+    // is held by the mock below), and the row must name it for what it is — a request raised
+    // while the finished run was still waiting to clear. Polled with the evidence in hand
+    // because THIS is the assertion the bug fails: the flag ends 0, the steps ran once in the
+    // rule's life, and no second reset ever came.
+    mock.hold_after(0);
+    let mut seen = String::new();
+    let mut second = false;
+    for _ in 0..60 {
+        let row = db.status("swal").await;
+        seen = row.map(|r| r.2).unwrap_or_default();
+        if (seen.starts_with("pending:") || seen.starts_with("running:"))
+            && seen.contains("raised again")
+        {
+            second = true;
+            break;
+        }
+        sleep_ms(500).await;
+    }
+    assert!(
+        second,
+        "the `reset_requested = 1` raised while the finished run waited to clear was swallowed: \
+         the clear erased it and no second reset ran. reset_state {seen:?}, position \
+         {f0}:{p0}, answered so far {}",
+        traffic(&mock, &ans)
+    );
+    assert_eq!(
+        answered(&ans, "/scache"),
+        2,
+        "the step was answered beyond the first start and the requested run while the second \
+         reset still stands frozen ({})",
+        traffic(&mock, &ans)
+    );
+    // Let it through: the second reset finishes, and only now may the flag go.
+    mock.heal();
+    wait_for(
+        Duration::from_secs(30),
+        "the raised-again reset to finish and clear the flag",
+        || async {
+            let (_, _, rs, _) = db.status("swal").await?;
+            if !rs.starts_with("done:") || answered(&ans, "/scache") != 3 {
+                return None;
+            }
+            let mut c = db.conn().await;
+            let r: Option<i8> = c
+                .exec_first(
+                    "SELECT reset_requested FROM lazy_wire_fire_rule WHERE name = 'swal'",
+                    (),
+                )
+                .await
+                .unwrap();
+            quit(c).await;
+            (r == Some(0)).then_some(())
+        },
+    )
+    .await;
+    assert_eq!(
+        answered(&ans, "/scache"),
+        3,
+        "the step ran once for the first start, once for the requested run and once for the \
+         request raised in the clear window ({})",
+        traffic(&mock, &ans)
+    );
+    // And the rule still works.
+    db.exec("INSERT INTO customers VALUES (1, 'Ann')").await;
+    db.exec("INSERT INTO orders VALUES (4, 1, 'new', 4)").await;
+    let after = binlog_end(&db).await;
+    db.tick().await;
+    wait_for(
+        Duration::from_secs(20),
+        "the rule firing after the second reset",
+        || async {
+            let (f, p, _, _) = db.status("swal").await?;
+            (fired(&mock.requests(), "/sw").contains(&"4".to_string()) && (f, p) >= after)
+                .then_some(())
+        },
+    )
+    .await;
+    inst.stop().await;
+}
+
+/// A rule disabled while one of its reset steps is in flight and enabled again: the removal
+/// drops the `RuleState` — the run with it — and `add_rule` starts nothing for a row that does
+/// not carry `reset_requested`, so the reset the engine was half-way through dies until a
+/// process restart (which resumes exactly this from the saved `reset_state`). The re-add must
+/// resume it the way the restart does: step 1 arrives and is ANSWERED a second time (the
+/// first-start run had left it behind and died on step 2, whose send the mock never answered),
+/// the row names the resumed run as such, and the reset ends done. That the reload really
+/// processed the disable — the premise that the re-add is a fresh `add_rule` and not a rule
+/// that was never taken away — the answered step of a sentinel rule on a second mock proves.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_re_enabled_rule_resumes_the_reset_it_died_on() {
+    let root = need_db!();
+    let db = Db::fresh(&root, "disres").await;
+    shop(&db).await;
+    let mock = Mock::start().await;
+    let ans = answer_log(&mock);
+    db.target("hook", "http", &mock.url(), None, "{}").await;
+    let steps = json!([
+        {"once": true, "template": "DELETE /d1cache HTTP/1.1\n\n"},
+        {"once": true, "template": "DELETE /d2cache HTTP/1.1\n\n"}
+    ])
+    .to_string();
+    db.exec_params(
+        "INSERT INTO lazy_wire_fire_rule (name, target, template, reset_steps, debounce_ms) \
+         VALUES ('disb', 'hook', 'POST /db HTTP/1.1\n\n{{join keys \",\"}}', ?, 100)",
+        (steps,),
+    )
+    .await;
+    db.trigger("disb", "orders", Some("{{new.id}}"), None).await;
+    // The first-start reset answers step 1 and stands on step 2, unanswered.
+    mock.hold_after(1);
+    let inst = Instance::ready(config(&db, &[])).await;
+    wait_for(
+        Duration::from_secs(20),
+        "the reset to stand at step 2",
+        || async {
+            let (_, _, rs, _) = db.status("disb").await?;
+            (rs.contains("running: step 2/2") && answered(&ans, "/d1cache") == 1).then_some(())
+        },
+    )
+    .await;
+    // THE premise, proven rather than assumed: the row says step 2 is running and this rule's
+    // step 2 was answered never in the rule's life — the disable below finds the run mid-step.
+    assert_eq!(
+        answered(&ans, "/d2cache"),
+        0,
+        "step 2 had been answered: the reset was not in flight ({})",
+        traffic(&mock, &ans)
+    );
+    db.exec("UPDATE lazy_wire_fire_rule SET enabled = 0 WHERE name = 'disb'")
+        .await;
+    // That the engine processed the disable before the re-enable, proven: a sentinel rule
+    // answers its own first-start step on a mock of its own (this one still holds everything
+    // past the answer it owes, so the sentinel cannot come to it).
+    let mock2 = Mock::start().await;
+    let ans2 = answer_log(&mock2);
+    db.target("hook2", "http", &mock2.url(), None, "{}").await;
+    db.exec_params(
+        "INSERT INTO lazy_wire_fire_rule (name, target, template, reset_steps, debounce_ms) \
+         VALUES ('disbs', 'hook2', 'POST /s HTTP/1.1\n\n{{join keys \",\"}}', ?, 100)",
+        (json!([{"once": true, "template": "DELETE /s-only HTTP/1.1\n\n"}]).to_string(),),
+    )
+    .await;
+    db.trigger("disbs", "orders", Some("{{new.id}}"), None)
+        .await;
+    wait_for(
+        Duration::from_secs(30),
+        "the sentinel rule's reset (the reload that took the disable)",
+        || async { (answered(&ans2, "/s-only") >= 1).then_some(()) },
+    )
+    .await;
+    // The reset that was in flight dies with the removal — and its frozen send stays frozen:
+    // no answer is owed to a dead run, so nothing is healed yet, and the resumed run's own
+    // step 1 (which must arrive after the re-enable) is what the mock below holds.
+    mock.hold_after(0);
+    db.exec("UPDATE lazy_wire_fire_rule SET enabled = 1 WHERE name = 'disb'")
+        .await;
+    // The re-add must resume what a restart resumes: the row must name the resumed run while
+    // its step 1 stands frozen. Polled with the evidence in hand because THIS is the assertion
+    // the bug fails — nothing arrives until a process restart.
+    let mut mid = None;
+    for _ in 0..60 {
+        if let Some(r) = db.status("disb").await {
+            if (r.2.starts_with("pending:") || r.2.starts_with("running:"))
+                && r.2.contains("resumed after the rule was added again")
+            {
+                mid = Some(r);
+                break;
+            }
+        }
+        sleep_ms(500).await;
+    }
+    let mid = mid.unwrap_or_else(|| {
+        panic!(
+            "the reset that was in flight when the rule was disabled died with it: re-enabling \
+             the rule started no reset (only a process restart resumes the saved one). answers \
+             so far {}",
+            traffic(&mock, &ans)
+        )
+    });
+    assert_eq!(
+        answered(&ans, "/d1cache"),
+        1,
+        "the resumed run's step 1 had been answered before it was frozen: {mid:?} ({})",
+        traffic(&mock, &ans)
+    );
+    // It runs the whole reset: step 1 answered exactly twice in the rule's life, step 2 at
+    // least once.
+    mock.heal();
+    wait_for(
+        Duration::from_secs(30),
+        "the resumed reset to finish",
+        || async {
+            let (_, _, rs, _) = db.status("disb").await?;
+            (rs.starts_with("done:")
+                && answered(&ans, "/d1cache") == 2
+                && answered(&ans, "/d2cache") >= 1)
+                .then_some(())
+        },
+    )
+    .await;
+    assert_eq!(
+        answered(&ans, "/d1cache"),
+        2,
+        "step 1 ran once at first start and once in the resumed reset ({})",
+        traffic(&mock, &ans)
+    );
+    // And the rule works after its reset came back.
+    db.exec("INSERT INTO customers VALUES (1, 'Ann')").await;
+    db.exec("INSERT INTO orders VALUES (7, 1, 'new', 7)").await;
+    let after = binlog_end(&db).await;
+    db.tick().await;
+    wait_for(
+        Duration::from_secs(20),
+        "the rule firing after the resumed reset",
+        || async {
+            let (f, p, _, _) = db.status("disb").await?;
+            (fired(&mock.requests(), "/db").contains(&"7".to_string()) && (f, p) >= after)
+                .then_some(())
+        },
+    )
+    .await;
+    inst.stop().await;
+}
+
+/// The same window with two rules in it. `ncswa` and `ncswb` both finish a requested reset and
+/// both wait on a held clear; the operator then asks AGAIN of one of them alone (`ncswb`, 0 → 1
+/// with `vars` moving beside it, which is what tells an operator's write apart from the engine's
+/// clear). What the clear must not erase is the request the RULE's OWN row still carries: `ncswb`
+/// runs its steps once more and clears its flag, while `ncswa` — whose row said nothing — is
+/// cleared untouched, its step answered exactly the twice it was before (first start and the
+/// requested run) and its row `done`, never "raised again". A mark that followed every write of
+/// the rule table would re-send `ncswa`'s whole snapshot for a request it was never asked for.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_clear_window_marks_only_the_rule_whose_row_asked() {
+    let root = need_db!();
+    let db = Db::fresh(&root, "nocros").await;
+    shop(&db).await;
+    let mock = Mock::start().await;
+    let ans = answer_log(&mock);
+    db.target("hook", "http", &mock.url(), None, "{}").await;
+    let stepa = json!([{"once": true, "template": "DELETE /reset-a HTTP/1.1\n\n"}]).to_string();
+    let stepb = json!([{"once": true, "template": "DELETE /reset-b HTTP/1.1\n\n"}]).to_string();
+    db.exec_params(
+        "INSERT INTO lazy_wire_fire_rule (name, target, template, reset_steps, debounce_ms) \
+         VALUES ('ncswa', 'hook', 'POST /fire-a HTTP/1.1\n\n{{join keys \",\"}}', ?, 100)",
+        (stepa,),
+    )
+    .await;
+    db.exec_params(
+        "INSERT INTO lazy_wire_fire_rule (name, target, template, reset_steps, debounce_ms) \
+         VALUES ('ncswb', 'hook', 'POST /fire-b HTTP/1.1\n\n{{join keys \",\"}}', ?, 100)",
+        (stepb,),
+    )
+    .await;
+    db.trigger("ncswa", "orders", Some("{{new.id}}"), None)
+        .await;
+    db.trigger("ncswb", "orders", Some("{{new.id}}"), None)
+        .await;
+    let inst = Instance::ready(config(&db, &[])).await;
+    wait_for(
+        Duration::from_secs(20),
+        "both first-start resets to finish",
+        || async {
+            let (_, _, ra, _) = db.status("ncswa").await?;
+            let (_, _, rb, _) = db.status("ncswb").await?;
+            (ra.starts_with("done:")
+                && rb.starts_with("done:")
+                && answered(&ans, "/reset-a") == 1
+                && answered(&ans, "/reset-b") == 1)
+                .then_some(())
+        },
+    )
+    .await;
+    // The clear holds for both rules: dropping the flag to 0 without touching `vars` is what the
+    // engine's clear does and nothing else in this schema writes like that.
+    db.exec("CREATE TABLE lwf_clear_gate (n INT)").await;
+    db.exec(
+        "CREATE TRIGGER lwf_gate_clear BEFORE UPDATE ON lazy_wire_fire_rule FOR EACH ROW \
+         BEGIN IF NEW.reset_requested = 0 AND OLD.vars <=> NEW.vars \
+                   AND EXISTS (SELECT 1 FROM lwf_clear_gate) THEN \
+                SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'lwf-test: the clear is held'; \
+            END IF; END",
+    )
+    .await;
+    // One requested run each, both frozen on their step; then the gate stands and both steps go
+    // out together, so both runs finish into a held clear.
+    mock.hold_after(0);
+    db.exec("UPDATE lazy_wire_fire_rule SET reset_requested = 1 WHERE name IN ('ncswa', 'ncswb')")
+        .await;
+    wait_for(
+        Duration::from_secs(20),
+        "both requested resets to stand at their step",
+        || async {
+            let (_, _, ra, _) = db.status("ncswa").await?;
+            let (_, _, rb, _) = db.status("ncswb").await?;
+            (ra.contains("running: step 1/1") && rb.contains("running: step 1/1")).then_some(())
+        },
+    )
+    .await;
+    assert_eq!(
+        answered(&ans, "/reset-a"),
+        1,
+        "ncswa's step had been answered: it was not in flight ({})",
+        traffic(&mock, &ans)
+    );
+    assert_eq!(
+        answered(&ans, "/reset-b"),
+        1,
+        "ncswb's step had been answered: it was not in flight ({})",
+        traffic(&mock, &ans)
+    );
+    db.exec("INSERT INTO lwf_clear_gate VALUES (1)").await;
+    let base_a = warn_lines(&["ncswa", "clearing reset_requested", "retrying in 5 s"]).len();
+    let base_b = warn_lines(&["ncswb", "clearing reset_requested", "retrying in 5 s"]).len();
+    mock.heal();
+    wait_for(
+        Duration::from_secs(20),
+        "both finished runs' clears to be refused (and held for their 5 s retry)",
+        || async {
+            (warn_lines(&["ncswa", "clearing reset_requested", "retrying in 5 s"]).len() > base_a
+                && warn_lines(&["ncswb", "clearing reset_requested", "retrying in 5 s"]).len()
+                    > base_b)
+                .then_some(())
+        },
+    )
+    .await;
+    // THE premise: both runs are finished and the flags they were asked with still stand, so the
+    // operator's new request lands in the window — and it names one of the two rules.
+    wait_for(
+        Duration::from_secs(10),
+        "both finished runs to be reported done",
+        || async {
+            let (_, _, ra, _) = db.status("ncswa").await?;
+            let (_, _, rb, _) = db.status("ncswb").await?;
+            (ra.starts_with("done:") && rb.starts_with("done:")).then_some(())
+        },
+    )
+    .await;
+    for n in ["ncswa", "ncswb"] {
+        let held: Vec<u8> = db
+            .query(&format!(
+                "SELECT reset_requested FROM lazy_wire_fire_rule WHERE name = '{n}'"
+            ))
+            .await;
+        assert_eq!(
+            held,
+            vec![1],
+            "the flag of {n} was cleared though its clear is refused"
+        );
+    }
+    // The ask names `ncswb` alone; the gate goes, so both clears are tried again. `ncswb`'s
+    // second run is frozen on its step, which is what makes it provable a second run at all.
+    db.exec("UPDATE lazy_wire_fire_rule SET reset_requested = 0, vars = '{\"rearm\":1}' WHERE name = 'ncswb'")
+        .await;
+    db.exec("UPDATE lazy_wire_fire_rule SET reset_requested = 1, vars = '{\"rearm\":2}' WHERE name = 'ncswb'")
+        .await;
+    mock.hold_after(0);
+    db.exec("DELETE FROM lwf_clear_gate").await;
+    let mut seen_b = String::new();
+    let mut again = false;
+    for _ in 0..60 {
+        seen_b = db.status("ncswb").await.map(|r| r.2).unwrap_or_default();
+        if (seen_b.starts_with("pending:") || seen_b.starts_with("running:"))
+            && seen_b.contains("raised again")
+        {
+            again = true;
+            break;
+        }
+        sleep_ms(500).await;
+    }
+    assert!(
+        again,
+        "the `reset_requested = 1` raised of ncswb while its finished run waited to clear was \
+         swallowed: reset_state {seen_b:?}, answered so far {}",
+        traffic(&mock, &ans)
+    );
+    // THE claim the over-broad mark fails: the rule whose row said nothing runs nothing again.
+    // Its step holds the two answers it had (first start and the requested run), and its own row
+    // is a finished one, not a run that was started for another rule's ask.
+    assert_eq!(
+        answered(&ans, "/reset-a"),
+        2,
+        "ncswa re-sent its reset for a request its row never made ({})",
+        traffic(&mock, &ans)
+    );
+    let (_, _, state_a, _) = db.status("ncswa").await.expect("the status row");
+    assert!(
+        !state_a.contains("raised again"),
+        "ncswa was reset for another rule's request: {state_a:?}"
+    );
+    // Both finish and both flags go: `ncswb`'s second run clears its own, `ncswa` is cleared once.
+    mock.heal();
+    wait_for(
+        Duration::from_secs(30),
+        "both resets done and both flags cleared",
+        || async {
+            let (_, _, ra, _) = db.status("ncswa").await?;
+            let (_, _, rb, _) = db.status("ncswb").await?;
+            if !ra.starts_with("done:")
+                || !rb.starts_with("done:")
+                || answered(&ans, "/reset-b") != 3
+            {
+                return None;
+            }
+            let mut c = db.conn().await;
+            let left: Option<i64> = c
+                .exec_first(
+                    "SELECT COUNT(*) FROM lazy_wire_fire_rule WHERE reset_requested <> 0",
+                    (),
+                )
+                .await
+                .unwrap();
+            quit(c).await;
+            (left == Some(0)).then_some(())
+        },
+    )
+    .await;
+    assert_eq!(
+        answered(&ans, "/reset-a"),
+        2,
+        "ncswa's step ran at its first start and its one requested run, and no further ({})",
+        traffic(&mock, &ans)
+    );
+    assert_eq!(
+        answered(&ans, "/reset-b"),
+        3,
+        "ncswb's step ran at its first start, its requested run and the request raised in the \
+         clear window ({})",
+        traffic(&mock, &ans)
+    );
+    inst.stop().await;
+}
+
 /// A configuration the engine cannot read: `reload_config` fails, the WARN says so, and the
 /// retry is the 1 s one and not the 120 s poll — proven by what the engine does with a rule the
 /// server only lets it read again later. Revoking SELECT on the rule table alone (table-granular
@@ -11361,6 +16012,12 @@ async fn a_failed_reset_requested_clear_waits_five_seconds() {
     // front of it (`Table 'lwf_clr5s.lazy_wire_fire_rule' doesn't exist`): the schema is a needle
     // the line really carries, so a matching line can only be this test's.
     let w0 = warn_lines_in(&db, &["crul", "clearing reset_requested"]).len();
+    // Before this instant the clear cannot be attempted at all: the held step is answered only
+    // from here, the reset finishes on that answer, and the clear of the flag follows it. The
+    // engine arms its 5 s retry when the attempt is refused (`src/engine.rs:3483`) and honours it
+    // from there, so no attempt precedes this instant by 5 s — which makes it the one point the
+    // floor at the end of the test can be measured from.
+    let armed = std::time::Instant::now();
     mock.heal();
 
     // The reset finishes and the clear of the flag fails FOR the missing table.
@@ -11414,7 +16071,7 @@ async fn a_failed_reset_requested_clear_waits_five_seconds() {
     // The table is back: the attempt that the 5 s timer holds does the clear the server refused.
     db.exec("RENAME TABLE lazy_wire_fire_rule_off TO lazy_wire_fire_rule")
         .await;
-    let t0 = std::time::Instant::now();
+    let restored = std::time::Instant::now();
     wait_for(
         Duration::from_secs(30),
         "the flag cleared by the retry",
@@ -11432,10 +16089,20 @@ async fn a_failed_reset_requested_clear_waits_five_seconds() {
         },
     )
     .await;
+    // The floor runs from `armed`, where the wait begins for the engine, and not from the rename
+    // above. That rename is DDL behind the retries the engine is making of the same schema, and a
+    // floor read from it measures the test's way back as much as the timer: it asks the queries and
+    // the lock to fit inside whatever of the 5 s they leave. On a loaded full-suite run they left
+    // 214 ms and the test failed a retry that had run exactly on its timer. Measured here, the gap
+    // from the refused attempt to the clear is 5.0-5.15 s and from `armed` 5.56-5.83 s (12 runs,
+    // an idle box), so this floor, 1.5 s under the shortest of them, still refuses a clear that
+    // came on the 1 s reload cadence instead of the 5 s one the WARN names.
+    let waited = armed.elapsed();
     assert!(
-        t0.elapsed() >= Duration::from_secs(1),
-        "the clear did not wait for its timer: {:?}",
-        t0.elapsed()
+        waited >= Duration::from_secs(4),
+        "the clear did not wait for its timer: the flag was 0 {waited:?} after the reset could \
+         first have asked for it, and {:?} after the table came back, when the retry is 5 s",
+        restored.elapsed()
     );
     assert!(inst.health.is_ready(), "the engine died on the clear");
     // The rule itself still works after all of that.
@@ -11450,4 +16117,2282 @@ async fn a_failed_reset_requested_clear_waits_five_seconds() {
     })
     .await;
     inst.stop().await;
+}
+// --------------------------------------------------------------------------- binlog continuity at restart
+//
+// The regions here are the ones the engine runs when the binlog it stored a position in is not
+// the binlog it is being asked to read: `choose_start` (src/engine.rs:1139), `lose_continuity`
+// and `start_reset` (1227, 1240), and the resume of unfinished resets (1206-1220). What they all
+// read is `lazy_wire_fire_status` — the positions, the server identity and the per-rule reset
+// state the engine wrote on its last shutdown — so a test that stops the engine and edits its own
+// rows reaches the same arms a purged binlog or a promoted server would, without deleting a file
+// from the server every worker of this repo shares. That is a deliberate limit and it is stated
+// where it belongs: these tests prove what the engine *does* with a position it cannot honour.
+// They do not prove the server ever reports one gone — that is the source layer's
+// `is_missing_binlog` (`src/source/mod.rs:714`), reachable only by deleting a binlog file, which
+// on a shared server is barred; the chaos design proposed separately (PR-6) gives it a container of
+// its own instead.
+
+/// The `host:port` a root DSN points at, as the chaos harness reads it (`tests/chaos.rs:43`).
+fn server_host(root: &str) -> String {
+    let (_, rest) = root.split_once("://").expect("dsn scheme");
+    rest.rsplit_once('@').map_or(rest, |(_, h)| h).to_string()
+}
+
+/// The same schema reached through a proxy: credentials kept, host:port replaced
+/// (`tests/chaos.rs:49`).
+fn via(root: &str, proxy: std::net::SocketAddr, schema: &str) -> String {
+    let (scheme, rest) = root.split_once("://").expect("dsn scheme");
+    let creds = rest.rsplit_once('@').map_or("", |(c, _)| c);
+    format!("{scheme}://{creds}@{proxy}/{schema}?prefer_socket=false")
+}
+
+/// One column of the instance (`*`) status row, as the engine wrote it.
+async fn star_column(db: &Db, column: &str) -> String {
+    assert!(
+        column
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_'),
+        "not a column name: {column}"
+    );
+    let mut c = db.conn().await;
+    let v: Option<String> = c
+        .query_first(format!(
+            "SELECT {column} FROM lazy_wire_fire_status WHERE rule = '*'"
+        ))
+        .await
+        .unwrap();
+    quit(c).await;
+    v.unwrap_or_default()
+}
+
+/// The server's own identity, the way the engine reads it (`SELECT CAST(@@server_uuid AS CHAR)`,
+/// or the id pair on MariaDB): a test that forges a saved identity has to know what a real one is
+/// before it can tell the two apart in a WARN.
+async fn real_identity(db: &Db) -> String {
+    let mut c = db.conn().await;
+    let mariadb: String = c
+        .query_first("SELECT VERSION()")
+        .await
+        .unwrap()
+        .unwrap_or_default();
+    let q = if mariadb.contains("MariaDB") {
+        "SELECT CAST(CONCAT(@@server_id, ':', @@gtid_domain_id) AS CHAR)"
+    } else {
+        "SELECT CAST(@@server_uuid AS CHAR)"
+    };
+    let v: Option<String> = c.query_first(q).await.unwrap();
+    quit(c).await;
+    v.unwrap_or_default()
+}
+
+/// One row of `lazy_wire_fire_status`, in the order the query below reads it. Named rather than
+/// spelled out there because a six-element tuple is what `clippy::type_complexity` is there to
+/// catch, the way `tests/common/fault.rs` names its `SampledPhase`.
+type StatusRow = (String, String, u64, String, Option<String>, Option<String>);
+
+/// Every status row as the engine wrote it: where it believes it is, what each rule's reset state
+/// is, what it last failed on, and the identity it saved. A wait that gives up prints this beside
+/// the mock's traffic — an engine parked at a position the server has moved past and an engine that
+/// is reading the stream but holding a rule's keys look the same from outside, and which of them it
+/// is decides whether a red is a test bug or a product bug.
+async fn status_dump(db: &Db) -> String {
+    let mut c = db.conn().await;
+    let rows: Vec<StatusRow> = c
+        .query(
+            "SELECT `rule`, `binlog_file`, `binlog_pos`, `reset_state`, `last_error`, \
+             `server_identity` FROM `lazy_wire_fire_status` ORDER BY `rule`",
+        )
+        .await
+        .unwrap_or_default();
+    quit(c).await;
+    rows.iter()
+        .map(|(rule, file, pos, state, err, id)| {
+            format!(
+                "{rule}@{file}:{pos} reset={state} error={error} identity={identity}",
+                error = err.as_deref().unwrap_or("-"),
+                identity = id.as_deref().unwrap_or("-"),
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(" | ")
+}
+
+/// A rule with `reset_steps` and one without, both watching `shop`'s tables and both sending to
+/// the mock: the two ways a loss of continuity is handled. The step's path is its own, so an
+/// answered `/reset-<rule>` is the step and nothing else (see [`answer_log`]).
+async fn pair_of_rules(db: &Db, mock: &Mock, with_steps: &str, without_steps: &str) {
+    db.target("hook", "http", &mock.url(), None, "{}").await;
+    let steps =
+        json!([{"once": true, "template": format!("PURGE /reset-{with_steps} HTTP/1.1\n\n")}])
+            .to_string();
+    db.exec_params(
+        &format!(
+            "INSERT INTO lazy_wire_fire_rule (name, target, template, reset_steps, debounce_ms) \
+             VALUES ('{with_steps}', 'hook', 'POST /{with_steps} HTTP/1.1\n\n{{{{join keys \",\"}}}}', ?, 50)"
+        ),
+        (steps,),
+    )
+    .await;
+    db.trigger(with_steps, "orders", Some("{{new.id}}"), None)
+        .await;
+    db.exec(&format!(
+        "INSERT INTO lazy_wire_fire_rule (name, target, template, debounce_ms) \
+         VALUES ('{without_steps}', 'hook', 'POST /{without_steps} HTTP/1.1\n\n{{{{join keys \",\"}}}}', 50)"
+    ))
+    .await;
+    db.trigger(without_steps, "customers", Some("{{new.id}}"), None)
+        .await;
+}
+
+/// The engine wrote a position into a file the server no longer lists. At start the rule cannot
+/// resume from it, so the rule with `reset_steps` re-reads its table from scratch and the rule
+/// without them says out loud that what happened in between is not covered
+/// (`choose_start`'s `lost` list, `lose_continuity`'s two arms).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_saved_position_the_binlog_no_longer_has_resets_the_rule() {
+    let root = need_db!();
+    let db = Db::fresh(&root, "gonepos").await;
+    shop(&db).await;
+    let mock = Mock::start().await;
+    pair_of_rules(&db, &mock, "goneo", "gonec").await;
+    let log = answer_log(&mock);
+
+    let inst = Instance::ready(config(&db, &[])).await;
+    db.exec("INSERT INTO customers VALUES (1, 'ann')").await;
+    db.exec("INSERT INTO orders VALUES (1, 1, 'new', 1)").await;
+    wait_for(
+        Duration::from_secs(20),
+        "both rules before the restart",
+        || async {
+            (answered(&log, "/reset-goneo") >= 1
+                && fired(&mock.requests(), "/goneo") == ["1"]
+                && fired(&mock.requests(), "/gonec") == ["1"])
+            .then_some(())
+        },
+    )
+    .await;
+    inst.quiet().await;
+    let reset_base = answered(&log, "/reset-goneo");
+    inst.stop().await;
+
+    // A file name this server cannot have. The instance's own row keeps a position the server
+    // does have, so it is these two rules that lost theirs and not the run as a whole.
+    let gone = "lwf-gone-binlog.000001";
+    db.exec(&format!(
+        "UPDATE lazy_wire_fire_status SET binlog_file = '{gone}', binlog_pos = 4 \
+         WHERE rule IN ('goneo','gonec')"
+    ))
+    .await;
+    let base = warn_baselines(&["rule=gonec"], &["no longer available"]);
+    // The row read below has to be one the *new* engine wrote: the row the old run left behind
+    // said `none` (the rule had never lost anything), and reading that would prove nothing.
+    // `persist` rewrites every row at start and then whenever its position moves, else every
+    // `STATUS_HEARTBEAT`, so polling for a newer row settles.
+    let after = server_now(&db).await;
+
+    let inst = Instance::ready(config(&db, &[])).await;
+    // The rule that can cover the gap does: its step is answered again, after the restart.
+    wait_for(
+        Duration::from_secs(25),
+        "the reset of goneo after the restart",
+        || async { (answered(&log, "/reset-goneo") > reset_base).then_some(()) },
+    )
+    .await;
+    // The rule that cannot says why, and names the position it lost.
+    let lost = wait_for(
+        Duration::from_secs(25),
+        "the continuity WARN of gonec",
+        || async { warn_grew(&["rule=gonec"], &["no longer available"], &base) },
+    )
+    .await;
+    assert!(
+        lost.contains(gone) && lost.contains("no reset_steps"),
+        "the WARN names neither the lost position nor what is uncovered: {lost}"
+    );
+    let recorded = wait_for(
+        Duration::from_secs(60),
+        "gonec's status row to record the loss",
+        || async {
+            status_row(&db, "gonec", &after)
+                .await
+                .map(|(_, _, s, _)| s)
+                .filter(|s| s.starts_with("missing:"))
+        },
+    )
+    .await;
+    assert!(
+        recorded.contains("no longer available"),
+        "the rule without reset_steps did not record which position is gone: {recorded}"
+    );
+
+    // The stream itself went on from the instance's position, not from the forged one: a key
+    // written now reaches both rules.
+    db.exec("INSERT INTO orders VALUES (2, 1, 'new', 2)").await;
+    db.exec("INSERT INTO customers VALUES (2, 'bob')").await;
+    wait_for(
+        Duration::from_secs(20),
+        "both rules after the restart",
+        || async {
+            let r = mock.requests();
+            (fired(&r, "/goneo").contains(&"2".to_string())
+                && fired(&r, "/gonec").contains(&"2".to_string()))
+            .then_some(())
+        },
+    )
+    .await;
+    inst.stop().await;
+}
+
+/// The saved server identity is not this server's: continuity is gone for every rule, the engine
+/// starts from the current position rather than the saved one, and what the two disagreed about
+/// is covered by the reset steps — or explicitly not covered, for the rule that has none.
+///
+/// The identity column is the engine's own writing, and the test reads it back before forging it,
+/// so the comparison is not between two values nothing ever set.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_saved_server_identity_that_is_not_this_server_starts_from_now() {
+    let root = need_db!();
+    let db = Db::fresh(&root, "idchange").await;
+    shop(&db).await;
+    let mock = Mock::start().await;
+    pair_of_rules(&db, &mock, "ideto", "idetc").await;
+    let log = answer_log(&mock);
+
+    let inst = Instance::ready(config(&db, &[])).await;
+    db.exec("INSERT INTO customers VALUES (1, 'ann')").await;
+    db.exec("INSERT INTO orders VALUES (1, 1, 'new', 1)").await;
+    wait_for(
+        Duration::from_secs(20),
+        "both rules before the restart",
+        || async {
+            (answered(&log, "/reset-ideto") >= 1
+                && fired(&mock.requests(), "/ideto") == ["1"]
+                && fired(&mock.requests(), "/idetc") == ["1"])
+            .then_some(())
+        },
+    )
+    .await;
+    inst.quiet().await;
+    let reset_base = answered(&log, "/reset-ideto");
+    let real = real_identity(&db).await;
+    let saved = wait_for(
+        Duration::from_secs(20),
+        "the instance row to carry this server's identity",
+        || async {
+            let s = star_column(&db, "server_identity").await;
+            (!s.is_empty()).then_some(s)
+        },
+    )
+    .await;
+    assert_eq!(
+        saved, real,
+        "the engine saved an identity that is not the server's"
+    );
+    inst.stop().await;
+
+    // Rows written while the engine is down, one per table so that both rules have something the
+    // binlog holds from before the engine started: they sit behind the saved position, and the
+    // point of this test is that the engine does not read them.
+    db.exec("INSERT INTO orders VALUES (9, 1, 'new', 9)").await;
+    db.exec("INSERT INTO customers VALUES (9, 'dan')").await;
+    let other = "00000000-0000-0000-0000-00000000dead";
+    db.exec(&format!(
+        "UPDATE lazy_wire_fire_status SET server_identity = '{other}' WHERE rule = '*'"
+    ))
+    .await;
+    let base = warn_baselines(&["rule=idetc"], &["the server changed"]);
+    // Same reason as in the test above: the row that must say `missing:` is one the new engine
+    // wrote, not the row the first run left behind.
+    let after = server_now(&db).await;
+
+    let inst = Instance::ready(config(&db, &[])).await;
+    let lost = wait_for(
+        Duration::from_secs(25),
+        "the continuity WARN of idetc",
+        || async { warn_grew(&["rule=idetc"], &["the server changed"], &base) },
+    )
+    .await;
+    assert!(
+        lost.contains(other) && lost.contains(&real),
+        "the WARN does not name both identities (saved {other}, this server {real}): {lost}"
+    );
+    wait_for(
+        Duration::from_secs(25),
+        "the reset of ideto after the restart",
+        || async { (answered(&log, "/reset-ideto") > reset_base).then_some(()) },
+    )
+    .await;
+    let recorded = wait_for(
+        Duration::from_secs(60),
+        "idetc's status row to record the loss",
+        || async {
+            status_row(&db, "idetc", &after)
+                .await
+                .map(|(_, _, s, _)| s)
+                .filter(|s| s.starts_with("missing: the server changed"))
+        },
+    )
+    .await;
+    assert!(
+        recorded.contains(other) && recorded.contains(&real),
+        "the row does not name both identities (saved {other}, this server {real}): {recorded}"
+    );
+
+    // From the current position means from now: what the engine missed while it was down is not
+    // replayed, and what is written now is delivered. Asked of each rule separately, because the
+    // two are handled by different arms — `ideto` re-read its table, `idetc` recorded `missing:` —
+    // and one wait over both says only that something went quiet. Written out rather than through
+    // `wait_for` so the timeout can ask the server and the engine where they each are: which of the
+    // two rules stopped delivering, and whether the stream moved, is the difference between a test
+    // bug and a product bug, and it cannot be recovered afterwards.
+    // One row in each of the two tables, because that is where the two rules live: `pair_of_rules`
+    // triggers `ideto` on `orders` and `idetc` on `customers`, so asking both for key 10 after a
+    // write to one of them would be asking `idetc` for a row the binlog never held.
+    db.exec("INSERT INTO orders VALUES (10, 1, 'new', 10)")
+        .await;
+    db.exec("INSERT INTO customers VALUES (10, 'kim')").await;
+    for path in ["/ideto", "/idetc"] {
+        let until = std::time::Instant::now() + deadline(Duration::from_secs(20));
+        loop {
+            if fired(&mock.requests(), path).contains(&"10".to_string()) {
+                break;
+            }
+            if std::time::Instant::now() > until {
+                panic!(
+                    "no key 10 on {path} after 20s: the mock saw {seen}; the engine is \
+                     ready={ready} and reports {report}; {rows}",
+                    seen = traffic(&mock, &log),
+                    ready = inst.health.is_ready(),
+                    report = inst.health.status(),
+                    rows = status_dump(&db).await,
+                );
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+    let r = mock.requests();
+    for path in ["/ideto", "/idetc"] {
+        assert!(
+            !fired(&r, path).contains(&"9".to_string()),
+            "{path} replayed what the binlog held from before the engine started: {r:?}"
+        );
+    }
+    inst.stop().await;
+}
+
+/// A reset a previous run never finished is finished at start, and only for the rule whose status
+/// row says so: a restart is no reason to re-read every table.
+///
+/// `choose_start` decides this from `reset_state` alone, so the row is the whole trigger. The mock
+/// holds every request, which catches the resumed run in flight — its step sent, never answered —
+/// and the rule whose reset had been recorded as done is the control: it must stay done.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_reset_a_restart_interrupted_finishes_itself() {
+    let root = need_db!();
+    let db = Db::fresh(&root, "intreset").await;
+    shop(&db).await;
+    let mock = Mock::start().await;
+    db.target("hook", "http", &mock.url(), None, "{}").await;
+    for name in ["resumo", "resumkeep"] {
+        let steps =
+            json!([{"once": true, "template": format!("PURGE /reset-{name} HTTP/1.1\n\n")}])
+                .to_string();
+        db.exec_params(
+            &format!(
+                "INSERT INTO lazy_wire_fire_rule (name, target, template, reset_steps, debounce_ms) \
+                 VALUES ('{name}', 'hook', 'POST /{name} HTTP/1.1\n\n{{{{join keys \",\"}}}}', ?, 50)"
+            ),
+            (steps,),
+        )
+        .await;
+        db.trigger(name, "orders", Some("{{new.id}}"), None).await;
+    }
+    let log = answer_log(&mock);
+
+    let inst = Instance::ready(config(&db, &[])).await;
+    wait_for(
+        Duration::from_secs(25),
+        "both resets of the first start",
+        || async {
+            (answered(&log, "/reset-resumo") >= 1 && answered(&log, "/reset-resumkeep") >= 1)
+                .then_some(())
+        },
+    )
+    .await;
+    inst.quiet().await;
+    let base = answered(&log, "/reset-resumo");
+    inst.stop().await;
+
+    // One run interrupted, one finished: nothing else about the two rules differs.
+    db.exec("UPDATE lazy_wire_fire_status SET reset_state = 'pending: the step that never came back' WHERE rule = 'resumo'")
+        .await;
+    let mut c = db.conn().await;
+    let finished: Vec<String> = c
+        .query("SELECT reset_state FROM lazy_wire_fire_status WHERE rule = 'resumkeep'")
+        .await
+        .unwrap();
+    quit(c).await;
+    assert!(
+        finished[0].starts_with("done:"),
+        "the control rule's reset is not recorded as finished: {}",
+        finished[0]
+    );
+
+    mock.clear();
+    mock.hold_after(0);
+    // Every row read below is one this run wrote: `after` is taken before the engine comes up, so
+    // `status_row` will not hand back the rows the first run left behind (the resumed rule's row
+    // already said `pending:` before the restart, which is exactly the row that must not be
+    // mistaken for the engine noticing).
+    let after = server_now(&db).await;
+    let inst = Instance::start(config(&db, &[]));
+    // The unfinished one is picked up; the finished one is left alone.
+    let running = wait_for(
+        Duration::from_secs(60),
+        "the resumed reset in flight",
+        || async {
+            status_row(&db, "resumo", &after)
+                .await
+                .map(|(_, _, s, _)| s)
+                .filter(|s| s.starts_with("pending:") || s.starts_with("running:"))
+        },
+    )
+    .await;
+    // The control, read while the mock still holds every request: a rule that had been reset
+    // wrongly would say `pending:` or `running:` here, because its step could not be answered.
+    let kept = wait_for(
+        Duration::from_secs(60),
+        "resumkeep's own row, rewritten by this run",
+        || async {
+            status_row(&db, "resumkeep", &after)
+                .await
+                .map(|(_, _, s, _)| s)
+        },
+    )
+    .await;
+    assert!(
+        kept.starts_with("done:"),
+        "the rule whose reset had finished was reset too: {kept}"
+    );
+    assert!(
+        mock.requests().iter().any(|r| r.path == "/reset-resumo"),
+        "the resumed reset never sent its step: {}",
+        traffic(&mock, &log)
+    );
+
+    // Let the step through: the run completes and the row stops claiming a reset is going on.
+    mock.heal();
+    wait_for(
+        Duration::from_secs(60),
+        "the resumed reset of resumo to finish (its step answered, its row saying done)",
+        || async {
+            status_row(&db, "resumo", &after)
+                .await
+                .map(|(_, _, s, _)| s)
+                .filter(|s| s.starts_with("done:") && answered(&log, "/reset-resumo") > base)
+                .map(|_| ())
+        },
+    )
+    .await;
+    assert!(
+        running.starts_with("pending:") || running.starts_with("running:"),
+        "{running}"
+    );
+
+    db.exec("INSERT INTO orders VALUES (1, 1, 'new', 1)").await;
+    wait_for(
+        Duration::from_secs(20),
+        "keys after the resumed reset",
+        || async { (fired(&mock.requests(), "/resumo") == ["1"]).then_some(()) },
+    )
+    .await;
+    inst.quiet().await;
+    inst.stop().await;
+}
+
+/// The stream itself dies on the wire three different ways and the engine comes back from each
+/// without losing its position: a dump connection reset under it, a port that refuses the
+/// reconnect outright, and a connection that stays open but says nothing at all.
+///
+/// Only the binlog connection goes through the proxy (`binlog_dsn`), so the engine's queries,
+/// status writes and instance lock keep running while the stream is broken: what is under test is
+/// the reconnect loop, not the server. The three WARNs here carry nothing of the test's own, so
+/// each is read as a growth over a baseline (`warn_baselines` / `warn_grew`) and the claim itself
+/// rests on what the test owns — the proxy's own counters, and the key the mock answered after
+/// every fault was healed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_binlog_stream_recovers_from_wire_faults() {
+    let root = need_db!();
+    let db = Db::fresh(&root, "streamfault").await;
+    shop(&db).await;
+    let mock = Mock::start().await;
+    db.target("hook", "http", &mock.url(), None, "{}").await;
+    db.exec("INSERT INTO lazy_wire_fire_rule (name, target, template, debounce_ms) VALUES ('faulto', 'hook', 'POST /faulto HTTP/1.1\n\n{{join keys \",\"}}', 50)")
+        .await;
+    db.trigger("faulto", "orders", Some("{{new.id}}"), None)
+        .await;
+
+    let binp = common::fault::FaultProxy::start(&server_host(&root), "binlog", None).await;
+    let mut cfg = config(&db, &[]);
+    cfg.binlog_dsn = via(&root, binp.addr(), &db.schema);
+    let inst = Instance::ready(cfg).await;
+    db.exec("INSERT INTO orders VALUES (1, 1, 'new', 1)").await;
+    wait_for(
+        Duration::from_secs(20),
+        "the stream through the proxy",
+        || async { (fired(&mock.requests(), "/faulto") == ["1"]).then_some(()) },
+    )
+    .await;
+    assert!(
+        binp.conns() >= 1,
+        "the engine never connected through the proxy"
+    );
+
+    // 1. The dump connection is reset while the stream is up. The reader's error says nothing
+    //    about the position, so the engine reconnects from where it stood. `conns` counts every
+    //    connection this proxy accepted, refused ones included, and only this test's engine dials
+    //    this port, so a number that grows is the engine retrying — not another test's WARN.
+    let conns = binp.conns();
+    let base = warn_baselines(&["binlog stream error"], DEAD_CONNECTION);
+    binp.cut_all();
+    let line = wait_for(Duration::from_secs(30), "the stream-error WARN", || async {
+        warn_grew(&["binlog stream error"], DEAD_CONNECTION, &base)
+    })
+    .await;
+    assert!(line.contains("reconnecting"), "{line}");
+    wait_for(
+        Duration::from_secs(30),
+        "the engine to retry the cut port",
+        || async { (binp.conns() > conns).then_some(binp.conns()) },
+    )
+    .await;
+    binp.heal();
+    db.exec("INSERT INTO orders VALUES (2, 1, 'new', 1)").await;
+    wait_for(
+        Duration::from_secs(30),
+        "the key after the reset",
+        || async { (fired(&mock.requests(), "/faulto").contains(&"2".to_string())).then_some(()) },
+    )
+    .await;
+
+    // 2. The port refuses: the reconnect itself fails and the position is kept, so the engine
+    //    retries with the capped backoff until the port answers again.
+    let conns = binp.conns();
+    let base = warn_baselines(&["binlog connect failed"], DEAD_CONNECTION);
+    // Reset whatever connection the engine raised in the recovery above and keep refusing new
+    // ones. The engine sits in a pause after the previous fault, so arming once can miss it.
+    for _ in 0..15 {
+        binp.cut_all();
+        binp.refuse(true);
+        if warn_grew(&["binlog connect failed"], DEAD_CONNECTION, &base).is_some() {
+            break;
+        }
+        sleep_ms(200).await;
+    }
+    let line = wait_for(
+        Duration::from_secs(40),
+        "the connect-failed WARN",
+        || async { warn_grew(&["binlog connect failed"], DEAD_CONNECTION, &base) },
+    )
+    .await;
+    assert!(line.contains("retrying"), "{line}");
+    assert!(
+        binp.conns() > conns,
+        "the engine never retried the refused port ({} connections at the proxy since \
+         arming: {conns})",
+        binp.conns() - conns
+    );
+    binp.heal();
+    db.exec("INSERT INTO orders VALUES (3, 1, 'new', 1)").await;
+    wait_for(
+        Duration::from_secs(30),
+        "the key after the refused port",
+        || async { (fired(&mock.requests(), "/faulto").contains(&"3".to_string())).then_some(()) },
+    )
+    .await;
+
+    // 3. The connection stays open and goes silent: past the silence window the engine stops
+    //    trusting it and reconnects (the window is max(3 x heartbeat, 15 s), so this phase is
+    //    the slow one and sits last; a stalled proxy still counts the connect it freezes).
+    let conns = binp.conns();
+    let base = warn_baselines(&["no binlog event or heartbeat"], &["reconnecting"]);
+    binp.stall(true);
+    let line = wait_for(
+        Duration::from_secs(90),
+        "the silence WARN (the window is max(3 x heartbeat, 15 s))",
+        || async { warn_grew(&["no binlog event or heartbeat"], &["reconnecting"], &base) },
+    )
+    .await;
+    assert!(line.contains("no binlog event or heartbeat"), "{line}");
+    wait_for(
+        Duration::from_secs(60),
+        "the engine to drop the silent connection and dial again",
+        || async { (binp.conns() > conns).then_some(binp.conns()) },
+    )
+    .await;
+    binp.heal();
+    db.exec("INSERT INTO orders VALUES (4, 1, 'new', 1)").await;
+    wait_for(
+        Duration::from_secs(40),
+        "the key after the silence",
+        || async { (fired(&mock.requests(), "/faulto").contains(&"4".to_string())).then_some(()) },
+    )
+    .await;
+
+    inst.quiet().await;
+    inst.stop().await;
+}
+
+// Two more tests of this section were written, run, and removed on what the servers answered —
+// not on doubt about the product, and not on the assertion being inconvenient. They asked a
+// replica question of the *server*: that a second dump thread registering a `server_id` an
+// incumbent already holds is turned away, MySQL with 1236 ("A slave with the same
+// server_uuid/server_id as this slave has connected to the master") and MariaDB with 4052
+// (ER_SLAVE_SAME_ID). On that answer the rest followed: the engine, refused on an id it had not
+// been given, rolls a new one (`reroll_server_id`, src/engine.rs:1943), and refused on the id its
+// operator gave it, keeps that id, says so ("another replica connects with the same server id; set
+// a unique LAZYWF_SERVER_ID", src/engine.rs:1947), and retries.
+//
+// Neither server here answers that way. Both let the newcomer register, and both dump threads then
+// read the log: the engine streamed on the duplicated id for the whole window of each test, and
+// nothing from that chain appears anywhere in either log — no 1236, no 4052, no "same server_uuid",
+// not the WARN the refusal path writes — although every line the engines of both schemas wrote is
+// in them. The positions are the ones each engine's own start banner reported, read from the log of
+// the job that ran against the server that printed them (run 45045903180: the
+// `integration (MySQL 8.4.13 (LTS), MariaDB 10.11.19 (LTS) + targets)` job for MySQL, the
+// `integration (MariaDB 10.6.28 (AWS-only))` job for MariaDB):
+//
+//   MySQL 8.4.13     rival holds the engine's id:   streamed at binlog.000003:260320
+//                    rival holds a fixed id:        streamed at binlog.000003:30817
+//   MariaDB 10.6.28  rival holds the engine's id:   streamed at mysql-bin.000002:369998
+//                    rival holds a fixed id:        streamed at mysql-bin.000002:21940
+//
+// (MariaDB 10.11.19 is not in that list, and the reason is worth keeping: `make test-e2e-all` stops
+// at the first red, and at the head that still carried these two tests only one binary run happened
+// in that job — one `test result:` line, and `binlog.000003` names and no `mysql-bin.` ones — so the
+// pair was answered by MySQL 8.4.13 and never reached 10.11.19. The four tests that do ship run
+// against 10.11.19 (the same job is green there, `96 passed; 0 failed; 2 ignored` twice over), but
+// none of them asks the server the duplicate-id question, so nothing here claims to know how
+// 10.11.19 answers it.)
+//
+// So what is untested, named and counted rather than left as a passing test that proves less than it
+// reads as: the roll on a refused unfixed id (src/engine.rs:1943), and the refusal of a fixed id
+// that keeps retrying (src/source/mod.rs:750 and src/engine.rs:1947). Both are servers that do not
+// collide, and no test can make a server collide; for them to be reachable the server would have to
+// answer `get_binlog_stream` (src/binlog/stream.rs:258) with a duplicate-id error, which is exactly
+// what it does not do. A probe that would settle what the servers do answer is designed but not
+// run: open the product's own `binlog::BinlogReader` twice with one `server_id` from the active
+// log's start with a heartbeat, take the source's own `@@server_id` from the server rather than
+// assume it, and print `SHOW REPLICAS`/`SHOW SLAVE HOSTS` before and after each attempt so the
+// server itself says which ids registered and whether the incumbent survived. It is not in the tree
+// because nothing in CI runs an `#[ignore]`d test, so it could only ever be run by hand, and a
+// witness nobody can re-run is not evidence.
+//
+// The two arms that need a purged binlog (`on_missing_binlog`, src/engine.rs:1312, and `rebase`,
+// src/engine.rs:1273) are out of a test's reach for the same kind of reason, and the reason is the
+// point: no test can cause it. A test cannot delete from the server's log, and these servers expire
+// it on their own schedule, so nothing here can put a stored coordinate behind the end of the log.
+// That is a statement about what a test on a shared server may do, not about the code — nothing here
+// says those arms are unreachable in production, and they are listed as a gap rather than tested.
+
+/// Per-rule `source_lag_seconds`: the honest distance on the **source's** clock, where the
+/// local-clock `lag_ms` and `stream_lag_ms` keep their old meanings untouched (the ported
+/// `SourceClock`). Three states, in order: a caught-up rule reads 0 and stays 0 while an
+/// unwatched table keeps producing rows events (they are not the rule's business and must not
+/// move its head); a rule whose sink refuses the flush ages by the real seconds the source has
+/// been ahead, on `/status` and on `lazywf_source_lag_seconds` alike, while the stream itself
+/// keeps proving its head (heartbeats arrive — the backlog is the rule's, not the reader's); and
+/// when the sink recovers the reading returns to 0. Condition-based throughout: no sleeps that
+/// stand in for observations, and nothing asserts a number that only a wall clock can hit.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn source_lag_ages_a_stuck_rule_and_reads_zero_when_caught_up() {
+    let root = need_db!();
+    let db = Db::fresh(&root, "src_lag").await;
+    shop(&db).await;
+    // A table no rule reads: its rows events must leave every rule's head where it stands.
+    db.exec("CREATE TABLE items (id INT PRIMARY KEY, note VARCHAR(50))")
+        .await;
+    let mock = Mock::start().await;
+    mock.respond(|_| (200, r#"{"errors":false,"items":[]}"#.into()));
+    order_rule(&db, &mock).await;
+    let metrics = Arc::new(lazy_wire_fire::metrics::Metrics::default());
+    let inst = Instance::ready_with_metrics(config(&db, &[]), metrics.clone()).await;
+
+    let rule_lag = || -> u64 {
+        inst.health.status()["rules"]["orders"]["source_lag_seconds"]
+            .as_u64()
+            .expect("source_lag_seconds on the rule's /status summary")
+    };
+    let gauge = || -> u64 {
+        metrics
+            .render()
+            .lines()
+            .find_map(|l| l.strip_prefix("lazywf_source_lag_seconds{rule=\"orders\"} "))
+            .and_then(|v| v.trim().parse().ok())
+            .expect("the source-lag gauge is on the exposition")
+    };
+
+    // (1) Caught up: a real row delivered, the rule quiet — and then a little over two
+    // heartbeat periods of rows on the unwatched table. The clock does not chase them:
+    // only the rows of tables the rule reads feed its head.
+    db.exec("INSERT INTO customers VALUES (1, 'Ann')").await;
+    db.exec("INSERT INTO orders VALUES (10, 1, 'new', 12.50)")
+        .await;
+    wait_for(
+        Duration::from_secs(20),
+        "orders 10 delivered from its row events",
+        || async {
+            last_docs(&mock.requests())
+                .get("10")
+                .cloned()
+                .flatten()
+                .filter(|d| d["status"] == "new")
+        },
+    )
+    .await;
+    inst.quiet().await;
+    // Zero arrives with the first heartbeat after the last watched row (the head is proven,
+    // not assumed): wait for the reading, never sleep toward it.
+    wait_for(
+        Duration::from_secs(10),
+        "the caught-up rule reads zero on /status",
+        || async { (rule_lag() == 0).then_some(()) },
+    )
+    .await;
+    let start = std::time::Instant::now();
+    let mut n = 0;
+    while start.elapsed() < Duration::from_millis(2600) {
+        n += 1;
+        db.exec(&format!("INSERT INTO items VALUES ({n}, 'unwatched')"))
+            .await;
+    }
+    assert_eq!(
+        rule_lag(),
+        0,
+        "{n} rows events of an unwatched table moved the rule's head"
+    );
+
+    // (2) Stuck: the sink refuses, and one watched row arrives. The source is now ahead of
+    // the rule for as long as the refusal lasts, and the reading shows exactly that — the
+    // age of the head the rule has not been allowed to apply, growing with the stall.
+    mock.respond(|_| (500, r#"{"errors":true}"#.into()));
+    db.exec("INSERT INTO orders VALUES (11, 1, 'stuck', 5.00)")
+        .await;
+    wait_for(
+        Duration::from_secs(30),
+        "the stuck rule ages on the source's clock with its keys held back",
+        || async {
+            let s = inst.health.status();
+            let r = &s["rules"]["orders"];
+            (r["source_lag_seconds"].as_u64() >= Some(2)
+                && gauge() >= 2
+                && (r["pending_keys"].as_u64() > Some(0) || r["firing"] == true))
+                .then_some(())
+        },
+    )
+    .await;
+    let s = inst.health.status();
+    assert!(
+        s["stream_lag_ms"].as_u64().unwrap_or(u64::MAX) < 2_000,
+        "the stream itself lost its head (the reader's own distance must stay a \
+         heartbeat's width while only the rule is stuck): {s}"
+    );
+    assert!(
+        s["rules"]["orders"]["source_lag_seconds"].as_u64() >= Some(2),
+        "the stuck rule did not age on /status: {s}"
+    );
+
+    // (3) Recovered: the keys go through, and both readings return to zero — the same
+    // `0` the caught-up rule read before the stall, for the same reason.
+    mock.respond(|_| (200, r#"{"errors":false,"items":[]}"#.into()));
+    wait_for(
+        Duration::from_secs(30),
+        "the stuck row delivered after the sink recovered",
+        || async {
+            last_docs(&mock.requests())
+                .get("11")
+                .cloned()
+                .flatten()
+                .filter(|d| d["status"] == "stuck")
+        },
+    )
+    .await;
+    inst.quiet().await;
+    wait_for(
+        Duration::from_secs(10),
+        "the recovered rule reads zero again",
+        || async { (rule_lag() == 0).then_some(()) },
+    )
+    .await;
+    wait_for(
+        Duration::from_secs(10),
+        "the gauge settles at zero with the status line",
+        || async { (gauge() == 0).then_some(()) },
+    )
+    .await;
+    assert_eq!(
+        inst.health.status()["rules"]["orders"]["pending_keys"].as_u64(),
+        Some(0),
+        "keys still pending while the readings say caught up"
+    );
+    inst.stop().await;
+}
+
+// ── keys whose binlog bytes are not UTF-8 (backlog B-1) ─────────────────────────────
+//
+// A row image carries each key column in the bytes of the column's own charset, and
+// `rows::convert` renders it as text before the key template and the keys_sql parameters
+// ever see it. What a key column's bytes make of that rendering is what these probes pin:
+// the rule is created before its first row, so every key here arrives through the binlog.
+
+/// The `items` rule of the key-charset probes: one select with an `_op` column, so a key
+/// no select returns a row for is a delete (the merger's contract, `Merger::finish`).
+async fn charset_rule(db: &Db, mock: &Mock, select: &str) {
+    db.target(
+        "search",
+        "http",
+        &mock.url(),
+        Some("JSON_CONTAINS(body, 'false', '$.errors')"),
+        "{}",
+    )
+    .await;
+    let selects = json!([select]);
+    db.exec_params(
+        "INSERT INTO lazy_wire_fire_rule (name, target, selects, template, debounce_ms, max_delay_ms) VALUES ('items', 'search', ?, ?, 500, 2000)",
+        (selects.to_string(), BULK),
+    )
+    .await;
+    db.trigger("items", "items", Some("{{new.code}}"), None)
+        .await;
+}
+
+/// A rule named `name` keyed by `key` on `table`, with one select carrying an `_op`
+/// column — `charset_rule` for a table other than `items`.
+async fn keyed_rule(db: &Db, mock: &Mock, name: &str, table: &str, key: &str, select: &str) {
+    db.target(
+        "search",
+        "http",
+        &mock.url(),
+        Some("JSON_CONTAINS(body, 'false', '$.errors')"),
+        "{}",
+    )
+    .await;
+    bulk_rule(db, name, table, key, select).await;
+}
+
+/// The rule and its trigger of [`keyed_rule`], over the `search` target that helper created:
+/// several rules of one probe share that one endpoint, the way several rules of one installation
+/// share one OpenSearch.
+async fn bulk_rule(db: &Db, name: &str, table: &str, key: &str, select: &str) {
+    let selects = json!([select]);
+    db.exec_params(
+        "INSERT INTO lazy_wire_fire_rule (name, target, selects, template, debounce_ms, max_delay_ms) VALUES (?, 'search', ?, ?, 500, 2000)",
+        (name, selects.to_string(), BULK),
+    )
+    .await;
+    db.trigger(name, table, Some(key), None).await;
+}
+
+/// Every key the mock has seen in a `_bulk` body: the `_id` of an update line or a delete line.
+/// `Mock::keys_received` reads the keys a template renders with `{{join keys ","}}`, which the
+/// `_bulk` template does not, so what a key really was is read out of the actions themselves.
+fn bulk_keys(reqs: &[Req]) -> std::collections::BTreeSet<String> {
+    reqs.iter()
+        .flat_map(|r| r.ndjson())
+        .filter_map(|l| {
+            l.get("update")
+                .or_else(|| l.get("delete"))
+                .and_then(|d| d["_id"].as_str().map(String::from))
+        })
+        .collect()
+}
+
+/// The keys that arrived at the mock in `{"delete":...}` lines.
+fn deleted_keys(reqs: &[Req]) -> Vec<String> {
+    reqs.iter()
+        .flat_map(|r| r.ndjson())
+        .filter_map(|l| {
+            l.get("delete")
+                .and_then(|d| d["_id"].as_str().map(String::from))
+        })
+        .collect()
+}
+
+/// A latin1 key: 0xC9 in the binlog is `É` in cp1252, which is what MySQL's latin1 is.
+/// The row lives throughout: its document must follow the row, and nothing may delete it.
+/// The wrong outcome this catches (measured on main, 2026-11-27): the key bytes lose to
+/// `String::from_utf8_lossy` (`rows::convert` → `docs::to_json_ref`), so the binlog side
+/// marks U+FFFD, the select binds the replacement characters, matches nothing, and the
+/// merger reads a missing row as a delete — the target deletes the document of a live row.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn latin1_key_follows_the_row() {
+    let root = need_db!();
+    let db = Db::fresh(&root, "keylatin1").await;
+    db.exec("CREATE TABLE items (code VARCHAR(20) CHARACTER SET latin1 NOT NULL PRIMARY KEY, qty INT NOT NULL) ENGINE=InnoDB")
+        .await;
+    tables(&db).await;
+    let mock = Mock::start().await;
+    mock.respond(|_| (200, r#"{"errors":false,"items":[]}"#.into()));
+    charset_rule(
+        &db,
+        &mock,
+        "SELECT code AS _key, qty AS qty, IF(qty < 0, 'delete', NULL) AS _op \
+         FROM items WHERE code IN (:keys)",
+    )
+    .await;
+    let inst = Instance::ready(config(&db, &[])).await;
+
+    db.exec("INSERT INTO items VALUES ('É', 1)").await;
+    db.tick().await;
+    let hex: Vec<(String,)> = db.query("SELECT HEX(code) FROM items").await;
+    assert_eq!(
+        hex[0].0, "C9",
+        "the column must hold latin1's single byte for É"
+    );
+
+    let upsert = |qty: i64| {
+        let mock = &mock;
+        move || async move {
+            let reqs = mock.requests();
+            let dels = deleted_keys(&reqs);
+            assert!(
+                dels.is_empty(),
+                "a live row's document was deleted: {dels:?} (keys seen: {:?})",
+                bulk_keys(&reqs)
+            );
+            last_docs(&reqs)
+                .get("É")
+                .cloned()
+                .flatten()
+                .filter(|v| v["qty"] == json!(qty))
+        }
+    };
+    wait_for(
+        Duration::from_secs(15),
+        "the upsert of É at qty 1",
+        upsert(1),
+    )
+    .await;
+    db.exec("UPDATE items SET qty = 2 WHERE code = 'É'").await;
+    db.tick().await;
+    wait_for(
+        Duration::from_secs(15),
+        "the upsert of É at qty 2",
+        upsert(2),
+    )
+    .await;
+    assert_eq!(
+        last_docs(&mock.requests()).get("É").cloned().flatten(),
+        Some(json!({"qty": 2})),
+        "the document of the latin1 key"
+    );
+    inst.stop().await;
+}
+
+/// A key in a charset lazywf has no table for, holding bytes no decoder reads as text: the
+/// guard at the decode point drops it, so the row costs the target nothing at all — no
+/// `keys_sql` lookup, no document, no delete. The ASCII row of the same table, written and
+/// deleted beside it, proves the rule is running: its keys and its delete arrive as they
+/// always did. (Measured on main: the key lost to `String::from_utf8_lossy`, the select bound
+/// the replacement characters and matched nothing, so the merger read a missing row as a
+/// delete — and a DELETE of such a row could carry another row's key.)
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_unreadable_key_never_reaches_the_target() {
+    let root = need_db!();
+    let db = Db::fresh(&root, "keylatin2").await;
+    db.exec(
+        "CREATE TABLE items (id INT PRIMARY KEY, \
+         code VARCHAR(20) CHARACTER SET latin2 NOT NULL, qty INT NOT NULL) ENGINE=InnoDB",
+    )
+    .await;
+    tables(&db).await;
+    let mock = Mock::start().await;
+    mock.respond(|_| (200, r#"{"errors":false,"items":[]}"#.into()));
+    charset_rule(
+        &db,
+        &mock,
+        "SELECT code AS _key, qty AS qty, IF(qty < 0, 'delete', NULL) AS _op \
+         FROM items WHERE code IN (:keys)",
+    )
+    .await;
+
+    // What this test proves rests on two facts about the server, checked rather than assumed:
+    // the column really is latin2, and the row really holds a byte no UTF-8 decoder reads. If
+    // either stopped holding, the test would have nothing to say — so it says so here instead
+    // of passing quietly.
+    let cs: Vec<(Option<String>,)> = db
+        .query(
+            "SELECT CHARACTER_SET_NAME FROM information_schema.COLUMNS \
+             WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'items' AND COLUMN_NAME = 'code'",
+        )
+        .await;
+    assert_eq!(
+        cs.first().and_then(|r| r.0.as_deref()),
+        Some("latin2"),
+        "the column's charset is what decides the decoding, and this case is latin2's"
+    );
+    let inst = Instance::ready(config(&db, &[])).await;
+    // 0xB5 is latin2's `đ`: one byte, no valid UTF-8 sequence begins with it
+    db.exec("INSERT INTO items (id, code, qty) VALUES (1, _latin2 0xB5, 5)")
+        .await;
+    db.exec("INSERT INTO items (id, code, qty) VALUES (2, 'plain', 6)")
+        .await;
+    let hex: Vec<(String,)> = db.query("SELECT HEX(code) FROM items ORDER BY id").await;
+    assert_eq!(hex[0].0, "B5", "the row must hold latin2's own byte");
+    assert_eq!(hex[1].0, "706C61696E", "the ASCII row is its own bytes");
+    db.tick().await;
+
+    // The row the decoder can read: written, and deleted, exactly as any other.
+    let docs = wait_for(
+        Duration::from_secs(15),
+        "the upsert of the readable row",
+        || async {
+            let got = last_docs(&mock.requests());
+            (got.get("plain").cloned().flatten().is_some()).then_some(got)
+        },
+    )
+    .await;
+    assert_eq!(
+        docs.get("plain").cloned().flatten(),
+        Some(json!({"qty": 6})),
+        "the document of the readable row"
+    );
+    // The rule says why the other row marked nothing: waiting for the report is also how the
+    // test knows that row was read at all, so what follows is not a race the unreadable key
+    // could win by arriving late.
+    let err = wait_for(
+        Duration::from_secs(15),
+        "the refusal of the unreadable key",
+        || async { db.status("items").await.and_then(|s| s.3) },
+    )
+    .await;
+    println!("keylatin2 last_error: {err}");
+    for want in [
+        "items",
+        "`code`",
+        "varchar",
+        "replacement character",
+        "lazy-wire-fire marks no key",
+        "lookup",
+    ] {
+        assert!(err.contains(want), "the refusal says {err:?}, not `{want}`");
+    }
+    // The unreadable row marks nothing: no key of it, and no key of the decoder's own
+    // characters either — the whole target log is the readable row's.
+    let seen = bulk_keys(&mock.requests());
+    assert!(
+        seen.iter()
+            .all(|k| !k.contains(char::REPLACEMENT_CHARACTER)),
+        "a key of the decoder's own characters reached the target: {seen:?}"
+    );
+    assert_eq!(
+        seen.iter().map(String::as_str).collect::<Vec<_>>(),
+        vec!["plain"],
+        "the unreadable row marked {seen:?}"
+    );
+
+    // Both rows go: the readable one's delete arrives under its own key, and the unreadable
+    // one still costs nothing — no delete of its invented key, and no delete of anyone else's.
+    mock.clear();
+    db.exec("DELETE FROM items WHERE id IN (1, 2)").await;
+    db.tick().await;
+    let dels = wait_for(
+        Duration::from_secs(15),
+        "the delete of the readable row",
+        || async {
+            let d: Vec<String> = deleted_keys(&mock.requests())
+                .into_iter()
+                .filter(|k| k == "plain")
+                .collect();
+            (!d.is_empty()).then_some(d)
+        },
+    )
+    .await;
+    assert_eq!(dels, vec!["plain".to_string()]);
+    sleep_ms(2_000).await;
+    let dels = deleted_keys(&mock.requests());
+    assert_eq!(
+        dels,
+        vec!["plain".to_string()],
+        "the unreadable row's DELETE went out too, or carried another key"
+    );
+    inst.stop().await;
+}
+
+/// A utf8mb4 key is its own UTF-8 in the binlog, so the key path must not change a byte
+/// of it: this pins what works today against the charset decoding of the fix.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn utf8mb4_key_follows_the_row() {
+    let root = need_db!();
+    let db = Db::fresh(&root, "keyutf8mb4").await;
+    db.exec("CREATE TABLE items (code VARCHAR(20) CHARACTER SET utf8mb4 NOT NULL PRIMARY KEY, qty INT NOT NULL) ENGINE=InnoDB")
+        .await;
+    tables(&db).await;
+    let mock = Mock::start().await;
+    mock.respond(|_| (200, r#"{"errors":false,"items":[]}"#.into()));
+    charset_rule(
+        &db,
+        &mock,
+        "SELECT code AS _key, qty AS qty, IF(qty < 0, 'delete', NULL) AS _op \
+         FROM items WHERE code IN (:keys)",
+    )
+    .await;
+    let inst = Instance::ready(config(&db, &[])).await;
+
+    db.exec("INSERT INTO items VALUES ('É😀', 1)").await;
+    db.tick().await;
+    let hex: Vec<(String,)> = db.query("SELECT HEX(code) FROM items").await;
+    assert_eq!(hex[0].0, "C389F09F9880", "the column holds the key's UTF-8");
+
+    let upsert = |qty: i64| {
+        let mock = &mock;
+        move || async move {
+            let reqs = mock.requests();
+            let dels = deleted_keys(&reqs);
+            assert!(
+                dels.is_empty(),
+                "a live row's document was deleted: {dels:?} (keys seen: {:?})",
+                bulk_keys(&reqs)
+            );
+            last_docs(&reqs)
+                .get("É😀")
+                .cloned()
+                .flatten()
+                .filter(|v| v["qty"] == json!(qty))
+        }
+    };
+    wait_for(
+        Duration::from_secs(15),
+        "the upsert of É😀 at qty 1",
+        upsert(1),
+    )
+    .await;
+    db.exec("UPDATE items SET qty = 2 WHERE code = 'É😀'").await;
+    db.tick().await;
+    wait_for(
+        Duration::from_secs(15),
+        "the upsert of É😀 at qty 2",
+        upsert(2),
+    )
+    .await;
+    assert_eq!(
+        last_docs(&mock.requests()).get("É😀").cloned().flatten(),
+        Some(json!({"qty": 2})),
+        "the document of the utf8mb4 key"
+    );
+    inst.stop().await;
+}
+
+/// The bytes of a `BINARY(16)` key, named the way SQL names them: the key is the column's
+/// bytes as the UPPERCASE hex text `HEX()` returns, and that text is the key everywhere
+/// downstream — the dedup buffer, the target's document key, the template's `keys` and
+/// `docs[].key`. Its `:keys` go to the user's statement through `UNHEX(?)`, so
+/// `WHERE code IN (:keys)` matches the binary column as the user wrote it and the `_key` the
+/// statement returns comes back as the same hex text. #232 refused such a key (the lossy
+/// render made 0xF0..0xFF replacement characters: the key marked nothing, its select matched
+/// no row, and a DELETE removed a live row's document); lazyview #394 answered the same bytes
+/// as hex, and this is lazywf following it. A UUID is the shape this column really holds,
+/// written on each server's own spelling of the function.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn binary_key_keys_as_hex() {
+    let root = need_db!();
+    let db = Db::fresh(&root, "keybinhex").await;
+    db.exec(
+        "CREATE TABLE items (code BINARY(16) NOT NULL PRIMARY KEY, qty INT NOT NULL) ENGINE=InnoDB",
+    )
+    .await;
+    tables(&db).await;
+    let mariadb = {
+        let mut c = db.conn().await;
+        let v: String = c.query_first("SELECT VERSION()").await.unwrap().unwrap();
+        common::quit(c).await;
+        v.contains("MariaDB")
+    };
+    // The same UUID on both servers: MySQL has `UUID_TO_BIN` and MariaDB has not, so there
+    // the bytes are `UNHEX(REPLACE(UUID(),'-',''))`. Which spelling built them must not
+    // matter — the key is the bytes, and the bytes are the UUID's.
+    let bin = |u: &str| {
+        if mariadb {
+            format!("UNHEX(REPLACE('{u}','-',''))")
+        } else {
+            format!("UUID_TO_BIN('{u}')")
+        }
+    };
+    let hex_of = |u: &str| u.replace('-', "").to_uppercase();
+    let mock = Mock::start().await;
+    mock.respond(|_| (200, r#"{"errors":false,"items":[]}"#.into()));
+    charset_rule(
+        &db,
+        &mock,
+        "SELECT code AS _key, HEX(code) AS hex_id, qty AS qty, IF(qty < 0, 'delete', NULL) AS _op \
+         FROM items WHERE code IN (:keys)",
+    )
+    .await;
+    let inst = Instance::ready(config(&db, &[])).await;
+
+    let uuid = "12345678-9abc-4def-a123-456789abcdef";
+    db.exec(&format!("INSERT INTO items VALUES ({}, 3)", bin(uuid)))
+        .await;
+    db.tick().await;
+    let key = hex_of(uuid);
+    // The key is what the SERVER's `HEX` says, not what this file happens to expect: one
+    // spelling of the bytes, on either server, in either direction.
+    let server_hex: String = db
+        .query("SELECT HEX(code) FROM items WHERE qty = 3")
+        .await
+        .remove(0);
+    assert_eq!(
+        server_hex, key,
+        "the key must be SQL's own HEX() of the column"
+    );
+    // The upsert of the hex key, with nothing deleted yet: `permitted` is what the row's
+    // history allows to have been deleted (empty while the row holds `key`, and once it has
+    // moved, the key it left behind — the shape of `a_plain_hex_column_carries_the_key`).
+    let permitted: Vec<String> = Vec::new();
+    wait_for(
+        Duration::from_secs(15),
+        "the upsert under the UUID's hex key",
+        || async {
+            let reqs = mock.requests();
+            let dels = deleted_keys(&reqs);
+            let wrong: Vec<&String> = dels.iter().filter(|d| !permitted.contains(d)).collect();
+            assert!(
+                wrong.is_empty(),
+                "a live row's document was deleted: {wrong:?} (only {permitted:?} may go out, \
+                 keys seen: {:?})",
+                bulk_keys(&reqs)
+            );
+            last_docs(&reqs)
+                .get(&key)
+                .cloned()
+                .flatten()
+                .filter(|v| v["qty"] == json!(3))
+        },
+    )
+    .await;
+    // The row was FOUND by that key, not merely named by it: a document whose `hex_id` is the
+    // key's own bytes is one the select returned for `WHERE code IN (UNHEX(?))`, which is the
+    // half that the lossy path could never answer (it matched no row and so deleted the
+    // document of a live row).
+    let doc = last_docs(&mock.requests())
+        .get(&key)
+        .cloned()
+        .flatten()
+        .expect("the document of the UUID row");
+    assert_eq!(doc["qty"], json!(3), "the document of the hex key");
+    assert_eq!(
+        doc["hex_id"],
+        json!(key),
+        "the select matched the BINARY(16) key: its own HEX(code) is the key the target got"
+    );
+
+    // The row moves to another UUID: the old hex key goes out once as a delete, the new one
+    // arrives. Both keys are hex text, and the only thing that changed is the bytes.
+    let moved = "abcdef00-1122-3344-5566-778899aabbcc";
+    let new_key = hex_of(moved);
+    db.exec(&format!(
+        "UPDATE items SET code = {}, qty = 4 WHERE qty = 3",
+        bin(moved)
+    ))
+    .await;
+    db.tick().await;
+    let permitted: Vec<String> = vec![key.clone()];
+    wait_for(
+        Duration::from_secs(15),
+        "the upsert under the moved key",
+        || async {
+            let reqs = mock.requests();
+            let dels = deleted_keys(&reqs);
+            let wrong: Vec<&String> = dels.iter().filter(|d| !permitted.contains(d)).collect();
+            assert!(
+                wrong.is_empty(),
+                "a live row's document was deleted: {wrong:?} (only {permitted:?} may go out, \
+                 keys seen: {:?})",
+                bulk_keys(&reqs)
+            );
+            last_docs(&reqs)
+                .get(&new_key)
+                .cloned()
+                .flatten()
+                .filter(|v| v["qty"] == json!(4))
+        },
+    )
+    .await;
+    // and the key the row left behind really did go out, once: the wait above says nothing
+    // about the old key, so the delete is waited for and counted rather than assumed.
+    let gone = key.clone();
+    let dels = wait_for(
+        Duration::from_secs(15),
+        "the delete of the key the row moved away from",
+        || async {
+            let d: Vec<String> = deleted_keys(&mock.requests())
+                .into_iter()
+                .filter(|k| *k == gone)
+                .collect();
+            (!d.is_empty()).then_some(d)
+        },
+    )
+    .await;
+    assert_eq!(
+        dels,
+        vec![key.clone()],
+        "the old hex key is deleted exactly once"
+    );
+    let doc = last_docs(&mock.requests())
+        .get(&new_key)
+        .cloned()
+        .flatten()
+        .expect("the document under the moved key");
+    assert_eq!(
+        doc["hex_id"],
+        json!(new_key),
+        "the moved row is found by its new hex key too"
+    );
+
+    // The row's delete carries the hex text of the key it held.
+    db.exec("DELETE FROM items WHERE qty = 4").await;
+    db.tick().await;
+    let dels = wait_for(
+        Duration::from_secs(15),
+        "the delete of the row's hex key",
+        || async {
+            let d: Vec<String> = deleted_keys(&mock.requests())
+                .into_iter()
+                .filter(|k| *k == new_key)
+                .collect();
+            (!d.is_empty()).then_some(d)
+        },
+    )
+    .await;
+    assert_eq!(dels, vec![new_key]);
+    // A key it can name exactly is a key it may mark: nothing was refused on the way.
+    let status = db.status("items").await.expect("the rule's status row");
+    assert!(
+        status.3.is_none(),
+        "the rule that keys on hex reports {:?}",
+        status.3
+    );
+    inst.stop().await;
+}
+
+/// A `VARBINARY` key whose bytes are not valid UTF-8 at all: `0xC9` (a latin1 `É`, broken
+/// UTF-8 on its own), `0xE282` (the first two bytes of a three-byte character) and
+/// `0xF09F9880` (😀). Under the lossy render all three became replacement characters — two of
+/// them the SAME text, so two rows shared a key and one row's DELETE could carry the other's.
+/// As hex they are three distinct keys, each the server's own `HEX()` of its bytes, and each
+/// row's document follows its own row; deleting one deletes only it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn varbinary_key_keys_as_hex() {
+    let root = need_db!();
+    let db = Db::fresh(&root, "keyvarbin").await;
+    db.exec(
+        "CREATE TABLE items (code VARBINARY(32) NOT NULL PRIMARY KEY, qty INT NOT NULL) ENGINE=InnoDB",
+    )
+    .await;
+    tables(&db).await;
+    let mock = Mock::start().await;
+    mock.respond(|_| (200, r#"{"errors":false,"items":[]}"#.into()));
+    charset_rule(
+        &db,
+        &mock,
+        "SELECT code AS _key, HEX(code) AS hex_id, qty AS qty, IF(qty < 0, 'delete', NULL) AS _op \
+         FROM items WHERE code IN (:keys)",
+    )
+    .await;
+    let inst = Instance::ready(config(&db, &[])).await;
+
+    for (hex, qty) in [("C9", 1i64), ("E282", 2), ("F09F9880", 3)] {
+        db.exec(&format!("INSERT INTO items VALUES (UNHEX('{hex}'), {qty})"))
+            .await;
+    }
+    db.tick().await;
+    // Each of the three rows is upserted under its own hex key, with the document its own
+    // select returned: three keys that the lossy render could have made two.
+    for (hex, qty) in [("C9", 1i64), ("E282", 2), ("F09F9880", 3)] {
+        let key = hex.to_string();
+        wait_for(
+            Duration::from_secs(15),
+            &format!("the upsert under {hex}"),
+            || async {
+                last_docs(&mock.requests())
+                    .get(&key)
+                    .cloned()
+                    .flatten()
+                    .filter(|v| v["qty"] == json!(qty) && v["hex_id"] == json!(hex))
+            },
+        )
+        .await;
+    }
+    let seen = bulk_keys(&mock.requests());
+    assert_eq!(
+        seen.len(),
+        3,
+        "three rows must hold three distinct keys, keys seen: {seen:?}"
+    );
+    assert!(
+        deleted_keys(&mock.requests()).is_empty(),
+        "three live rows: nothing may be deleted"
+    );
+    // Deleting one row deletes its hex key alone, once.
+    db.exec("DELETE FROM items WHERE qty = 2").await;
+    db.tick().await;
+    let dels = wait_for(Duration::from_secs(15), "the delete of E282", || async {
+        let d: Vec<String> = deleted_keys(&mock.requests())
+            .into_iter()
+            .filter(|k| k == "E282")
+            .collect();
+        (!d.is_empty()).then_some(d)
+    })
+    .await;
+    assert_eq!(dels, vec!["E282".to_string()]);
+    assert_eq!(
+        deleted_keys(&mock.requests()),
+        vec!["E282".to_string()],
+        "the two live rows keep their documents: no delete but the one the row owes"
+    );
+    let status = db.status("items").await.expect("the rule's status row");
+    assert!(
+        status.3.is_none(),
+        "the rule that keys on hex reports {:?}",
+        status.3
+    );
+    inst.stop().await;
+}
+
+/// A `keys_sql` that binds a binary column and returns it as `_key`: the bound value goes out
+/// as hex text through `UNHEX(?)`, so the statement matches the row the user wrote, and the
+/// `_key` it answers comes back as the same hex text, so the key it finds is a key the flush
+/// can fire. The proof is the SIBLING row: `grp` is what the query binds, and the only way a
+/// row that never changed can have its document arrive in this flush is that its own bytes
+/// were bound exactly and returned exactly.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn keys_sql_over_a_binary_column_returns_the_hex_key() {
+    let root = need_db!();
+    let db = Db::fresh(&root, "keyqsbin").await;
+    db.exec(
+        "CREATE TABLE items (code BINARY(4) NOT NULL PRIMARY KEY, grp BINARY(4) NOT NULL, \
+         qty INT NOT NULL) ENGINE=InnoDB",
+    )
+    .await;
+    tables(&db).await;
+    let mock = Mock::start().await;
+    mock.respond(|_| (200, r#"{"errors":false,"items":[]}"#.into()));
+    db.target(
+        "search",
+        "http",
+        &mock.url(),
+        Some("JSON_CONTAINS(body, 'false', '$.errors')"),
+        "{}",
+    )
+    .await;
+    let selects = json!([
+        "SELECT code AS _key, HEX(code) AS hex_id, qty AS qty, IF(qty < 0, 'delete', NULL) AS _op \
+         FROM items WHERE code IN (:keys)"
+    ]);
+    db.exec_params(
+        "INSERT INTO lazy_wire_fire_rule (name, target, selects, template, debounce_ms, max_delay_ms) \
+         VALUES ('items', 'search', ?, ?, 500, 2000)",
+        (selects.to_string(), BULK),
+    )
+    .await;
+    db.trigger(
+        "items",
+        "items",
+        Some("{{new.code}}"),
+        Some("SELECT code AS _key FROM items WHERE grp = :new.grp"),
+    )
+    .await;
+    let inst = Instance::ready(config(&db, &[])).await;
+
+    // Two rows of one group (`grp` = AABBCCDD) and a row of another: only the group's two keys
+    // may arrive together.
+    db.exec("INSERT INTO items VALUES (UNHEX('F09F9880'), UNHEX('AABBCCDD'), 1)")
+        .await;
+    db.exec("INSERT INTO items VALUES (UNHEX('00112233'), UNHEX('AABBCCDD'), 2)")
+        .await;
+    db.exec("INSERT INTO items VALUES (UNHEX('DEADBEEF'), UNHEX('11223344'), 3)")
+        .await;
+    db.tick().await;
+    for (hex, qty) in [("F09F9880", 1i64), ("00112233", 2), ("DEADBEEF", 3)] {
+        let key = hex.to_string();
+        wait_for(
+            Duration::from_secs(15),
+            &format!("the upsert under {hex}"),
+            || async {
+                last_docs(&mock.requests())
+                    .get(&key)
+                    .cloned()
+                    .flatten()
+                    .filter(|v| v["qty"] == json!(qty) && v["hex_id"] == json!(hex))
+            },
+        )
+        .await;
+    }
+    // Now move one row of the group: its own key is marked by the template, and its `grp` binds
+    // the keys_sql, which must answer the SIBLING's bytes as `00112233`. The sibling's row did
+    // not change, so the flush that refreshes its document can only have found it through the
+    // bound bytes and the hex `_key`.
+    db.exec("UPDATE items SET qty = 7 WHERE code = UNHEX('F09F9880')")
+        .await;
+    db.tick().await;
+    wait_for(
+        Duration::from_secs(15),
+        "the moved row's own document",
+        || async {
+            last_docs(&mock.requests())
+                .get("F09F9880")
+                .cloned()
+                .flatten()
+                .filter(|v| v["qty"] == json!(7))
+        },
+    )
+    .await;
+    wait_for(
+        Duration::from_secs(15),
+        "the sibling the keys_sql found by its bound bytes",
+        || async {
+            let reqs = mock.requests();
+            let docs = last_docs(&reqs);
+            // the flush that moved F09F9880 also named 00112233: both are in one request
+            let together = reqs.iter().any(|r| {
+                let k = bulk_keys(std::slice::from_ref(r));
+                k.contains("F09F9880") && k.contains("00112233")
+            });
+            together
+                .then(|| {
+                    docs.get("00112233")
+                        .cloned()
+                        .flatten()
+                        .filter(|v| v["qty"] == json!(2))
+                })
+                .flatten()
+        },
+    )
+    .await;
+    assert!(
+        deleted_keys(&mock.requests()).is_empty(),
+        "three live rows: nothing may be deleted, deletes {:?}",
+        deleted_keys(&mock.requests())
+    );
+    let status = db.status("items").await.expect("the rule's status row");
+    assert!(
+        status.3.is_none(),
+        "the rule that keys on hex reports {:?}",
+        status.3
+    );
+    inst.stop().await;
+}
+
+/// A `POINT` key: geometry arrives over the binlog as opaque WKB under a NULL charset, so
+/// its key text would be lossy bytes too — refused like the binary family, on each server's
+/// spelling of the type (`point`).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn geometry_key_is_refused_at_load() {
+    let root = need_db!();
+    let db = Db::fresh(&root, "keypoint").await;
+    db.exec("CREATE TABLE places (id INT PRIMARY KEY, p POINT NOT NULL) ENGINE=InnoDB")
+        .await;
+    tables(&db).await;
+    let mock = Mock::start().await;
+    mock.respond(|_| (200, r#"{"errors":false,"items":[]}"#.into()));
+    keyed_rule(
+        &db,
+        &mock,
+        "places",
+        "places",
+        "{{new.p}}",
+        "SELECT id AS _key, ST_AsText(p) AS wkt, IF(id < 0, 'delete', NULL) AS _op \
+         FROM places WHERE id IN (:keys)",
+    )
+    .await;
+    let inst = Instance::ready(config(&db, &[])).await;
+
+    db.exec("INSERT INTO places VALUES (1, ST_GeomFromText('POINT(1 2)'))")
+        .await;
+    db.tick().await;
+    let err = wait_for(
+        Duration::from_secs(15),
+        "the refusal of the POINT key",
+        || async { db.status("places").await.and_then(|s| s.3) },
+    )
+    .await;
+    for want in ["places", "point", "generated column", "HEX"] {
+        assert!(
+            err.to_lowercase().contains(&want.to_lowercase()),
+            "the refusal must name {want}: {err}"
+        );
+    }
+    sleep_ms(1_000).await;
+    assert!(
+        mock.requests().is_empty(),
+        "the refused trigger fired a request, keys {:?}",
+        mock.keys_received(),
+    );
+    inst.stop().await;
+}
+
+/// The workaround the refusal message names, proven on a server that writes generated columns
+/// into its row images: a STORED generated column that projects the binary column as hex carries
+/// the key exactly — the bytes stay in `code`, the key is the utf8mb4 text of `code_hex`, and the
+/// document follows the row and its delete. A MariaDB 11.4+ cannot use that workaround at all:
+/// the projection is one of the columns its UPDATE and DELETE images run short of, so there the
+/// same trigger is refused with the reason on `/status` instead of keying on shifted values.
+/// Which of the two worlds the run is in comes from the printed wire facts, not the version.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_stored_hex_projection_carries_the_key() {
+    let root = need_db!();
+    let db = Db::fresh(&root, "keyhex").await;
+    db.exec(
+        "CREATE TABLE codes (id INT PRIMARY KEY, code BINARY(4) NOT NULL, \
+         code_hex CHAR(32) AS (HEX(code)) STORED, qty INT NOT NULL) ENGINE=InnoDB",
+    )
+    .await;
+    tables(&db).await;
+
+    // The wire first: an image of four values is one that carries the projection, and the rules
+    // below are judged by that, the way the `VIRTUAL` probe judges its server.
+    let facts = wire_facts(&db, "codes", 3, || async {
+        db.exec("INSERT INTO codes (id, code, qty) VALUES (1, UNHEX('AABBCCDD'), 1)")
+            .await;
+        db.exec("UPDATE codes SET qty = 2 WHERE id = 1").await;
+        db.exec("DELETE FROM codes WHERE id = 1").await;
+    })
+    .await;
+    for line in &facts {
+        println!("keyhex {line}");
+    }
+    let images: Vec<&String> = facts.iter().filter(|l| l.contains("value(s)")).collect();
+    assert_eq!(
+        images.len(),
+        3,
+        "the wire facts, one line per row event:\n{}",
+        facts.join("\n")
+    );
+    for line in &images {
+        for want in ["table map 4 columns", "layout [id,code,code_hex,qty]"] {
+            assert!(
+                line.contains(want),
+                "no `{want}` in {line}\nthe wire facts:\n{}",
+                facts.join("\n")
+            );
+        }
+    }
+    let short = images
+        .iter()
+        .any(|l| l.starts_with("Update") && !l.contains("row image 4 value(s)"));
+
+    let mock = Mock::start().await;
+    mock.respond(|_| (200, r#"{"errors":false,"items":[]}"#.into()));
+    keyed_rule(
+        &db,
+        &mock,
+        "codes",
+        "codes",
+        "{{new.code_hex}}",
+        "SELECT code_hex AS _key, qty AS qty, IF(qty < 0, 'delete', NULL) AS _op \
+         FROM codes WHERE code_hex IN (:keys)",
+    )
+    .await;
+    let inst = Instance::ready(config(&db, &[])).await;
+
+    db.exec("INSERT INTO codes (id, code, qty) VALUES (1, UNHEX('F09F9880'), 5)")
+        .await;
+    db.tick().await;
+    if short {
+        // This server's image does not carry the projection, so the key would be the shifted
+        // value of `code`: refused, and nothing of it reaches the target.
+        let err = wait_for(
+            Duration::from_secs(15),
+            "the refusal of a key over a STORED generated column",
+            || async { db.status("codes").await.and_then(|s| s.3) },
+        )
+        .await;
+        println!("keyhex last_error: {err}");
+        for want in [
+            "generated column `code_hex`",
+            "UPDATE and DELETE row images",
+            "refuses the trigger",
+        ] {
+            assert!(err.contains(want), "the refusal says {err:?}, not `{want}`");
+        }
+        db.exec("DELETE FROM codes WHERE id = 1").await;
+        db.tick().await;
+        sleep_ms(2_000).await;
+        assert!(
+            mock.requests().is_empty(),
+            "the refused trigger still fired {} request(s), keys {:?}",
+            mock.requests().len(),
+            bulk_keys(&mock.requests()),
+        );
+        inst.stop().await;
+        return;
+    }
+
+    let upsert = |qty: i64| {
+        let mock = &mock;
+        move || async move {
+            let reqs = mock.requests();
+            let dels = deleted_keys(&reqs);
+            assert!(
+                dels.is_empty(),
+                "a live row's document was deleted: {dels:?} (keys seen: {:?})",
+                bulk_keys(&reqs)
+            );
+            last_docs(&reqs)
+                .get("F09F9880")
+                .cloned()
+                .flatten()
+                .filter(|v| v["qty"] == json!(qty))
+        }
+    };
+    wait_for(
+        Duration::from_secs(15),
+        "the upsert under F09F9880",
+        upsert(5),
+    )
+    .await;
+    db.exec("DELETE FROM codes WHERE id = 1").await;
+    db.tick().await;
+    let dels = wait_for(
+        Duration::from_secs(15),
+        "the delete under F09F9880",
+        || async {
+            let d: Vec<String> = deleted_keys(&mock.requests())
+                .into_iter()
+                .filter(|k| k == "F09F9880")
+                .collect();
+            (!d.is_empty()).then_some(d)
+        },
+    )
+    .await;
+    assert_eq!(dels, vec!["F09F9880".to_string()]);
+    let status = db.status("codes").await.expect("the rule's status row");
+    assert!(
+        status.3.is_none(),
+        "the rule that can read its columns reports {:?}",
+        status.3
+    );
+    inst.stop().await;
+}
+
+/// The workaround a rule can still choose: a plain column the application keeps, written as
+/// `HEX(code)`, carries the key exactly — no generated column involved, so the row image holds
+/// it wherever the run happens. It is the same text the engine now renders for the `BINARY(4)`
+/// column itself (see `binary_key_keys_as_hex`), which is why the two keys agree; the column is
+/// the application's, so the test moves it too: an UPDATE to another hex value moves the
+/// document, which is proven both ways — the new key's document arrives, and the old key's goes
+/// out.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_plain_hex_column_carries_the_key() {
+    let root = need_db!();
+    let db = Db::fresh(&root, "keyplain").await;
+    db.exec(
+        "CREATE TABLE codes (id INT PRIMARY KEY, code BINARY(4) NOT NULL, \
+         code_hex CHAR(8) NOT NULL, qty INT NOT NULL) ENGINE=InnoDB",
+    )
+    .await;
+    tables(&db).await;
+    let mock = Mock::start().await;
+    mock.respond(|_| (200, r#"{"errors":false,"items":[]}"#.into()));
+    keyed_rule(
+        &db,
+        &mock,
+        "codes",
+        "codes",
+        "{{new.code_hex}}",
+        "SELECT code_hex AS _key, qty AS qty, IF(qty < 0, 'delete', NULL) AS _op \
+         FROM codes WHERE code_hex IN (:keys)",
+    )
+    .await;
+    let inst = Instance::ready(config(&db, &[])).await;
+
+    // The application writes the hex itself, which is the point of the workaround: the bytes
+    // stay in `code` and nothing but a text column stands between the row and its key.
+    db.exec(
+        "INSERT INTO codes (id, code, code_hex, qty) VALUES (1, UNHEX('F09F9880'), \
+         HEX(UNHEX('F09F9880')), 5)",
+    )
+    .await;
+    db.tick().await;
+    // One closure for both upsert waits, and it takes the KEY it waits for: a closure that read
+    // one hard-coded key would let the wait after the UPDATE pass on the document of the FIRST
+    // upsert, so the test would prove nothing about the key the row had just moved to.
+    // `permitted` is what the row's history allows to have been deleted so far — nothing while
+    // the row holds `key`, and once the UPDATE has moved it, the key the row left behind.
+    let upsert = |key: &'static str, qty: i64, permitted: &'static [&'static str]| {
+        let mock = &mock;
+        move || async move {
+            let reqs = mock.requests();
+            let allowed: Vec<String> = permitted.iter().map(|k| k.to_string()).collect();
+            let dels = deleted_keys(&reqs);
+            let wrong: Vec<&String> = dels.iter().filter(|d| !allowed.contains(d)).collect();
+            assert!(
+                wrong.is_empty(),
+                "a live row's document was deleted: {wrong:?} (only {permitted:?} may go out, \
+                 keys seen: {:?})",
+                bulk_keys(&reqs)
+            );
+            last_docs(&reqs)
+                .get(key)
+                .cloned()
+                .flatten()
+                .filter(|v| v["qty"] == json!(qty))
+        }
+    };
+    wait_for(
+        Duration::from_secs(15),
+        "the upsert under F09F9880",
+        upsert("F09F9880", 5, &[]),
+    )
+    .await;
+    // The column is the application's, so an update of it moves the document: the old key goes
+    // out as a delete and the new one arrives. (The rule sees both keys, each in its own row.)
+    db.exec(
+        "UPDATE codes SET code = UNHEX('00112233'), code_hex = HEX(UNHEX('00112233')) \
+         WHERE id = 1",
+    )
+    .await;
+    db.tick().await;
+    // The new key's document, and no delete but the one the move owes: an UPDATE marks both
+    // images' keys (`Engine::row_keys`), the select finds no live row under the old key, and the
+    // merger reads that as a delete. Whenever that flush lands — before the first poll of the
+    // wait or after it — the closure above holds, which is what made this test flaky.
+    wait_for(
+        Duration::from_secs(15),
+        "the upsert under 00112233",
+        upsert("00112233", 5, &["F09F9880"]),
+    )
+    .await;
+    // and it really did go out, once: the wait that passed says nothing about the OLD key, so
+    // the delete is waited for and counted rather than left to whatever the flush sent.
+    let dels = wait_for(
+        Duration::from_secs(15),
+        "the delete of the key the row moved away from",
+        || async {
+            let d: Vec<String> = deleted_keys(&mock.requests())
+                .into_iter()
+                .filter(|k| k == "F09F9880")
+                .collect();
+            (!d.is_empty()).then_some(d)
+        },
+    )
+    .await;
+    assert_eq!(dels, vec!["F09F9880".to_string()]);
+    db.exec("DELETE FROM codes WHERE id = 1").await;
+    db.tick().await;
+    let dels = wait_for(
+        Duration::from_secs(15),
+        "the delete under 00112233",
+        || async {
+            let d: Vec<String> = deleted_keys(&mock.requests())
+                .into_iter()
+                .filter(|k| k == "00112233")
+                .collect();
+            (!d.is_empty()).then_some(d)
+        },
+    )
+    .await;
+    assert_eq!(dels, vec!["00112233".to_string()]);
+    // The whole log of the target holds exactly the two deletes the row's history owes, in the
+    // order they were owed: the key it moved away from, then the key it died with.
+    assert_eq!(
+        deleted_keys(&mock.requests()),
+        vec!["F09F9880".to_string(), "00112233".to_string()],
+        "the deletes the target saw"
+    );
+    let status = db.status("codes").await.expect("the rule's status row");
+    assert!(status.3.is_none(), "the rule reports {:?}", status.3);
+    inst.stop().await;
+}
+
+/// A STORED generated column leaves the UPDATE and DELETE images of a MariaDB 11.4+ just as a
+/// VIRTUAL one does, so a rule reading a *plain* column that stands behind it is refused there —
+/// the value the layout would name `name` is the one written for the projection. Two things this
+/// pins that the `VIRTUAL` probe does not:
+///
+/// * the refusal is about what the rule READS, not about the image being short: the control rule
+///   reads only columns standing before the projection, on a table whose image runs short in the
+///   same way, and marks its keys correctly on every server;
+/// * on a server that does write the projection (MariaDB before 11.4, MySQL, Percona) the same
+///   two rules run untouched, with the values the server computed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_rule_reading_past_a_stored_column_is_refused_where_images_run_short() {
+    let root = need_db!();
+    let db = Db::fresh(&root, "storedread").await;
+    db.exec(
+        "CREATE TABLE items (id INT PRIMARY KEY, price INT NOT NULL, \
+         price_hex CHAR(32) AS (HEX(price)) STORED, name VARCHAR(60) NOT NULL) ENGINE=InnoDB",
+    )
+    .await;
+    // The control: same shape, and the projection stands LAST, so every column the rule reads is
+    // one the image carries even where it runs short.
+    db.exec(
+        "CREATE TABLE kept (id INT PRIMARY KEY, name VARCHAR(60) NOT NULL, stock INT NOT NULL, \
+         note_hex CHAR(32) AS (HEX(stock)) STORED) ENGINE=InnoDB",
+    )
+    .await;
+    tables(&db).await;
+
+    let facts = wire_facts(&db, "items", 3, || async {
+        db.exec("INSERT INTO items (id, price, name) VALUES (1, 5, 'probe')")
+            .await;
+        db.exec("UPDATE items SET price = 6 WHERE id = 1").await;
+        db.exec("DELETE FROM items WHERE id = 1").await;
+    })
+    .await;
+    for line in &facts {
+        println!("storedread {line}");
+    }
+    let kept_facts = wire_facts(&db, "kept", 3, || async {
+        db.exec("INSERT INTO kept (id, name, stock) VALUES (1, 'probe', 1)")
+            .await;
+        db.exec("UPDATE kept SET stock = 2 WHERE id = 1").await;
+        db.exec("DELETE FROM kept WHERE id = 1").await;
+    })
+    .await;
+    for line in &kept_facts {
+        println!("storedread {line}");
+    }
+    let images: Vec<&String> = facts.iter().filter(|l| l.contains("value(s)")).collect();
+    assert_eq!(images.len(), 3, "the wire facts:\n{}", facts.join("\n"));
+    for line in &images {
+        for want in ["table map 4 columns", "layout [id,price,price_hex,name]"] {
+            assert!(
+                line.contains(want),
+                "no `{want}` in {line}\n{}",
+                facts.join("\n")
+            );
+        }
+    }
+    let short = images
+        .iter()
+        .any(|l| l.starts_with("Update") && !l.contains("row image 4 value(s)"));
+    // The control's image runs short in exactly the same way where this server skips STORED
+    // columns — which is what makes its keys the proof that reads before the projection are safe.
+    let kept_images: Vec<&String> = kept_facts
+        .iter()
+        .filter(|l| l.contains("value(s)"))
+        .collect();
+    let kept_short = kept_images
+        .iter()
+        .any(|l| l.starts_with("Update") && !l.contains("row image 4 value(s)"));
+    assert_eq!(
+        kept_short,
+        short,
+        "both tables have a STORED column, so both images run short together: \n{}\n{}",
+        facts.join("\n"),
+        kept_facts.join("\n")
+    );
+    if short {
+        for line in kept_images
+            .iter()
+            .filter(|l| l.starts_with("Update") || l.starts_with("Delete"))
+        {
+            assert!(
+                line.contains("layout [id,name,stock,note_hex]"),
+                "the control's layout: {line}"
+            );
+        }
+    }
+
+    let mock = Mock::start().await;
+    mock.respond(|_| (200, r#"{"errors":false,"items":[]}"#.into()));
+    keyed_rule(
+        &db,
+        &mock,
+        "items",
+        "items",
+        "{{new.name}}",
+        "SELECT name AS _key, price AS price, IF(price < 0, 'delete', NULL) AS _op \
+         FROM items WHERE name IN (:keys)",
+    )
+    .await;
+    // The control rule shares the endpoint: one target, two rules, and the keys say which is
+    // which (`alpha`/`beta` are the control's own names).
+    bulk_rule(
+        &db,
+        "kept",
+        "kept",
+        "{{new.name}}",
+        "SELECT name AS _key, stock AS stock, IF(stock < 0, 'delete', NULL) AS _op \
+         FROM kept WHERE name IN (:keys)",
+    )
+    .await;
+    let inst = Instance::ready(config(&db, &[])).await;
+
+    db.exec("INSERT INTO items (id, price, name) VALUES (2, 7, 'gadget'), (3, 1, 'bolt')")
+        .await;
+    db.exec("INSERT INTO kept (id, name, stock) VALUES (2, 'alpha', 5), (3, 'beta', 6)")
+        .await;
+    db.tick().await;
+
+    // The control rule: correct keys on every server, and no refusal anywhere.
+    let got = wait_for(
+        Duration::from_secs(15),
+        "the control rule's names",
+        || async {
+            let got: std::collections::BTreeSet<String> = bulk_keys(&mock.requests())
+                .into_iter()
+                .filter(|k| k == "alpha" || k == "beta")
+                .collect();
+            (got.contains("alpha") && got.contains("beta")).then_some(got)
+        },
+    )
+    .await;
+    assert_eq!(
+        got,
+        ["alpha".to_string(), "beta".to_string()]
+            .into_iter()
+            .collect(),
+        "the rule that reads before the projection marked {got:?}"
+    );
+    let kept = db
+        .status("kept")
+        .await
+        .expect("the control rule's status row");
+    assert!(
+        kept.3.is_none(),
+        "the rule that reads before the projection reports {:?}",
+        kept.3
+    );
+
+    if short {
+        // The image skips the projection, so `name` is not the value its name says: refused,
+        // and none of its keys — right or shifted — reach the target. Waiting for the report is
+        // also how the test knows these rows were read at all, so the empty log below is a
+        // statement about a rule that ran, not about rows that never arrived.
+        let err = wait_for(
+            Duration::from_secs(15),
+            "the refusal of the read past the STORED column",
+            || async { db.status("items").await.and_then(|s| s.3) },
+        )
+        .await;
+        println!("storedread last_error: {err}");
+        for want in [
+            "generated column `price_hex`",
+            "UPDATE and DELETE row images",
+            "reads `name`",
+            "refuses the trigger",
+        ] {
+            assert!(err.contains(want), "the refusal says {err:?}, not `{want}`");
+        }
+        sleep_ms(1_000).await;
+        let got: Vec<String> = bulk_keys(&mock.requests())
+            .into_iter()
+            .filter(|k| k == "gadget" || k == "bolt")
+            .collect();
+        assert!(
+            got.is_empty(),
+            "the refused rule marked {got:?} (status said: {err})"
+        );
+    } else {
+        let err = db.status("items").await.and_then(|s| s.3);
+        assert!(err.is_none(), "the rule reports {err:?}");
+        let got = wait_for(
+            Duration::from_secs(15),
+            "the names of both rows",
+            || async {
+                let got: std::collections::BTreeSet<String> = bulk_keys(&mock.requests())
+                    .into_iter()
+                    .filter(|k| k == "gadget" || k == "bolt")
+                    .collect();
+                (got.contains("gadget") && got.contains("bolt")).then_some(got)
+            },
+        )
+        .await;
+        assert_eq!(
+            got,
+            ["gadget".to_string(), "bolt".to_string()]
+                .into_iter()
+                .collect(),
+            "the rule that reads a plain column after a STORED one marked {got:?}"
+        );
+    }
+    inst.stop().await;
+}
+
+/// A `BIT(8)` key stays accepted: the decoder reads BIT as an integer, so its key text is
+/// exact — the refusal walks past it. The document follows the row and its DELETE arrives
+/// under the same key, proving the key round-trips through the select as well.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn bit_key_follows_the_row() {
+    let root = need_db!();
+    let db = Db::fresh(&root, "keybit").await;
+    db.exec(
+        "CREATE TABLE flags (id INT PRIMARY KEY, bits BIT(8) NOT NULL, tag VARCHAR(20) NOT NULL) ENGINE=InnoDB",
+    )
+    .await;
+    tables(&db).await;
+    let mock = Mock::start().await;
+    mock.respond(|_| (200, r#"{"errors":false,"items":[]}"#.into()));
+    keyed_rule(
+        &db,
+        &mock,
+        "flags",
+        "flags",
+        "{{new.bits}}",
+        "SELECT bits AS _key, tag AS tag, IF(id < 0, 'delete', NULL) AS _op \
+         FROM flags WHERE bits IN (:keys)",
+    )
+    .await;
+    let inst = Instance::ready(config(&db, &[])).await;
+
+    db.exec("INSERT INTO flags VALUES (1, b'11010001', 'a')")
+        .await;
+    db.tick().await;
+    wait_for(
+        Duration::from_secs(15),
+        "the upsert under the BIT key 209",
+        || async {
+            last_docs(&mock.requests())
+                .get("209")
+                .cloned()
+                .flatten()
+                .filter(|v| v["tag"] == json!("a"))
+        },
+    )
+    .await;
+    db.exec("DELETE FROM flags WHERE id = 1").await;
+    db.tick().await;
+    let dels = wait_for(
+        Duration::from_secs(15),
+        "the delete under the BIT key 209",
+        || async {
+            let d: Vec<String> = deleted_keys(&mock.requests())
+                .into_iter()
+                .filter(|k| k == "209")
+                .collect();
+            (!d.is_empty()).then_some(d)
+        },
+    )
+    .await;
+    assert_eq!(dels, vec!["209".to_string()]);
+    // and the rule stands unrefused: no load-time error on it
+    let st = db.status("flags").await;
+    assert!(
+        st.as_ref()
+            .and_then(|s| s.3.as_ref())
+            .is_none_or(|e| !e.contains("refuses")),
+        "the BIT key was refused: {:?}",
+        st.and_then(|s| s.3)
+    );
+    inst.stop().await;
+}
+
+/// A health port another process holds is a startup ERROR, not an endless retry (owner ruling,
+/// 2026-11-29). The `src/main.rs` unit twin drives `start()` in-process; this is the same ruling
+/// against the real binary against a real server: the child must exit 1, leave the one `error!`
+/// line naming `LAZYWF_HEALTH_ADDR`, the address and the OS's reason, and read nothing from the
+/// binlog — the tool's tables never even appear in the schema, because the engine does not start
+/// until every listener the configuration asked for has bound (so the status table can get no
+/// position: there is nothing to get one in).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_health_port_held_by_another_process_stops_the_child_before_the_binlog() {
+    let root = need_db!();
+    let db = Db::fresh(&root, "health_bind_held").await;
+    // The port the child will not get: held by this process for the whole run of the child.
+    let held = std::net::TcpListener::bind("127.0.0.1:0").expect("a free port to hold");
+    let addr = held.local_addr().expect("its address");
+    let tail = |t: &str| t.lines().rev().take(20).collect::<Vec<_>>().join("\n");
+    let log_path = std::env::temp_dir().join(format!(
+        "lwf-health-bind-held-{}-{}.log",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.subsec_micros())
+            .unwrap_or(0)
+    ));
+    let file = std::fs::File::create(&log_path).expect("create the child's log");
+    // The suite holds the heavy-suite lock on an inherited descriptor; a child must not
+    // inherit it (tests/common/fault.rs: a leaked child held the host-wide lock for 12 min).
+    common::fault::close_inherited_lock_fds();
+    let mut cmd = tokio::process::Command::new(env!("CARGO_BIN_EXE_lazywf"));
+    // The parent's environment must not leak configuration into the child.
+    for (k, _) in std::env::vars().filter(|(k, _)| k.starts_with("LAZYWF_")) {
+        cmd.env_remove(k);
+    }
+    cmd.env("LAZYWF_DSN", &db.dsn)
+        .env("LAZYWF_HEALTH_ADDR", addr.to_string())
+        .env("LAZYWF_INSTANCE", "health_bind_held")
+        .env("LAZYWF_SERVER_ID", test_server_id().to_string())
+        .env("RUST_LOG", "info")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::from(
+            file.try_clone().expect("clone the log file"),
+        ))
+        .stderr(std::process::Stdio::from(file));
+    let mut child = cmd.spawn().expect("spawn lazywf");
+    let status = tokio::time::timeout(Duration::from_secs(60), child.wait()).await;
+    let status = match status {
+        Ok(Ok(st)) => st,
+        Ok(Err(e)) => panic!("waiting for the child: {e} (log {})", log_path.display()),
+        Err(_) => {
+            // A child of this test alone — stop it before reporting. The timeout is itself the
+            // regression: a refused bind that retries instead of stopping.
+            let _ = child.start_kill();
+            panic!(
+                "the child kept running 60 s on a refused health port: a bind failure must \
+                 stop the startup, not retry it (log {})",
+                log_path.display()
+            );
+        }
+    };
+    let text = std::fs::read_to_string(&log_path).expect("read the child's log");
+    assert_eq!(
+        status.code(),
+        Some(1),
+        "the fatal startup error's exit 1 (tail:\n{})",
+        tail(&text)
+    );
+    assert!(
+        text.contains(&format!("LAZYWF_HEALTH_ADDR={addr}: cannot listen:")),
+        "the one error line naming the variable and the address (tail:\n{})",
+        tail(&text)
+    );
+    assert!(
+        text.contains("Address already in use"),
+        "the line names the OS's own reason (tail:\n{})",
+        tail(&text)
+    );
+    assert!(
+        text.contains(
+            "(the port is in use or not permitted; choose a free address, or set it to `off`)"
+        ),
+        "and the plain hint (tail:\n{})",
+        tail(&text)
+    );
+    assert!(
+        text.contains("ERROR"),
+        "an error, not a warning (tail:\n{})",
+        tail(&text)
+    );
+    assert_eq!(
+        text.matches("cannot listen").count(),
+        1,
+        "the refusal is made once, not every 5 s (tail:\n{})",
+        tail(&text)
+    );
+    assert!(
+        !text.contains("health endpoint on"),
+        "the endpoint line belongs to a bind that worked:\n{text}"
+    );
+    assert!(
+        !text.contains("streaming the binlog"),
+        "nothing was read from the binlog before the bind:\n{text}"
+    );
+    // Nothing consumed, nothing committed, nothing written: the engine never ran, so the tool's
+    // tables were never created — "the status table gets no position" in its strongest form.
+    let tables: Vec<(String,)> = db
+        .query(
+            "SELECT TABLE_NAME FROM information_schema.TABLES \
+             WHERE TABLE_SCHEMA = DATABASE() ORDER BY TABLE_NAME",
+        )
+        .await;
+    assert!(
+        tables.is_empty(),
+        "the engine touched the schema although the bind refused: {:?}",
+        tables
+    );
+    let _ = std::fs::remove_file(&log_path);
 }

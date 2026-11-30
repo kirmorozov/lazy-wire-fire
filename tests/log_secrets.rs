@@ -236,7 +236,7 @@ async fn no_secret_in_the_logs_at_any_level() {
     std::env::set_var("LWF_LOGSECRETS_HEADER_KEY", HEADER_VALUE);
 
     // An S3 bucket on the test server, created as the e2e suite does.
-    let bucket = format!("lwfls{}", std::process::id());
+    let bucket = format!("lwfls{}", common::run_suffix());
     {
         use aws_credential_types::Credentials;
         let creds = Credentials::new("lazywfaccess", S3_SECRET, None, None, "logs");
@@ -661,7 +661,7 @@ async fn no_secret_in_the_logs_sqs() {
     std::env::set_var("LWF_LOGSQ_AK", AWS_AK);
     std::env::set_var("LWF_LOGSQ_SK", AWS_SK);
     std::env::set_var("LWF_LOGSQ_ST", AWS_SESSION);
-    let queue = format!("lwf_logsqs_{}", std::process::id());
+    let queue = format!("lwf_logsqs_{}", common::run_suffix());
     let url = sqs.create(&queue).await;
     db.target(
         "queue",
@@ -839,7 +839,7 @@ async fn no_secret_in_the_logs_kinesis() {
     };
     install();
     let kin = Kinesis::new(&kin_root);
-    let stream = format!("lwf_logkin_{}", std::process::id());
+    let stream = format!("lwf_logkin_{}", common::run_suffix());
     kin.create_stream(&stream).await;
     let db = Db::fresh(&root, "logkn").await;
     db.exec("CREATE TABLE customers (id INT PRIMARY KEY, name VARCHAR(50))")
@@ -1315,7 +1315,7 @@ async fn no_secret_in_the_logs_rabbitmq_stream() {
         Some((h, p)) => (h.to_string(), p.parse::<u16>().expect("stream port")),
         None => (broker.clone(), 5552),
     };
-    let stream = format!("lwf.logsecrets.rmqstream.{}", std::process::id());
+    let stream = format!("lwf.logsecrets.rmqstream.{}", common::run_suffix());
     let env = rabbitmq_stream_client::Environment::builder()
         .host(&host)
         .port(port)
@@ -1451,7 +1451,7 @@ async fn servicebus_secrets_never_appear() {
     std::env::set_var("LWF_LOGSB_PW", SB_PW);
     std::env::set_var("LWF_LOGSB_KEY", SB_KEY);
     install();
-    let q = format!("lwf.logsecrets.servicebus.{}", std::process::id());
+    let q = format!("lwf.logsecrets.servicebus.{}", common::run_suffix());
     let consumer = Sbus::setup(&broker, &q).await;
 
     // The broker's AMQP 1.0 listener takes SASL PLAIN, so this send goes through (`dedup` puts
@@ -1700,7 +1700,7 @@ async fn no_secret_in_the_logs_pubsub() {
     db.exec("CREATE TABLE customers (id INT PRIMARY KEY, name VARCHAR(50))")
         .await;
     tables(&db).await;
-    let topic = format!("lwf_logps_{}", std::process::id());
+    let topic = format!("lwf_logps_{}", common::run_suffix());
     ps.topic(&topic).await;
     ps.subscription(&topic, "logps-s").await;
     std::env::set_var("LWF_LOGPS_SA_KEY", SA_KEY);
@@ -2140,7 +2140,7 @@ async fn no_secret_in_the_logs_kafka() {
         admin.cluster_set("enable_sasl", "false").await;
         sasl_was = Value::Bool(false);
     }
-    let topic = format!("lwf-logkafka-{}", std::process::id());
+    let topic = format!("lwf-logkafka-{}", common::run_suffix());
     let mut broker_state = BrokerRestore {
         root: admin_root.clone(),
         broker: broker.clone(),
@@ -2482,7 +2482,7 @@ async fn no_secret_in_the_logs_eventbridge() {
     };
     install();
     let moto = Moto::new(&moto_root).await;
-    let bus = format!("lwf_logseb_{}", std::process::id());
+    let bus = format!("lwf_logseb_{}", common::run_suffix());
     let url = moto.pipe(&bus, &bus).await;
     let db = Db::fresh(&root, "logeb").await;
     db.exec("CREATE TABLE customers (id INT PRIMARY KEY, name VARCHAR(50))")
@@ -2551,7 +2551,7 @@ async fn no_secret_in_the_logs_sns() {
     };
     install();
     let moto = Moto::new(&moto_root).await;
-    let topic = format!("lwf_logssns_{}", std::process::id());
+    let topic = format!("lwf_logssns_{}", common::run_suffix());
     let url = moto.pipe_topic(&topic, &topic).await;
     let db = Db::fresh(&root, "logsns").await;
     db.exec("CREATE TABLE customers (id INT PRIMARY KEY, name VARCHAR(50))")

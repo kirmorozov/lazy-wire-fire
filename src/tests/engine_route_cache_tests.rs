@@ -33,6 +33,8 @@ fn watched(layout: Arc<Layout>) -> Arc<Watched> {
             update: true,
             delete: true,
         },
+        key_hexes: Vec::new(),
+        hex_keys_sql: Vec::new(),
     })
 }
 

@@ -1,9 +1,10 @@
-//! Test harness: a schema per test, the engine running in-process, a scriptable HTTP target, and
-//! the in-process gRPC server of [`grpc_server`].
+//! Test harness: a schema per test, the engine running in-process, a scriptable HTTP target, the
+//! in-process gRPC server of [`grpc_server`], and the in-process Kafka peer of [`kafka_broker`].
 #![allow(dead_code)]
 
 pub mod fault;
 pub mod grpc_server;
+pub mod kafka_broker;
 
 use std::collections::{BTreeSet, VecDeque};
 use std::net::SocketAddr;
@@ -205,6 +206,47 @@ pub fn test_server_id() -> u32 {
     );
     h.write_u64(SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
     (LO + h.finish() % SPAN) as u32
+}
+
+/// A short lowercase suffix, unique per run and per call site, for the name of a resource that
+/// outlives the test process on a shared emulator: an S3 bucket, a queue, a stream, a topic, an
+/// index — anything on a container that a later run of the suite finds again (the two halves of
+/// `make test-e2e-all` keep one versitygw, and a `KEEP_SERVERS=1` run leaves every service up).
+/// The pid alone is not a unique name: on this host cargo runs each test binary through the
+/// box-queue shim, in its own pid namespace, so every run of a suite carries the same small pid
+/// and `lwf<std::process::id()>` collided between the two halves (2026-11-29, `s3_target`'s
+/// `409 BucketAlreadyExists`). So the suffix hashes the pid together with the nanoseconds since
+/// the epoch and a per-process sequence number, under the key of a fresh `RandomState` (a random
+/// key per process, the same source [`test_server_id`] uses): two processes that hit the same
+/// pid in the same nanosecond still differ, and two call sites of one process never share a
+/// suffix. The result is base36 lower case, at most 13 characters, which every naming rule the
+/// emulators enforce accepts at the end of a name: S3 buckets (lower case letters and digits,
+/// 3–63 characters), SQS queue names (80 characters, a trailing `.fifo` staying last), Kinesis
+/// streams (`[a-zA-Z0-9._-]`, 128) and the index, topic and queue names of the other kinds.
+pub fn run_suffix() -> String {
+    use std::hash::{BuildHasher, Hasher};
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let mut h = std::collections::hash_map::RandomState::new().build_hasher();
+    h.write_u64(u64::from(std::process::id()));
+    h.write_u128(
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0),
+    );
+    h.write_u64(SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
+    const DIGITS: &[u8; 36] = b"0123456789abcdefghijklmnopqrstuvwxyz";
+    let mut v = h.finish();
+    let mut s = Vec::with_capacity(13);
+    loop {
+        s.push(DIGITS[(v % 36) as usize]);
+        v /= 36;
+        if v == 0 {
+            break;
+        }
+    }
+    s.reverse();
+    String::from_utf8(s).unwrap()
 }
 
 pub fn config(db: &Db, extra: &[(&str, &str)]) -> Config {
@@ -604,6 +646,22 @@ enum MockFault {
         status: u16,
         answered: usize,
     },
+    /// Answer every request `ms` after it arrives (design §3's `delay`, T2's two stages: slow but
+    /// answering, then slower than the client's timeout). Every firing is a fault event; an answer
+    /// that lands *after* `over` — the target's own `timeout_ms` — is not a delivery, because the
+    /// engine had already given up on it. Counting one would let the sampler close a phase whose
+    /// confirmation never happened, which is the lie P4 exists to prevent.
+    Delay {
+        ms: u64,
+        over: u64,
+    },
+    /// T4's `cut_mid_answer`: the request is read in full, the response goes out as the head plus
+    /// half the body, and the connection is reset — for the first `n` requests. A cut answer is a
+    /// fault event, never a delivery (design §1 P4).
+    CutMidAnswer {
+        n: usize,
+        fired: usize,
+    },
 }
 
 struct MockState {
@@ -614,6 +672,14 @@ struct MockState {
     /// Full 2xx answers only (P4's delivery record): when the mock answered, and which keys
     /// (`{{join keys ","}}` bodies split on the documented separator) that answer carried.
     deliveries: Vec<(Instant, BTreeSet<String>)>,
+    /// Answers written after the client's own timeout had passed (`delay` mode): they happened,
+    /// and they are not deliveries. Reported by [`Mock::late_answers`].
+    late: u64,
+    /// Times `cut_mid_answer` has fired. Counted where the reset is performed, so a seed that
+    /// claims five half-answers can show five.
+    cuts: u64,
+    /// Times the `delay` mode has answered slowly.
+    delays: u64,
     fault_log: Option<fault::FaultLog>,
     tag: String,
 }
@@ -640,6 +706,9 @@ impl Mock {
             headers: Box::new(|_| Vec::new()),
             fault: MockFault::Live,
             deliveries: Vec::new(),
+            late: 0,
+            cuts: 0,
+            delays: 0,
             fault_log: None,
             tag: "mock".into(),
         }));
@@ -725,6 +794,11 @@ impl Mock {
                                             // respond_nth answers every request (some with 5xx):
                                             // nothing is ever held by it.
                                             MockFault::RespondNth { .. } => false,
+                                            // The two target-class modes answer late or answer
+                                            // half: neither ever freezes a request the way
+                                            // `hold_after` does.
+                                            MockFault::Delay { .. } => false,
+                                            MockFault::CutMidAnswer { .. } => false,
                                             MockFault::Live => false,
                                         }
                                     };
@@ -761,6 +835,10 @@ impl Mock {
                                     .map(|k| k.trim().to_string())
                                     .filter(|k| !k.is_empty())
                                     .collect();
+                                // The tag/method/path the two target-class modes name in their fault-log lines. Taken
+                                // here, while `req` still exists: the handler block below moves
+                                // it into the request log.
+                                let described = format!("{} {}", req.method, req.path);
                                 let (status, body, extra) = {
                                     let mut g = st.lock().unwrap();
                                     let (mut status, body) = (g.handler)(&req);
@@ -798,6 +876,92 @@ impl Mock {
                                     }
                                     (status, body, extra)
                                 };
+                                // The two target-class modes fire here: after the request has been read in full and
+                                // recorded, before any byte of the answer goes out. Both register
+                                // the firing in the harness fault log (design §3), which is what
+                                // makes a duplicate inside their window a legitimate one, and
+                                // neither is ever a delivery (design §1 P4).
+                                let (delay_ms, over_ms, cut_now) = {
+                                    let g = st.lock().unwrap();
+                                    match &g.fault {
+                                        MockFault::Delay { ms, over } => (*ms, *over, false),
+                                        MockFault::CutMidAnswer { n, fired } => (0, 0, *fired < *n),
+                                        _ => (0, 0, false),
+                                    }
+                                };
+                                if cut_now {
+                                    let bytes = body.as_bytes();
+                                    // At least one byte: a half of an empty body would be a clean
+                                    // head-only answer, and T4 is about a body that stops short.
+                                    let half = (bytes.len() / 2).max(1);
+                                    let head = format!(
+                                        "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\n{extra}Content-Length: {}\r\n\r\n",
+                                        bytes.len()
+                                    );
+                                    // ONE lock, one scope, and it closes before the first await
+                                    // (the held-request path above says why): the guard must not
+                                    // live across a `write_all`.
+                                    {
+                                        let mut g = st.lock().unwrap();
+                                        if let MockFault::CutMidAnswer { fired, .. } = &mut g.fault
+                                        {
+                                            *fired += 1;
+                                        }
+                                        g.cuts += 1;
+                                        let msg = format!(
+                                            "mock {} cut_mid_answer fired: {described} answered \
+                                             with the head and {half}/{} body bytes, then RST",
+                                            g.tag,
+                                            bytes.len()
+                                        );
+                                        if let Some(l) = &g.fault_log {
+                                            l.add(msg);
+                                        }
+                                    }
+                                    // Head and half the body, then a reset: the client must see a
+                                    // broken *connection* in the middle of a body it was told to
+                                    // expect. A clean FIN would be a short answer, and T4 is about
+                                    // the IO error, not about a truncated document.
+                                    let _ = s.write_all(head.as_bytes()).await;
+                                    let _ = s.write_all(&bytes[..half]).await;
+                                    let _ = s.flush().await;
+                                    // The half body has to be on the wire before the reset: a
+                                    // linger-0 close discards what the kernel has not sent yet,
+                                    // and a client that saw nothing would report a dead port
+                                    // rather than the mid-body cut the seed is about.
+                                    tokio::time::sleep(Duration::from_millis(50)).await;
+                                    // #[allow]: linger-0 never blocks (as in the held-request path).
+                                    #[allow(deprecated)]
+                                    let _ = s.set_linger(Some(Duration::ZERO));
+                                    return;
+                                }
+                                let mut late = false;
+                                if delay_ms > 0 {
+                                    tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+                                    // Past the client's own timeout the answer is a fault event,
+                                    // not a delivery: the engine had already given up and will
+                                    // retry, and counting this would let the sampler close a phase
+                                    // whose confirmation never happened.
+                                    late = delay_ms > over_ms;
+                                    let mut g = st.lock().unwrap();
+                                    g.delays += 1;
+                                    if late {
+                                        g.late += 1;
+                                    }
+                                    let msg = format!(
+                                        "mock {} delay({delay_ms}) fired: {described} answered \
+                                         {delay_ms} ms after it arrived{}",
+                                        g.tag,
+                                        if late {
+                                            " — past the client's timeout, so not a delivery"
+                                        } else {
+                                            ""
+                                        }
+                                    );
+                                    if let Some(l) = &g.fault_log {
+                                        l.add(msg);
+                                    }
+                                }
                                 let resp = format!(
                             "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\n{extra}Content-Length: {}\r\n\r\n{body}",
                             body.len()
@@ -805,7 +969,7 @@ impl Mock {
                                 if s.write_all(resp.as_bytes()).await.is_err() {
                                     return;
                                 }
-                                if (200..300).contains(&status) {
+                                if (200..300).contains(&status) && !late {
                                     // A delivery: the request the mock answered 2xx *in full*.
                                     st.lock().unwrap().deliveries.push((Instant::now(), keys));
                                 }
@@ -897,6 +1061,53 @@ impl Mock {
         }
     }
 
+    /// Answer every request `ms` after it arrives — design §3's `delay`, and T2's two stages: an
+    /// `ms` under the target's timeout answers late but in time, an `ms` over it answers after the
+    /// engine has given up. `timeout_ms` is the target row's own `timeout_ms`, and an answer later
+    /// than that is a fault event and *not* a delivery: the client had already gone, so treating it
+    /// as delivered would let the sampler close a phase no one ever confirmed.
+    pub fn delay(&self, ms: u64, timeout_ms: u64) {
+        let mut g = self.state.lock().unwrap();
+        g.fault = MockFault::Delay {
+            ms,
+            over: timeout_ms,
+        };
+        if let Some(l) = &g.fault_log {
+            l.add(format!(
+                "mock {} delay({ms} ms, client timeout {timeout_ms} ms) armed",
+                g.tag
+            ));
+        }
+    }
+
+    /// Design §3's `cut_mid_answer` (T4): for the next `n` requests, send the response head and
+    /// half the body, then reset the connection. A half answer is a connection error on the
+    /// client's side, which is the whole point of the seed; it is a fault event, never a delivery.
+    pub fn cut_mid_answer(&self, n: usize) {
+        let mut g = self.state.lock().unwrap();
+        g.fault = MockFault::CutMidAnswer { n, fired: 0 };
+        if let Some(l) = &g.fault_log {
+            l.add(format!("mock {} cut_mid_answer({n}) armed", g.tag));
+        }
+    }
+
+    /// Times the `delay` mode answered slowly — T2's proof the slow stage was a fact at the mock
+    /// and not a mode string nobody armed.
+    pub fn delay_firings(&self) -> u64 {
+        self.state.lock().unwrap().delays
+    }
+
+    /// Times `delay` answered after the client's timeout had passed: real answers the engine never
+    /// received, counted separately because they must not be mistaken for deliveries.
+    pub fn late_answers(&self) -> u64 {
+        self.state.lock().unwrap().late
+    }
+
+    /// Times `cut_mid_answer` fired, counted where the reset is performed.
+    pub fn cut_firings(&self) -> u64 {
+        self.state.lock().unwrap().cuts
+    }
+
     /// Clear the fault mode. Held requests get an RST, never a late answer.
     pub fn heal(&self) {
         let mut g = self.state.lock().unwrap();
@@ -935,34 +1146,36 @@ impl Mock {
 /// path: the write goes over such a connection, the engine reads the binlog those commits land
 /// in, and a server that answers slowly slows all of it down. That says more than the run-queue
 /// depth of the box does. `None` when there is no server to ask.
+///
+/// Every call measures anew: it is the load probe of the moment, and callers that poll it
+/// throttle themselves (`wait_scale` does, at its 5 s probe period). Measuring once and keeping
+/// the answer for a whole suite is exactly what let a box that got busy mid-suite keep
+/// idle-box deadlines (the `sql_targets` flake of 2026-11-26, F-4).
 pub fn db_rtt() -> Option<Duration> {
-    static RTT: OnceLock<Option<Duration>> = OnceLock::new();
-    *RTT.get_or_init(|| {
-        let dsn = root_dsn()?;
-        // A thread with a runtime of its own: this is called from inside the test's runtime.
-        std::thread::spawn(move || {
-            let probe = async move {
-                let mut worst = Duration::ZERO;
-                for _ in 0..3 {
-                    let t = Instant::now();
-                    let url = format!("{dsn}/?prefer_socket=false");
-                    let mut c = mysql_async::Conn::new(Opts::from_url(&url)?).await?;
-                    let _: Vec<i8> = c.query("SELECT 1").await?;
-                    quit(c).await;
-                    worst = worst.max(t.elapsed());
-                }
-                Ok::<_, mysql_async::Error>(worst)
-            };
-            tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-                .ok()?
-                .block_on(probe)
-                .ok()
-        })
-        .join()
-        .unwrap_or_default()
+    let dsn = root_dsn()?;
+    // A thread with a runtime of its own: this is called from inside the test's runtime.
+    std::thread::spawn(move || {
+        let probe = async move {
+            let mut worst = Duration::ZERO;
+            for _ in 0..3 {
+                let t = Instant::now();
+                let url = format!("{dsn}/?prefer_socket=false");
+                let mut c = mysql_async::Conn::new(Opts::from_url(&url)?).await?;
+                let _: Vec<i8> = c.query("SELECT 1").await?;
+                quit(c).await;
+                worst = worst.max(t.elapsed());
+            }
+            Ok::<_, mysql_async::Error>(worst)
+        };
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .ok()?
+            .block_on(probe)
+            .ok()
     })
+    .join()
+    .unwrap_or_default()
 }
 
 /// How much longer every deadline of this harness allows than an idle box needs.
@@ -977,14 +1190,51 @@ pub fn db_rtt() -> Option<Duration> {
 /// a quiet machine and on CI these are exactly the old deadlines, and it never goes above 8, so a
 /// condition that really never comes still fails — minutes later at the worst, with the allowance
 /// it used in the message.
+///
+/// The measurement is taken *while the suite runs*, not once at its start: a suite is one process
+/// of several minutes, and the work of other projects can arrive long after the first wait (that
+/// is how F-4 flaked: the scale was frozen at 1.0 while a loaded box doubled the wall time of a
+/// later wait). A probe runs at most every 5 s, and the scale is the highest sample of the last
+/// 45 s — a load spike covers the waits that follow it, a box quiet throughout still measures
+/// exactly 1. The probe blocks its caller for its own duration (a few ms on an idle server, a
+/// failed one short of that), so it must stay throttled.
 pub fn wait_scale() -> f64 {
-    static SCALE: OnceLock<f64> = OnceLock::new();
-    *SCALE.get_or_init(|| {
-        let told = std::env::var("LAZYWF_TEST_WAIT_SCALE")
-            .ok()
-            .and_then(|v| v.trim().parse::<f64>().ok());
+    /// How often the load probe may run at most.
+    const PROBE_TTL: Duration = Duration::from_secs(5);
+    /// How long a sample keeps counting.
+    const SAMPLE_WINDOW: Duration = Duration::from_secs(45);
+
+    struct Scale {
+        /// The samples of the window, oldest first.
+        samples: VecDeque<(Instant, f64)>,
+        /// The earliest a new probe may run; `None` until the first has.
+        next_probe: Option<Instant>,
+        /// The last scale written out, so the line appears when the number moves.
+        printed: f64,
+    }
+
+    static SCALE: Mutex<Scale> = Mutex::new(Scale {
+        samples: VecDeque::new(),
+        next_probe: None,
+        printed: -1.0,
+    });
+
+    // The operator's word beats any measurement, as it always has.
+    if let Some(told) = std::env::var("LAZYWF_TEST_WAIT_SCALE")
+        .ok()
+        .and_then(|v| v.trim().parse::<f64>().ok())
+    {
+        return told.clamp(1.0, 8.0);
+    }
+
+    let mut g = SCALE.lock().expect("the wait scale samples");
+    let now = Instant::now();
+    let mut probe = None;
+    if g.next_probe.is_none_or(|t| now >= t) {
+        g.next_probe = Some(now + PROBE_TTL);
         // A connect, a query and a disconnect of one of these servers: 1-3 ms when it is idle.
-        let from_server = db_rtt().map_or(1.0, |r| r.as_secs_f64() / 0.005);
+        let rtt = db_rtt();
+        let from_server = rtt.map_or(1.0, |r| r.as_secs_f64() / 0.005);
         let from_host = std::fs::read_to_string("/proc/loadavg")
             .ok()
             .and_then(|s| {
@@ -995,15 +1245,32 @@ pub fn wait_scale() -> f64 {
             .zip(std::thread::available_parallelism().ok())
             .map(|(load, cores)| load / cores.get() as f64)
             .unwrap_or(1.0);
-        let s = told
-            .unwrap_or_else(|| from_server.max(from_host))
-            .clamp(1.0, 8.0);
-        eprintln!(
-            "wait scale: {s} (server round trip {:?}, host load per core {from_host:.2})",
-            db_rtt()
-        );
-        s
-    })
+        g.samples.push_back((now, from_server.max(from_host)));
+        while g
+            .samples
+            .front()
+            .is_some_and(|(t, _)| now - *t > SAMPLE_WINDOW)
+        {
+            g.samples.pop_front();
+        }
+        probe = Some(format!(
+            "server round trip {rtt:?}, host load per core {from_host:.2}"
+        ));
+    }
+    let s = g
+        .samples
+        .iter()
+        .map(|(_, s)| *s)
+        .fold(1.0_f64, f64::max)
+        .clamp(1.0, 8.0);
+    if (s - g.printed).abs() >= 0.5 {
+        g.printed = s;
+        match probe {
+            Some(p) => eprintln!("wait scale: {s} ({p})"),
+            None => eprintln!("wait scale: {s}"),
+        }
+    }
+    s
 }
 
 /// The time to allow for a condition that is expected within `base` on an idle box.

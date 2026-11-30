@@ -161,6 +161,11 @@ Environment variables:
 
 Rules, triggers and targets: [docs/reference.md](docs/reference.md).
 
+Running it in production — one active instance and its standby, the source server's settings and
+timeouts, what to alert on, what a restart costs: [docs/deployment.md](docs/deployment.md). What a
+release may change without a new major version, and how the tool's tables are created at start:
+[docs/compatibility.md](docs/compatibility.md).
+
 ## Upgrading to 0.3.0
 
 0.3.0 hardens four defaults. What each one changes, what you meet if you do nothing, and the
@@ -210,6 +215,10 @@ triggers. To filter for dropped keys in a log pipeline, match the top-level `tar
 
 ## Operations
 
+* The production lines are together in [docs/deployment.md](docs/deployment.md): one active instance
+  per schema and instance name and what a standby does while it waits, the source server's binlog
+  settings and timeouts and what a half-open session costs, what to alert on from `/metrics` and
+  `/status`, and what survives a restart.
 * SIGTERM stops gracefully: running actions finish (up to `LAZYWF_STOP_GRACE_MS`), positions are
   saved, exit 0. A non-zero exit means a real failure (bad configuration, lost instance lock,
   missing privileges), and two of them name themselves as they happen: a SIGTERM handler that
@@ -218,7 +227,10 @@ triggers. To filter for dropped keys in a log pipeline, match the top-level `tar
   configuration gets, because an engine that cannot be told to stop must not run — and a panicked
   engine task prints `lazywf: the engine task panicked; see the message above` on stderr before
   exit 1. Every other exit code is unchanged.
-* `/livez`: the main loop turns. `/readyz`: this instance is active and streaming. `/status`:
+* `/livez`: the main loop turns — a control statement of the engine's own that never answers cannot
+  take it down: the stream keeps going and container health stays green through such a stall
+  ([the control connection](docs/reference.md#the-control-connection)). `/readyz`: this instance is
+  active and streaming. `/status`:
   per rule the position, lag, pending keys, reset state, counters and errors (JSON,
   [the fields](docs/reference.md#status)); with `LAZYWF_HEALTH_TOKEN` set it answers 401 with
   `WWW-Authenticate: Bearer` unless the request carries `Authorization: Bearer <token>`
@@ -227,7 +239,12 @@ triggers. To filter for dropped keys in a log pipeline, match the top-level `tar
   never breaks container health.
 * `SELECT * FROM lazy_wire_fire_status`: positions, lag, `reset_state`, `last_error`.
 * `UPDATE lazy_wire_fire_rule SET reset_requested = 1 WHERE name = …` re-runs a rule's reset
-  steps; the tool sets it back to 0 when they succeeded.
+  steps; the tool sets it back to 0 when they succeeded. A 1 raised while a reset that started on
+  its own is still running starts those steps over from the first one, and the keys of the step it
+  stood in go out again (at-least-once, like every step); a 1 raised while a finished reset waits
+  to clear the flag runs them again instead of being erased. Writing 1 over a leftover 1 makes no
+  row event, so it is not a request: raise the flag again once `reset_state` says `done`
+  ([Reset steps](docs/reference.md#reset-steps)).
 * A new rule's first reset runs its reset steps in the background; a `for_each: snapshot` step
   reads every key of `snapshot_keys_sql`, so on a large source the destination matches only as
   that goes. Watch it in the `reset` field of `/status` (`pending: …`, `running: step i/n …`,
@@ -271,7 +288,9 @@ docker buildx imagetools inspect ghcr.io/kirmorozov/lazy-wire-fire:edge --format
 
 Releases: bump `version` in `Cargo.toml`, merge, push a `vX.Y.Z` tag. CI publishes it once every
 blocking job passes, the search engines included, and fails it when `lazywf --version` does not
-match the tag. Pre-release tags (`v1.2.0-rc.1`) publish only `1.2.0-rc.1`.
+match the tag. Pre-release tags (`v1.2.0-rc.1`) publish only `1.2.0-rc.1`. What a release may change
+without a new major version, and what an operator does by hand at an upgrade because the tool runs
+no migration, is the contract in [docs/compatibility.md](docs/compatibility.md).
 
 ## Supported servers
 
@@ -314,15 +333,17 @@ RDS for MySQL's default parameter group, so it also tests the commit fence.
 On a MySQL-family server without GTIDs (Oracle MySQL and Percona Server) the visibility fence is
 the commit fence — one write to lazywf's own table, exact when commits are in binlog order, with a
 `LAZYWF_VISIBILITY_DELAY_MS` fallback ([server setup](docs/server-setup.md#binlog-settings)).
-MariaDB 11.4 and newer leave `VIRTUAL` generated columns out of their `UPDATE` and `DELETE` row
-images — the server's own behaviour — while the table map still names them, and the reader pairs
-an image's values with the columns by position, so such a column and every column after it would
-read as its neighbour's value. A trigger that reads one of them (`changed_columns`, the key or a
-`keys_sql` parameter) is therefore refused, and so is one whose key is a Handlebars template, which
-may name any column; the rule carries the reason as its `last_error`. Columns before the first
-`VIRTUAL` column and `STORED` generated columns are unaffected, as are MySQL, Percona and MariaDB
-before 11.4, whose images carry those columns. The restriction lifts when the reader learns to
-decode the short images ([reference → Triggers](docs/reference.md#triggers)).
+MariaDB 11.4 and newer leave generated columns of either kind (`VIRTUAL` or `STORED`) out of their
+`UPDATE` and `DELETE` row images — the server's own behaviour — while the table map still names
+them, and the reader pairs an image's values with the columns by position, so such a column and
+every column after it would read as its neighbour's value. A trigger that reads one of them
+(`changed_columns`, the key or a `keys_sql` parameter) is therefore refused, and so is one whose
+key is a Handlebars template, which may name any column; the rule carries the reason as its
+`last_error`. Columns standing before the first generated column are unaffected on every server;
+on MariaDB 11.4 and newer a `STORED` column is left out like a `VIRTUAL` one, so a rule cannot key
+on it there either. MySQL, Percona and MariaDB before 11.4 are unaffected: their images carry
+those columns. The restriction lifts when the reader learns to decode the short images
+([reference → Triggers](docs/reference.md#triggers)).
 Dropped as end of life: Percona Server 8.0 (no RDS edition). MariaDB 10.6 leaves the matrix after
 2026-12-31.
 
@@ -362,7 +383,7 @@ refuses one.
 make test                      # unit tests
 make test-grpc                 # the grpc streaming suite alone (the kind's client against an in-process h2 server; `make test` runs it too)
 make servers                   # MySQL 8.4, MariaDB 10.11, Redis, Valkey, PostgreSQL, S3 (docker)
-make test-e2e                  # integration tests on MySQL 8.4; test-e2e-all: MySQL 8.4 and MariaDB 10.11
+make test-e2e                  # integration tests on MySQL 8.4; test-e2e-all: MySQL 8.4 and MariaDB 10.11, and on each the twelve unit tests that need a live server
 make test-matrix               # every other blocking line of "Supported servers", one at a time
 make test-prerelease           # the advisory MariaDB 13.1 RC and 13.2 preview
 make test-e2e-search           # OpenSearch, Elasticsearch 7 and 8, one at a time
@@ -372,6 +393,16 @@ make coverage                  # unit tests + e2e under cargo-llvm-cov 0.9.1 int
 docker buildx build -t lazywf:dev --load .   # static musl binary on distroless
 make docker-smoke docker-e2e   # the loaded lazywf:dev: no shell, uid 65532; a row fires through Redis
 ```
+
+Twelve of the unit tests build a real `Engine` and so need a server: the fire gate's last-instant
+read, the bound on a flush's allocations, the `load_docs` chunk, and the four XA commit-fence tests.
+Without `LAZYWF_TEST_DSN` they skip, which is all `make test` and CI's unit job ever showed them —
+so `test-e2e-all` runs them on each server's own DSN, before that server's e2e run and inside the
+same suite lock, under `LAZYWF_TEST_REQUIRE_DSN=1`: on such a run a gated test that finds no DSN
+**fails** rather than passing by skipping (`crate::test_dsn`, which has a test of its own, so
+neither direction of the flag can pass vacuously). A test that skips for a reason of its own keeps
+its skip and its own message: one half of the XA commit fence belongs to the other flavor and says
+so.
 
 The integer key sets have two backends: a hash set by default, and 64-bit roaring bitmaps
 behind the `roaring` Cargo feature (`cargo build --release --features roaring`). `make test`
@@ -383,10 +414,22 @@ key); the default is what the integration suite and the published image use.
 On macOS the test servers (`make servers`) need Docker. On Windows, develop inside WSL 2, with
 Docker for the test servers.
 
+The compose project these targets bring up has fixed container names and fixed host ports, so it is
+one host's resource rather than a run's own: every target that brings it up or runs its tests
+against it — `servers`, `servers-down`, `test-e2e`, `test-e2e-all`, `test-e2e-search`,
+`test-e2e-queues`, `test-e2e-pgsrc`, `test-chaos`, `test-chaos-all`, `test-matrix`
+(`test-prerelease` delegates to it), `coverage-e2e`, `docker-e2e` — holds one **suite lock** for its
+whole body, `up`, tests and teardown alike, so two runs take turns instead of colliding on a port or
+recreating each other's containers. The lock is `tmp/out/lwf-heavy-suite.lock` of the main checkout
+(`SUITE_LOCK=` moves it), which is why the worktrees of one repository queue behind each other;
+`make` prints what it is waiting for, and a caller that already holds the lock —
+`LWF_HEAVY_HELD=1`, or the file open on an inherited descriptor — is never made to wait for itself.
+
 CI ([ci.yml](.github/workflows/ci.yml)) runs on every push and pull request, weekly and on demand:
 lint, unit tests (with the grpc streaming suite: `make test` runs `make test-grpc`), the
-integration suite on the default servers (Varnish included), on every other server (one runner
-each, pre-releases advisory), with the search engines, with the queue
+integration suite on the default servers (Varnish included; the twelve unit tests that need a live
+server run there too, one run per server, so one that skipped fails CI), on every other server (one
+runner each, pre-releases advisory), with the search engines, with the queue
 emulators (SQS, Kinesis, AMQP, Service Bus, RabbitMQ Streams, Pub/Sub, SMTP, Kafka (Redpanda),
 EventBridge (moto) and SNS (moto)), with the PostgreSQL source tests (`make test-e2e-pgsrc` in
 the advisory `postgres-src` job: the pgoutput `pg_*` tests against a logical-decoding

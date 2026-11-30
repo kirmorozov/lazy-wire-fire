@@ -3,7 +3,7 @@
 # are tested and why: README "Supported servers".
 #
 #   make servers             # the default set: MySQL 8.4, MariaDB 10.11 and the targets
-#   make test-e2e-all        # the integration tests on both
+#   make test-e2e-all        # the integration tests on both, and the unit tests that need a server
 #   make test-matrix         # every other required line (profile `matrix`), one at a time
 #   make test-prerelease     # the advisory MariaDB RC and preview (profile `prerelease`)
 #   docker compose -f docker-compose.test.yml --profile search up -d --wait    # + OpenSearch, Elasticsearch 8 / 7
@@ -53,7 +53,7 @@ services:
     healthcheck: { test: ["CMD", "redis-cli", "-a", "redispw", "ping"], interval: 2s, retries: 30 }
 
   valkey:
-    image: valkey/valkey:8.1.11-alpine
+    image: valkey/valkey:8.1.12-alpine
     network_mode: bridge
     command: ["valkey-server", "--save", "", "--appendonly", "no",
               "--user", "default", "off", "--user", "lazywf", "on", ">valkeypw", "~*", "&*", "+@all"]
@@ -151,7 +151,7 @@ services:
   # pinned by digest; ~1.1 GB). Not started by `make servers`: `docker compose -f
   # docker-compose.test.yml --profile pubsub up -d --wait pubsub-emulator`. REST and gRPC on 8085.
   pubsub-emulator:
-    image: gcr.io/google.com/cloudsdktool/google-cloud-cli@sha256:0114e8ce2b8405f08d55d080ea9e45897d99e2bf0865c29f2ae25d2ee9421645
+    image: gcr.io/google.com/cloudsdktool/google-cloud-cli@sha256:a93b21b913b5707798577fdc0c1ec6487c045cd4993f4c1d162f2191af4a4e15
     network_mode: bridge
     profiles: ["pubsub"]
     command: ["gcloud", "beta", "emulators", "pubsub", "start", "--host-port=0.0.0.0:8085", "--project=lwf-test"]
@@ -165,7 +165,7 @@ services:
   # shared host must not keep. Kafka on 34564, the admin API on 34567, the RPC on 34568: 34565
   # and 34566 are Mailpit's (the `smtp` service), and `make test-e2e-queues` runs both.
   kafka:
-    image: redpandadata/redpanda:v26.1.20@sha256:8c94f3135dcb94736744aea8fae1ca46c46c7d26ad219cb2e2c10defbe884872
+    image: redpandadata/redpanda:v26.1.21@sha256:5e6cb499a81db038c810eaad24ed5bd9c979b6627b68b19084f0256cfb4a692e
     profiles: ["kafka"]
     network_mode: host
     entrypoint: ["/bin/sh", "-c"]
@@ -187,13 +187,13 @@ services:
   # 34569: the queue emulators take 34560-34567 and Redpanda's RPC 34568, and
   # `make test-e2e-queues` runs them all.
   moto:
-    image: motoserver/moto:5.2.5@sha256:59a1965d845249b04def37a0e2565f9cc6c44543cb89b68e90f28f344b3b0d1a
+    image: motoserver/moto:5.2.6@sha256:344e076f31ad1f5ff1ec4492f741e7d42911d1c7a1ef9b1590f56c340b968513
     network_mode: bridge
     profiles: ["eventbridge", "sns"]
     ports: ["127.0.0.1:34569:5000"]
 
   opensearch:
-    image: opensearchproject/opensearch:2.19.7
+    image: opensearchproject/opensearch:2.19.8
     network_mode: bridge
     profiles: ["search"]
     environment:
@@ -380,3 +380,36 @@ services:
     environment: { MARIADB_ROOT_PASSWORD: root }
     ports: ["127.0.0.1:34132:3306"]
     healthcheck: { test: ["CMD", "mariadb", "--protocol=TCP", "-h127.0.0.1", "-uroot", "-proot", "-e", "SELECT 1"], interval: 2s, retries: 60 }
+
+  # ---- profile `fences`: servers started with the settings the visibility fence branches on --
+  # The tests that need them (tests/e2e.rs, `fence_*`) skip when the port answers nothing;
+  # start them with
+  #   docker compose -f docker-compose.test.yml --profile fences up -d --wait mysql80-noorder mariadb1011-nobin
+  # Nothing here is a runtime `SET GLOBAL`: the answers are what the server was STARTED with.
+  #
+  # MySQL 8.0 with binlog_order_commits OFF (it cannot coexist with GTIDs, so GTIDs stay off, as
+  # on `mysql80`): the commit-fence probe answers Unordered and flushes fall back to
+  # LAZYWF_VISIBILITY_DELAY_MS — the one server whose probe sees the variable present and OFF.
+  mysql80-noorder:
+    image: mysql:8.0.46
+    network_mode: bridge
+    profiles: ["fences"]
+    command: ["--server-id=1", "--log-bin=binlog", "--binlog-row-metadata=FULL",
+              "--binlog-order-commits=OFF", "--max-connections=500",
+              "--innodb-buffer-pool-size=128M", "--performance-schema=OFF"]
+    environment: { MYSQL_ROOT_PASSWORD: root }
+    ports: ["127.0.0.1:34185:3306"]
+    healthcheck: { test: ["CMD", "mysqladmin", "ping", "-h127.0.0.1", "-uroot", "-proot", "--silent"], interval: 2s, retries: 60 }
+
+  # MariaDB 10.11 with no binary log at all: it reports no `binlog_snapshot_%` pair (empty file),
+  # so the watermark flavor rules the consistent-snapshot fence out and the fence memoizes that
+  # (see `action::fence` and its `snapshot_fence`). No engine runs here (no row events to read);
+  # only direct fence calls do.
+  mariadb1011-nobin:
+    image: mariadb:10.11.19
+    network_mode: bridge
+    profiles: ["fences"]
+    command: ["--server-id=1", "--max-connections=500", "--innodb-buffer-pool-size=128M"]
+    environment: { MARIADB_ROOT_PASSWORD: root }
+    ports: ["127.0.0.1:34191:3306"]
+    healthcheck: { test: ["CMD", "healthcheck.sh", "--connect", "--innodb_initialized"], interval: 2s, retries: 60 }

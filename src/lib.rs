@@ -51,7 +51,10 @@ pub mod sign;
 // is the candidate); the allow is what keeps the copy unedited, and everything under
 // `src/source/**` is copy set, so it can never hide a lazywf-owned item. (Same arrangement as the
 // `dialect` seam above, and the `#![allow(dead_code)]` copy-set files write for themselves.)
-#[allow(dead_code)]
+// Since lazyview aa6e514 the fence's `gtid_wait` also reaches lazywf as a `pub(crate)` re-export in
+// `percona.rs` — rustc lints an unused import as `unused_imports`, not `dead_code`, so the allow
+// carries that too: same reason, same copy-set scope, the copy stays byte for byte.
+#[allow(dead_code, unused_imports)]
 pub mod source;
 pub mod sql;
 pub mod sqlwire;
@@ -72,3 +75,11 @@ mod alloc_measure;
 #[cfg(test)]
 #[path = "tests/poison.rs"]
 mod poison;
+
+/// The one gate a unit test that needs the suite's server passes through: `LAZYWF_TEST_DSN`, and
+/// the `LAZYWF_TEST_REQUIRE_DSN` switch that turns a skip on a run which promised a server into a
+/// failure. Every DSN-gated test of the lib takes it, so no run can let one pass by skipping
+/// quietly (see the file for why the copies it replaced were invisible on CI).
+#[cfg(test)]
+#[path = "tests/test_dsn.rs"]
+mod test_dsn;

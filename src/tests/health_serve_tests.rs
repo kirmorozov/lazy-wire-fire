@@ -54,25 +54,15 @@ async fn endpoint(h: Arc<Health>) -> (SocketAddr, tokio::task::JoinHandle<()>) {
     (addr, tokio::spawn(serve_listener(listener, h)))
 }
 
-/// The same through the public [`serve`], which binds the address itself: the entry point the
-/// process actually starts. The number comes from a listener dropped at once, so a competitor
-/// that takes it in the gap leaves `serve` in its retry sleep — then the try is abandoned and
-/// another number taken.
+/// The same through the public [`serve`], over the listener the process's startup would have
+/// bound through [`serve`]'s companion [`bind`](super::bind_endpoint) — the entry point the
+/// process actually starts on. The bind belongs to the startup now (a refused one stops it,
+/// naming the setting), and a port of the kernel's choosing cannot be taken in a gap, so the
+/// number-dropping retry loop this helper used is gone with the retry it guarded.
 async fn served(h: Arc<Health>) -> (SocketAddr, tokio::task::JoinHandle<()>) {
-    for _ in 0..5 {
-        let spare = TcpListener::bind("127.0.0.1:0").await.expect("a free port");
-        let addr = spare.local_addr().expect("its address");
-        drop(spare);
-        let task = tokio::spawn(serve(addr, h.clone()));
-        for _ in 0..200 {
-            if TcpStream::connect(addr).await.is_ok() {
-                return (addr, task);
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-        task.abort();
-    }
-    panic!("the health endpoint never listened on a port of its own")
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("a free port");
+    let addr = listener.local_addr().expect("its address");
+    (addr, tokio::spawn(serve(listener, addr, h)))
 }
 
 /// Sends `request` as written and returns the whole answer.
@@ -446,5 +436,133 @@ async fn a_poisoned_health_lock_still_serves_status_and_readyz() {
         String::from_utf8_lossy(&body),
         STATUS_BODY,
         "/status renders the pre-panic document, byte for byte"
+    );
+}
+
+/// A `MakeWriter` into a shared buffer, for reading back what a subscriber wrote (the shape
+/// of `src/main.rs`'s and `src/tests/engine.rs`'s).
+#[derive(Clone, Default)]
+struct Captured(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+impl std::io::Write for Captured {
+    fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(b);
+        Ok(b.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for Captured {
+    type Writer = Captured;
+    fn make_writer(&'a self) -> Captured {
+        self.clone()
+    }
+}
+
+/// Runs `run` under a subscriber of its own and hands back what it wrote.
+fn logged<T>(run: impl FnOnce() -> T) -> (T, String) {
+    let out = Captured::default();
+    let sub = tracing_subscriber::fmt()
+        .with_writer(out.clone())
+        .with_ansi(false)
+        .finish();
+    let t = tracing::subscriber::with_default(sub, run);
+    let log = String::from_utf8(out.0.lock().unwrap().clone()).unwrap();
+    (t, log)
+}
+
+/// The refused bind, for both variables it is ever asked for: the error comes back to the
+/// caller (who stops the startup), and the log carries the ONE `error!` line that names the
+/// variable, the address and what the OS said, with the plain hint — and nothing retries,
+/// and no endpoint line is said for a listener that never listened.
+#[test]
+fn a_held_port_is_refused_once_naming_variable_address_and_cause() {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    for var in ["LAZYWF_HEALTH_ADDR", "LAZYWF_METRICS_ADDR"] {
+        let held = std::net::TcpListener::bind("127.0.0.1:0").expect("a port to hold");
+        let addr = held.local_addr().expect("its address");
+        let (res, log) = logged(|| rt.block_on(bind_endpoint(var, addr)));
+        let e = res.expect_err("the port is held by this test: the bind must fail");
+        assert_eq!(
+            e.kind(),
+            std::io::ErrorKind::AddrInUse,
+            "{var} {addr}: the refusal must reach the caller intact, not only the log"
+        );
+        assert!(
+            log.contains(&format!("{var}={addr}: cannot listen:")),
+            "one error line naming the variable and the address ({var}):\n{log}"
+        );
+        assert!(
+            log.contains("Address already in use"),
+            "the line quotes the OS's own reason — it names the cause ({var}):\n{log}"
+        );
+        assert!(log.contains("ERROR"), "an error, not a warning:\n{log}");
+        assert!(
+            log.contains(
+                "(the port is in use or not permitted; choose a free address, or set it to `off`)"
+            ),
+            "and carries the plain hint ({var}):\n{log}"
+        );
+        assert_eq!(
+            log.matches("cannot listen").count(),
+            1,
+            "one line, made once — no retry loop ({var}):\n{log}"
+        );
+        assert!(!log.contains("retrying"), "nothing retries ({var}):\n{log}");
+        assert!(
+            !log.contains("endpoint on"),
+            "no endpoint line for a bind that did not happen ({var}):\n{log}"
+        );
+    }
+}
+
+/// The other half of what the endpoint line means: `health endpoint on http://…` is printed
+/// when a bind worked and the accept loop took over the listener — and only then, with the
+/// address the listener actually holds.
+#[test]
+fn the_endpoint_line_is_said_after_a_bind_that_worked() {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let h = Arc::new(Health::default());
+    let out = Captured::default();
+    let sub = tracing_subscriber::fmt()
+        .with_writer(out.clone())
+        .with_ansi(false)
+        .finish();
+    let said = |out: &Captured| {
+        String::from_utf8_lossy(&out.0.lock().unwrap().clone()).contains("health endpoint on")
+    };
+    let addr = tracing::subscriber::with_default(sub, || {
+        rt.block_on(async {
+            let listener = bind_endpoint("LAZYWF_HEALTH_ADDR", ([127, 0, 0, 1], 0).into())
+                .await
+                .expect("the kernel's chosen port is free");
+            let addr = listener.local_addr().expect("its address");
+            let task = tokio::spawn(serve(listener, addr, h));
+            for _ in 0..400 {
+                if said(&out) {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            task.abort();
+            addr
+        })
+    });
+    let log = String::from_utf8(out.0.lock().unwrap().clone()).unwrap();
+    assert!(
+        log.contains(&format!("health endpoint on http://{addr}")),
+        "the line says what listened, with the bound address:\n{log}"
+    );
+    assert!(
+        !log.contains("ERROR"),
+        "a working bind takes no error path:\n{log}"
     );
 }

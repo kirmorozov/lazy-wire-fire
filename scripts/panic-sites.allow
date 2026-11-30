@@ -21,9 +21,7 @@ src/action.rs	f.failed_keys.extend(keys[a..b].iter().cloned());	4
 src/action.rs	f.keys_done += (b - a) as u64;
 src/action.rs	f.rejected.push((keys[a].clone(), format!("{e:#}")));	2
 src/action.rs	for (a, b) in &parts[n + 1..] {
-src/action.rs	for c in &chunks[n + 1..] {
 src/action.rs	if book_items(&keys[a..b], items, f) {
-src/action.rs	let unit = std::mem::take(&mut chunks[i]);
 src/action.rs	r.unwrap()
 src/aws.rs	Value::Number(n) => n.as_u64().map(|n| n as usize),
 src/aws.rs	if b[i] == b'%' && i + 2 < b.len() {
@@ -59,17 +57,19 @@ src/docs.rs	row[i] = parse_json(std::mem::take(&mut row[i]));
 src/docs.rs	row[ms[0].0].clone()
 src/docs.rs	self.groups[*g].clone(),
 src/engine.rs	"pending_keys": st.buffer.pending_keys() as u64,
+src/engine.rs	(crate::time::unix_now() as i64 + self.offset).max(0) as u64
 src/engine.rs	*done += batch.take().map_or(0, |b| b.len() as u64);
 src/engine.rs	.expect("a Full-key trigger means the table has objects");
 src/engine.rs	.expect("begin moved the pending ids into the generation");
 src/engine.rs	.expect("inserted just above if it was missing");
 src/engine.rs	.with_constraints(PoolConstraints::new(0, cfg.pool_size).expect("0 <= max"))
+src/engine.rs	format!("{:08x}", (h.finish() & 0xffff_ffff) as u32)
 src/engine.rs	info!(rule = %d.rule, "reset step {}: {} stray keys", run.step + 1, per_ep.iter().map(|s| s.len() as u64).sum::<u64>());
 src/engine.rs	let (Some(b), Some(a)) = (images[0], images[1]) else {
 src/engine.rs	let Some(img) = images[ii] else {
 src/engine.rs	let chunk = pending.clone().expect("set above");	2
 src/engine.rs	let moved_away = pairs[..k].iter().any(|(f, _)| f == to);
-src/engine.rs	let obj = objs[ii].get_or_insert_with(|| w.layout.object(img)).clone();
+src/engine.rs	let obj = objs[hex as usize][ii]
 src/engine.rs	let pos = self.rule_pos(&self.rules[name]);
 src/engine.rs	let reset = json!({"step": rule.def.reset_steps[i].name, "keys": []});
 src/engine.rs	let reset = json!({"step": rule.def.reset_steps[i].name, "keys": chunk});
@@ -87,6 +87,7 @@ src/engine.rs	m.set_pending(st.buffer.pending_keys() as u64);
 src/engine.rs	matches!(rule.triggers[*i].key, Some(KeyTemplate::Full(_)))
 src/engine.rs	reg.set_binlog_lag(self.stream_lag_ms() as f64 / 1000.0);
 src/engine.rs	rules.get_mut(name).expect("present").buffer.locate(k);	2
+src/engine.rs	self.clock.offset = src_now.saturating_sub(crate::time::unix_now() as i64);
 src/engine.rs	st.counters.select_ms = fired.select_time.as_millis() as u64;
 src/health.rs	buf.extend_from_slice(&chunk[..n]);
 src/http.rs	Some((i, _)) => format!("{}…", &s[..i]),
@@ -134,6 +135,8 @@ src/response.rs	let c = self.cond.as_ref().expect("a condition");
 src/rows.rs	Ok(i) if i <= labels.len() => Value::String(labels[i - 1].clone()),
 src/rows.rs	Value::from((*i as u64) & mask)
 src/rows.rs	let have = tme.map(|t| t.columns_count() as usize);
+src/rows.rs	s.push(DIGITS[usize::from(x & 0x0F)] as char);
+src/rows.rs	s.push(DIGITS[usize::from(x >> 4)] as char);
 src/secrets.rs	Some(at) => format!("{head}***@{}", &rest[at + 1..]),
 src/secrets.rs	Some(i) => (&s[..i + 3], &s[i + 3..]),
 src/secrets.rs	diff |= (x ^ y) as usize;
@@ -253,7 +256,6 @@ src/targets/servicebus.rs	_ => out[i] = Some(Outcome::Transient(format!("the sen
 src/targets/servicebus.rs	if out[i].is_some() {
 src/targets/servicebus.rs	let inner = slot.as_mut().expect("opened above");
 src/targets/servicebus.rs	let m = &self.msgs[i];
-src/targets/servicebus.rs	out[i] = Some(Outcome::Refused("the message could not be encoded".into()));
 src/targets/servicebus.rs	out[i] = Some(Outcome::Refused(why.clone()));
 src/targets/smtp.rs	Ok(n as usize)
 src/targets/smtp.rs	Some(i) => (&s[..i], &s[i + 1..]),

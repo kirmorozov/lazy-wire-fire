@@ -11,7 +11,7 @@ use anyhow::{anyhow, bail, Context, Result};
 use futures_util::stream::{self, StreamExt, TryStreamExt};
 use mysql_async::prelude::*;
 use mysql_async::{Conn, Params, Pool, Row, Value as My};
-use serde_json::{json, Value};
+use serde_json::{json, Map, Value};
 use tokio::sync::Mutex as TokioMutex;
 use tracing::warn;
 
@@ -145,6 +145,39 @@ fn warn_once(flag: &AtomicBool) -> bool {
     !flag.swap(true, Ordering::Relaxed)
 }
 
+/// One IO step of [`fence`] with the control connection's statement bound
+/// ([`crate::engine::CONTROL_STATEMENT_TIMEOUT`], because it is the same fault). The fence
+/// runs on the main account's pool (`LAZYWF_DSN`) — the role the control connection holds —
+/// so the held endpoint that stalls a control statement (backlog E-1) hangs `get_conn` and
+/// every statement on the connection it handed back in exactly the same way. Left unbounded,
+/// the flush that fences before firing never fires: its job task is lost for the outage, the
+/// keys sit in the buffer, and the engine has no answer to give. Bounded, a step that never
+/// answers is the transient failure the callers already have for a fence that fails. What the
+/// fence waits for *by design* is not IO and keeps its own budget (the 5 s GTID wait, the 5 s
+/// consistent-snapshot deadline, `LAZYWF_VISIBILITY_DELAY_MS`), and every IO around those
+/// waits answers or fails within this bound.
+///
+/// `Ok(r)`: the step answered (its own success or failure); `Err`: it never answered. The
+/// distinction is kept because two of the steps are *ruled on* by their caller: a probe that
+/// never answered must not be read as a probe that said "not ordered".
+async fn fence_io<T>(
+    step: &str,
+    fut: impl std::future::Future<Output = Result<T>>,
+) -> Result<Result<T>> {
+    match tokio::time::timeout(crate::engine::CONTROL_STATEMENT_TIMEOUT, fut).await {
+        Ok(r) => Ok(r),
+        Err(_) => bail!(
+            "the fence step `{step}` did not answer within {:?}",
+            crate::engine::CONTROL_STATEMENT_TIMEOUT
+        ),
+    }
+}
+
+/// [`fence_io`] where a step's failure is the fence's own failure: the result unwrapped.
+async fn fence_step<T>(step: &str, fut: impl std::future::Future<Output = Result<T>>) -> Result<T> {
+    fence_io(step, fut).await?
+}
+
 /// Waits until every transaction up to `spec` is visible to readers (binlog events are shipped
 /// before the engine commit completes). MySQL / Percona with GTIDs:
 /// `WAIT_FOR_EXECUTED_GTID_SET`; the flavors whose consistent-snapshot position is a
@@ -152,13 +185,25 @@ fn warn_once(flag: &AtomicBool) -> bool {
 /// position. The MySQL family never waits on `binlog_snapshot_%` — its pair is the raw binlog write
 /// position, not a watermark — so without a GTID it goes straight to the commit fence
 /// (`commit_fence`), when commits are in binlog order. Else `LAZYWF_VISIBILITY_DELAY_MS`.
+/// Every IO here is bounded (see [`fence_io`]): the fence holds the flush, and a flush parked
+/// forever on a held control role is the outage the keys would never leave.
 pub async fn fence(env: &Env, spec: &FenceSpec) -> Result<()> {
-    let mut conn = env.pool.get_conn().await.context("fence connection")?;
+    let mut conn = fence_step("the fence connection", async {
+        Ok(env.pool.get_conn().await?)
+    })
+    .await
+    .context("fence connection")?;
     if env.flavor.is_mysql_family() {
         if let Some(g) = &spec.gtid {
-            let r: Result<Option<Option<i64>>, _> = conn
-                .exec_first("SELECT WAIT_FOR_EXECUTED_GTID_SET(?, 5)", (g,))
-                .await;
+            let r = fence_step("SELECT WAIT_FOR_EXECUTED_GTID_SET", async {
+                Ok(conn
+                    .exec_first::<Option<i64>, _, _>(
+                        "SELECT WAIT_FOR_EXECUTED_GTID_SET(?, 5)",
+                        (g,),
+                    )
+                    .await?)
+            })
+            .await;
             match r {
                 Ok(Some(Some(0))) => return Ok(()),
                 Ok(Some(Some(_))) => bail!("transaction {g} not visible after 5 s"),
@@ -181,22 +226,31 @@ pub async fn fence(env: &Env, spec: &FenceSpec) -> Result<()> {
         let deadline = Instant::now() + Duration::from_secs(5);
         let mut pause = Duration::from_millis(1);
         loop {
-            conn.query_drop("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
-                .await?;
-            conn.query_drop("START TRANSACTION WITH CONSISTENT SNAPSHOT")
-                .await?;
-            let rows: Result<Vec<(String, String)>, _> = conn
-                .query("SHOW SESSION STATUS LIKE 'binlog_snapshot_%'")
-                .await;
-            conn.query_drop("COMMIT").await?;
-            let (mut file, mut pos) = (None, None);
-            for (k, v) in rows.unwrap_or_default() {
-                match k.to_ascii_lowercase().as_str() {
-                    "binlog_snapshot_file" => file = Some(v),
-                    "binlog_snapshot_position" => pos = v.trim().parse::<u64>().ok(),
-                    _ => {}
+            // The isolation, the snapshot, the pair and the commit are one step: a held
+            // control role hangs all four together, so they are bounded together and the
+            // 5 s deadline below stays the only unbounded wait this arm performs.
+            let (file, pos) = fence_step("the consistent-snapshot probe", async {
+                conn.query_drop("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
+                    .await?;
+                conn.query_drop("START TRANSACTION WITH CONSISTENT SNAPSHOT")
+                    .await?;
+                let rows: Vec<(String, String)> = conn
+                    .query("SHOW SESSION STATUS LIKE 'binlog_snapshot_%'")
+                    .await
+                    .unwrap_or_default();
+                conn.query_drop("COMMIT").await?;
+                let mut file = None;
+                let mut pos = None;
+                for (k, v) in rows {
+                    match k.to_ascii_lowercase().as_str() {
+                        "binlog_snapshot_file" => file = Some(v),
+                        "binlog_snapshot_position" => pos = v.trim().parse::<u64>().ok(),
+                        _ => {}
+                    }
                 }
-            }
+                Ok((file, pos))
+            })
+            .await?;
             match (file, pos) {
                 (Some(file), Some(pos)) if !file.is_empty() => {
                     env.snapshot_fence.store(1, Ordering::Relaxed);
@@ -219,7 +273,7 @@ pub async fn fence(env: &Env, spec: &FenceSpec) -> Result<()> {
     // The commit fence runs whenever the consistent-snapshot wait is not the fence in force: the
     // flavor says its position is no watermark (the MySQL family, skipped above) or the server
     // ruled itself out by reporting no pair. Then the delay.
-    if env.flavor.is_mysql_family() && commit_fence(env, &mut conn, &spec.pos).await {
+    if env.flavor.is_mysql_family() && commit_fence(env, &mut conn, &spec.pos).await? {
         return Ok(());
     }
     if !env.visibility_delay.is_zero() {
@@ -233,14 +287,16 @@ pub async fn fence(env: &Env, spec: &FenceSpec) -> Result<()> {
 /// row change per boundary, so the binlog carries it and, with `binlog_order_commits`, it
 /// returns only after every transaction up to the boundary is committed. `false`: the fence did
 /// not apply (not ordered, probe or write failed), and the caller falls back to the delay. Each
-/// cause logs one WARN per process.
-async fn commit_fence(env: &Env, conn: &mut Conn, pos: &Position) -> bool {
+/// cause logs one WARN per process. `Err`: a step never answered (see [`fence_io`]) — which is
+/// *not* an answer, so it is not read as "not ordered" and the flush is not waved through on
+/// the visibility delay; the fence fails transiently and the flush retries.
+async fn commit_fence(env: &Env, conn: &mut Conn, pos: &Position) -> Result<bool> {
     let id = conn.id();
     let known = probe_cached(&probe_memo(env), id);
     let probe = match known {
         Some(p) => p,
         None => {
-            let p = match fence::probe(conn).await {
+            let p = match fence_io("the commit-fence probe", fence::probe(conn)).await? {
                 Ok(true) => Probe::Ordered,
                 Ok(false) => Probe::Unordered,
                 Err(e) => {
@@ -258,22 +314,22 @@ async fn commit_fence(env: &Env, conn: &mut Conn, pos: &Position) -> bool {
         if probe == Probe::Unordered && warn_once(&env.warned_unordered) {
             warn!("commit fence unavailable: binlog_order_commits is OFF; flushes wait LAZYWF_VISIBILITY_DELAY_MS instead (ON gives an exact fence)");
         }
-        return false;
+        return Ok(false);
     }
     let mut last = env.fenced_at.lock().await;
     if already_fenced(&last, pos) {
-        return true;
+        return Ok(true);
     }
-    match fence::commit(conn, FENCE_ID).await {
+    match fence_io("the commit-fence write", fence::commit(conn, FENCE_ID)).await? {
         Ok(()) => {
             *last = Some(pos.clone());
-            true
+            Ok(true)
         }
         Err(e) => {
             if warn_once(&env.warned_write) {
                 warn!("commit fence write failed: {e:#}; flushes wait LAZYWF_VISIBILITY_DELAY_MS instead");
             }
-            false
+            Ok(false)
         }
     }
 }
@@ -335,10 +391,17 @@ fn keys_of(rows: Vec<Row>) -> Vec<String> {
     let Some(i) = rows.first().and_then(key_column) else {
         return Vec::new();
     };
+    // The `_key` column decides how its own values are named: the bytes of a `binary`-family
+    // column have no text but their hex (see [`docs::key_is_hex_column`]), which is the same
+    // text the engine marks a binary key with and binds back through `UNHEX(?)`.
+    let hex = rows
+        .first()
+        .map(|r| docs::key_is_hex_column(r.columns_ref().get(i)))
+        .unwrap_or(false);
     let mut bad = 0;
     let keys: Vec<String> = rows
         .into_iter()
-        .filter_map(|mut r| r.take::<My, _>(i).and_then(|v| docs::key_text(&v)))
+        .filter_map(|mut r| r.take::<My, _>(i).and_then(|v| docs::key_text(&v, hex)))
         .filter(|k| {
             let ok = crate::template::valid_key(k);
             bad += usize::from(!ok && !k.is_empty());
@@ -383,7 +446,20 @@ fn padded(n: usize) -> usize {
 }
 
 /// Documents for `keys`: every select runs concurrently on its own connection.
-pub async fn load_docs(env: &Env, rule: &Rule, keys: &[String]) -> Result<Vec<Doc>> {
+///
+/// `keys_hex` says these keys are the hex text of a `binary`-family column, as the route that
+/// marked them answered (see [`crate::rows::Layout::key_is_hex`]): every `:keys` parameter then
+/// goes out as [`crate::catalog::HEX_PARAM`], so the user's `WHERE code IN (:keys)` matches the
+/// binary column the key came from. The bytes travel as ASCII hex, which no character set can
+/// shorten or mangle on the way (lazyview #394 measured what binding them as text costs on
+/// MariaDB); the `_key` the statement answers is read back as hex text too, by its own column's
+/// type ([`docs::key_is_hex_column`]), so it is the key this flush is firing.
+pub async fn load_docs(
+    env: &Env,
+    rule: &Rule,
+    keys: &[String],
+    keys_hex: bool,
+) -> Result<Vec<Doc>> {
     if rule.selects.is_empty() {
         return Ok(keys
             .iter()
@@ -410,8 +486,19 @@ pub async fn load_docs(env: &Env, rule: &Rule, keys: &[String]) -> Result<Vec<Do
                 // own `Vec` is the positional list below, which `Params::Positional` owns.
                 let params = &params;
                 async move {
-                    // Each `:keys` becomes `n` parameters.
-                    let (sql, slots) = crate::sql::expand(&s.sql, |_| n);
+                    // Each `:keys` becomes `n` parameters — of the bytes themselves when the
+                    // rule's keys are hex (see [`load_docs`]).
+                    let (sql, slots) = crate::sql::expand_with(
+                        &s.sql,
+                        |_| n,
+                        |_| {
+                            if keys_hex {
+                                crate::catalog::HEX_PARAM
+                            } else {
+                                "?"
+                            }
+                        },
+                    );
                     let mut conn = env.query.get_conn().await?;
                     let stmt = conn
                         .prep(sql.as_str())
@@ -424,6 +511,10 @@ pub async fn load_docs(env: &Env, rule: &Rule, keys: &[String]) -> Result<Vec<Do
                     let names: Vec<String> =
                         cols.iter().map(|c| c.name_str().into_owned()).collect();
                     let plan = Plan::new(&names).with_context(|| s.name.clone())?;
+                    // The `_key` column's own type decides how its value is named: the bytes of
+                    // a `binary`-family column come back as their hex text, which is the key the
+                    // flush holds (`HEX(col) AS _key` is text and stays text).
+                    let key_at = names.iter().position(|n| n == "_key");
                     let p = if slots.is_empty() {
                         Params::Empty
                     } else {
@@ -442,7 +533,13 @@ pub async fn load_docs(env: &Env, rule: &Rule, keys: &[String]) -> Result<Vec<Do
                             r.unwrap()
                                 .into_iter()
                                 .enumerate()
-                                .map(|(i, v)| docs::to_json(v, cols.get(i)))
+                                .map(|(i, v)| {
+                                    if Some(i) == key_at {
+                                        docs::to_json_key(v, cols.get(i))
+                                    } else {
+                                        docs::to_json(v, cols.get(i))
+                                    }
+                                })
                                 .collect()
                         })
                         .collect();
@@ -467,6 +564,15 @@ pub async fn load_docs(env: &Env, rule: &Rule, keys: &[String]) -> Result<Vec<Do
 }
 
 /// Context for one action.
+/// Context for one action: the roots a template may read — `keys`, `docs`, `rule`,
+/// `target`, `vars`, `endpoint`, `reset`.
+///
+/// The entries are put into the map, not run through `json!`. `json!` of an expression that
+/// is already a `Value` serialises it into a new one, so every entry below — and `docs`
+/// above all, one owned `Value` per key — was deep-copied on its way in as well as on the
+/// way out (the hot-path audit's finding 10). A context is a copy of the group's data
+/// either way: the same group may render for several endpoints, and the flush still owes
+/// its docs to the buffer. The saving is that it is copied once, not twice.
 pub fn context(
     rule: &Rule,
     target: &Target,
@@ -475,16 +581,26 @@ pub fn context(
     endpoint: &Value,
     reset: &Value,
 ) -> Value {
-    json!({
-        "keys": keys,
-        // The contract: `docs` is empty when the rule has no selects (the keys are the data).
-        "docs": if rule.selects.is_empty() { Vec::new() } else { docs.iter().map(Doc::to_json).collect::<Vec<_>>() },
-        "rule": rule.name(),
-        "target": target.ctx,
-        "vars": Value::Object(rule.def.vars.clone()),
-        "endpoint": endpoint,
-        "reset": reset,
-    })
+    let mut ctx = Map::new();
+    ctx.insert(
+        "keys".into(),
+        Value::Array(keys.iter().map(|k| Value::String(k.clone())).collect()),
+    );
+    // The contract: `docs` is empty when the rule has no selects (the keys are the data).
+    ctx.insert(
+        "docs".into(),
+        Value::Array(if rule.selects.is_empty() {
+            Vec::new()
+        } else {
+            docs.iter().map(Doc::to_json).collect::<Vec<_>>()
+        }),
+    );
+    ctx.insert("rule".into(), Value::String(rule.name().into()));
+    ctx.insert("target".into(), target.ctx.clone());
+    ctx.insert("vars".into(), Value::Object(rule.def.vars.clone()));
+    ctx.insert("endpoint".into(), endpoint.clone());
+    ctx.insert("reset".into(), reset.clone());
+    Value::Object(ctx)
 }
 
 #[derive(Debug, Default)]
@@ -898,36 +1014,48 @@ async fn fire_docs(
 
 /// Reads the documents for `keys` and fires them, group by group. A transient failure stops
 /// it; the keys not confirmed are in `failed_keys`, the refused ones in `rejected`.
+///
+/// The keys are borrowed: one group is a slice of the caller's list, so a flush that goes
+/// out well copies no key on its way through here (the audit's finding 11, the keys half).
+/// What fails does copy — a key that comes back in `failed_keys` becomes the caller's own,
+/// which is the same hand-over every other failure path in this file makes.
 pub async fn fire_keys(
     env: &Env,
     rule: &Rule,
-    keys: Vec<String>,
+    keys: &[String],
     template: &str,
     reset: Value,
     docs_override: Option<Vec<Doc>>,
+    // Whether these keys name themselves as the hex text of a `binary`-family column: the route
+    // that marked them answers for a flush (the engine's `Buffer::keys_hex`) and the rule's own
+    // statements answer for the keys of a reset step, which no route marked (see
+    // [`Rule::keys_hex`]). Every `:keys` of this call binds that one way (see [`load_docs`]).
+    keys_hex: bool,
 ) -> Fired {
     let mut f = Fired::default();
     let Some(target) = rule.target.clone() else {
         f.error = Some(rule.error.clone().unwrap_or_else(|| "no target".into()));
-        f.failed_keys = keys;
+        f.failed_keys = keys.to_vec();
         return f;
     };
     if let Some(e) = &rule.error {
         f.error = Some(e.clone());
-        f.failed_keys = keys;
+        f.failed_keys = keys.to_vec();
         return f;
     }
     let group = rule.group_size().max(1);
-    let mut chunks: Vec<Vec<String>> = keys.chunks(group).map(<[String]>::to_vec).collect();
     let mut overrides = docs_override.map(|d| {
         d.into_iter()
             .map(|d| (d.key.clone(), d))
             .collect::<HashMap<_, _>>()
     });
-    let mut i = 0;
-    while i < chunks.len() {
-        let unit = std::mem::take(&mut chunks[i]);
-        i += 1;
+    // Groups are taken from the front of the list, so `waiting` is the keys a stop leaves
+    // behind. The old `Vec<Vec<String>>` existed only so a failed group could be moved into
+    // `failed_keys`; the two arms below clone instead, on a path that already clones
+    // everything else it reports.
+    let mut rest = keys;
+    while !rest.is_empty() {
+        let (unit, waiting) = rest.split_at(group.min(rest.len()));
         let t0 = Instant::now();
         let docs = match &mut overrides {
             Some(o) => Ok(unit
@@ -940,28 +1068,30 @@ pub async fn fire_keys(
                     })
                 })
                 .collect()),
-            None => load_docs(env, rule, &unit).await,
+            None => load_docs(env, rule, unit, keys_hex).await,
         };
         f.select_time += t0.elapsed();
         let docs: Vec<Doc> = match docs {
             Ok(d) => d,
             Err(e) => {
+                // This group never went out and no later one will: all of them wait.
                 f.error = Some(format!("{e:#}"));
-                f.failed_keys.extend(unit);
-                break;
+                f.failed_keys.extend(rest.iter().cloned());
+                return f;
             }
         };
         if fire_docs(
-            env, rule, &target, &unit, &docs, template, &reset, None, &mut f,
+            env, rule, &target, unit, &docs, template, &reset, None, &mut f,
         )
         .await
         .is_err()
         {
+            // `fire_docs` accounted for this group's keys; the groups behind it wait
+            // unattempted, which is what the not-yet-taken chunks used to be.
+            f.failed_keys.extend(waiting.iter().cloned());
             break;
         }
-    }
-    for c in chunks {
-        f.failed_keys.extend(c);
+        rest = waiting;
     }
     f
 }
@@ -1087,19 +1217,13 @@ pub async fn list_strays(env: &Env, rule: &Rule, step: usize) -> Result<Vec<IdSe
 }
 
 /// Fires deletes for stray `keys` on endpoint `ep` only.
-pub async fn fire_strays(
-    env: &Env,
-    rule: &Rule,
-    step: usize,
-    ep: usize,
-    keys: Vec<String>,
-) -> Fired {
+pub async fn fire_strays(env: &Env, rule: &Rule, step: usize, ep: usize, keys: &[String]) -> Fired {
     let mut f = Fired::default();
     let target = match (&rule.target, &rule.error) {
         (Some(t), None) => t.clone(),
         (_, e) => {
             f.error = Some(e.clone().unwrap_or_else(|| "no target".into()));
-            f.failed_keys = keys;
+            f.failed_keys = keys.to_vec();
             return f;
         }
     };
@@ -1108,15 +1232,19 @@ pub async fn fire_strays(
             "endpoint {ep} of target `{}` is gone",
             target.def.name
         ));
-        f.failed_keys = keys;
+        f.failed_keys = keys.to_vec();
         return f;
     }
     let name = rule.step(step).map(|s| s.name.clone()).unwrap_or_default();
     let template = rule.step_action(step);
     let group = rule.group_size().max(1);
-    let chunks: Vec<Vec<String>> = keys.chunks(group).map(<[String]>::to_vec).collect();
-    for (n, chunk) in chunks.iter().enumerate() {
-        let docs: Vec<Doc> = chunk
+    // Groups as slices (see `fire_keys`): a step that sends every group copies no key, and
+    // the one that stops copies the groups behind it, which is what the owned chunks were
+    // kept for.
+    let mut rest = keys;
+    while !rest.is_empty() {
+        let (unit, waiting) = rest.split_at(group.min(rest.len()));
+        let docs: Vec<Doc> = unit
             .iter()
             .map(|k| Doc {
                 key: k.clone(),
@@ -1124,12 +1252,12 @@ pub async fn fire_strays(
                 delete: true,
             })
             .collect();
-        let reset = json!({"step": name, "keys": chunk});
+        let reset = json!({"step": name, "keys": unit});
         if fire_docs(
             env,
             rule,
             &target,
-            chunk,
+            unit,
             &docs,
             &template,
             &reset,
@@ -1139,11 +1267,10 @@ pub async fn fire_strays(
         .await
         .is_err()
         {
-            for c in &chunks[n + 1..] {
-                f.failed_keys.extend(c.iter().cloned());
-            }
+            f.failed_keys.extend(waiting.iter().cloned());
             break;
         }
+        rest = waiting;
     }
     f
 }
@@ -1249,3 +1376,11 @@ mod keyquery_tests;
 #[cfg(test)]
 #[path = "tests/loaddocs_chunk_tests.rs"]
 mod loaddocs_tests;
+
+#[cfg(test)]
+#[path = "tests/flush_keys_alloc_tests.rs"]
+mod flush_keys_alloc_tests;
+
+#[cfg(test)]
+#[path = "tests/context_build_alloc_tests.rs"]
+mod context_build_alloc_tests;

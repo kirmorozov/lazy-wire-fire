@@ -166,23 +166,56 @@ async fn start(term: std::io::Result<Signal>) -> ExitCode {
     let health = Arc::new(lazy_wire_fire::health::Health::new(
         cfg.health_token.clone(),
     ));
-    if let Some(addr) = cfg.health_addr {
-        tokio::spawn(lazy_wire_fire::health::serve(addr, health.clone()));
-    }
+    // Both endpoints bind here, before the engine starts reading the binlog — so nothing has
+    // been consumed or committed when a refused bind stops the process (owner ruling,
+    // 2026-11-29: it is a startup ERROR, misconfiguration on the user's end, not an endless
+    // retry: a process whose probes are answered by whoever holds the port is worse than one
+    // that stops). `bind_endpoint` leaves the one ERROR line the operator needs, naming the
+    // variable, the address and the OS error; the code is the fatal startup error's 1, not the
+    // configuration's 2 — the setting parsed fine, the machine refused it.
+    let health_listener = match cfg.health_addr {
+        Some(addr) => {
+            match lazy_wire_fire::health::bind_endpoint("LAZYWF_HEALTH_ADDR", addr).await {
+                Ok(listener) => Some((addr, listener)),
+                Err(_) => return ExitCode::FAILURE,
+            }
+        }
+        None => None,
+    };
     // Opt-in Prometheus exposition on its own listener (the unauthenticated status surface stays
     // narrow). Unset = off entirely: no listener, and the engine keeps no counters (a `None`
     // registry makes every flush/drop site a skipped branch). A scrape names the rules and targets
     // of the configuration, so it is gated by the same token `/status` is: one setting, both
     // listeners.
-    let metrics = cfg.metrics_addr.map(|addr| {
-        let m = Arc::new(lazy_wire_fire::metrics::Metrics::default());
-        tokio::spawn(lazy_wire_fire::metrics::serve(
+    let metrics_listener = match cfg.metrics_addr {
+        Some(addr) => {
+            match lazy_wire_fire::health::bind_endpoint("LAZYWF_METRICS_ADDR", addr).await {
+                Ok(listener) => Some((addr, listener)),
+                Err(_) => return ExitCode::FAILURE,
+            }
+        }
+        None => None,
+    };
+    if let Some((addr, listener)) = health_listener {
+        tokio::spawn(lazy_wire_fire::health::serve(
+            listener,
             addr,
-            m.clone(),
-            cfg.health_token.clone(),
+            health.clone(),
         ));
-        m
-    });
+    }
+    let metrics = match metrics_listener {
+        Some((addr, listener)) => {
+            let m = Arc::new(lazy_wire_fire::metrics::Metrics::default());
+            tokio::spawn(lazy_wire_fire::metrics::serve(
+                listener,
+                addr,
+                m.clone(),
+                cfg.health_token.clone(),
+            ));
+            Some(m)
+        }
+        None => None,
+    };
     let (tx, rx) = watch::channel(false);
     tokio::spawn(shutdown_signal(term, tx));
     match lazy_wire_fire::engine::run(cfg, health, metrics, rx).await {
@@ -289,10 +322,12 @@ mod tests {
     }
 
     /// A process environment variable, put back the way it was when the guard is dropped.
-    struct Env(&'static str, Option<std::ffi::OsString>);
+    /// `pub(super)` for `tests/main_bind_tests.rs`, the startup tests that drive `start` with a
+    /// configured environment.
+    pub(super) struct Env(&'static str, Option<std::ffi::OsString>);
 
     impl Env {
-        fn set(key: &'static str, value: &str) -> Env {
+        pub(super) fn set(key: &'static str, value: &str) -> Env {
             let was = std::env::var_os(key);
             std::env::set_var(key, value);
             Env(key, was)
@@ -309,13 +344,13 @@ mod tests {
     }
 
     /// The current-thread runtime `start` expects, with the lines this test's own subscriber
-    /// wrote read back as text.
-    struct Logged {
-        code: ExitCode,
-        log: String,
+    /// wrote read back as text. `pub(super)` (with its fields) for `tests/main_bind_tests.rs`.
+    pub(super) struct Logged {
+        pub(super) code: ExitCode,
+        pub(super) log: String,
     }
 
-    fn logged(run: impl FnOnce() -> ExitCode) -> Logged {
+    pub(super) fn logged(run: impl FnOnce() -> ExitCode) -> Logged {
         let out = Captured::default();
         let sub = tracing_subscriber::fmt()
             .with_writer(out.clone())
@@ -326,7 +361,19 @@ mod tests {
         Logged { code, log }
     }
 
-    fn runtime() -> tokio::runtime::Runtime {
+    /// `Env::set` is process-wide, so the tests that drive `start` with a configured environment
+    /// run one at a time: read in parallel, one test's `LAZYWF_SERVER_ID=0` (a refusal the
+    /// configuration is asked for on purpose) would become another test's configuration, and
+    /// "startup stopped at the configuration" and "startup stopped at the bind" would trade
+    /// places at random. Shared with `tests/main_bind_tests.rs` for the same reason.
+    static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    pub(super) fn env_lock() -> std::sync::MutexGuard<'static, ()> {
+        // A test that panicked while holding it poisoned nothing the next one cannot read.
+        ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub(super) fn runtime() -> tokio::runtime::Runtime {
         tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
@@ -369,6 +416,7 @@ mod tests {
     /// or dials a database from a unit test.
     #[test]
     fn a_registration_that_works_is_not_a_startup_failure() {
+        let _env = env_lock();
         let _dsn = Env::set("LAZYWF_DSN", "mysql://app:pw@127.0.0.1:3306/shop");
         let _server_id = Env::set("LAZYWF_SERVER_ID", "0");
         let rt = runtime();
@@ -432,3 +480,10 @@ mod tests {
         );
     }
 }
+
+/// The refused-bind startups live in `src/tests/` (unit tests go there, not in the binary's
+/// own module), but they drive `start` of this module, so they are included here — sharing
+/// this module's test helpers for the environment, subscriber and runtime they need.
+#[cfg(test)]
+#[path = "tests/main_bind_tests.rs"]
+mod bind_tests;

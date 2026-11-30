@@ -12,14 +12,17 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::hash::{Hash, Hasher};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, Context, Result};
 use indexmap::{IndexMap, IndexSet};
+use mysql_async::binlog::events::Event;
 use mysql_async::binlog::row::BinlogRow;
+use mysql_async::binlog::value::BinlogValue;
 use mysql_async::prelude::*;
-use mysql_async::{Conn, Opts, OptsBuilder, Pool, PoolConstraints, PoolOpts};
+use mysql_async::{Conn, Opts, OptsBuilder, Pool, PoolConstraints, PoolOpts, Value as My};
 use serde_json::{json, Map, Value};
 use tokio::sync::{mpsc, watch};
 use tracing::{debug, info, warn};
@@ -60,6 +63,213 @@ const STMT_DML_LOG_INTERVAL: Duration = Duration::from_secs(60);
 /// Status rows are rewritten at least this often (`updated_at`).
 const STATUS_HEARTBEAT: Duration = Duration::from_secs(30);
 const RETRY_FIRST: Duration = Duration::from_millis(500);
+/// The stream loop's reconnect ladder: the pause after a round that did not recover, doubled per
+/// round up to the cap. A round that ends on a position the server cannot serve (a 1236 that keeps
+/// it) or on bytes this build cannot decode walks it until the position moves, while a round that
+/// delivered reconnects after [`STREAM_FAST_PATH`].
+const STREAM_BACKOFF_FIRST: Duration = Duration::from_millis(500);
+const STREAM_BACKOFF_MAX: Duration = Duration::from_secs(5);
+const STREAM_FAST_PATH: Duration = Duration::from_millis(200);
+
+/// The per-statement bound on the control connection ([`ctl`]). Every control statement is
+/// small — a probe, a `GET_LOCK`/`IS_USED_LOCK`, one status UPSERT per rule, a read of the
+/// three config tables — so one that outlives this is not slow, it is stuck: a half-open
+/// session the kernel has not given up on, or a statement parked behind another session's
+/// lock on `lazy_wire_fire_status` or the rule table. The mysql_async options carry no read
+/// timeout (`tcp_keepalive` cannot see a server that answers TCP but not the query), so
+/// without this bound the await hangs the stream loop, which runs it inline. 10 s matches the
+/// reconnect budgets around it (`connect_wait`'s and `heal_control`'s connects, the binlog
+/// filter probe); a statement that legitimately needs longer fails transiently and is retried
+/// by the heal path — no position is ever advanced on a timed-out write.
+pub(crate) const CONTROL_STATEMENT_TIMEOUT: Duration = Duration::from_secs(10);
+/// While the control connection is known-stalled, [`Engine::housekeeping`] retries a
+/// replacement at this cadence instead of per tick, so a held connection costs one bounded
+/// connect per retry and the stream loop keeps beating between them.
+const CONTROL_RETRY_WAIT: Duration = Duration::from_secs(5);
+/// How long the heal path lets the server hold its `GET_LOCK` answer while it waits for the
+/// lock (see [`lock::reacquire`]): the session this node just closed owns the lock until the
+/// server notices, and that is normally milliseconds but must not be raced. Well inside
+/// [`CONTROL_STATEMENT_TIMEOUT`], which bounds the statement around it.
+const CONTROL_LOCK_WAIT: Duration = Duration::from_secs(5);
+/// A lock this node cannot take at all belongs to a live peer, and a node whose place is taken
+/// must say so and stop — and the heal path says so at once when the server's holder is not this
+/// node's own session (see [`lock::holder`]). This many refusals whose holder proves nothing
+/// (the lock read as free, or the holder could not be read) are tolerated first, each one having
+/// already waited [`CONTROL_LOCK_WAIT`]: enough for a server slow to reap the session it is
+/// replacing, and a bound on how long a node may stream without a confirmed lock. The count
+/// takes EVERY refusal that names no peer, including the one whose holder is this node's own
+/// closing session: that answer is not fatal at once (it names no peer, and the wait for the
+/// server to finish with a session of our own is bounded by the server's own read timeout), but
+/// it is also exactly the answer a peer gives when it holds the lock under the very id this node
+/// recorded — ids start again after a server restart — and the budget is what makes that
+/// unprovable case finite (see [`unproven_refusal_is_final`]).
+const CONTROL_LOCK_DENIES: u32 = 3;
+
+/// A control-connection statement that did not answer within [`CONTROL_STATEMENT_TIMEOUT`].
+/// A transient control-connection error like a broken one (the heal path replaces the
+/// connection), except that the connection is not trusted for further statements meanwhile:
+/// the abandoned statement may leave its answer unread on the socket (mysql_async cleans a
+/// dropped result on next use, which under the same fault would hang on the drain — bounded
+/// by this very timeout, but the heal path is the point). `Engine::control_stalled` carries
+/// that fact; `heal_control` insists on replacing the connection while it stands.
+#[derive(Debug)]
+pub(crate) struct ControlStalled(&'static str);
+
+impl std::fmt::Display for ControlStalled {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "control statement `{}` did not answer within {CONTROL_STATEMENT_TIMEOUT:?}",
+            self.0
+        )
+    }
+}
+
+impl std::error::Error for ControlStalled {}
+
+/// A flush that must not fire yet: the control plane is not trusted (see [`ControlStalled`]) or
+/// the heal path has not confirmed this node holds the instance lock (`Engine::lock_unconfirmed`)
+/// — the two are separate facts, and either one is enough. It needs its own error because the
+/// fence does not ride the control connection — `action::fence` takes a pool connection — so a
+/// fence *could* answer in that window, and firing on it would be firing without a confirmed
+/// lock, which is the one thing the instance lock exists to prevent. The keys stay buffered and
+/// no position moves, exactly as for a fence that does not answer.
+#[derive(Debug)]
+struct FlushParked;
+
+impl std::fmt::Display for FlushParked {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Deliberately without the words "instance lock": housekeeping reads that phrase as
+        // "we lost our place" and exits on it (see `persist`), and this error says the
+        // opposite — the node is holding still until the heal path proves otherwise.
+        f.write_str(
+            "the control connection is stalled: firing waits for the heal path to confirm \
+             this node still holds the lock",
+        )
+    }
+}
+
+impl std::error::Error for FlushParked {}
+
+/// Whether a flush may fire now: the control plane is trusted **and** the instance lock is
+/// confirmed. Either fact alone is enough to hold the keys back — the fence rides a pool
+/// connection, so it can answer for a node that has neither (see [`FlushParked`]).
+fn may_fire(control_stalled: bool, lock_unconfirmed: bool) -> bool {
+    !control_stalled && !lock_unconfirmed
+}
+
+/// The two facts that hold a flush back, in the shared form the spawned jobs read: `control_stalled`
+/// (a control statement timed out — see [`ControlStalled`]) and `lock_unconfirmed` (the heal path
+/// replaced the lock's owner without yet taking it back). `Engine` owns the one `Arc` and writes it
+/// where a flag changes — a `ctl` timeout sets `control_stalled`, `heal_control`/`take_control_lock`
+/// settle both — and `flush_job` reads it at the last point before its first send (E-2). A plain
+/// `bool` on the engine could not close that window: the job runs on another task, so a flag set
+/// after the job was spawned must still be visible to it, hence atomics rather than the spawn-time
+/// copy `flush_job`'s before-the-fence arm reads.
+#[derive(Debug, Default)]
+pub(crate) struct FireGate {
+    /// Written by `ctl`/`ctl_my` on a control-statement timeout, cleared by `heal_control`.
+    control_stalled: AtomicBool,
+    /// Set by `heal_control` when it replaces the connection that owned the lock, cleared by the
+    /// `take_control_lock` that succeeds.
+    lock_unconfirmed: AtomicBool,
+}
+
+impl FireGate {
+    /// Whether a flush must hold its keys back right now: either fact alone is enough (see
+    /// [`may_fire`]). `flush_job` calls this once per flush at the send point — a couple of relaxed
+    /// loads, never per key — and no flush allocates to ask it.
+    fn parked(&self) -> bool {
+        !may_fire(
+            self.control_stalled.load(Ordering::Relaxed),
+            self.lock_unconfirmed.load(Ordering::Relaxed),
+        )
+    }
+}
+
+/// Whether a refused take of the instance lock was refused by a **peer**: the server names a
+/// holder and it is not the session this node was using. Anything else is not proof of a
+/// takeover and must not kill the node — no holder at all (the lock is free this instant, so the
+/// next take should get it), or no recorded id of our own to compare with. Those are retried,
+/// parked, and only [`CONTROL_LOCK_DENIES`] of them become the fatal.
+fn denied_by_peer(holder: Option<&str>, ours: Option<&str>) -> bool {
+    matches!((holder, ours), (Some(h), Some(o)) if h != o)
+}
+
+/// Whether an unproven refusal is the last one: past this many of them the node says so and
+/// stops. It exists as a function of its own because the budget is what makes
+/// [`denied_by_peer`]'s uncertainty survivable: a refusal the server cannot explain — including
+/// the one case it can never tell apart, a **peer that holds the lock under the very id we
+/// recorded**, because connection ids start again after a server restart — is retried, but only
+/// this many times, each having already waited [`CONTROL_LOCK_WAIT`]. So an unprovable peer can
+/// delay the same fatal by a few bounded rounds; it cannot prevent it.
+fn unproven_refusal_is_final(denies: u32) -> bool {
+    denies >= CONTROL_LOCK_DENIES
+}
+
+/// Whether `e` is (or wraps) a transient control-plane error — a statement that timed out or
+/// a flush parked behind one — for which [`ctl`] already said so once for the episode: the
+/// caller's own WARN on every due tick would be noise, so the arms of housekeeping keep quiet
+/// for these errors alone.
+fn control_stalled_err(e: &anyhow::Error) -> bool {
+    e.downcast_ref::<ControlStalled>().is_some() || e.downcast_ref::<FlushParked>().is_some()
+}
+
+/// The bookkeeping of one timed-out control statement: the event is logged once per stall
+/// episode (until `heal_control` clears the flag), not once per due tick.
+fn ctl_note(stalled: &AtomicBool, what: &str) {
+    if !stalled.load(Ordering::Relaxed) {
+        warn!(
+            "control statement `{what}` did not answer within \
+             {CONTROL_STATEMENT_TIMEOUT:?}: treating it as a broken control connection (the \
+             stream loop keeps streaming; the connection is replaced on the heal path)"
+        );
+    }
+    stalled.store(true, Ordering::Relaxed);
+}
+
+/// Awaits one operation on the control connection under `timeout` (every caller passes
+/// [`CONTROL_STATEMENT_TIMEOUT`]; the parameter is what lets a unit test watch a stall in
+/// milliseconds). A timeout becomes [`ControlStalled`] and marks `stalled` — the caller's
+/// existing transient error path (warn + `heal_control`) then replaces the connection.
+pub(crate) async fn ctl<T, F>(
+    stalled: &AtomicBool,
+    what: &'static str,
+    timeout: Duration,
+    fut: F,
+) -> Result<T>
+where
+    F: std::future::Future<Output = Result<T>>,
+{
+    match tokio::time::timeout(timeout, fut).await {
+        Ok(r) => r,
+        Err(_) => {
+            ctl_note(stalled, what);
+            Err(ControlStalled(what).into())
+        }
+    }
+}
+
+/// [`ctl`] for a `mysql_async` call directly on the connection, so the sites that use the
+/// prelude methods do not each wrap the error by hand.
+pub(crate) async fn ctl_my<T, F>(
+    stalled: &AtomicBool,
+    what: &'static str,
+    timeout: Duration,
+    fut: F,
+) -> Result<T>
+where
+    F: std::future::Future<Output = mysql_async::Result<T>>,
+{
+    match tokio::time::timeout(timeout, fut).await {
+        Ok(Ok(v)) => Ok(v),
+        Ok(Err(e)) => Err(e.into()),
+        Err(_) => {
+            ctl_note(stalled, what);
+            Err(ControlStalled(what).into())
+        }
+    }
+}
 
 #[derive(Debug, Default)]
 struct Backoff {
@@ -86,12 +296,201 @@ impl Backoff {
     }
 }
 
+/// What the reader knows about the **source's** clock, ported from lazyview's `SourceClock`
+/// (review O-01, ruling 1: "N seconds behind the source" has to hold during a backlog, not only
+/// while the source is idle). Both timestamps are the source's own clock — a common-header
+/// timestamp and the source's `UNIX_TIMESTAMP()` — so no host clock and no skew enters the
+/// number, and an idle source gives exactly 0. A source that never goes idle gives it too, via the
+/// second head proof ([`read_proves_head`]): what matters is that the reader is keeping up, not
+/// that the server fell quiet.
+///
+/// Cost (owner rule): integer stores only, and only on the rows events of watched tables in
+/// [`Engine::on_item`] (the header ts is a field the reader has already parsed) and on
+/// heartbeats; no allocation; `offset` costs one statement per (re)connect and per
+/// [`CLOCK_REFRESH`] tick, never per event; the head proofs read fields the engine already keeps.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct SourceClock {
+    /// Header ts of the newest change to a watched table this connection has seen
+    /// (`BinlogReader::event_ts` at the routed [`Item::Rows`] in [`Engine::on_item`]); 0: nothing
+    /// read yet. A rule that has applied this much is caught up with the source. The engine's
+    /// own pen (the config and status tables) and the shape-only events are not a rule's
+    /// business and do not move it.
+    fed_ts: u64,
+    /// Header ts of the *first* change to a watched table this connection has read: the oldest
+    /// change the rules may still be missing. A rule that has applied nothing since the process
+    /// started (`RuleState::applied_ts` 0) is measured against it, so an engine restarted over a
+    /// gap reports the length of the gap rather than the age of the epoch. 0: nothing read.
+    gap_ts: u64,
+    /// The stream is at its head by the reference's proof: the last stamp was a heartbeat whose
+    /// payload position was the position the engine has applied to ([`heartbeat_proves_head`]). A
+    /// backlog can still sit in the read buffer while the server heartbeats, so the position, not
+    /// the event type, is what proves the stream caught up with the source's binlog. The other
+    /// proof, for a source that keeps writing, is [`read_proves_head`]; [`SourceClock::lag_with`]
+    /// takes either.
+    at_head: bool,
+    /// When the server last said its dump was empty (a heartbeat arrived), on the source's clock —
+    /// whether or not that heartbeat proved the head. A rule that has read nothing this
+    /// connection ages from here, not from the epoch.
+    head_ts: u64,
+    /// The reader is connected and able to deliver: false while reconnecting or between rounds —
+    /// a source that keeps writing while nothing is read is a growing lag, not a growing head.
+    reading: bool,
+    /// Rows the rules have not been handed yet: lazywf has no drain queue (rules are marked at
+    /// COMMIT), so this is the engine's `in_txn` at publish time — a half-read transaction in
+    /// hand is read, so the source is ahead of the rules, and not yet counted as fed.
+    pending_read: bool,
+    /// `source UNIX_TIMESTAMP() − local unix now`, asked at connect and at the housekeeping tick:
+    /// [`SourceClock::now`] is the source's clock between two of those questions.
+    offset: i64,
+}
+
+impl SourceClock {
+    /// The source's clock, right now: the local clock shifted by the measured offset (so a source
+    /// whose clock differs from the host's by minutes is still measured against itself).
+    fn now(&self) -> u64 {
+        (crate::time::unix_now() as i64 + self.offset).max(0) as u64
+    }
+
+    /// The newest change the rule has applied, on the source's clock: its own stamp; else the
+    /// oldest change this connection has read (see [`SourceClock::gap_ts`]); else the last
+    /// heartbeat — a rule that has read nothing this connection ages from when the server last
+    /// said its dump was empty, never from the epoch.
+    fn applied(&self, applied_ts: u64) -> u64 {
+        if applied_ts != 0 {
+            applied_ts
+        } else if self.gap_ts != 0 {
+            self.gap_ts
+        } else {
+            self.head_ts
+        }
+    }
+
+    /// Seconds `applied_ts` is behind the source, saturating, with the head proven by the caller:
+    ///
+    /// * `0` while the rule is [`rule_settled`], the stream is at its head, the reader is reading,
+    ///   nothing stands unread, and the rule has applied every change read — an idle source,
+    ///   however long idle, is 0 seconds behind;
+    /// * otherwise the age of the newest applied change on the source's clock, so a backlog after
+    ///   an outage, a reconnecting stream and a rule whose sink keeps failing all show a number
+    ///   that grows with the time the source has been ahead.
+    ///
+    /// Two deviations from the reference's `lag(applied_ts)`, both ours deliberately:
+    ///
+    /// * `settled` — a rule with keys still pending and no applied stamp (`applied_ts` 0) falls
+    ///   back to `gap_ts`, which for a single-transaction backlog equals `fed_ts`; without the
+    ///   flag such a rule would read "caught up" while its keys still wait to fire;
+    /// * `head` is passed in rather than read from [`Self::at_head`] alone, because the heartbeat
+    ///   is not the only proof available: a server sends a heartbeat only once its dump has been
+    ///   empty for a whole period, so on a source that never goes quiet for one, `at_head` would
+    ///   never be set and a rule that has read and applied everything would age forever — the
+    ///   false alarm this field exists to rule out. The engine passes the heartbeat proof OR
+    ///   [`read_proves_head`].
+    fn lag_with(&self, applied_ts: u64, settled: bool, head: bool) -> u64 {
+        let applied = self.applied(applied_ts);
+        if settled && head && self.reading && !self.pending_read && applied >= self.fed_ts {
+            0
+        } else {
+            self.now().saturating_sub(applied)
+        }
+    }
+
+    /// A rows event of a watched table was read with header ts `ts` (0: unknown, ignored): the
+    /// gap freezes at the first row of a run, the head follows the last one, and any head proof
+    /// is stale (a row we hold came from below the position a heartbeat proved).
+    fn note_fed(&mut self, ts: u64) {
+        if ts != 0 {
+            if self.gap_ts == 0 {
+                self.gap_ts = ts;
+            }
+            self.fed_ts = ts;
+            self.at_head = false;
+        }
+    }
+}
+
+/// The head proof of a heartbeat (the `Item::Heartbeat` arm of [`Engine::on_item`], split out so
+/// the unit test can drive the decision without a live engine — the [`on_item_failure`] idiom).
+///
+/// `head` is the position the payload carried (the reference's semantics; see
+/// [`BinlogReader::heartbeat_head`] — on servers whose payload is not a plain position, like the
+/// MySQL 8.4 and MariaDB dumps whose first eight bytes are the file NAME, it is unusable, which
+/// is what the second clause is for); `applied` is the position everything read is committed to,
+/// `reader_pos` where the reader stands. Outside a transaction: the payload equality proves the
+/// head when the payload is a plain position naming exactly where we applied, in the file the
+/// reader stands in; the position equality does the same when the payload cannot be matched (the
+/// reader standing at the applied position says everything this connection has read is committed
+/// and nothing stands unread, so no rows sit between the applied position and the head the
+/// heartbeat just proved). Follows the reference verbatim: a still-unread transit between the
+/// two equal positions can prove the head a moment early, and it is bounded and self-correcting
+/// — the arriving rows' feed ([`SourceClock::note_fed`]) de-proves it at once.
+fn heartbeat_proves_head(
+    in_txn: bool,
+    applied: &Position,
+    reader_pos: &Position,
+    head: u64,
+) -> bool {
+    !in_txn
+        && ((head != 0 && applied.pos == head && applied.file == reader_pos.file)
+            || applied == reader_pos)
+}
+
+/// The second head proof, for a source that keeps writing: the newest change the reader handed us
+/// — of ANY table, watched or not, [`Engine::last_event_ts`] — was logged no more than `within`
+/// ago on the source's own clock. Such a source never lets its dump go quiet, so it never
+/// heartbeats ([`heartbeat_proves_head`] cannot fire), and yet the reader is demonstrably keeping
+/// up with it: the source is writing and every change it wrote has reached us. `within` is the
+/// heartbeat period the dump itself is configured with (`cfg.heartbeat`, the value handed to
+/// [`BinlogReader::connect`]): the interval within which an idle dump would have heartbeated
+/// instead of sending this row.
+///
+/// What it cannot fake: a reader stalled behind a backlog hands old stamps, so the age is large
+/// and the proof denies; a source that has stopped writing hands nothing at all (`last_read_ts` 0)
+/// and the heartbeat path decides; a transaction logged at its statement start (a long `BEGIN` …
+/// `COMMIT`) reads old and denies too. Every way this proof can be wrong denies the head rather
+/// than inventing it, and the one over-proof it shares with the heartbeat — a change written just
+/// after the newest one read, still in transit — is bounded by `within` and de-proved the moment
+/// the change arrives ([`SourceClock::note_fed`]).
+///
+/// The third deviation from the reference, after `lag`'s `settled` flag and `pending_read`.
+fn read_proves_head(last_read_ts: u64, src_now: u64, within: Duration) -> bool {
+    last_read_ts != 0 && src_now.saturating_sub(last_read_ts) <= within.as_secs()
+}
+
+/// Whether a rule has settled: it holds nothing that could still be applied later — no buffered
+/// keys, no lane (a flush or reset run of its own), no prep job, no pending reset run, no sink
+/// or trigger error (the retry timer holds its keys), no freeze, its own backoff is open, and
+/// its target is not on a backoff of its own. The same pieces [`Engine::schedule`] reads before
+/// it fires a flush; split out so the unit test can drive the decision without a live engine.
+fn rule_settled(st: &RuleState, target_blocked: bool, now: Instant) -> bool {
+    st.buffer.is_empty()
+        && st.lane.is_none()
+        && !st.prep
+        && st.reset.is_none()
+        && st.rule.error.is_none()
+        && st.rule.trigger_error.is_none()
+        && st.frozen_at.is_none()
+        && st.backoff.blocked(now).is_none()
+        && !target_blocked
+}
+
+/// How often [`Engine::refresh_source_clock`] asks the source its time (lazyview's housekeeping
+/// cadence). The throttle timestamp moves on every attempt, failures included, so a source that
+/// will not answer costs one statement per tick and not one per loop turn.
+const CLOCK_REFRESH: Duration = Duration::from_secs(30);
+
 /// Keys one transaction marked for one rule.
 #[derive(Debug, Default)]
 struct Marks {
     ids: IdSets,
     queries: IndexMap<String, KeyQuery>,
     rows: u64,
+    /// How the keys this transaction marked for the rule name themselves, as the trigger that
+    /// marked them answered: `Some(true)` for the hex text of a `binary`-family column,
+    /// `Some(false)` for text some charset decodes, `None` when no trigger of this rule that
+    /// marked a row answered at all (it has neither a key nor a `keys_sql`, see [`key_hex_of`]) —
+    /// then the mark says nothing and the buffer keeps the answer it already had. Applied to the
+    /// rule's buffer, whose `:keys` the flush binds through `UNHEX(?)` when it is `true`.
+    keys_hex: Option<bool>,
 }
 
 /// Marked keys waiting for their flush: the dedup core's buffer of ids per key space (a key
@@ -116,6 +515,13 @@ struct Buffer {
     since_ts: u32,
     first: Option<Instant>,
     last: Option<Instant>,
+    /// Whether the keys this buffer holds are the hex text of a `binary`-family column, as the
+    /// trigger that marked them answered (see [`key_hex_of`]): the flush binds each `:keys`
+    /// parameter through [`crate::catalog::HEX_PARAM`] so the user's `WHERE code IN (:keys)`
+    /// matches the column the key came from. The last mark that answered decides, which is the
+    /// answer for every key in the buffer: `refuse_binary_keys` admits no two triggers of one
+    /// rule that name their keys differently.
+    keys_hex: bool,
 }
 
 impl Buffer {
@@ -196,6 +602,7 @@ impl Default for Buffer {
             since_ts: 0,
             first: None,
             last: None,
+            keys_hex: false,
         }
     }
 }
@@ -323,7 +730,16 @@ struct RuleState {
     backoff: Backoff,
     /// `reset_requested` must be cleared in the rule table.
     pending_clear: bool,
+    /// A write of this rule's own row that still asked for a reset arrived while
+    /// `pending_clear` stood: a request raised after the run that the clear serves finished,
+    /// which that clear must not erase (see [`Engine::housekeeping`]). In memory only — the row
+    /// and the status table hold no version to compare, and adding one is barred.
+    reset_request_seen: bool,
     counters: Counters,
+    /// Everything this rule has applied, on the **source's** clock (a header ts), stamped while
+    /// the rule is [`rule_settled`] (see [`SourceClock::lag`]); 0: nothing since this process
+    /// started — the clock then measures against the connection's `gap_ts`.
+    applied_ts: u64,
     /// Refusals per key (see [`STRIKES`]).
     strikes: HashMap<String, u32>,
     written: Option<(Position, Instant)>,
@@ -401,7 +817,12 @@ struct Done {
 #[derive(Clone)]
 enum Route {
     Ignore,
-    Config,
+    /// A table of the tool's own config; `rules` says it is `lazy_wire_fire_rule` itself,
+    /// whose row writes the engine reads as a possible new `reset_requested` (see
+    /// [`Engine::housekeeping`]'s clear).
+    Config {
+        rules: bool,
+    },
     Watched(Arc<Watched>),
 }
 
@@ -418,6 +839,22 @@ struct Watched {
     /// kind none of them watches marks nothing, so it is never even decoded (see
     /// [`Engine::on_rows`]).
     any_on: On,
+    /// Per entry of [`Watched::triggers`], in the same order: how that trigger's keys name
+    /// themselves (see [`key_hex_of`]) — `Some(true)` when every key is the hex text of the bytes
+    /// of a `binary`-family column, `Some(false)` when every key is text some charset decodes,
+    /// `None` when the trigger marks no keys at all. A hex trigger reads its row image with
+    /// [`Layout::key_value`], so its key, its `keys_sql`'s bound bytes and the flush's `:keys`
+    /// all carry the same uppercase hex; any other trigger reads it with [`Layout::value`] as it
+    /// always has. Taken once per route, like `any_full` and for the same reason: a table whose
+    /// keys are text pays nothing. `refuse_binary_keys` leaves no two triggers of one rule
+    /// disagreeing, so the keys a rule's buffer holds are always of one kind.
+    key_hexes: Vec<Option<bool>>,
+    /// Per entry of [`Watched::triggers`], in the same order: that trigger's `keys_sql` with the
+    /// placeholder of every bound `binary`-family column spelled [`crate::catalog::HEX_PARAM`]
+    /// (its bytes travel as hex text and the server decodes them), or `None` when no bound
+    /// column needs it — the statement compiled at load then goes out unchanged. Expanded once
+    /// per route rather than per row: the text does not depend on the row.
+    hex_keys_sql: Vec<Option<Arc<str>>>,
 }
 
 impl Watched {
@@ -537,7 +974,9 @@ impl KeyScratch {
 /// this transaction has marked so far, `rules` their buffers, `scratch` the string a key line is
 /// built in, `render_warnings` the Full keys that did not render, `invalid` the keys holding
 /// control characters and `invalid_keys` how many were ever reported (the invalid ones are
-/// reported once the rows are done).
+/// reported once the rows are done), and `lossy` the keys whose bytes no charset could be read
+/// as — collected here and reported by [`Engine::on_rows`] once per trigger through
+/// `lossy_refusals` (the decode-point guard, see [`Layout::key_is_lossy`]).
 struct RowCtx<'a> {
     marks: &'a mut HashMap<String, Marks>,
     rules: &'a mut BTreeMap<String, RuleState>,
@@ -545,6 +984,8 @@ struct RowCtx<'a> {
     render_warnings: &'a mut u64,
     invalid_keys: &'a mut u64,
     invalid: &'a mut Vec<(String, u64, String)>,
+    lossy: &'a mut Vec<(String, u64, String)>,
+    lossy_refusals: &'a mut HashSet<(String, u64)>,
 }
 
 struct XaTxn {
@@ -566,6 +1007,23 @@ pub struct Engine {
     opts: Opts,
     binlog_opts: Opts,
     control: Conn,
+    /// The two facts that hold a flush back — control-connection stall and the lock-confirmation
+    /// state — in one cell shared with the spawned flush jobs (see [`FireGate`]). The reads that
+    /// used to consult the `control_stalled` / `lock_unconfirmed` flags now go through it, so a
+    /// flag set after a job is spawned is still visible to that job before it sends (E-2).
+    gate: Arc<FireGate>,
+    /// When to next retry a replacement while `control_stalled` stands (the cadence of
+    /// [`CONTROL_RETRY_WAIT`], kept so a held connection costs one bounded connect per retry).
+    next_control_try: Instant,
+    /// How many times in a row the heal path has been refused the instance lock by an answer
+    /// that proved nothing. A refusal whose holder is some other session is a peer and is fatal
+    /// at once (see [`lock::holder`] and [`denied_by_peer`]); these are the ones the node waits
+    /// out instead, for [`CONTROL_LOCK_DENIES`] of them before it says so and stops.
+    lock_denies: u32,
+    /// The id of the control session that last took the lock, as [`lock::connection_id`] words
+    /// it. The heal path compares the holder of a refused take against it: the same id is this
+    /// node's own closing session, a different one is a peer that has taken its place.
+    control_conn_id: Option<String>,
     env: Arc<Env>,
     flavor: Flavor,
     identity: String,
@@ -628,15 +1086,29 @@ pub struct Engine {
     /// Tables whose binlog layout does not match (reported once).
     mismatched: HashSet<(String, String)>,
     column_warnings: HashSet<(String, u64, String)>,
-    /// The server is a MariaDB 11.4 or newer, whose UPDATE and DELETE row images leave VIRTUAL
-    /// generated columns out (see `maria_skips_virtual`).
-    maria_skips_virtual: bool,
-    /// Per watched table, the index and name of its first VIRTUAL generated column (`None` when
-    /// it has none). Read once per table like the layout, and dropped with it: `on_statement` and
-    /// the mismatch path invalidate both, so a DDL that adds a VIRTUAL column is seen again.
-    virtual_first: HashMap<(String, String), Option<(usize, String)>>,
-    /// Triggers already reported as unreadable (see `refuse_virtual_reads`), warned about once.
-    virtual_refusals: HashSet<(String, u64)>,
+    /// The server is a MariaDB 11.4 or newer, whose UPDATE and DELETE row images leave generated
+    /// columns — VIRTUAL or STORED — out (see `maria_skips_generated`).
+    maria_skips_generated: bool,
+    /// Per watched table, the index and name of its first generated column, of either kind
+    /// (`None` when it has none). Read once per table like the layout, and dropped with it:
+    /// `on_statement` and the mismatch path invalidate both, so a DDL that adds a generated
+    /// column is seen again.
+    generated_first: HashMap<(String, String), Option<(usize, String)>>,
+    /// Triggers already reported as unreadable (see `refuse_generated_reads`), warned about once.
+    generated_refusals: HashSet<(String, u64)>,
+    /// Triggers already reported as keying on bytes no charset defines (see
+    /// `refuse_binary_keys`), warned about once.
+    binary_refusals: HashSet<(String, u64)>,
+    /// Per rule, how the first trigger the engine built a route for named its keys, and the table
+    /// that trigger reads (see [`key_kind_conflict`]). One flush binds every `:keys` of a rule's
+    /// statement one way, so no later trigger of that rule may name them the other way; cleared
+    /// with the routes themselves (`rebuild_routes`), so the answers always come from the triggers
+    /// that are running now.
+    key_kinds: HashMap<String, (bool, String)>,
+    /// Triggers already reported as holding a key whose bytes no charset could be read as, row
+    /// by row (see `Layout::key_is_lossy`), warned about once. The rows themselves are dropped
+    /// either way; this only holds the report back.
+    lossy_refusals: HashSet<(String, u64)>,
     tx: mpsc::UnboundedSender<Done>,
     last_persist: Instant,
     clear_retry: Option<Instant>,
@@ -650,6 +1122,17 @@ pub struct Engine {
     /// A binlog dump error whose message says nothing about the position (see `binlog_unusable`):
     /// the position is kept and the dump retried; shown on `/status` until the stream recovers.
     stream_error: Option<String>,
+    /// What the stream loop remembers of the events this build cannot decode (see
+    /// [`UndecodableWatch`]): the position its one line named, and how many such events there were.
+    undecodable: UndecodableWatch,
+    /// What the reader knows of the **source's** clock (see [`SourceClock`]): fed by the routed
+    /// rows events and the heartbeats in [`Engine::on_item`], reset on every connect, and asked
+    /// the source's time per [`CLOCK_REFRESH`] tick. The per-rule `source_lag_seconds` on
+    /// `/status` and `lazywf_source_lag_seconds` are read from here at publish.
+    clock: SourceClock,
+    /// When the source's time was last asked ([`Engine::refresh_source_clock`]); moves on every
+    /// attempt, failure included, so a flapping source cannot make this a per-turn statement.
+    last_clock: Instant,
 }
 
 fn server_code(e: &anyhow::Error) -> Option<u16> {
@@ -705,18 +1188,24 @@ fn binlog_unusable(e: &anyhow::Error) -> bool {
             && position_unavailable(e))
 }
 
-/// Whether this MariaDB leaves VIRTUAL generated columns out of its UPDATE and DELETE row images.
+/// Whether this MariaDB leaves generated columns — VIRTUAL **or STORED** — out of its UPDATE and
+/// DELETE row images.
 ///
-/// It stopped doing that at 11.4: 10.6.28 and 10.11.19 still write them, as do MySQL 8.0.46,
-/// 8.4.13, 9.7.4 and Percona 8.4.11. Such an image carries one value less than the table map
-/// names, and the reader pairs values with columns by position, so every column from the first
-/// VIRTUAL one on is read as its neighbour's value — a key built from the wrong value, with
-/// nothing logged. A version that cannot be read counts as unaffected: refusing on a parse
-/// failure would stop a working installation over a version string.
-// Temporary: remove this and `Engine::refuse_virtual_reads` when the vendored reader learns to
+/// It stopped writing them at 11.4: 10.6.28 and 10.11.19 still write them, as do MySQL 8.0.46,
+/// 8.4.13, 9.7.4 and Percona 8.4.11. Measured on 11.4.13 and 11.8.9 (the compose servers,
+/// `binlog_row_image=FULL`, a table with `code_hex CHAR(32) AS (HEX(code)) STORED` beside an
+/// identical one with a real `CHAR(32)`): the INSERT event carries every column, the UPDATE and
+/// DELETE events carry one value less than the table map names, while the table with the real
+/// column carries all of them — MariaDB stopped writing generated columns into those images and
+/// the two kinds are left out together. Such an image and the reader that pairs values with
+/// columns by position make every column from the first generated one on read as its neighbour's
+/// value — a key built from the wrong value, with nothing logged. A version that cannot be read
+/// counts as unaffected: refusing on a parse failure would stop a working installation over a
+/// version string.
+// Temporary: remove this and `Engine::refuse_generated_reads` when the vendored reader learns to
 // decode images whose values skip columns (lazyview issue #7); until then lazywf refuses the
 // triggers that would read them, which is visible on `/status` instead of silently wrong.
-fn maria_skips_virtual(version: &str) -> bool {
+fn maria_skips_generated(version: &str) -> bool {
     // A replication proxy reports the server it fronts as `5.5.5-<its version>`.
     let v = version.strip_prefix("5.5.5-").unwrap_or(version);
     let mut parts = v.split('.');
@@ -729,42 +1218,233 @@ fn maria_skips_virtual(version: &str) -> bool {
 
 /// What a trigger reads of a row image the server left short.
 #[derive(Debug, PartialEq, Eq)]
-enum VirtualRead {
-    /// A column standing at or after the table's first VIRTUAL generated column.
+enum ShortRead {
+    /// A column standing at or after the table's first generated column.
     Col(String),
     /// The whole row. A `KeyTemplate::Full` is any Handlebars template, so there is no telling
     /// from the rule whether it names the shifted columns: it may read every column, so it is
-    /// refused for any table that has a VIRTUAL one.
+    /// refused for any table that has a generated one.
     Full,
 }
 
-/// The first thing `reads` takes from an image that skips its VIRTUAL columns: `reads` holds the
+/// The first thing `reads` takes from an image that skips its generated columns: `reads` holds the
 /// columns the trigger names together with their index in the layout (columns the table does not
 /// have are left out — `check_columns` reports those), `full` says whether the trigger renders
-/// the whole row, and `from` is the index of the table's first VIRTUAL generated column. A rule
+/// the whole row, and `from` is the index of the table's first generated column. A rule
 /// that reads only columns before `from` reads values the image does carry, so it stays allowed.
-fn unreadable_read(reads: &[(&str, usize)], full: bool, from: usize) -> Option<VirtualRead> {
+fn unreadable_read(reads: &[(&str, usize)], full: bool, from: usize) -> Option<ShortRead> {
     if full {
-        return Some(VirtualRead::Full);
+        return Some(ShortRead::Full);
     }
     reads
         .iter()
         .find(|(_, i)| *i >= from)
-        .map(|(c, _)| VirtualRead::Col((*c).to_string()))
+        .map(|(c, _)| ShortRead::Col((*c).to_string()))
 }
 
-/// The first VIRTUAL generated column of `rows`, which are the table's columns in
+/// The path segments a Handlebars key template names inside its `{{ }}` tags: `{{new.code}}`,
+/// `{{code}}` and `{{helper arg=this.code}}` all yield `code`, while literal text outside the
+/// tags, comments and raw-block content — none of which resolve paths — cannot. A quoted
+/// argument spelled like a column name does count, which errs towards refusing. Roots
+/// (`new`, `row`, …) and literals (`true`, …) are filtered: a column cannot be named one of
+/// those and resolve.
+fn hb_refs(source: &str) -> Vec<&str> {
+    // `get` everywhere instead of indexing: the offsets are proven by the `find`s and the
+    // `starts_with` guards around them, and the panic-site gate reads the indexing, not
+    // the argument.
+    fn from(t: &str, n: usize) -> &str {
+        t.get(n..).unwrap_or("")
+    }
+    let mut out = Vec::new();
+    let mut rest = source;
+    while let Some(open) = rest.find("{{") {
+        let tag = from(rest, open);
+        // What is never rendered passes unscanned, the way `resolve_roots` leaves it untouched.
+        let skip_to = if tag.starts_with("{{!--") {
+            tag.get(5..).and_then(|t| t.find("--}}")).map(|n| 5 + n + 4)
+        } else if tag.starts_with("{{!") {
+            tag.get(3..).and_then(|t| t.find("}}")).map(|n| 3 + n + 2)
+        } else if tag.starts_with("{{{{") {
+            // `{{{{raw}}}} … {{{{/raw}}}}`
+            tag.get(4..)
+                .and_then(|t| t.find("{{{{/"))
+                .map(|n| 4 + n)
+                .and_then(|close| {
+                    tag.get(close..)
+                        .and_then(|t| t.find("}}}}"))
+                        .map(|m| close + m + 4)
+                })
+                .or(Some(tag.len()))
+        } else {
+            None
+        };
+        let (body, next): (&str, &str) = if let Some(end) = skip_to {
+            ("", from(tag, end))
+        } else {
+            match tag.get(2..).and_then(|t| t.find("}}")) {
+                // The whole tag: paths, helper names and arguments alike — the scan does not
+                // parse, it finds names.
+                Some(close) => {
+                    let close = 2 + close + 2;
+                    (tag.get(2..close - 2).unwrap_or(""), from(tag, close))
+                }
+                None => ("", ""),
+            }
+        };
+        for seg in body
+            .split(|c: char| !(c.is_alphanumeric() || matches!(c, '_' | '$' | '@' | '.' | '/')))
+            .flat_map(|tok| tok.split(['.', '/']))
+        {
+            if !seg.is_empty()
+                && !seg.starts_with('@')
+                && !matches!(seg, "this" | "true" | "false" | "null")
+                && !template::KEY_ROOTS.contains(&seg)
+            {
+                out.push(seg);
+            }
+        }
+        rest = next;
+    }
+    out
+}
+
+/// The columns a trigger builds its key from, as layout indices: the `Seg::Col` names of a
+/// `Simple` key (exact), the names a Handlebars key makes inside its tags (see [`hb_refs`]),
+/// and the columns bound to its `keys_sql` — the bound values reach the user's statement as
+/// decoded text, so bytes with no charset reach the `WHERE` as replacement characters too and
+/// can answer with another row's `_key`. A trigger's `changed_columns` are not key reads and
+/// do not count: they only compare two images of the same row.
+fn key_column_reads(t: &crate::rule::Trigger, layout: &Layout) -> Vec<usize> {
+    let mut out = key_marked_columns(t, layout);
+    if let Some(ks) = &t.keys_sql {
+        for c in &ks.columns {
+            out.extend(layout.index(c));
+        }
+    }
+    out
+}
+
+/// The columns whose values become the trigger's KEYS, as layout indices: [`key_column_reads`]
+/// without the columns its `keys_sql` binds. Those are parameters, not names: each one goes to
+/// the user's statement through the placeholder of its own kind (`UNHEX(?)` for the bytes of a
+/// `binary`-family column, see [`Layout::key_is_hex`]), and none of them names a document —
+/// which is why they are not asked the questions the key columns are asked.
+fn key_marked_columns(t: &crate::rule::Trigger, layout: &Layout) -> Vec<usize> {
+    let mut out = Vec::new();
+    match &t.key {
+        Some(KeyTemplate::Simple(lines)) => {
+            for seg in lines.iter().flatten() {
+                if let template::Seg::Col(c) = seg {
+                    out.extend(layout.index(c));
+                }
+            }
+        }
+        Some(KeyTemplate::Full(_)) => {
+            // The source the compiled templates were registered from — what the user wrote.
+            if let Some(src) = &t.def.key {
+                for c in hb_refs(src) {
+                    out.extend(layout.index(c));
+                }
+            }
+        }
+        None => {}
+    }
+    out
+}
+
+/// What another trigger of the same rule already said about its keys, when it contradicts
+/// `kind` — which is why [`Engine::refuse_binary_keys`] refuses the trigger asking. This table's
+/// own kept triggers answer first (`here` names it for the message), then any other table whose
+/// route the engine has already built ([`Engine::key_kinds`]). A trigger that marks nothing
+/// (`kind` of `None`) contradicts nobody: it binds nothing either way.
+fn key_kind_conflict(
+    on_table: &HashMap<String, bool>,
+    key_kinds: &HashMap<String, (bool, String)>,
+    name: &str,
+    kind: Option<bool>,
+    here: &str,
+) -> Option<(bool, String)> {
+    let a = kind?;
+    on_table
+        .get(name)
+        .filter(|b| **b != a)
+        .map(|b| (*b, here.to_string()))
+        .or_else(|| key_kinds.get(name).filter(|(b, _)| *b != a).cloned())
+}
+
+/// How one trigger's keys name a document, from the layout its route was built with:
+/// `Ok(Some(true))` when every key is the hex text of a `binary`-family column,
+/// `Ok(Some(false))` when every key is text some charset decodes (a key of literals only is a
+/// constant, and a constant is text), `Ok(None)` when the trigger has neither a key nor a
+/// `keys_sql` and so marks nothing at all, and `Err(reason)` when the two kinds are mixed.
+///
+/// The two cannot be mixed, for two reasons that come to the same thing. The flush binds every
+/// `:keys` of the rule's statement one way — `UNHEX(?)` decodes the bytes back for
+/// `WHERE code IN (:keys)`, `?` sends them as text — and one statement holds all of the
+/// batch's keys, so a batch of both is bound wrongly for half of them. And a key of bytes no
+/// charset defines, rendered as text, is a string of replacement characters: it marks nothing,
+/// and the DELETE of the row it stood for can remove another row's document (backlog B-1, the
+/// reason [A] refused these columns before #394 answered them as hex).
+///
+/// The `keys_sql`'s own `_key` counts as a key source, because the keys it finds join the same
+/// buffer; the columns it BINDS do not (see [`key_marked_columns`]).
+fn key_hex_of(t: &crate::rule::Trigger, layout: &Layout) -> Result<Option<bool>, String> {
+    // The columns of each side, to name in the refusal.
+    let mut hex_cols: Vec<String> = Vec::new();
+    let mut text_cols: Vec<String> = Vec::new();
+    let mut seen = |who: &str, is_hex: bool| {
+        if is_hex {
+            hex_cols.push(who.to_string());
+        } else {
+            text_cols.push(who.to_string());
+        }
+    };
+    for i in key_marked_columns(t, layout) {
+        let name = layout.column_name(i).unwrap_or("?").to_string();
+        seen(&name, layout.key_is_hex(i));
+    }
+    if let Some(k) = &t.keys_sql {
+        // Named by the statement itself: its `_key` column is bytes of no charset, or it is text.
+        seen("`keys_sql` `_key`", k.key_hex);
+    }
+    match (hex_cols.is_empty(), text_cols.is_empty()) {
+        // Every key of the trigger is bytes.
+        (false, true) => Ok(Some(true)),
+        // Every key of it is text some charset decodes.
+        (true, false) => Ok(Some(false)),
+        // Nothing named a column: a trigger with no key and no `keys_sql` marks nothing at all
+        // and so says nothing about its table (it must not drag a hex table's answer to `false`),
+        // while a key built from literals alone names a document by a constant — which is text.
+        (true, true) => Ok(t.key.is_some().then_some(false)),
+        (false, false) => Err(format!(
+            "its key mixes the bytes of a `binary`-family column ({}) with text some charset \
+             decodes ({}): one flush cannot name both kinds of key, and the bytes would name \
+             nothing at all",
+            hex_cols.join(", "),
+            text_cols.join(", ")
+        )),
+    }
+}
+
+/// The first generated column of `rows`, which are the table's columns in
 /// `information_schema` order as (name, EXTRA): its index in that order (the order
-/// `rows::Catalog::load` builds a layout from) and its name.
-fn virtual_first_of(rows: &[(String, String)]) -> Option<(usize, String)> {
+/// `rows::Catalog::load` builds a layout from) and its name. Either kind counts, because a
+/// server that leaves generated columns out of its UPDATE and DELETE images leaves both out
+/// (`maria_skips_generated`). Only the two generated wordings match: `DEFAULT_GENERATED`,
+/// which MySQL writes for a column with an expression default, describes a default and not a
+/// column the image skips.
+fn generated_first_of(rows: &[(String, String)]) -> Option<(usize, String)> {
     rows.iter()
         .enumerate()
-        .find(|(_, (_, extra))| extra.to_ascii_uppercase().contains("VIRTUAL GENERATED"))
+        .find(|(_, (_, extra))| {
+            let e = extra.to_ascii_uppercase();
+            e.contains("VIRTUAL GENERATED") || e.contains("STORED GENERATED")
+        })
         .map(|(i, (name, _))| (i, name.clone()))
 }
 
 /// The columns of one table, in `information_schema` order, as (name, EXTRA).
-async fn read_virtual_first(
+async fn read_generated_first(
     conn: &mut Conn,
     schema: &str,
     table: &str,
@@ -778,7 +1458,7 @@ async fn read_virtual_first(
         )
         .await
         .with_context(|| format!("reading the columns of `{schema}`.`{table}`"))?;
-    Ok(virtual_first_of(&rows))
+    Ok(generated_first_of(&rows))
 }
 
 async fn connect_wait(
@@ -897,19 +1577,68 @@ pub async fn run(
     let Some(mut control) = connect_wait(&opts, &health, &mut shutdown).await? else {
         return Ok(());
     };
-    model::ensure(&mut control).await?;
+    // The startup statements ride the same per-statement bound as the loop's: a control
+    // connection that hangs after connecting must leave a failed start (the supervisor
+    // retries), not a process parked on a frozen socket with /livez green for a minute.
+    // The fire gate is built before the startup statements so a timed-out one marks it stalled
+    // (the flag carries into the Engine: the connection is replaced on the first heal).
+    let gate = Arc::new(FireGate::default());
+    ctl(
+        &gate.control_stalled,
+        "CREATE TABLE if-needed",
+        CONTROL_STATEMENT_TIMEOUT,
+        model::ensure(&mut control),
+    )
+    .await?;
     let lock_name = lock::name(&cfg.schema, &cfg.instance);
     if !lock::acquire(&mut control, &opts, &lock_name, &health, &mut shutdown).await? {
         return Ok(());
     }
+    // Which session the server says owns the lock, recorded now while the connection is known
+    // good: the heal path compares the holder of a refused take against it, and a session that
+    // is already broken cannot answer the question. Losing it costs only the fast proof of a
+    // peer — a refusal then waits out the denial budget instead of exiting at once.
+    let control_conn_id = ctl(
+        &gate.control_stalled,
+        "SELECT CONNECTION_ID for the instance lock",
+        CONTROL_STATEMENT_TIMEOUT,
+        lock::connection_id(&mut control),
+    )
+    .await
+    .ok();
     health.set_phase("starting");
-    let info = binlog::server_info(&mut control).await?;
-    managed_service_checks(&mut control, info.flavor).await;
-    let identity = server_identity(&mut control, info.flavor).await?;
-    let lower: Option<i64> = control
-        .query_first("SELECT @@lower_case_table_names")
-        .await
-        .unwrap_or(None);
+    let info = ctl(
+        &gate.control_stalled,
+        "reading the server version and binlog settings",
+        CONTROL_STATEMENT_TIMEOUT,
+        binlog::server_info(&mut control),
+    )
+    .await?;
+    let _ = ctl(
+        &gate.control_stalled,
+        "the managed-service probes",
+        CONTROL_STATEMENT_TIMEOUT,
+        async {
+            managed_service_checks(&mut control, info.flavor).await;
+            Ok(())
+        },
+    )
+    .await;
+    let identity = ctl(
+        &gate.control_stalled,
+        "reading the server identity",
+        CONTROL_STATEMENT_TIMEOUT,
+        server_identity(&mut control, info.flavor),
+    )
+    .await?;
+    let lower: Option<i64> = ctl_my(
+        &gate.control_stalled,
+        "SELECT @@lower_case_table_names",
+        CONTROL_STATEMENT_TIMEOUT,
+        control.query_first("SELECT @@lower_case_table_names"),
+    )
+    .await
+    .unwrap_or(None);
     let pool_opts = || {
         PoolOpts::default()
             .with_constraints(PoolConstraints::new(0, cfg.pool_size).expect("0 <= max"))
@@ -921,15 +1650,28 @@ pub async fn run(
     let query = if query_account {
         let query_opts = binlog::replica_opts(&cfg.query_dsn)?;
         let query = Pool::new(OptsBuilder::from_opts(query_opts).pool_opts(pool_opts()));
-        let mut probe = query
-            .get_conn()
-            .await
-            .map_err(|e| anyhow!("LAZYWF_QUERY_* account cannot connect to the server: {e}"))?;
-        probe
-            .query_drop("SELECT 1")
-            .await
-            .context("LAZYWF_QUERY_* account: SELECT 1")?;
-        drop(probe);
+        // The startup probe is awaited on the loop task too: bounded, so a held query role
+        // fails the start (the supervisor retries) instead of parking the process.
+        let probe = async {
+            let mut probe = query
+                .get_conn()
+                .await
+                .map_err(|e| anyhow!("LAZYWF_QUERY_* account cannot connect to the server: {e}"))?;
+            probe
+                .query_drop("SELECT 1")
+                .await
+                .context("LAZYWF_QUERY_* account: SELECT 1")?;
+            Ok::<(), anyhow::Error>(())
+        };
+        match tokio::time::timeout(CONTROL_STATEMENT_TIMEOUT, probe).await {
+            Ok(r) => r?,
+            Err(_) => {
+                return Err(anyhow!(
+                    "LAZYWF_QUERY_* account: the probe did not answer within \
+                     {CONTROL_STATEMENT_TIMEOUT:?}"
+                ))
+            }
+        }
         query
     } else {
         pool.clone()
@@ -941,7 +1683,13 @@ pub async fn run(
         cfg.visibility_delay,
         cfg.send_concurrency,
     ));
-    let saved = status::load(&mut control, &cfg.instance).await?;
+    let saved = ctl(
+        &gate.control_stalled,
+        "reading lazy_wire_fire_status",
+        CONTROL_STATEMENT_TIMEOUT,
+        status::load(&mut control, &cfg.instance),
+    )
+    .await?;
     let query_user = if cfg.query_account {
         query_opts_user(&cfg.query_dsn)
     } else {
@@ -964,14 +1712,14 @@ pub async fn run(
         ),
         None => info!("no allow-list: target endpoints may use any host (tests only)"),
     }
-    // Whether the server's row images can come up short (see `maria_skips_virtual`). Read once:
+    // Whether the server's row images can come up short (see `maria_skips_generated`). Read once:
     // the server does not change underneath a running engine.
-    let skips_virtual = info.flavor == Flavor::MariaDb && maria_skips_virtual(&info.version);
-    if skips_virtual {
+    let skips_generated = info.flavor == Flavor::MariaDb && maria_skips_generated(&info.version);
+    if skips_generated {
         info!(
             server = %info.version,
-            "this MariaDB leaves VIRTUAL generated columns out of its UPDATE and DELETE row \
-             images: a trigger that reads a column from the first one on is refused"
+            "this MariaDB leaves generated columns (VIRTUAL or STORED) out of its UPDATE and \
+             DELETE row images: a trigger that reads a column from the first one on is refused"
         );
     }
     let (tx, rx) = mpsc::unbounded_channel();
@@ -980,6 +1728,10 @@ pub async fn run(
         opts,
         binlog_opts,
         control,
+        gate,
+        control_conn_id,
+        next_control_try: Instant::now(),
+        lock_denies: 0,
         env,
         flavor: info.flavor,
         identity,
@@ -1025,9 +1777,12 @@ pub async fn run(
         target_backoff: HashMap::new(),
         mismatched: HashSet::new(),
         column_warnings: HashSet::new(),
-        maria_skips_virtual: skips_virtual,
-        virtual_first: HashMap::new(),
-        virtual_refusals: HashSet::new(),
+        maria_skips_generated: skips_generated,
+        generated_first: HashMap::new(),
+        generated_refusals: HashSet::new(),
+        binary_refusals: HashSet::new(),
+        key_kinds: HashMap::new(),
+        lossy_refusals: HashSet::new(),
         tx,
         last_persist: Instant::now(),
         clear_retry: None,
@@ -1037,6 +1792,15 @@ pub async fn run(
         filter_checked: HashSet::new(),
         binlog_filtered: BTreeSet::new(),
         stream_error: None,
+        undecodable: UndecodableWatch::default(),
+        // `head_ts` at the local now: `housekeeping` can reach `persist` through `idle` before
+        // the first connect, and a rule measured against an unset head must not read an epoch
+        // age (the connect arms the clock for real, see the stream loop).
+        clock: SourceClock {
+            head_ts: crate::time::unix_now(),
+            ..SourceClock::default()
+        },
+        last_clock: Instant::now(),
         cfg,
     };
     e.reload_config(true).await?;
@@ -1058,6 +1822,21 @@ fn query_opts_user(dsn: &str) -> String {
 }
 
 impl Engine {
+    /// Whether the control plane is not trusted right now: a control statement timed out and the
+    /// connection behind `control` has not been replaced yet (see [`FireGate`], [`ControlStalled`]).
+    /// While it stands, `heal_control` insists on replacing the connection and a flush parks.
+    fn control_stalled(&self) -> bool {
+        self.gate.control_stalled.load(Ordering::Relaxed)
+    }
+
+    /// Whether this node's instance lock is not confirmed: the control session that held it has
+    /// been replaced and the take has not answered yet (see [`FireGate`]). Nothing fires while it
+    /// stands — the fence rides a pool connection and could answer for a node that no longer holds
+    /// the lock. Cleared by the take that succeeds.
+    fn lock_unconfirmed(&self) -> bool {
+        self.gate.lock_unconfirmed.load(Ordering::Relaxed)
+    }
+
     fn norm(&self, schema: &str, table: &str) -> (String, String) {
         if self.lower_names {
             (schema.to_lowercase(), table.to_lowercase())
@@ -1199,6 +1978,7 @@ impl Engine {
                 }
             }
         }
+        let lost_now: HashSet<String> = lost.iter().map(|(n, _)| n.clone()).collect();
         for (n, reason) in lost {
             self.lose_continuity(&n, reason);
         }
@@ -1207,15 +1987,37 @@ impl Engine {
             let Some(saved) = self.saved.get(&n) else {
                 continue;
             };
-            let unfinished = saved.reset_state.starts_with("pending")
-                || saved.reset_state.starts_with("running");
-            if unfinished && self.rules.get(&n).is_some_and(|s| s.reset.is_none()) {
-                let reason = saved
-                    .reset_state
-                    .split_once(": ")
-                    .map_or("interrupted", |(_, r)| r)
-                    .to_string();
+            let Some(reason) = unfinished_reset(&saved.reset_state) else {
+                continue;
+            };
+            if self.rules.get(&n).is_some_and(|s| s.reset.is_none()) {
+                // A rule that lost continuity above already got its fresh step-0 run from
+                // `lose_continuity`: its saved position is out of the game, so no boot may
+                // skip its finished steps over. A rule that kept it may — the steps before
+                // the interrupted one are target-confirmed, and everything the target has
+                // not seen sits above the position this boot replays from at or below
+                // (`rule_pos` is floored at the core's oldest unflushed mark), so the stream
+                // here re-marks it. The requested run's own arms are `add_rule`'s (#200,
+                // #203, #209); this is the boot's carry-over arm.
+                let resume = self.rules.get(&n).and_then(|s| {
+                    carried_reset_resume(
+                        !lost_now.contains(&n),
+                        &saved.reset_state,
+                        &s.rule.def.reset_steps,
+                        &s.rule.fingerprint,
+                    )
+                });
                 self.start_reset(&n, format!("{reason} (resumed after restart)"), false);
+                if let Some(step) = resume {
+                    if let Some(run) = self.rules.get_mut(&n).and_then(|s| s.reset.as_mut()) {
+                        run.step = step;
+                        info!(
+                            rule = %n,
+                            "reset steps resume at step {}: the saved run was this def's and the rule kept its position",
+                            step + 1
+                        );
+                    }
+                }
             }
         }
         info!(position = %start, "starting from {}", if lost_all.is_some() { "the current binlog position" } else { "the saved positions" });
@@ -1247,6 +2049,9 @@ impl Engine {
         let Some(st) = self.rules.get_mut(name) else {
             return;
         };
+        // A new run consumes any request the clear was holding back: from here the reload's
+        // own arms serve it, and a fresh one has to announce itself again.
+        st.reset_request_seen = false;
         if st.rule.def.reset_steps.is_empty() {
             if requested && st.reset.is_none() && st.rule.error.is_none() {
                 st.pending_clear = true;
@@ -1266,6 +2071,10 @@ impl Engine {
             backoff: Backoff::default(),
         });
         st.reset_state = format!("pending: {reason}");
+        // The run re-reads the table from a snapshot: what the rule applied before is no
+        // longer its honest head, so the stamp starts over (the clock's own gap measures it
+        // meanwhile, see [`SourceClock::applied`]).
+        st.applied_ts = 0;
         st.dirty = true;
     }
 
@@ -1309,6 +2118,52 @@ impl Engine {
         warn!("binlog dump at {at} failed ({e:#}); the position is kept, retrying in {retry_in:?}");
     }
 
+    /// An event this build cannot decode, seen where the reader maps the stream (review A-02, the
+    /// `undecodable` arm): the bytes arrived and the decoder refused them, so every connect that
+    /// starts at this position fails on them again until a build that reads them ships. The loop
+    /// treats it as it treats a 1236 the server cannot serve — the position is kept, the event is
+    /// never skipped, and the round does not count as recovered, so the backoff keeps growing
+    /// instead of the 200 ms a stream that is moving earns — and `/status` carries the decoder's
+    /// words (`stream_error`) until the stream delivers again. The position gets one WARN line, not
+    /// one per round: see [`UndecodableWatch::note`].
+    fn on_undecodable_stream_error(
+        &mut self,
+        e: &anyhow::Error,
+        at: &Position,
+        retry_in: Duration,
+    ) {
+        self.stream_error = Some(format!("{e:#} at {at}"));
+        if self.undecodable.note(at) {
+            warn_undecodable_stream_error(e, at, retry_in);
+        }
+        if let Some(m) = &self.metrics {
+            m.undecodable_event();
+        }
+    }
+
+    /// The rows of a watched table, refused by the decoder: the one ERROR line the owner's ruling
+    /// of 2026-11-16 (carried by `source::Undecodable`) requires, `/status` told, the counter moved
+    /// — and the caller exits at once, because the ruling keeps a decode failure fatal. The ten
+    /// generic re-reads this error used to burn were re-reads of the same boundary, each failing on
+    /// the same bytes: they reached the same exit two seconds later, with ten log lines.
+    fn on_undecodable_rows(&mut self, e: &anyhow::Error) {
+        self.stream_error = Some(format!("{e:#}"));
+        self.undecodable.count();
+        if let Some(m) = &self.metrics {
+            m.undecodable_event();
+        }
+        error_undecodable_rows(e);
+    }
+
+    /// The stream delivered events again after a kept position (a 1236 the server cannot serve, or
+    /// bytes this build cannot decode): the dump error is no longer current — `/status` stops
+    /// showing it, which is the contract of [`Engine::on_kept_binlog_error`] — and the position the
+    /// reader was stuck at is forgotten, so standing still there again is news.
+    fn on_stream_recovered(&mut self) {
+        self.stream_error = None;
+        self.undecodable.recovered();
+    }
+
     async fn on_missing_binlog(&mut self, e: &anyhow::Error) -> Result<()> {
         self.stream_error = None;
         if let Some(rw) = self.rewound.take() {
@@ -1325,7 +2180,13 @@ impl Engine {
             }
             return Ok(());
         }
-        let current = binlog::current_position(&mut self.control).await?;
+        let current = ctl(
+            &self.gate.control_stalled,
+            "SHOW MASTER STATUS",
+            CONTROL_STATEMENT_TIMEOUT,
+            binlog::current_position(&mut self.control),
+        )
+        .await?;
         let old = self.boundary.clone();
         warn!("binlog position {old} is no longer available ({e:#}); continuing from {current} and running the reset steps");
         self.rebase(&current);
@@ -1381,12 +2242,21 @@ impl Engine {
 
     /// The current binlog position and the binlog files the server still has.
     async fn binlog_files(&mut self) -> Result<(Position, HashSet<String>)> {
-        let current = binlog::current_position(&mut self.control).await?;
-        let logs: Vec<mysql_async::Row> = self
-            .control
-            .query("SHOW BINARY LOGS")
-            .await
-            .context("SHOW BINARY LOGS")?;
+        let current = ctl(
+            &self.gate.control_stalled,
+            "SHOW MASTER STATUS",
+            CONTROL_STATEMENT_TIMEOUT,
+            binlog::current_position(&mut self.control),
+        )
+        .await?;
+        let logs: Vec<mysql_async::Row> = ctl_my(
+            &self.gate.control_stalled,
+            "SHOW BINARY LOGS",
+            CONTROL_STATEMENT_TIMEOUT,
+            self.control.query("SHOW BINARY LOGS"),
+        )
+        .await
+        .context("SHOW BINARY LOGS")?;
         let files = logs
             .iter()
             .filter_map(|r| r.get_opt::<String, _>(0).and_then(|v| v.ok()))
@@ -1397,7 +2267,13 @@ impl Engine {
     // ---- configuration ---------------------------------------------------------------------
 
     async fn reload_config(&mut self, initial: bool) -> Result<bool> {
-        let raw = model::load(&mut self.control).await?;
+        let raw = ctl(
+            &self.gate.control_stalled,
+            "reading the rule, trigger and target tables",
+            CONTROL_STATEMENT_TIMEOUT,
+            model::load(&mut self.control),
+        )
+        .await?;
         let fp = {
             let mut h = std::collections::hash_map::DefaultHasher::new();
             format!("{raw:?}").hash(&mut h);
@@ -1449,10 +2325,33 @@ impl Engine {
             sources.extend(defs.iter().map(|d| d.schema.clone()));
             // The configuration's SQL is prepared (and checked) on the query account.
             let mut rule = if self.cfg.query_account {
-                let mut qc = self.env.query.get_conn().await?;
+                // The query-account connection is opened (and its statements prepared) on
+                // the loop task, so it carries the same bound: a held query role must cost
+                // one retried reload, not the stream.
+                let mut qc = match tokio::time::timeout(
+                    CONTROL_STATEMENT_TIMEOUT,
+                    self.env.query.get_conn(),
+                )
+                .await
+                {
+                    Ok(Ok(c)) => c,
+                    Ok(Err(e)) => return Err(e.into()),
+                    Err(_) => {
+                        return Err(anyhow!(
+                            "the query account did not answer within {CONTROL_STATEMENT_TIMEOUT:?} \
+                             while preparing the rules"
+                        ))
+                    }
+                };
                 rule::compile(&mut qc, def, defs, &targets).await
             } else {
-                rule::compile(&mut self.control, def, defs, &targets).await
+                ctl(
+                    &self.gate.control_stalled,
+                    "preparing the rule's queries",
+                    CONTROL_STATEMENT_TIMEOUT,
+                    async { Ok(rule::compile(&mut self.control, def, defs, &targets).await) },
+                )
+                .await?
             };
             if let Some(e) = parse_err {
                 rule.error = Some(match rule.error.take() {
@@ -1474,7 +2373,13 @@ impl Engine {
                 let pos = self.rule_pos(&st);
                 if disabled.contains(&name) {
                     info!(rule = %name, "rule disabled");
-                    self.saved.entry(name.clone()).or_default().pos = Some(pos);
+                    // What comes back must find the reset that was going: the state running
+                    // it is gone with the removal, and only a live rule writes the status
+                    // table a restart resumes from — so the live state is copied here.
+                    let rs = st.reset_state.clone();
+                    let sv = self.saved.entry(name.clone()).or_default();
+                    sv.pos = Some(pos);
+                    sv.reset_state = rs;
                 } else {
                     info!(rule = %name, "rule removed");
                     self.saved.remove(&name);
@@ -1484,8 +2389,13 @@ impl Engine {
                     if let Some(reg) = &self.metrics {
                         reg.remove_rule(&name);
                     }
-                    if let Err(e) =
-                        status::delete(&mut self.control, &self.cfg.instance, &name).await
+                    if let Err(e) = ctl(
+                        &self.gate.control_stalled,
+                        "DELETE FROM lazy_wire_fire_status",
+                        CONTROL_STATEMENT_TIMEOUT,
+                        status::delete(&mut self.control, &self.cfg.instance, &name),
+                    )
+                    .await
                     {
                         warn!(rule = %name, "removing its status row: {e:#}");
                     }
@@ -1529,13 +2439,17 @@ impl Engine {
     /// and each source schema of an enabled trigger (see [`filters`]). Advisory: a schema whose
     /// filters cannot be read is logged at debug and checked again on the next reload.
     async fn check_binlog_filters(&mut self, sources: &BTreeSet<String>) {
-        let own: Option<String> = self
-            .control
-            .query_first::<Option<String>, _>("SELECT DATABASE()")
-            .await
-            .ok()
-            .flatten()
-            .flatten();
+        let own: Option<String> = ctl_my(
+            &self.gate.control_stalled,
+            "SELECT DATABASE()",
+            CONTROL_STATEMENT_TIMEOUT,
+            self.control
+                .query_first::<Option<String>, _>("SELECT DATABASE()"),
+        )
+        .await
+        .ok()
+        .flatten()
+        .flatten();
         let todo = filters::to_check(own.as_deref(), sources, &self.filter_checked);
         if todo.is_empty() {
             return;
@@ -1543,7 +2457,14 @@ impl Engine {
         let (own_todo, src_todo): (Vec<_>, Vec<_>) =
             todo.into_iter().partition(|(_, r)| *r == Role::Own);
         if !own_todo.is_empty() {
-            match binlog::binlog_filters(&mut self.control).await {
+            match ctl(
+                &self.gate.control_stalled,
+                "reading the binlog filters",
+                CONTROL_STATEMENT_TIMEOUT,
+                binlog::binlog_filters(&mut self.control),
+            )
+            .await
+            {
                 Ok(f) => self.record_filters(f, own_todo),
                 Err(e) => debug!("reading the binlog filters of the status schema: {e:#}"),
             }
@@ -1610,7 +2531,9 @@ impl Engine {
             last_error: error.map(|e| (e, crate::time::unix_now_ms())),
             backoff: Backoff::default(),
             pending_clear: false,
+            reset_request_seen: false,
             counters: Counters::default(),
+            applied_ts: 0,
             strikes: HashMap::new(),
             written: None,
             dirty: true,
@@ -1627,9 +2550,56 @@ impl Engine {
                 Some(p) if p < self.settled => self.rewinds.push((name.to_string(), p)),
                 Some(_) => {}
             }
+            // A reset the removal interrupted — the rule was disabled while a step was in
+            // flight — survives the re-add the way it survives a restart: `choose_start`
+            // resumes exactly this saved state when the process comes back, and nothing about
+            // an enable/disable says the operator asked for the reset to die. A row that also
+            // carries `reset_requested` upgrades this run to the requested one below.
+            if let Some(reason) = self
+                .saved
+                .get(name)
+                .and_then(|s| unfinished_reset(&s.reset_state))
+            {
+                self.start_reset(
+                    name,
+                    format!("{reason} (resumed after the rule was added again)"),
+                    false,
+                );
+            }
         }
         if rule.def.reset_requested {
+            // A boot into a request that still stands: when the saved row is a reset that was
+            // itself running on this request and its recorded step still belongs to these
+            // steps, the new process continues that run at the step it died in — the steps
+            // before it finished and their keys were confirmed by the target, and the
+            // interrupted step re-runs from its own beginning (at-least-once). Every other
+            // shape starts over from step 1, as a fresh request asks: the row carries no
+            // version, so only what the saved line itself can vouch for serves as "this run
+            // is the one that request started" (see [`resume_requested_reset`]). `initial`
+            // only: a re-add or a reload has its own arms, and they keep restarting (#200,
+            // #203).
+            let resume = initial
+                .then(|| {
+                    self.saved.get(name).and_then(|s| {
+                        resume_requested_reset(
+                            &s.reset_state,
+                            &rule.def.reset_steps,
+                            &rule.fingerprint,
+                        )
+                    })
+                })
+                .flatten();
             self.start_reset(name, "reset_requested".into(), true);
+            if let Some(step) = resume {
+                if let Some(run) = self.rules.get_mut(name).and_then(|st| st.reset.as_mut()) {
+                    run.step = step;
+                    info!(
+                        rule = %name,
+                        "reset steps resume at step {}: the saved run was serving this request",
+                        step + 1
+                    );
+                }
+            }
         }
     }
 
@@ -1670,12 +2640,24 @@ impl Engine {
             }
             _ => {}
         }
+        let request = rule.def.reset_requested && !st.pending_clear;
+        // The run in flight, seen before this request folds into it: a run that started on its own
+        // (`requested` false) and is still going does not become the requested reset by having the
+        // flag raised under it — its remainder runs the steps the rule was already running, and
+        // the flag would then be cleared as if the reset that was asked for had run. Such a run
+        // starts over from step 1, the way a changed rule restarts it below. A run that already
+        // serves the request is left alone: the flag stays 1 until the steps succeed, so restarting
+        // on every reload would be a reset that never finishes.
+        let superseded = request
+            && st
+                .reset
+                .as_ref()
+                .is_some_and(|r| r.fingerprint == rule.fingerprint && !r.requested);
         let restart = st
             .reset
             .as_ref()
             .filter(|r| r.fingerprint != rule.fingerprint)
-            .map(|r| (r.reason.clone(), r.requested));
-        let request = rule.def.reset_requested && !st.pending_clear;
+            .map(|r| (r.reason.clone(), r.requested || request));
         let running = st.reset.is_some();
         if let (Some(run), true) = (st.reset.as_mut(), request) {
             run.requested = true;
@@ -1688,7 +2670,7 @@ impl Engine {
                 format!("{reason}; restarted after the rule changed"),
                 requested,
             );
-        } else if request && !running {
+        } else if request && (!running || superseded) {
             self.start_reset(name, "reset_requested".into(), true);
         }
     }
@@ -1709,8 +2691,11 @@ impl Engine {
         // Shared `Arc`s: a route read costs one clone, not a `Vec` plus a name per entry.
         self.routes = routes.into_iter().map(|(k, v)| (k, Arc::new(v))).collect();
         // The cached routes hold trigger lists read from the rules these routes were just
-        // rebuilt from: when the rules change, every cached route goes with them.
+        // rebuilt from: when the rules change, every cached route goes with them. The answers of
+        // which kind a rule's keys are were taken from those same triggers, and go too: a rule
+        // that gained or lost a trigger asks the question again (see [`Engine::key_kinds`]).
         self.route_cache.clear();
+        self.key_kinds.clear();
     }
 
     // ---- the stream ------------------------------------------------------------------------
@@ -1721,7 +2706,7 @@ impl Engine {
         mut rx: mpsc::UnboundedReceiver<Done>,
         shutdown: &mut watch::Receiver<bool>,
     ) -> Result<()> {
-        let mut backoff = Duration::from_millis(500);
+        let mut backoff = STREAM_BACKOFF_FIRST;
         let mut pos = start;
         let mut item_failures = 0u32;
         let mut failed_at: Option<Position> = None;
@@ -1770,21 +2755,43 @@ impl Engine {
                     if server_code(&e) == Some(1236) && !source::is_duplicate_server_id(&e) {
                         self.on_kept_binlog_error(&e, &pos, backoff);
                         kept_position = true;
+                    } else if source::is_undecodable(&e) {
+                        // Bytes this build cannot decode: every connect gets the same refusal, so
+                        // the position is kept and the ladder keeps growing, as it does for a 1236
+                        // the server cannot serve (see [`Engine::on_undecodable_stream_error`]).
+                        self.on_undecodable_stream_error(&e, &pos, backoff);
+                        kept_position = true;
                     } else {
                         warn!("binlog connect failed: {e:#}; retrying in {backoff:?}");
                     }
                     if self.idle(backoff, &mut rx, shutdown).await? {
                         break 'reconnect;
                     }
-                    backoff = (backoff * 2).min(Duration::from_secs(5));
+                    backoff = (backoff * 2).min(STREAM_BACKOFF_MAX);
                     continue 'reconnect;
                 }
             };
             info!(position = %pos, "streaming the binlog");
             self.health.set_streaming(true);
+            // Freshness (lazyview's review O-01, ruling 1): a connection knows nothing of the
+            // source's clock until it asks, and has read nothing; the stamps are per connection,
+            // so a reconnect that re-reads from the boundary starts afresh instead of keeping a
+            // head this connection never saw. It starts believed at the head (the first heartbeat
+            // proves it either way within a heartbeat period) and ages from the connect instant,
+            // never from the epoch.
+            let head_ts = self.clock.now();
+            self.clock = SourceClock {
+                offset: self.clock.offset,
+                reading: true,
+                at_head: true,
+                head_ts,
+                ..SourceClock::default()
+            };
+            self.refresh_source_clock().await;
             let mut last_event = Instant::now();
             let mut delivered = false;
             let mut hit_1236 = false;
+            let mut hit_undecodable = false;
             loop {
                 self.health.beat();
                 let wake = self.next_wakeup();
@@ -1800,7 +2807,7 @@ impl Engine {
                                 if !delivered {
                                     delivered = true;
                                     if !kept_position {
-                                        backoff = Duration::from_millis(500);
+                                        backoff = STREAM_BACKOFF_FIRST;
                                     }
                                 }
                                 // The time a rows event was logged (statement start); 0 is unknown.
@@ -1812,14 +2819,26 @@ impl Engine {
                                 }
                                 self.caught_up = matches!(item, Item::Heartbeat);
                                 if let Err(e) = self.on_item(&reader, item).await {
-                                    item_failures += 1;
-                                    failed_at = Some(self.boundary.clone());
-                                    if item_failures >= 10 {
-                                        return Err(e.context("processing binlog events keeps failing"));
+                                    match on_item_failure(&e) {
+                                        ItemFailure::GiveUp => {
+                                            // The rows of a watched table, refused by the decoder:
+                                            // the ruling the copy carries keeps this fatal, and the
+                                            // ten re-reads that used to precede the same exit each
+                                            // failed on the same bytes.
+                                            self.on_undecodable_rows(&e);
+                                            return Err(e);
+                                        }
+                                        ItemFailure::Retry => {
+                                            item_failures += 1;
+                                            failed_at = Some(self.boundary.clone());
+                                            if item_failures >= 10 {
+                                                return Err(e.context("processing binlog events keeps failing"));
+                                            }
+                                            warn!("processing a binlog event: {e:#}; re-reading from {}", self.boundary);
+                                            self.heal_control().await?;
+                                            break;
+                                        }
                                     }
-                                    warn!("processing a binlog event: {e:#}; re-reading from {}", self.boundary);
-                                    self.heal_control().await?;
-                                    break;
                                 }
                             }
                             Ok(None) => {
@@ -1831,6 +2850,11 @@ impl Engine {
                                     self.on_missing_binlog(&e).await?;
                                 } else if source::is_duplicate_server_id(&e) {
                                     self.reroll_server_id();
+                                } else if source::is_undecodable(&e) {
+                                    let at = self.boundary.clone();
+                                    self.on_undecodable_stream_error(&e, &at, backoff);
+                                    hit_undecodable = true;
+                                    kept_position = true;
                                 } else if server_code(&e) == Some(1236) {
                                     let at = self.boundary.clone();
                                     self.on_kept_binlog_error(&e, &at, backoff);
@@ -1865,6 +2889,10 @@ impl Engine {
                 }
             }
             self.health.set_streaming(false);
+            // The reader stands between rounds: not reading, and no head proof survives a
+            // reconnect — a source that keeps writing while nothing is read is a growing lag.
+            self.clock.reading = false;
+            self.clock.at_head = false;
             let _ = reader.close().await;
             // A partly read transaction is read again from its start.
             self.in_txn = false;
@@ -1872,25 +2900,17 @@ impl Engine {
             self.txn_marks.clear();
             self.xa_current = None;
             pos = self.boundary.clone();
-            // A connection that delivered events without a kept 1236: the stream recovered, so
-            // the error is no longer current and the backoff starts over. While a 1236 that keeps
-            // the position repeats, the capped backoff grows even though each attempt delivers
-            // the events before the offending one.
-            let recovered = delivered && !hit_1236;
-            if recovered {
+            // A connection that delivered events without a kept 1236 or a refused event: the
+            // stream recovered, so the error is no longer current and the backoff starts over.
+            // While a position the server cannot serve, or bytes this build cannot decode, repeats,
+            // the capped backoff grows even though each attempt delivers the events before it.
+            let sched = round_schedule(delivered, hit_1236, hit_undecodable, backoff);
+            if sched.recovered {
                 kept_position = false;
-                self.stream_error = None;
-                backoff = Duration::from_millis(500);
+                self.on_stream_recovered();
             }
-            let pause = if recovered {
-                Duration::from_millis(200)
-            } else {
-                backoff
-            };
-            if !recovered {
-                backoff = (backoff * 2).min(Duration::from_secs(5));
-            }
-            if self.idle(pause, &mut rx, shutdown).await? {
+            backoff = sched.backoff;
+            if self.idle(sched.pause, &mut rx, shutdown).await? {
                 break 'reconnect;
             }
         }
@@ -1907,7 +2927,19 @@ impl Engine {
         if let Err(e) = self.persist(true).await {
             warn!("saving positions at shutdown: {e:#}");
         }
-        lock::release(&mut self.control, &self.lock).await;
+        // Bounded like every other control statement: a held connection must not hold the
+        // stop grace open — the lock is the server's own session state and dies with the
+        // socket when the process exits anyway.
+        let _ = ctl(
+            &self.gate.control_stalled,
+            "DO RELEASE_LOCK",
+            CONTROL_STATEMENT_TIMEOUT,
+            async {
+                lock::release(&mut self.control, &self.lock).await;
+                Ok(())
+            },
+        )
+        .await;
         info!("stopped");
         Ok(())
     }
@@ -2004,19 +3036,42 @@ impl Engine {
             } => {
                 self.in_txn = true;
                 match self.table_ids.get(&table_id).cloned() {
-                    Some(Route::Config) => {
+                    Some(Route::Config { rules }) => {
                         self.config_dirty.get_or_insert_with(Instant::now);
+                        if rules {
+                            // A run that has just finished and waits to clear its flag consumed
+                            // the request that stood when it started. A write that names that
+                            // same rule and still asks for a reset is the operator asking again,
+                            // and the clear must not erase what no run served: mark it, and
+                            // `housekeeping` will not erase what it has not consumed. Only the
+                            // rule the row names is marked — an unrelated rule's edit starts
+                            // nothing here.
+                            for n in Self::requested_rules(reader, table_id, kind, &event) {
+                                if let Some(st) = self.rules.get_mut(&n) {
+                                    if st.pending_clear {
+                                        st.reset_request_seen = true;
+                                    }
+                                }
+                            }
+                        }
                     }
                     Some(Route::Watched(w)) => {
+                        // Freshness (the ported clock, owner rule: integer stores only, on this
+                        // arm alone): the rows about to be routed move the head the rules chase.
+                        // Unwatched and own-pen tables never reach this arm, so they cannot put
+                        // the head where the rules are not.
+                        self.clock.note_fed(u64::from(reader.event_ts()));
                         let Engine {
                             txn_marks,
                             rules,
                             key_scratch,
                             render_warnings,
                             invalid_keys,
+                            lossy_refusals,
                             ..
                         } = self;
                         let mut invalid = Vec::new();
+                        let mut lossy = Vec::new();
                         let mut ctx = RowCtx {
                             marks: txn_marks,
                             rules,
@@ -2024,6 +3079,8 @@ impl Engine {
                             render_warnings,
                             invalid_keys,
                             invalid: &mut invalid,
+                            lossy: &mut lossy,
+                            lossy_refusals,
                         };
                         Engine::on_rows(&w, kind, || reader.rows(table_id, &event), &mut ctx)?;
                     }
@@ -2105,7 +3162,24 @@ impl Engine {
             Item::Incident { pos } => {
                 warn!(at = %pos, "INCIDENT event in the binlog: the source reports possibly lost changes");
             }
-            Item::Heartbeat | Item::Other => {}
+            Item::Heartbeat => {
+                // The head proof (the ported clock): the payload's position is where the
+                // server's dump stood; the stream is at its head only if the engine has applied
+                // to exactly there, outside a transaction (the server drains its socket at once,
+                // so a backlog may still sit in the read buffer while it heartbeats). Either way
+                // the heartbeat is the last moment the server was known empty: a rule with
+                // nothing read yet ages from here, not from the epoch.
+                self.clock.head_ts = self.clock.now();
+                if heartbeat_proves_head(
+                    self.in_txn,
+                    &self.boundary,
+                    reader.position(),
+                    reader.heartbeat_head(),
+                ) {
+                    self.clock.at_head = true;
+                }
+            }
+            Item::Other => {}
         }
         Ok(())
     }
@@ -2125,7 +3199,9 @@ impl Engine {
     ) -> Result<Route> {
         if schema == self.cfg.schema && model::is_own_table(table.as_str()) {
             return Ok(if model::is_config_table(&table) {
-                Route::Config
+                Route::Config {
+                    rules: table == model::RULE,
+                }
             } else {
                 Route::Ignore
             });
@@ -2146,10 +3222,13 @@ impl Engine {
         let Some(list) = self.routes.get(&nkey).cloned() else {
             return Ok(Route::Ignore);
         };
-        match self
-            .catalog
-            .layout(&mut self.control, &key.0, &key.1, tme)
-            .await
+        match ctl(
+            &self.gate.control_stalled,
+            "reading the columns of the watched table",
+            CONTROL_STATEMENT_TIMEOUT,
+            self.catalog.layout(&mut self.control, &key.0, &key.1, tme),
+        )
+        .await
         {
             Ok(layout) => {
                 self.mismatched.remove(&nkey);
@@ -2159,22 +3238,58 @@ impl Engine {
                     .collect();
                 self.check_columns(&layout, &key.0, &key.1, &triggers);
                 let triggers = self
-                    .refuse_virtual_reads(&nkey, &layout, &key.0, &key.1, triggers)
+                    .refuse_generated_reads(&nkey, &layout, &key.0, &key.1, triggers)
                     .await?;
+                // What each trigger may keep running says about its keys, and why the rest are
+                // refused (see [`Engine::refuse_binary_keys`]).
+                let (triggers, key_hexes) =
+                    self.refuse_binary_keys(&layout, &key.0, &key.1, triggers);
                 let any_full = triggers.iter().any(|(_, rule, i)| {
                     matches!(rule.triggers[*i].key, Some(KeyTemplate::Full(_)))
                 });
                 let any_on = Self::watched_kinds(&triggers);
+                // The placeholder each bound `binary`-family column of each trigger's `keys_sql`
+                // goes out through, decided once for the table: the text does not depend on the
+                // row, and the row's bytes travel as hex through `UNHEX(?)` (see
+                // [`crate::rows::hex_text`]).
+                let hex_keys_sql: Vec<Option<Arc<str>>> = triggers
+                    .iter()
+                    .map(|(_, rule, ti)| {
+                        let t = rule.triggers.get(*ti)?;
+                        let ks = t.keys_sql.as_ref()?;
+                        let raw = t.def.keys_sql.as_deref()?;
+                        let (sql, _) = crate::sql::expand_with(
+                            raw,
+                            |_| 1,
+                            |name| {
+                                let col = name.split_once('.').map_or(name, |(_, c)| c);
+                                match layout.index(col) {
+                                    Some(i) if layout.key_is_hex(i) => crate::catalog::HEX_PARAM,
+                                    _ => "?",
+                                }
+                            },
+                        );
+                        // `None` when nothing needed the placeholder: the statement prepared at
+                        // load is then the very text, and is reused as it is.
+                        if sql == ks.sql.as_ref() {
+                            None
+                        } else {
+                            Some(Arc::from(sql.as_str()))
+                        }
+                    })
+                    .collect();
                 let w = Arc::new(Watched {
                     layout,
                     table: format!("{}.{}", key.0, key.1),
                     triggers,
                     any_full,
                     any_on,
+                    key_hexes,
+                    hex_keys_sql,
                 });
                 // Cached until the rules change (`rebuild_routes` clears this cache), a reset
                 // starts (`start_reset` does too), or the layout behind it is dropped:
-                // `forget_columns` takes the entry with the catalog entry and `virtual_first`,
+                // `forget_columns` takes the entry with the catalog entry and `generated_first`,
                 // and every other catalog invalidation is caught by the generation the entry
                 // was stamped with. The probe's identity check is what a stale entry must
                 // still fail on its own.
@@ -2197,42 +3312,48 @@ impl Engine {
         }
     }
 
-    /// The index and name of the table's first VIRTUAL generated column, on a server that leaves
-    /// those columns out of its row images; `Ok(None)` everywhere else and for a table without
-    /// one. Read once per table, like the layout cache it lives and dies with.
+    /// The index and name of the table's first generated column, of either kind, on a server that
+    /// leaves those columns out of its row images; `Ok(None)` everywhere else and for a table
+    /// without one. Read once per table, like the layout cache it lives and dies with.
     ///
     /// `key` is the table's identity as [`Engine::route`] knows it, so a cached answer costs no
     /// allocation; `schema` and `table` are the names to ask the server about.
-    async fn first_virtual_column(
+    async fn first_generated_column(
         &mut self,
         key: &(String, String),
         schema: &str,
         table: &str,
     ) -> Result<Option<(usize, String)>> {
-        if !self.maria_skips_virtual {
+        if !self.maria_skips_generated {
             return Ok(None);
         }
-        if let Some(found) = self.virtual_first.get(key) {
+        if let Some(found) = self.generated_first.get(key) {
             return Ok(found.clone());
         }
         // An image whose columns cannot be read is an image that must not be read: a server that
         // will not answer them is an error, as it is for the layout read above, and the caller
         // retries. A table that is really gone fails there too, not here.
-        let found = read_virtual_first(&mut self.control, schema, table).await?;
-        self.virtual_first.insert(key.clone(), found.clone());
+        let found = ctl(
+            &self.gate.control_stalled,
+            "reading the generated columns of the table",
+            CONTROL_STATEMENT_TIMEOUT,
+            read_generated_first(&mut self.control, schema, table),
+        )
+        .await?;
+        self.generated_first.insert(key.clone(), found.clone());
         Ok(found)
     }
 
     /// Drops what is cached about a table's columns, so both the layout and the position of its
-    /// first VIRTUAL column are read again: a DDL changed the table, or its layout did not match
+    /// first generated column are read again: a DDL changed the table, or its layout did not match
     /// the binlog. The built route goes with them — a DDL changes the columns a `Watched` decodes.
     fn forget_columns(&mut self, schema: &str, table: &str) {
         self.catalog.invalidate(schema, table);
         let key = self.norm(schema, table);
         if table == "*" {
-            self.virtual_first.retain(|(s, _), _| *s != key.0);
+            self.generated_first.retain(|(s, _), _| *s != key.0);
         } else {
-            self.virtual_first.remove(&key);
+            self.generated_first.remove(&key);
         }
         self.route_cache.forget(&key);
     }
@@ -2241,12 +3362,18 @@ impl Engine {
     /// that may keep running.
     ///
     /// On MariaDB 11.4+ an UPDATE or DELETE image holds one value less than the table map names
-    /// (the VIRTUAL generated columns are not written), and the reader pairs values with columns
-    /// by position, so the first VIRTUAL column and every column after it are read as their
-    /// neighbour's value. Such a trigger marks keys that do not describe the row, so it marks
-    /// nothing at all and carries the reason on `/status` the way an unknown column does.
-    /// Temporary, see [`maria_skips_virtual`].
-    async fn refuse_virtual_reads(
+    /// (its generated columns, VIRTUAL or STORED alike, are not written), and the reader pairs
+    /// values with columns by position, so the first generated column and every column after it
+    /// are read as their neighbour's value. Such a trigger marks keys that do not describe the
+    /// row, so it marks nothing at all and carries the reason on `/status` the way an unknown
+    /// column does. Every read of an image counts, not only the key: `changed_columns` (a
+    /// comparison of the two images that would compare shifted values), the columns a `Simple`
+    /// key names and the columns a `keys_sql` binds, and the whole row for a Handlebars key,
+    /// which may name any column of it and is therefore refused for a table that has a generated
+    /// column at all. The rule's own `selects` and its doc template read the selects' rows, not
+    /// the image, so they are not reads of it.
+    /// Temporary, see [`maria_skips_generated`].
+    async fn refuse_generated_reads(
         &mut self,
         key: &(String, String),
         layout: &Layout,
@@ -2254,14 +3381,16 @@ impl Engine {
         table: &str,
         triggers: Vec<(String, Arc<Rule>, usize)>,
     ) -> Result<Vec<(String, Arc<Rule>, usize)>> {
-        let Some((from, virtual_col)) = self.first_virtual_column(key, schema, table).await? else {
+        let Some((from, gen_col)) = self.first_generated_column(key, schema, table).await? else {
             return Ok(triggers);
         };
         let mut kept = Vec::with_capacity(triggers.len());
         for (name, rule, ti) in triggers {
             let t = &rule.triggers[ti];
-            // What the trigger reads of an image: the same columns `check_columns` looks at, and
-            // the whole row for a Full key.
+            // Every read of an image the trigger has: the same columns `check_columns` looks at
+            // (its `changed_columns`, its key's columns and the columns its `keys_sql` binds),
+            // and the whole row for a Full key. A Handlebars key is not scanned for names: it may
+            // read any column, so a table with a generated column refuses it outright.
             let mut reads: Vec<(&str, usize)> = Vec::new();
             for c in &t.def.changed_columns {
                 if let Some(i) = layout.index(c) {
@@ -2290,23 +3419,24 @@ impl Engine {
                 continue;
             };
             // Refused whether or not it was reported: what it would mark is wrong either way.
-            if self.virtual_refusals.insert((name.clone(), t.def.id)) {
+            if self.generated_refusals.insert((name.clone(), t.def.id)) {
                 let msg = match &read {
-                    VirtualRead::Col(c) => format!(
+                    ShortRead::Col(c) => format!(
                         "trigger {}: `{schema}`.`{table}` reads `{c}`; this MariaDB leaves the \
-                         VIRTUAL generated column `{virtual_col}` out of its UPDATE and DELETE \
-                         row images, and every column after it moves up a place, so lazywf \
-                         cannot read `{c}` and refuses the trigger (make `{virtual_col}` STORED, \
-                         or read only columns before it)",
+                         generated column `{gen_col}` (VIRTUAL or STORED) out of its UPDATE and \
+                         DELETE row images, and every column after it moves up a place, so \
+                         lazywf cannot read `{c}` and refuses the trigger (move `{gen_col}` \
+                         after every column this trigger reads, or read a plain column the \
+                         application keeps)",
                         t.def.id
                     ),
-                    VirtualRead::Full => format!(
+                    ShortRead::Full => format!(
                         "trigger {}: `{schema}`.`{table}` uses a Handlebars key template, which \
-                         can read any column of the row, including the VIRTUAL generated column \
-                         `{virtual_col}` and the columns after it that this MariaDB's UPDATE \
-                         and DELETE row images shift; lazywf refuses the trigger (make \
-                         `{virtual_col}` STORED, or use a plain {{{{new.col}}}} key over columns \
-                         before it)",
+                         can read any column of the row, including the generated column \
+                         `{gen_col}` and the columns after it that this MariaDB's UPDATE and \
+                         DELETE row images shift; lazywf refuses the trigger (move `{gen_col}` \
+                         after every column the template reads, or use a plain {{{{new.col}}}} \
+                         key over columns before it)",
                         t.def.id
                     ),
                 };
@@ -2318,6 +3448,159 @@ impl Engine {
             }
         }
         Ok(kept)
+    }
+
+    /// Refuses the triggers that cannot name a document with their keys, and returns the ones
+    /// that may keep running beside what each of them says its keys are (see [`key_hex_of`]).
+    ///
+    /// A `binary`-family column — BINARY, VARBINARY or the BLOB family — names its key by the
+    /// hex text of its bytes, which is what SQL's `HEX()` returns and what `UNHEX(?)` binds back
+    /// (#394 in lazyview, which this follows; [A] and #232 refused these columns outright).
+    /// What is left to refuse is what hex cannot answer either:
+    ///
+    /// * a geometry type or `VECTOR`, whose bytes come over the binlog opaque and do not survive
+    ///   the round trip at all — the catalog calls them `Opaque`, and the lossy UTF-8 decode
+    ///   turns every impossible byte into U+FFFD, so two rows can share a key and the DELETE of
+    ///   one carries the other's (see [`Layout::key_unsafe`]);
+    /// * a key that is half such bytes and half text, which no flush can name: one statement
+    ///   binds every `:keys` of the batch one way, and the bytes half rendered as text marks
+    ///   nothing at all (see [`key_hex_of`]);
+    /// * a trigger whose answer differs from another trigger of the SAME rule — on this table, or
+    ///   on another one whose route was built first. Both mark into one buffer, and one flush
+    ///   binds that buffer's keys one way, so half of them would be bound wrongly: the statement
+    ///   would match no row and a DELETE could remove a live row's document. The trigger that
+    ///   contradicts the rule's recorded answer is the one refused, so the table that keeps
+    ///   marking is always right about its own keys and the other marks nothing (a stale
+    ///   document, never a wrong delete).
+    ///
+    /// Either way the trigger never marks, the way an unreadable read does not (see
+    /// [`Engine::refuse_generated_reads`]), and the rule carries the reason on `/status`. The
+    /// columns a `keys_sql` BINDS are not asked: a `binary`-family parameter is bound as hex
+    /// text instead (see [`Watched::hex_keys_sql`]).
+    fn refuse_binary_keys(
+        &mut self,
+        layout: &Layout,
+        schema: &str,
+        table: &str,
+        triggers: Vec<(String, Arc<Rule>, usize)>,
+    ) -> (Vec<(String, Arc<Rule>, usize)>, Vec<Option<bool>>) {
+        let mut kept: Vec<(String, Arc<Rule>, usize)> = Vec::with_capacity(triggers.len());
+        let mut kinds: Vec<Option<bool>> = Vec::with_capacity(triggers.len());
+        // What the triggers kept so far say, per rule: a rule marks one buffer and one flush
+        // binds it one way, so its triggers cannot disagree about how its keys are named.
+        let mut on_table: HashMap<String, bool> = HashMap::new();
+        // How the refusal names the table the answers are being taken from.
+        let fq = format!("`{schema}`.`{table}`");
+        for (name, rule, ti) in triggers {
+            // `get`, not indexing: a route's trigger index is trusted, and the panic-site
+            // gate keeps the one allowlisted index to `refuse_generated_reads` alone.
+            let Some(t) = rule.triggers.get(ti) else {
+                kept.push((name, rule, ti));
+                kinds.push(None);
+                continue;
+            };
+            let kind = key_hex_of(t, layout);
+            // Why this trigger cannot key, if it cannot: what to call the offending thing, what
+            // is wrong with it, and the sentence that reports it. `None` = it may keep running.
+            let bad = match &kind {
+                Err(reason) => Some((
+                    "its key".to_string(),
+                    reason.clone(),
+                    "keep the key to one kind: the bytes alone (a `binary` or `varbinary` \
+                     column names itself by its hex text, or a STORED generated column `AS \
+                     (HEX(`col`)) STORED` over them does the same), or text alone"
+                        .to_string(),
+                )),
+                Ok(k) => {
+                    let kind = *k;
+                    // The rule's own answer, from this table's other triggers first and then from
+                    // any other table whose route the engine has already built.
+                    let clash = key_kind_conflict(&on_table, &self.key_kinds, &name, kind, &fq);
+                    if let Some((other, where_)) = clash {
+                        let said = |h: bool| {
+                            if h {
+                                "the hex text of bytes"
+                            } else {
+                                "text some charset decodes"
+                            }
+                        };
+                        Some((
+                            format!("its keys, which are {}", said(kind == Some(true))),
+                            format!(
+                                "another trigger of the same rule marks keys of the other kind \
+                                 ({}) from {where_}",
+                                said(other)
+                            ),
+                            "key both triggers on one kind: the bytes alone, named by their hex \
+                             text, or text alone"
+                                .to_string(),
+                        ))
+                    } else {
+                        if let Some(a) = kind {
+                            on_table.insert(name.clone(), a);
+                            self.key_kinds
+                                .entry(name.clone())
+                                .or_insert((a, fq.clone()));
+                        }
+                        key_column_reads(t, layout)
+                            .into_iter()
+                            .find_map(|i| layout.key_unsafe(i).map(|why| (i, why)))
+                            .map(|(i, why)| {
+                                let col = layout.column_name(i).unwrap_or("?");
+                                let ty = layout.column_type(i).unwrap_or("geometry");
+                                (
+                                    format!("column `{col}` of type `{ty}`"),
+                                    why.to_string(),
+                                    // The workaround has to work on the server the rule runs on.
+                                    // A generated column projects the bytes exactly, but a
+                                    // MariaDB that leaves generated columns out of its UPDATE and
+                                    // DELETE images cannot key on one either (see
+                                    // `refuse_generated_reads`), so there the advice is the plain
+                                    // column the application keeps; both shapes carry `HEX`,
+                                    // which is the point of them.
+                                    if self.maria_skips_generated {
+                                        format!(
+                                            "key on a text or number column, or on a plain \
+                                             column the application keeps, for example \
+                                             `{col}_hex CHAR(64)` written as HEX(`{col}`) and a \
+                                             key over that column (a generated column cannot \
+                                             carry a key on this server: its UPDATE and DELETE \
+                                             images leave generated columns out)"
+                                        )
+                                    } else {
+                                        format!(
+                                            "key on a text or number column, or on a STORED \
+                                             generated column that projects it, for example \
+                                             `AS (HEX(`{col}`)) STORED` and a key over that \
+                                             column"
+                                        )
+                                    },
+                                )
+                            })
+                    }
+                }
+            };
+            let Some((what, why, advice)) = bad else {
+                kept.push((name, rule, ti));
+                kinds.push(kind.unwrap_or(None));
+                continue;
+            };
+            // Refused whether or not it was reported: the key it would mark is wrong either way.
+            if self.binary_refusals.insert((name.clone(), t.def.id)) {
+                let msg = format!(
+                    "rule `{name}` trigger {}: `{schema}`.`{table}` keys on {what} — {why}, so \
+                     its key cannot name this row: the row marks nothing and its DELETE can \
+                     remove another row's document; lazy-wire-fire refuses the trigger ({advice})",
+                    t.def.id
+                );
+                warn!(rule = %name, "{msg}");
+                if let Some(st) = self.rules.get_mut(&name) {
+                    st.last_error = Some((msg, crate::time::unix_now_ms()));
+                    st.dirty = true;
+                }
+            }
+        }
+        (kept, kinds)
     }
 
     /// Reports (once) trigger columns the table does not have: such a trigger marks nothing.
@@ -2412,8 +3695,38 @@ impl Engine {
                 render_warnings: &mut *ctx.render_warnings,
                 invalid_keys: &mut *ctx.invalid_keys,
                 invalid: &mut *ctx.invalid,
+                lossy: &mut *ctx.lossy,
+                lossy_refusals: &mut *ctx.lossy_refusals,
             };
             Self::row_keys(w, kind, before, after, &mut row);
+        }
+        // The keys whose bytes no charset could be read as: the row marked nothing under them
+        // (see `row_keys`), and this is where that becomes visible — once per trigger, on the
+        // rule, the way a key that cannot be rendered is.
+        for (name, trigger, column) in std::mem::take(&mut *ctx.lossy) {
+            if !ctx.lossy_refusals.insert((name.clone(), trigger)) {
+                continue;
+            }
+            let ty = w
+                .layout
+                .index(&column)
+                .and_then(|i| w.layout.column_type(i))
+                .unwrap_or("?");
+            let msg = format!(
+                "trigger {trigger}: `{}`.`{column}` of type `{ty}` holds bytes its charset does \
+                 not make text of, so its key came out through the decoder's replacement \
+                 character: lazy-wire-fire marks no key it cannot read, and neither a lookup, a \
+                 document nor a delete goes out for such a row (key on a column in a charset \
+                 lazy-wire-fire decodes — utf8mb4 or latin1 — or on a plain column the \
+                 application keeps, for example `{column}_hex CHAR(64)` written as \
+                 HEX(`{column}`))",
+                w.table
+            );
+            warn!(rule = %name, "{msg}");
+            if let Some(st) = ctx.rules.get_mut(&name) {
+                st.last_error = Some((msg, crate::time::unix_now_ms()));
+                st.dirty = true;
+            }
         }
         for (name, trigger, k) in std::mem::take(&mut *ctx.invalid) {
             *ctx.invalid_keys += 1;
@@ -2430,6 +3743,57 @@ impl Engine {
             }
         }
         Ok(())
+    }
+
+    /// The rules a write of `lazy_wire_fire_rule` names when their after-image still asks for a
+    /// reset: the `name` of each inserted or updated row whose `reset_requested` is 1. A delete
+    /// has no after-image, and a write that changes nothing makes no row event at all, so a
+    /// leftover 1 nobody touched names nothing here — which is right: an ask the table itself
+    /// cannot show is not an ask. The two columns sit at their [`model::RULE_COLS`] positions
+    /// (the engine created this table), and only an image with exactly that many columns is read;
+    /// a table map that names its own columns must agree with those positions.
+    fn requested_rules(
+        reader: &BinlogReader,
+        table_id: u64,
+        kind: RowsKind,
+        event: &Event,
+    ) -> Vec<String> {
+        let mut out = Vec::new();
+        if matches!(kind, RowsKind::Delete) {
+            return out;
+        }
+        let Some(name_i) = model::RULE_COLS.iter().position(|c| *c == "name") else {
+            return out;
+        };
+        let Some(flag_i) = model::RULE_COLS
+            .iter()
+            .position(|c| *c == "reset_requested")
+        else {
+            return out;
+        };
+        if let Some(names) = reader.table_map(table_id).and_then(table_map_names) {
+            if names.get(name_i).map(String::as_str) != Some("name")
+                || names.get(flag_i).map(String::as_str) != Some("reset_requested")
+            {
+                return out;
+            }
+        }
+        let Ok(rows) = reader.rows(table_id, event) else {
+            return out;
+        };
+        for (_, after) in rows {
+            let Some(row) = after else { continue };
+            if row.len() != model::RULE_COLS.len() {
+                return out;
+            }
+            if !matches!(row.as_ref(flag_i), Some(BinlogValue::Value(My::Int(1)))) {
+                continue;
+            }
+            if let Some(BinlogValue::Value(My::Bytes(b))) = row.as_ref(name_i) {
+                out.push(String::from_utf8_lossy(b).into_owned());
+            }
+        }
+        out
     }
 
     /// One row of a watched table: every trigger that is `on` for this kind marks the row's
@@ -2458,18 +3822,28 @@ impl Engine {
             RowsKind::Update => [before.as_ref(), after.as_ref()],
         };
         // The images as objects, which only a Full key reads: allocated for a table that has a
-        // Full-key trigger and never for one that has none (see `Watched::any_full`).
-        let mut objects: Option<[Option<Value>; 2]> = w.any_full.then(|| [None, None]);
+        // Full-key trigger and never for one that has none (see `Watched::any_full`). Both
+        // renderings are cached beside each image, indexed by [`Watched::key_hexes`]: a table can
+        // hold a hex trigger of one rule and a text trigger of another, and each kind must read
+        // the row in its own way.
+        let mut objects: Option<[[Option<Value>; 2]; 2]> =
+            w.any_full.then(|| [[None, None], [None, None]]);
         let RowCtx {
             marks,
             rules,
             scratch,
             render_warnings,
             invalid,
+            lossy,
             ..
         } = ctx;
-        for (name, rule, ti) in &w.triggers {
+        for (pos, (name, rule, ti)) in w.triggers.iter().enumerate() {
             let t = &rule.triggers[*ti];
+            // How this trigger's keys name themselves: the hex text of bytes, text, or nothing at
+            // all (see [`Watched::key_hexes`]). A trigger that says nothing reads its image the
+            // way a text key does, which is what it always did.
+            let key_kind = w.key_hexes.get(pos).copied().flatten();
+            let hex = key_kind.unwrap_or(false);
             let on = match kind {
                 RowsKind::Insert => t.def.on.insert,
                 RowsKind::Update => t.def.on.update,
@@ -2502,6 +3876,13 @@ impl Engine {
                 .get_mut(name.as_str())
                 .expect("inserted just above if it was missing");
             marks.rows += 1;
+            // The trigger's own answer, carried to the flush that fires these keys: it binds the
+            // rule's `:keys` the way this route names them (see [`Marks::keys_hex`]). A trigger
+            // that marked keys without naming them leaves the answer the other trigger of this
+            // rule gave.
+            if key_kind.is_some() {
+                marks.keys_hex = key_kind;
+            }
             for ii in 0..2 {
                 let Some(img) = images[ii] else {
                     continue;
@@ -2514,10 +3895,30 @@ impl Engine {
                                 match seg {
                                     template::Seg::Lit(s) => k.push_str(s),
                                     template::Seg::Col(c) => {
-                                        match w.layout.index(c).map(|i| w.layout.value(img, i)) {
-                                            None | Some(Value::Null) => continue 'line,
-                                            Some(v) => template::push_text(&v, k),
+                                        let Some(i) = w.layout.index(c) else {
+                                            continue 'line;
+                                        };
+                                        // A `binary`-family key of a hex route is the hex text of
+                                        // its bytes; any other key is the value as it renders (see
+                                        // [`Layout::key_value`]).
+                                        let v = if hex {
+                                            w.layout.key_value(img, i)
+                                        } else {
+                                            w.layout.value(img, i)
+                                        };
+                                        if v.is_null() {
+                                            continue 'line;
                                         }
+                                        // The decode-point guard: bytes no charset can be read
+                                        // as text make a key that does not describe this row —
+                                        // it would mark nothing and its DELETE could carry
+                                        // another row's key. Such a line marks nothing at all
+                                        // (see [`Layout::key_is_lossy`]).
+                                        if w.layout.key_is_lossy(img, i, &v) {
+                                            lossy.push((name.clone(), t.def.id, c.clone()));
+                                            continue 'line;
+                                        }
+                                        template::push_text(&v, k);
                                     }
                                 }
                             }
@@ -2535,12 +3936,59 @@ impl Engine {
                         let objs = objects
                             .as_mut()
                             .expect("a Full-key trigger means the table has objects");
-                        let obj = objs[ii].get_or_insert_with(|| w.layout.object(img)).clone();
-                        let ctx = json!({"old": obj, "new": obj, "row": obj, "op": op_text(op), "table": w.table});
+                        // The key's own rendering: a `binary`-family column reaches the template
+                        // as the hex text of its bytes (see [`Layout::key_object`]).
+                        let obj = objs[hex as usize][ii]
+                            .get_or_insert_with(|| {
+                                if hex {
+                                    w.layout.key_object(img)
+                                } else {
+                                    w.layout.object(img)
+                                }
+                            })
+                            .clone();
+                        // The row's context, built rather than serialised: `json!` of a
+                        // `Value` deep-copies it, so this one object — owned once by the
+                        // cache above, and read again by the pass that follows — was copied
+                        // three more times to fill three roots that all hold it. Built by
+                        // hand it is copied twice and moved into the third (the hot-path
+                        // audit's finding 8, the row's own object).
+                        let mut ctx = Map::new();
+                        ctx.insert("old".into(), obj.clone());
+                        ctx.insert("new".into(), obj.clone());
+                        ctx.insert("row".into(), obj);
+                        ctx.insert("op".into(), Value::String(op_text(op).into()));
+                        ctx.insert("table".into(), Value::String(w.table.clone()));
+                        let ctx = Value::Object(ctx);
                         for tpl in lines {
                             match rule.templates.render(tpl, &ctx) {
                                 Ok(s) => {
                                     let k = s.trim();
+                                    // A rendered key holding a replacement character may hold
+                                    // the decoder's own: the columns the template names are
+                                    // asked, but only now — a key without one is never looked
+                                    // at (see [`Layout::key_is_lossy`]).
+                                    if k.contains(char::REPLACEMENT_CHARACTER) {
+                                        // Asked of the rendering the key itself uses: a hex key
+                                        // holds the hex of the row's bytes and no decoder's
+                                        // character (see [`Layout::key_value`]).
+                                        let bad = key_column_reads(t, &w.layout)
+                                            .into_iter()
+                                            .find(|&i| {
+                                                let v = if hex {
+                                                    w.layout.key_value(img, i)
+                                                } else {
+                                                    w.layout.value(img, i)
+                                                };
+                                                w.layout.key_is_lossy(img, i, &v)
+                                            })
+                                            .and_then(|i| w.layout.column_name(i))
+                                            .map(str::to_string);
+                                        if let Some(col) = bad {
+                                            lossy.push((name.clone(), t.def.id, col));
+                                            continue;
+                                        }
+                                    }
                                     if template::valid_key(k) {
                                         let (s2, key) =
                                             rules.get_mut(name).expect("present").buffer.locate(k);
@@ -2572,18 +4020,40 @@ impl Engine {
                     None => {}
                 }
                 if let Some(ks) = &t.keys_sql {
-                    let params = ks
-                        .columns
-                        .iter()
-                        .map(|c| {
-                            w.layout
-                                .index(c)
-                                .map_or(Value::Null, |i| w.layout.value(img, i))
-                        })
-                        .collect();
+                    // The bound values are the row's decoded text: one of them made of
+                    // replacement characters would answer the user's statement with another
+                    // row's `_key`, so the query does not go out at all. The bytes of a
+                    // `binary`-family column are the exception: they go out as their hex text
+                    // through the `UNHEX(?)` placeholder this route gave the statement (see
+                    // [`Watched::hex_keys_sql`]), which is the same value the server compares,
+                    // with no character set to shorten or mangle it on the way (#394).
+                    let hex_sql = w.hex_keys_sql.get(pos).and_then(|o| o.clone());
+                    let mut params = Vec::with_capacity(ks.columns.len());
+                    let mut bad = None;
+                    for c in &ks.columns {
+                        match w.layout.index(c) {
+                            Some(i) => {
+                                let v = if w.layout.key_is_hex(i) {
+                                    w.layout.key_value(img, i)
+                                } else {
+                                    w.layout.value(img, i)
+                                };
+                                if w.layout.key_is_lossy(img, i, &v) {
+                                    bad = Some(c.clone());
+                                    break;
+                                }
+                                params.push(v);
+                            }
+                            None => params.push(Value::Null),
+                        }
+                    }
+                    if let Some(col) = bad {
+                        lossy.push((name.clone(), t.def.id, col));
+                        continue;
+                    }
                     let q = KeyQuery {
                         trigger: t.def.id,
-                        sql: ks.sql.clone(),
+                        sql: hex_sql.clone().unwrap_or_else(|| ks.sql.clone()),
                         params,
                     };
                     marks.queries.insert(q.id(), q);
@@ -2605,6 +4075,14 @@ impl Engine {
             st.counters.events += m.rows;
             if m.ids.is_empty() && m.queries.is_empty() {
                 continue;
+            }
+            // The keys of this batch name themselves as the trigger that marked them does, and
+            // the flush binds the rule's `:keys` accordingly (see [`Buffer::keys_hex`]). A
+            // transaction whose triggers named none of them leaves the answer the buffer has:
+            // `refuse_binary_keys` left no two triggers of this rule disagreeing, so the last
+            // answer is the answer for every key in the buffer.
+            if let Some(hex) = m.keys_hex {
+                st.buffer.keys_hex = hex;
             }
             // The newest release of this buffer: what the flush fences on.
             st.buffer.core.released(end);
@@ -2815,6 +4293,16 @@ impl Engine {
             pos: self.boundary.clone(),
         };
         let (env, tx) = (self.env.clone(), self.tx.clone());
+        // Whether the control plane is trusted AND the lock confirmed at the instant the job is
+        // spawned — the cheap before-the-fence early-out (see `flush_job`'s first arm). It is only
+        // a snapshot: a control failure or an unconfirmed lock that begins afterwards used to be
+        // outrun by that one flush (the fence rides a pool connection and answers regardless). To
+        // close that window the job also carries the shared `FireGate` and re-reads it at the last
+        // point before it sends (E-2, see `flush_job`'s send arm). `lock_confirmed` and the gate
+        // read the same two facts now; the bool just lets a flush spawned already-parked skip the
+        // fence entirely.
+        let lock_confirmed = !self.gate.parked();
+        let gate = Arc::clone(&self.gate);
         let st = self.rules.get_mut(name).expect("present");
         let buf = &mut st.buffer;
         // The whole buffer in one generation, taken at once (unbounded, as always).
@@ -2832,7 +4320,12 @@ impl Engine {
             .take(usize::MAX, usize::MAX)
             .expect("begin moved the pending ids into the generation");
         let maps: BTreeMap<key::SpaceId, buffer::IdSet> = taken.ids.into_iter().collect();
-        let keys: Vec<String> = buf.keys.render(&maps);
+        // The flush's own key list, in one copy: the job reads it, and the armed fallback
+        // below reads it too (the audit's finding 11, the keys half — see `fire_keys`).
+        let keys = Arc::new(buf.keys.render(&maps));
+        // How this generation's keys name themselves (see [`Buffer::keys_hex`]): taken with the
+        // keys themselves, so the job binds the rule's `:keys` the way they were marked.
+        let keys_hex = buf.keys_hex;
         // Shared with the job (which reads the payloads to resolve `keys_sql`) and with the
         // lane (which puts them back if the flush fails): one copy of every parameter set for
         // the whole flush instead of a deep clone of it here.
@@ -2856,15 +4349,29 @@ impl Engine {
         buf.first = None;
         buf.last = None;
         let (rule, incarnation, name) = (st.rule.clone(), st.incarnation, name.to_string());
-        let failed = Outcome::Flush {
-            fired: Fired::failed(keys.clone()),
+        // The panic fallback, built only if the task dies: an armed `Outcome` here would
+        // copy every key on every flush, including the ones that go out well. The job owns
+        // the list, so the fallback holds another handle to the same one.
+        let armed = Arc::clone(&keys);
+        let failed = move || Outcome::Flush {
+            fired: Fired::failed((*armed).clone()),
             keep_queries: true,
             resolved: Vec::new(),
         };
         let mrule = st.mrule.clone();
         spawn_job(tx, name, incarnation, failed, async move {
             let start = Instant::now();
-            let out = flush_job(&env, &rule, spec, keys, &queries).await;
+            let out = flush_job(
+                &env,
+                &rule,
+                spec,
+                keys,
+                &queries,
+                keys_hex,
+                lock_confirmed,
+                gate,
+            )
+            .await;
             // The flush duration is the job's own wall time (fence + resolve + fire); recorded
             // through the pre-resolved handle: one bucket bump, no name to the registry.
             if let Some(m) = &mrule {
@@ -2895,6 +4402,10 @@ impl Engine {
         let (incarnation, rid) = (st.incarnation, run.id);
         let rname = name.to_string();
         let steps = rule.def.reset_steps.len();
+        // The line a running step writes carries a digest of the rule it was walked under,
+        // so only that same def lets a restart skip the finished steps (see
+        // [`resume_requested_reset`]).
+        let fp = format!("fp{}", fingerprint_digest(&rule.fingerprint));
         loop {
             if run.step >= steps {
                 info!(rule = %name, "reset steps done ({})", run.reason);
@@ -2909,9 +4420,10 @@ impl Engine {
             let i = run.step;
             let step = &rule.def.reset_steps[i];
             st.reset_state = format!(
-                "running: step {}/{} {}: {}",
+                "running: step {}/{} {} {}: {}",
                 i + 1,
                 steps,
+                fp,
                 step.name,
                 run.reason
             );
@@ -2933,6 +4445,7 @@ impl Engine {
                             run: rid,
                             fired: Fired::failed(Vec::new()),
                         };
+                        let failed = move || failed;
                         spawn_job(tx.clone(), rname.clone(), incarnation, failed, async move {
                             let reset = json!({"step": rule.def.reset_steps[i].name, "keys": []});
                             let fired =
@@ -2950,6 +4463,7 @@ impl Engine {
                             run: rid,
                             keys: Err("internal error".into()),
                         };
+                        let failed = move || failed;
                         spawn_job(tx.clone(), rname.clone(), incarnation, failed, async move {
                             let keys = action::snapshot_keys(&env, &rule)
                                 .await
@@ -2968,6 +4482,7 @@ impl Engine {
                             run: rid,
                             per_ep: Err("internal error".into()),
                         };
+                        let failed = move || failed;
                         spawn_job(tx.clone(), rname.clone(), incarnation, failed, async move {
                             let per_ep = action::list_strays(&env, &rule, i)
                                 .await
@@ -2997,9 +4512,10 @@ impl Engine {
                     }
                     let chunk = pending.clone().expect("set above");
                     st.reset_state = format!(
-                        "running: step {}/{} {}: {}/{} keys: {}",
+                        "running: step {}/{} {} {}: {}/{} keys: {}",
                         i + 1,
                         steps,
+                        fp,
                         step.name,
                         done,
                         total,
@@ -3012,15 +4528,20 @@ impl Engine {
                         run: rid,
                         fired: Fired::failed(Vec::new()),
                     };
+                    let failed = move || failed;
                     spawn_job(tx.clone(), rname.clone(), incarnation, failed, async move {
                         let reset = json!({"step": rule.def.reset_steps[i].name, "keys": chunk});
                         let fired = action::fire_keys(
                             &env,
                             &rule,
-                            chunk,
+                            &chunk,
                             &rule.step_action(i),
                             reset,
                             None,
+                            // The keys of a reset step are the snapshot's, which no route
+                            // marked: the rule's own statements answer how they are named (see
+                            // [`Rule::keys_hex`]).
+                            rule.keys_hex(),
                         )
                         .await;
                         Outcome::Reset { run: rid, fired }
@@ -3069,8 +4590,9 @@ impl Engine {
                         run: rid,
                         fired: Fired::failed(Vec::new()),
                     };
+                    let failed = move || failed;
                     spawn_job(tx.clone(), rname.clone(), incarnation, failed, async move {
-                        let fired = action::fire_strays(&env, &rule, i, e, chunk).await;
+                        let fired = action::fire_strays(&env, &rule, i, e, &chunk).await;
                         Outcome::Reset { run: rid, fired }
                     });
                     return;
@@ -3082,7 +4604,17 @@ impl Engine {
     fn on_done(&mut self, d: Done) {
         let max = self.cfg.max_backoff;
         let now_ms = crate::time::unix_now_ms();
-        let Some(st) = self.rules.get_mut(&d.rule) else {
+        let settle_now = Instant::now();
+        // Borrowed as pieces before the rule's own state (the [`schedule`] idiom): the settle
+        // stamp below reads the target's hold and the fed head while holding the rule.
+        let Engine {
+            rules,
+            target_backoff,
+            clock,
+            settled,
+            ..
+        } = self;
+        let Some(st) = rules.get_mut(&d.rule) else {
             return;
         };
         if st.incarnation != d.incarnation {
@@ -3142,6 +4674,20 @@ impl Engine {
                             // Nothing goes back: this completes the flush's only chunk.
                             st.buffer.core.done(Vec::new(), Vec::new());
                         }
+                        // Freshness: this flush went through clean. If the rule now holds nothing
+                        // back (no buffer, lane, reset, error hold, freeze, target hold), its
+                        // applied stamp moves to the head this connection was fed to. `persist`
+                        // restamps every tick (that is what ages a rule that marks nothing); this
+                        // stamp is what carries a rule that flushes the last keys of a backlog.
+                        let target_blocked = target_backoff
+                            .get(&st.rule.def.target)
+                            .and_then(|b| b.blocked(settle_now))
+                            .is_some();
+                        if rule_settled(st, target_blocked, settle_now)
+                            && clock.fed_ts > st.applied_ts
+                        {
+                            st.applied_ts = clock.fed_ts;
+                        }
                     }
                     err => {
                         let err = err.unwrap_or_else(|| "some actions failed".into());
@@ -3160,7 +4706,7 @@ impl Engine {
                         } else {
                             // A rebase drained the generation meanwhile: the refused keys
                             // go back at the position everything rebased to.
-                            let origin = self.settled.clone();
+                            let origin = settled.clone();
                             for (s, set) in again.into_pairs() {
                                 for v in set.ints.to_sorted_vec() {
                                     st.buffer.core.mark_int(s, v, &origin);
@@ -3304,7 +4850,7 @@ impl Engine {
             }
         }
         if target_ok {
-            if let Some(b) = self.target_backoff.get_mut(&target) {
+            if let Some(b) = target_backoff.get_mut(&target) {
                 b.ok();
             }
         }
@@ -3317,6 +4863,25 @@ impl Engine {
 
     async fn housekeeping(&mut self) -> Result<()> {
         let now = Instant::now();
+        // Either the control plane cannot answer (a statement timed out) or a take of the
+        // instance lock is still owed: in both cases the tick runs no further statements here —
+        // on a connection that may be untrusted, and one whose lock nothing has confirmed, where
+        // `persist` would ask `lock::verify` a question it must answer wrongly. It does keep
+        // trying, on the bounded cadence below, and the loop beats between the bounded attempts:
+        // that is what keeps the stream streaming and `/livez` honest through a held role.
+        if self.gate.parked() {
+            // The cadence is armed *after* the attempt, because an attempt that burns its whole
+            // connect bound would otherwise be due again the moment it returned: the loop then
+            // spent the entire outage parked in one bounded connect after another and stopped
+            // streaming, which is the very fault this fix is for. Arming it after the attempt
+            // leaves a whole `CONTROL_RETRY_WAIT` of streaming between the attempts, and the loop
+            // beats inside that gap.
+            if now >= self.next_control_try {
+                self.heal_control().await?;
+                self.next_control_try = Instant::now() + CONTROL_RETRY_WAIT;
+            }
+            return Ok(());
+        }
         let clears: Vec<String> = if self.clear_retry.is_some_and(|t| now < t) {
             Vec::new()
         } else {
@@ -3327,13 +4892,39 @@ impl Engine {
                 .collect()
         };
         for n in clears {
-            match self
-                .control
-                .exec_drop(
+            // The finished run must not have its clear erase a request raised after it: a write
+            // of this rule's row arrived while `pending_clear` stood (see `on_item`) and no run
+            // ever served it. That request is consumed by running the reset again — the flag
+            // stays 1 and the new run clears it when its own steps succeed.
+            //
+            // What this cannot see is a write whose row event has not arrived by the time this
+            // UPDATE goes out: the row reads 1, no marker stands, and the clear erases an ask a
+            // millisecond old. Telling that apart needs a per-row version the table does not
+            // carry (neither the rule row nor the status table holds one), so an operator who
+            // raises the flag while a reset is running raises it again once the row says `done`.
+            if self.rules.get(&n).is_some_and(|s| s.reset_request_seen) {
+                info!(rule = %n, "reset_requested was raised again while the finished reset waited to clear: running it again");
+                if let Some(st) = self.rules.get_mut(&n) {
+                    st.pending_clear = false;
+                }
+                self.start_reset(
+                    &n,
+                    "reset_requested raised again while the finished reset was being cleared"
+                        .to_string(),
+                    true,
+                );
+                continue;
+            }
+            match ctl_my(
+                &self.gate.control_stalled,
+                "clearing reset_requested",
+                CONTROL_STATEMENT_TIMEOUT,
+                self.control.exec_drop(
                     "UPDATE `lazy_wire_fire_rule` SET `reset_requested` = 0 WHERE `name` = ?",
                     (&n,),
-                )
-                .await
+                ),
+            )
+            .await
             {
                 Ok(()) => {
                     if let Some(st) = self.rules.get_mut(&n) {
@@ -3341,48 +4932,105 @@ impl Engine {
                     }
                 }
                 Err(e) => {
-                    warn!(rule = %n, "clearing reset_requested: {e}; retrying in 5 s");
+                    if !control_stalled_err(&e) {
+                        warn!(rule = %n, "clearing reset_requested: {e}; retrying in 5 s");
+                    }
                     self.clear_retry = Some(now + Duration::from_secs(5));
                     self.heal_control().await?;
+                    if self.gate.parked() {
+                        // No further statements on a connection already known bad, and none while
+                        // the lock is owed: the rest of the tick would end in `persist`.
+                        return Ok(());
+                    }
                 }
             }
         }
         let dirty = self.config_dirty.is_some_and(|t| now >= t);
         if dirty || now >= self.next_poll {
             if dirty {
-                // The change was read from the binlog: wait until it is visible.
+                // The change was read from the binlog: wait until it is visible. The fence
+                // reads the fence table on a pool connection (the control DSN, not the
+                // control connection) and bounds every step of it itself (see
+                // `action::fence_io`), so the loop task cannot be parked by a held control
+                // role here either; a fence that does not answer is skipped exactly like one
+                // that fails.
                 let spec = FenceSpec {
                     gtid: self.last_gtid.clone(),
                     pos: self.boundary.clone(),
                 };
-                if let Err(e) = action::fence(&self.env, &spec).await {
-                    debug!("config fence: {e:#}");
+                match action::fence(&self.env, &spec).await {
+                    Ok(()) => {}
+                    Err(e) => debug!("config fence: {e:#}"),
                 }
             }
             self.config_dirty = None;
             self.next_poll = now + self.cfg.config_poll;
             if let Err(e) = self.reload_config(false).await {
-                warn!("reloading the configuration: {e:#}; retrying");
+                if !control_stalled_err(&e) {
+                    warn!("reloading the configuration: {e:#}; retrying");
+                }
                 self.config_dirty = Some(now + Duration::from_secs(1));
                 self.heal_control().await?;
+                if self.gate.parked() {
+                    // The rest of the tick would only burn bounds on a known-bad connection, and
+                    // end in `persist` while the lock is owed.
+                    return Ok(());
+                }
             }
             self.schedule();
+        }
+        // Freshness: re-measure the source's clock on this cadence (next to the persist tick,
+        // never per event). The throttle moves on every attempt, failure included.
+        if self.last_clock.elapsed() >= CLOCK_REFRESH {
+            self.last_clock = Instant::now();
+            self.refresh_source_clock().await;
+        }
+        if self.gate.parked() {
+            // The clock question timed out, or the lock is owed: either way `persist` would only
+            // ask `lock::verify` a question it must answer wrongly (we do not hold the lock until
+            // the take succeeds), and that error is the fatal loss of the lock. Retry on a healed
+            // connection instead.
+            return Ok(());
         }
         if now >= self.last_persist + self.cfg.status_every {
             if let Err(e) = self.persist(false).await {
                 if e.to_string().contains("instance lock") {
                     return Err(e);
                 }
-                warn!("writing lazy_wire_fire_status: {e:#}");
+                if !control_stalled_err(&e) {
+                    warn!("writing lazy_wire_fire_status: {e:#}");
+                }
                 self.heal_control().await?;
             }
         }
         Ok(())
     }
 
-    /// Reconnects the control connection if it is broken, taking the instance lock again.
+    /// Reconnects the control connection if it is broken, and makes sure this node holds the
+    /// instance lock again. A stalled connection is replaced unconditionally — the abandoned
+    /// statement's answer may still be unread on the socket, so a ping that seems to answer
+    /// proves nothing — and the ping itself carries the statement bound: a half-open session
+    /// hangs a `COM_PING` exactly like a query, and the heal must not hang the way the statement
+    /// it heals did. Every await here is bounded, so a caller on the stream loop task can call
+    /// it and come back; `housekeeping` calls it on the retry cadence, and the loop streams in
+    /// the gaps (see the note there).
+    ///
+    /// A healthy ping is not the whole question: when a previous take was refused, the lock is
+    /// still owed, and that retry rides the connection it has (no reconnect).
     async fn heal_control(&mut self) -> Result<()> {
-        if self.control.ping().await.is_ok() {
+        if !self.control_stalled()
+            && ctl_my(
+                &self.gate.control_stalled,
+                "COM_PING",
+                CONTROL_STATEMENT_TIMEOUT,
+                self.control.ping(),
+            )
+            .await
+            .is_ok()
+        {
+            if self.lock_unconfirmed() {
+                return self.take_control_lock().await;
+            }
             return Ok(());
         }
         let conn = match tokio::time::timeout(Duration::from_secs(10), Conn::new(self.opts.clone()))
@@ -3396,25 +5044,204 @@ impl Engine {
             Err(_) => return Ok(()),
         };
         self.control = conn;
-        lock::reacquire(&mut self.control, &self.lock).await?;
-        info!("control connection re-established");
+        // The connection this node was using goes with that assignment: the server lets the lock
+        // go only when it sees that session close, so the take below waits for its own FIN — and
+        // until it answers, nothing this node does may look like it holds the lock. That is the
+        // case the connection-refused return above is NOT: there the session that owns the lock
+        // is untouched, and the engine carries on as it did before this method existed.
+        self.gate.lock_unconfirmed.store(true, Ordering::Relaxed);
+        self.take_control_lock().await
+    }
+
+    /// Takes the instance lock again on the current control connection and settles the flags
+    /// that say whether this node may fire.
+    ///
+    /// The take waits ([`CONTROL_LOCK_WAIT`]) rather than asking once: this path closes the
+    /// session that owns the lock and asks for it in the same instant, and a session the server
+    /// has not reaped yet keeps the lock. A refusal cannot tell that dying session of ours from a
+    /// peer that has taken the node's place, and that difference is the whole question — so the
+    /// server is asked who holds it ([`lock::holder`], compared with the id recorded when this
+    /// node took the lock). A holder that is not our own session is a peer, and that is the loud
+    /// "a peer has taken my place" the node has always had, at once rather than after a count. A
+    /// refusal that names no peer — our own closing session, or nothing the server would name —
+    /// says nothing about a peer: the node keeps streaming, fires nothing (see [`FlushParked`]),
+    /// and tries again on the cadence, for [`CONTROL_LOCK_DENIES`] of those before it says so and
+    /// stops. Waiting out a session of our own is bounded by the server's own read timeout; the
+    /// count here bounds only how long an unreadable answer may keep the node parked.
+    async fn take_control_lock(&mut self) -> Result<()> {
+        let was_unconfirmed = self.lock_unconfirmed();
+        match ctl(
+            &self.gate.control_stalled,
+            "GET_LOCK on the re-established control connection",
+            CONTROL_STATEMENT_TIMEOUT,
+            lock::reacquire(&mut self.control, &self.lock, CONTROL_LOCK_WAIT),
+        )
+        .await
+        {
+            Ok(()) => {}
+            // Still owed: the flags stand, the retry cadence in `housekeeping` keeps trying.
+            Err(e) if control_stalled_err(&e) => return Ok(()),
+            Err(e) if e.downcast_ref::<lock::LockDenied>().is_some() => {
+                let holder = ctl(
+                    &self.gate.control_stalled,
+                    "SELECT IS_USED_LOCK on a refused take",
+                    CONTROL_STATEMENT_TIMEOUT,
+                    lock::holder(&mut self.control, &self.lock),
+                )
+                .await
+                .unwrap_or(None);
+                // Proven peer: the fatal the node has always had, and the reason the wait below
+                // is safe to have at all.
+                if denied_by_peer(holder.as_deref(), self.control_conn_id.as_deref()) {
+                    return Err(e);
+                }
+                // Not proof of a takeover: our own session the server is still closing, an
+                // answer the server would not give, or (unavoidably) a peer that holds the lock
+                // under the very id we recorded because the server restarted and ids began
+                // again. Retry parked; the node fires nothing until the take succeeds, and the
+                // budget is what keeps even the last of those from lasting forever.
+                self.lock_denies += 1;
+                if !unproven_refusal_is_final(self.lock_denies) {
+                    warn!(
+                        denies = self.lock_denies,
+                        of = CONTROL_LOCK_DENIES,
+                        holder = holder.as_deref().unwrap_or("unreadable"),
+                        own = self.control_conn_id.as_deref().unwrap_or("unknown"),
+                        "the instance lock is still held and the holder is no peer this node \
+                         knows: streaming without firing until the take succeeds"
+                    );
+                    return Ok(());
+                }
+                return Err(e);
+            }
+            Err(e) => return Err(e),
+        }
+        self.lock_denies = 0;
+        self.gate.lock_unconfirmed.store(false, Ordering::Relaxed);
+        self.gate.control_stalled.store(false, Ordering::Relaxed);
+        // Which session the server now says owns the lock: the answer to the next refusal.
+        self.control_conn_id = ctl(
+            &self.gate.control_stalled,
+            "SELECT CONNECTION_ID on the re-established control connection",
+            CONTROL_STATEMENT_TIMEOUT,
+            lock::connection_id(&mut self.control),
+        )
+        .await
+        .ok();
+        if was_unconfirmed {
+            info!("the instance lock is taken again: deliveries resume");
+        } else {
+            info!("control connection re-established");
+        }
         Ok(())
+    }
+
+    /// Asks the source its own time (`SELECT UNIX_TIMESTAMP()`), once, and keeps the difference
+    /// to the local clock: a rule's `source_lag_seconds` is then source clock minus source clock,
+    /// so an engine whose host clock is off by minutes still reports 0 for a rule that is caught
+    /// up, and a rule that is behind shows the real distance. One statement per (re)connect and
+    /// per [`CLOCK_REFRESH`] tick — never per event, and no new write anywhere. A failed question
+    /// keeps the last offset: the figures ride the previous measurement until the next tick.
+    async fn refresh_source_clock(&mut self) {
+        if self.control_stalled() {
+            // The connection is not trusted until the heal path replaces it; the figures
+            // ride the previous offset meanwhile, as they do for any failed question.
+            return;
+        }
+        match ctl_my(
+            &self.gate.control_stalled,
+            "SELECT UNIX_TIMESTAMP()",
+            CONTROL_STATEMENT_TIMEOUT,
+            self.control
+                .query_first::<i64, _>("SELECT UNIX_TIMESTAMP()"),
+        )
+        .await
+        {
+            Ok(Some(src_now)) if src_now > 0 => {
+                // Saturating, not raw: the offset is a measured difference, and a server that
+                // answers with a nonsense clock must not be able to reach an arithmetic panic.
+                self.clock.offset = src_now.saturating_sub(crate::time::unix_now() as i64);
+            }
+            Ok(_) => debug!("asking the source its time: no answer; keeping the last offset"),
+            Err(e) => debug!("asking the source its time: {e:#}; keeping the last offset"),
+        }
     }
 
     /// Writes the positions that moved (and every row now and then).
     async fn persist(&mut self, force: bool) -> Result<()> {
         self.last_persist = Instant::now();
-        lock::verify(&mut self.control, &self.lock).await?;
+        // The label names the SQL, not the lock: housekeeping's persist arm reads the
+        // "instance lock" phrase as "we lost the lock" and exits — a stalled statement is
+        // not a lost lock, and must go to the heal path instead.
+        ctl(
+            &self.gate.control_stalled,
+            "SELECT IS_USED_LOCK",
+            CONTROL_STATEMENT_TIMEOUT,
+            lock::verify(&mut self.control, &self.lock),
+        )
+        .await?;
         let mut rows = Vec::new();
         let mut summary = Map::new();
         let now = Instant::now();
+        // Freshness (the settle stamp, mirroring the reference's re-publish on the housekeeping
+        // tick): a rule with nothing left held back has applied everything it was handed, so its
+        // stamp moves to the head this connection was fed to. Stamping here on every status tick,
+        // not only when a flush completes, is what keeps a rule that marks nothing (a
+        // `changed_columns` filter, a quiet watched table) honest instead of ageing an old stamp.
+        // Not while a transaction is half read: its rows are read but no rule has been handed
+        // them yet (rules are marked at COMMIT), and stamping then would claim them applied.
+        {
+            let Engine {
+                rules,
+                target_backoff,
+                clock,
+                in_txn,
+                ..
+            } = self;
+            // Rows read but not handed to a rule (lazywf has no drain queue): the reading may not
+            // claim caught up while a transaction is in hand. See [`SourceClock::pending_read`].
+            clock.pending_read = *in_txn;
+            for st in rules.values_mut() {
+                let target_blocked = target_backoff
+                    .get(&st.rule.def.target)
+                    .and_then(|b| b.blocked(now))
+                    .is_some();
+                if rule_settled(st, target_blocked, now) && !*in_txn && clock.fed_ts > st.applied_ts
+                {
+                    st.applied_ts = clock.fed_ts;
+                }
+            }
+        }
+        // The head proof for this publish ([`SourceClock::lag_with`]): the reference's heartbeat,
+        // or the reader keeping up with a source that keeps writing. `cfg.heartbeat` is the period
+        // the dump is configured with (the value handed to `BinlogReader::connect`), the interval
+        // within which an idle dump would have heartbeated; the floor keeps a degenerate 0 from
+        // turning the proof into an equality against the second.
+        let head = self.clock.at_head
+            || read_proves_head(
+                u64::from(self.last_event_ts),
+                self.clock.now(),
+                self.cfg.heartbeat.max(Duration::from_secs(1)),
+            );
         for (name, st) in &self.rules {
             let pos = self.rule_pos(st);
             let lag = self.rule_lag_ms(st);
+            // The honest per-rule lag on the source's clock (see [`SourceClock`]): the reader's
+            // distance from the source's own timestamps, per rule. It is not `lag_ms`, which
+            // stays the local-clock age of the rule's own pending marks.
+            let target_blocked = self
+                .target_backoff
+                .get(&st.rule.def.target)
+                .and_then(|b| b.blocked(now))
+                .is_some();
+            let source_lag_seconds =
+                self.clock
+                    .lag_with(st.applied_ts, rule_settled(st, target_blocked, now), head);
             // The pending gauge reads the same source the status table shows (`pending_keys`,
             // which reads the dedup buffer's `pending_len`); the value is pushed to the atomic.
             if let Some(m) = &st.mrule {
                 m.set_pending(st.buffer.pending_keys() as u64);
+                m.set_source_lag(source_lag_seconds);
             }
             let reset_state = if st.reset_state.is_empty() {
                 "none".to_string()
@@ -3426,6 +5253,7 @@ impl Engine {
                 json!({
                     "position": pos.to_string(),
                     "lag_ms": lag,
+                    "source_lag_seconds": source_lag_seconds,
                     "pending_keys": st.buffer.pending_keys() as u64,
                     "firing": st.lane.is_some(),
                     "events": st.counters.events,
@@ -3475,19 +5303,31 @@ impl Engine {
         if let Some(reg) = &self.metrics {
             reg.set_binlog_lag(self.stream_lag_ms() as f64 / 1000.0);
         }
-        self.health.set_status(json!({
-            "instance": self.cfg.instance,
-            "position": resume.to_string(),
-            "stream_lag_ms": self.stream_lag_ms(),
-            "stream_error": self.stream_error,
-            "statement_events_ignored": self.stmt_dml_ignored,
-            "rules": summary,
-            "binlog_filtered_schemas": self.binlog_filtered.iter().collect::<Vec<_>>(),
-        }));
+        self.health.set_status(status_json(
+            &self.cfg.instance,
+            &resume,
+            self.stream_lag_ms(),
+            self.stream_error.as_deref(),
+            self.stmt_dml_ignored,
+            self.undecodable.seen,
+            summary,
+            self.binlog_filtered.iter().cloned().collect(),
+        ));
         if rows.is_empty() {
             return Ok(());
         }
-        status::write(&mut self.control, &self.cfg.instance, &rows).await?;
+        // The write is one transaction: on a timeout the whole attempt is abandoned and
+        // the rows stay dirty, so no position is marked written and the next tick retries
+        // the same idempotent UPSERTs — a timed-out write never advances a position. The
+        // connection is dropped by the heal path; the server rolls its orphan transaction
+        // back when the socket closes.
+        ctl(
+            &self.gate.control_stalled,
+            "the lazy_wire_fire_status write",
+            CONTROL_STATEMENT_TIMEOUT,
+            status::write(&mut self.control, &self.cfg.instance, &rows),
+        )
+        .await?;
         for w in rows {
             if w.rule == INSTANCE_ROW {
                 self.star_written = Some((w.pos.clone(), now));
@@ -3504,11 +5344,15 @@ impl Engine {
 
 /// Runs a job on its own task; if it panics, a failure is still reported, so the rule's lane
 /// is never left taken.
+/// Runs one job of one rule and reports its outcome to the engine. `failed` is the outcome
+/// to report when the task itself dies (it panicked, or was cancelled): a closure, so a
+/// fallback that has to copy the job's data pays for it only on that path — the flush's
+/// fallback holds a handle to the flush's own key list and clones it here, if at all.
 fn spawn_job(
     tx: mpsc::UnboundedSender<Done>,
     rule: String,
     incarnation: u64,
-    failed: Outcome,
+    failed: impl FnOnce() -> Outcome + Send + 'static,
     job: impl std::future::Future<Output = Outcome> + Send + 'static,
 ) {
     tokio::spawn(async move {
@@ -3516,7 +5360,7 @@ fn spawn_job(
             Ok(o) => o,
             Err(e) => {
                 tracing::error!(rule = %rule, "job failed unexpectedly: {e}");
-                failed
+                failed()
             }
         };
         let _ = tx.send(Done {
@@ -3525,6 +5369,160 @@ fn spawn_job(
             outcome,
         });
     });
+}
+
+/// The reason of a reset a run never finished, from a `reset_state` that still says `pending…` or
+/// `running …/…`: the one test the two arms that resume such a run share — `choose_start` after a
+/// restart and `add_rule` after an enable/disable — so they cannot drift apart. A state saying
+/// `done:`, `missing:` or nothing at all finished, and asks for nothing.
+fn unfinished_reset(state: &str) -> Option<String> {
+    if state.starts_with("pending") || state.starts_with("running") {
+        Some(
+            state
+                .split_once(": ")
+                .map_or("interrupted", |(_, r)| r)
+                .to_string(),
+        )
+    } else {
+        None
+    }
+}
+
+/// The reasons a run that serves the operator's request writes — the two texts the requested
+/// arms put into `reset_state`. An unrequested run writes other texts ("new rule", a lost
+/// position, …), and both resume arms append "(resumed after restart)" / "(resumed after the
+/// rule was added again)" to whatever they carry, so an exact match here never mistakes a run
+/// that started on its own for one serving the request in the row.
+const REQUESTED_RESET_REASONS: [&str; 2] = [
+    "reset_requested",
+    "reset_requested raised again while the finished reset was being cleared",
+];
+
+/// The token a `running:` line carries beside the step counter: a short digest of the rule
+/// fingerprint — `Rule::fingerprint`, everything the actions are built from (the step bodies
+/// and their listing SQL, the templates, and the target definition included), the same string
+/// [`Engine::update_rule`] compares when a live rule change restarts a running reset. Only a
+/// line whose token matches the loaded rule lets a restart skip its finished steps: a def
+/// edited while the process was down ran those steps under a different contract, and the
+/// target the new def names may never have seen them. `std`'s SipHash with fixed keys: stable
+/// for the life of a build; an upgrade that moved the hash costs one re-walk — the safe
+/// direction. A line written without the token (an older version) matches nothing and starts
+/// over, as today.
+fn fingerprint_digest(fingerprint: &str) -> String {
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    fingerprint.hash(&mut h);
+    format!("{:08x}", (h.finish() & 0xffff_ffff) as u32)
+}
+
+/// The step a saved `running:` line records, and the reason written after its step name:
+/// `Some((i - 1, tail))` when `state` still says `running: step {i}/{n} fp{digest} {name}:
+/// …`, the token digests the current fingerprint ([`fingerprint_digest`] — a def that moved
+/// while the process was down restarts its own walk, the way [`Engine::update_rule`] restarts
+/// a changed live run), and the recorded step count and step name still match `steps`.
+/// Everything else is `None`: `pending:` (no step was reached yet), a line without the token
+/// or with another def's, or a shape this parser does not recognise. The two resume arms read
+/// the same line through this and apply their own reason test: [`resume_requested_reset`]
+/// for the run serving the operator's request, [`resume_unrequested_reset`] for one that
+/// started on its own.
+///
+/// Skipping the finished steps is safe to do at-least-once: a step advances only after every
+/// chunk of it came back answered (`drive_reset` and `on_done`'s reset arms), so their keys
+/// each had a send that the target confirmed. The interrupted step is re-run from its own
+/// beginning: its key set lived in memory and died with the process, and the saved `done`
+/// count lags reality by the persist cadence — a count into a re-listed set is a progress
+/// note for `/status`, not a cursor a restart may skip keys by.
+fn saved_reset_run<'a>(
+    state: &'a str,
+    steps: &[model::ResetStep],
+    fingerprint: &str,
+) -> Option<(usize, &'a str)> {
+    let rest = state.strip_prefix("running: step ")?;
+    let (idx, rest) = rest.split_once(' ')?;
+    let (i, n) = idx.split_once('/')?;
+    let i: usize = i.parse().ok()?;
+    let n: usize = n.parse().ok()?;
+    if i == 0 || i > n || n != steps.len() {
+        return None;
+    }
+    // The digest token sits between the counter and the step name; a line that predates it
+    // has the name there, never matches, and the run starts over.
+    let (token, rest) = rest.split_once(' ')?;
+    if token != format!("fp{}", fingerprint_digest(fingerprint)) {
+        return None;
+    }
+    // `drive_reset` writes the step name after the token, then either the bare reason or
+    // `{done}/{total} keys: {reason}`. A name that does not split this way simply never
+    // matches and the run starts over.
+    let (name, tail) = rest.split_once(": ")?;
+    let want = steps.get(i - 1)?;
+    if want.name != name {
+        return None;
+    }
+    Some((i - 1, tail))
+}
+
+/// The step a restart continues a requested reset from: the line of the run that was serving
+/// the operator's request ([`saved_reset_run`] for the shape and the def proofs), and only a
+/// reason [`REQUESTED_RESET_REASONS`] carries — with the reasons' exact texts, so a carry-over
+/// wording that appended itself to one is not the request's own; a run that restarted under
+/// one starts over from step 1, exactly as a fresh request asks (#200, #203).
+fn resume_requested_reset(
+    state: &str,
+    steps: &[model::ResetStep],
+    fingerprint: &str,
+) -> Option<usize> {
+    let (step, tail) = saved_reset_run(state, steps, fingerprint)?;
+    // Both accepted reasons end the line.
+    REQUESTED_RESET_REASONS
+        .into_iter()
+        .find(|r| tail == *r || tail.ends_with(&format!(": {r}")))
+        .map(|_| step)
+}
+
+/// The step a restart continues a run that started on its own from — the unrequested one
+/// (`choose_start`'s and `add_rule`'s carry-over arms keep its reason's shape): the same line
+/// read through [`saved_reset_run`], with the reason test inverted. The two
+/// [`REQUESTED_RESET_REASONS`] are the request's own and belong to `add_rule`'s arm — a
+/// leftover one under a flag that was cleared meanwhile keeps starting over, as #209 left it.
+/// Everything else the engine writes for such a run resumes, the carry-over wordings of a run
+/// that already took up a restart once included: each of its finished steps was target-
+/// confirmed, and the interrupted one re-runs whole.
+///
+/// The one proof the line cannot carry is that this boot replays from at or below the rule's
+/// confirmed point — `choose_start` holds that and enforces it: it resumes only a rule that
+/// did NOT lose continuity on this boot. A rule that did takes no candidate from its saved
+/// position and gets no `skip_until`, so the rows a skipped snapshot read would have covered
+/// sit in nobody's replay window, and its walk starts over from step 1. With the position
+/// kept, nothing is skipped over: the rule's persisted watermark never runs ahead of the
+/// core's oldest unflushed mark (`rule_pos` takes it as a floor), so every change the target
+/// has not yet seen sits above it and this boot's own replay re-marks it; a finished stray
+/// step's keys were delete-confirmed, and the steps from the interrupted one list afresh when
+/// their turn comes.
+fn resume_unrequested_reset(
+    state: &str,
+    steps: &[model::ResetStep],
+    fingerprint: &str,
+) -> Option<usize> {
+    let (step, tail) = saved_reset_run(state, steps, fingerprint)?;
+    let requested = REQUESTED_RESET_REASONS
+        .iter()
+        .any(|r| tail == *r || tail.ends_with(&format!(": {r}")));
+    (!requested).then_some(step)
+}
+
+/// The step `choose_start`'s carry-over arm continues a saved unrequested run from, given
+/// what this boot knows about the rule beyond the line: `kept_position` says the rule is
+/// not among this boot's `lost` — its saved position stood, so this boot replays from at
+/// or below it and the skipped finished steps are covered. A rule that lost continuity on
+/// this boot resumes NOTHING: `lose_continuity` has just given it a fresh step-0 run, and
+/// with no usable position no boot bounds what a skipped step's read saw.
+fn carried_reset_resume(
+    kept_position: bool,
+    state: &str,
+    steps: &[model::ResetStep],
+    fingerprint: &str,
+) -> Option<usize> {
+    kept_position.then(|| resume_unrequested_reset(state, steps, fingerprint))?
 }
 
 fn merge_marks(into: &mut Marks, m: Marks) {
@@ -3548,6 +5546,184 @@ fn idset_texts(set: &buffer::IdSet) -> Vec<String> {
 fn first_words(q: &str) -> String {
     let w: Vec<&str> = q.split_whitespace().take(4).collect();
     w.join(" ")
+}
+
+/// What the stream loop remembers of the events this build cannot decode (review A-02, the
+/// `undecodable` arm): the position its one line named, and how many such events there were since
+/// the start. Memory only, like [`Engine::stream_error`]: a boot of a stream that works starts
+/// clean, and the tool's tables hold no counters.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct UndecodableWatch {
+    /// The position the last line named. `None` until the first stuck round, and cleared when the
+    /// stream delivers again, so any other position — a second stuck one, or the same one after the
+    /// stream moved on — gets a line of its own instead of being silent.
+    named: Option<Position>,
+    /// Events this build could not decode: the `undecodable` field of `/status` and
+    /// `lazywf_binlog_undecodable_total` on `/metrics`.
+    seen: u64,
+}
+
+impl UndecodableWatch {
+    /// Registers one refused event at `at` and answers whether a line is due: `true` the first time
+    /// a position is named, `false` for the rounds that come back to it (the reader will return to
+    /// the same bytes every round of the back-off ladder, and one sentence repeated every five
+    /// seconds says nothing new), and `true` again for a position not named yet — a second standstill
+    /// must not read as a stream that recovered. The key resets in [`UndecodableWatch::recovered`]
+    /// rather than the watch remembering every position it has seen: the idiom of
+    /// [`Engine::stmt_dml_last`]. Every event is counted, line or no line: an alert reads the number.
+    ///
+    /// Split out of [`Engine::on_undecodable_stream_error`] so the unit test can drive it without a
+    /// live engine (the `stmt_dml_gate` idiom).
+    fn note(&mut self, at: &Position) -> bool {
+        self.seen += 1;
+        if self.named.as_ref() == Some(at) {
+            return false;
+        }
+        self.named = Some(at.clone());
+        true
+    }
+
+    /// Registers one refused event whose line the caller logs as it pleases: the fatal rows decode,
+    /// which says its one ERROR line and then exits, so there is nothing to rate limit.
+    fn count(&mut self) {
+        self.seen += 1;
+    }
+
+    /// The stream delivered events again: the position it had named is no longer where the reader
+    /// stands, so standing still there later is news, and gets its line.
+    fn recovered(&mut self) {
+        self.named = None;
+    }
+}
+
+/// What one finished round of the stream loop decided about the reconnect schedule (see
+/// [`round_schedule`]).
+#[derive(Debug)]
+struct RoundSchedule {
+    /// The connection delivered events and nothing kept the position: the dump error is no longer
+    /// current, and the ladder starts over.
+    recovered: bool,
+    /// How long to wait before the next connect.
+    pause: Duration,
+    /// The ladder's next step, for the round after this one.
+    backoff: Duration,
+}
+
+/// The schedule of the next connect, after a round that ended with the reader disconnected.
+///
+/// A round is recovered when it delivered and nothing kept the position. Both kinds of kept position
+/// mean the next connect fails the same way — a 1236 the server cannot serve, or bytes this build
+/// cannot decode (`source::is_undecodable`) — so such a round must not earn the [`STREAM_FAST_PATH`]
+/// a stream that is moving earns, nor reset the ladder: that is the difference between waiting for
+/// the source or for a deploy at a growing interval, and opening a new connection and dump request
+/// on the server five times a second forever with `/livez` green. The schedule says only *when* to
+/// connect again, never *from where*: the loop re-reads from the stream's boundary either way, so a
+/// refused event is read again by every round until a build that decodes it ships.
+///
+/// Split out of [`Engine::stream`] so the unit test can drive the ladder without a live engine (the
+/// `stmt_dml_gate` idiom).
+fn round_schedule(
+    delivered: bool,
+    hit_1236: bool,
+    hit_undecodable: bool,
+    backoff: Duration,
+) -> RoundSchedule {
+    let recovered = delivered && !hit_1236 && !hit_undecodable;
+    if recovered {
+        return RoundSchedule {
+            recovered,
+            pause: STREAM_FAST_PATH,
+            backoff: STREAM_BACKOFF_FIRST,
+        };
+    }
+    RoundSchedule {
+        recovered,
+        pause: backoff,
+        backoff: (backoff * 2).min(STREAM_BACKOFF_MAX),
+    }
+}
+
+/// What the stream loop does with an `on_item` failure (see [`on_item_failure`]).
+enum ItemFailure {
+    /// The rows this build cannot decode: the ruling `source::Undecodable` carries keeps a decode
+    /// failure fatal, so the process exits now.
+    GiveUp,
+    /// Anything else — a source that went away, a control connection that flapped: re-read from the
+    /// boundary, on the generic budget of attempts the loop already keeps.
+    Retry,
+}
+
+/// The class of a failed `on_item`. The classification is the copy's own (`is_undecodable` answers
+/// "cannot decode", never "the source went away": a cut read stays `is_transient` and on the generic
+/// path), and the consequence is the engine's: once the class is known, re-reading the same boundary
+/// ten times reaches the same exit two seconds later, so the attempts are dropped rather than kept.
+/// Split out so the unit test can drive the decision without a live engine.
+fn on_item_failure(e: &anyhow::Error) -> ItemFailure {
+    if source::is_undecodable(e) {
+        ItemFailure::GiveUp
+    } else {
+        ItemFailure::Retry
+    }
+}
+
+/// The ONE WARN line of a round that ended on bytes this build cannot decode: the position the
+/// reader keeps coming back to, how long before it comes back, and that the event is neither
+/// skipped nor lost. `{e:#}` is the copy's own line — kind, position, the table when the bytes name
+/// one, and what the decoder said — so no words of ours repeat those (`source::Undecodable`'s
+/// `Display` is written to be the record an operator gets).
+fn warn_undecodable_stream_error(e: &anyhow::Error, at: &Position, retry_in: Duration) {
+    warn!(
+        at = %at,
+        retry_in = ?retry_in,
+        "binlog event this build cannot decode: {e:#}; the position is kept, the event is not \
+         skipped, reading again in {retry_in:?}"
+    );
+}
+
+/// The ONE ERROR line of the refused rows of a watched table: the process exits after it, so this
+/// line is the whole record. It names kind, table and position as fields an alert can filter on,
+/// and quotes the decoder verbatim — which is what `source::Undecodable`'s `Display` is for.
+fn error_undecodable_rows(e: &anyhow::Error) {
+    match e
+        .chain()
+        .find_map(|c| c.downcast_ref::<source::Undecodable>())
+    {
+        Some(u) => tracing::error!(
+            kind = %u.kind,
+            table = %u.table.as_deref().unwrap_or("unknown"),
+            at = %u.position,
+            "{u}"
+        ),
+        // `is_undecodable` also accepts an invalid-data packet the mapper never tagged.
+        None => tracing::error!("binlog rows this build cannot decode: {e:#}"),
+    }
+}
+
+/// The `/livez` status JSON: the instance's stream state and the per-rule summary. The three stream
+/// keys are what an operator reads when the reader stands at one position and nothing moves — the
+/// dump error it is kept through, the DML the stream could not carry, and the events this build
+/// cannot decode. Split out of [`Engine::persist`] so the keys are testable without a connected
+/// engine (the `stmt_dml_gate` idiom).
+fn status_json(
+    instance: &str,
+    resume: &Position,
+    stream_lag_ms: u64,
+    stream_error: Option<&str>,
+    statement_events_ignored: u64,
+    undecodable: u64,
+    rules: Map<String, Value>,
+    binlog_filtered: Vec<String>,
+) -> Value {
+    json!({
+        "instance": instance,
+        "position": resume.to_string(),
+        "stream_lag_ms": stream_lag_ms,
+        "stream_error": stream_error,
+        "statement_events_ignored": statement_events_ignored,
+        "undecodable": undecodable,
+        "rules": rules,
+        "binlog_filtered_schemas": binlog_filtered,
+    })
 }
 
 /// The rate-limit entry of `(schema, table)`: its slot, or `None` when the table is new and the
@@ -3613,48 +5789,87 @@ fn warn_statement_dml(d: &crate::sql::StmtDml, at: &Position, count: u64) {
     );
 }
 
+/// One flush: the fence, the `keys_sql` keys, then every key in groups. `keys` is the
+/// flush's own list as `spawn_flush` built it, in an `Arc` it shares with its panic
+/// fallback: the list is copied only when `keys_sql` resolves keys to add to it, because
+/// that is the one thing that must extend it. `lock_confirmed` is the spawn-time snapshot that
+/// holds a flush already-parked before its fence; `gate` is the live view of the same two facts,
+/// re-read at the last point before the first send so a control failure or an unconfirmed lock
+/// that begins during the fence cannot be outrun by this flush (E-2, see the send arm).
 async fn flush_job(
     env: &Env,
     rule: &Rule,
     spec: FenceSpec,
-    mut keys: Vec<String>,
+    keys: Arc<Vec<String>>,
     queries: &[(String, KeyQuery)],
+    // Whether these keys are the hex text of a `binary`-family column, as the route that marked
+    // them answered (see [`Buffer::keys_hex`] and [`action::load_docs`]).
+    keys_hex: bool,
+    lock_confirmed: bool,
+    gate: Arc<FireGate>,
 ) -> Outcome {
-    let fail = |e: anyhow::Error, keys: Vec<String>| Outcome::Flush {
+    let fail = |e: anyhow::Error, keys: &[String]| Outcome::Flush {
         fired: Fired {
             error: Some(format!("{e:#}")),
-            failed_keys: keys,
+            failed_keys: keys.to_vec(),
             ..Default::default()
         },
         keep_queries: true,
         resolved: Vec::new(),
     };
+    // No fire without a confirmed lock, even on a fence that answers: the fence rides a pool
+    // connection rather than the control connection (see `action::fence_io`), so it can be
+    // served while the heal path is still waiting to take the instance lock back. Transient,
+    // like a fence that does not answer: the keys go back to the buffer and no position moves.
+    if !lock_confirmed {
+        return fail(FlushParked.into(), &keys);
+    }
     if let Err(e) = action::fence(env, &spec).await {
-        return fail(e, keys);
+        return fail(e, &keys);
     }
     let mut resolved = Vec::new();
+    // What `keys_sql` found beyond the keys the rows already marked: kept apart from the
+    // shared list so that list stays shared, and appended only below, where the two become
+    // the list this flush fires.
+    let mut found_keys = Vec::new();
     if !queries.is_empty() {
         match action::resolve_keys(env, queries.iter().map(|(_, q)| q)).await {
             Ok(found) => {
                 let mut seen = text_set(keys.iter().map(String::as_str));
                 for k in found {
                     if seen.insert(key::Key::from_text(&k)) {
-                        keys.push(k.clone());
+                        found_keys.push(k.clone());
                         resolved.push(k);
                     }
                 }
             }
-            Err(e) => return fail(e, keys),
+            Err(e) => return fail(e, &keys),
         }
     }
-    if keys.is_empty() {
+    if keys.is_empty() && found_keys.is_empty() {
         return Outcome::Flush {
             fired: Fired::default(),
             keep_queries: false,
             resolved,
         };
     }
-    let fired = action::fire_keys(env, rule, keys, rule::ACTION, Value::Null, None).await;
+    // E-2: the last look before the send. `lock_confirmed` above is the spawn-time snapshot; the
+    // fence rode a pool connection and answered for a node the control connection has since left
+    // behind, and `resolve_keys` ran on the query pool — so either flag can have flipped while
+    // this flush was busy, and firing on that would be firing without a confirmed lock. A park
+    // here is exactly the before-the-fence park: the flush's keys go back to the buffer, no
+    // position moves, no strike is counted, and the `keys_sql` findings are simply owed to the
+    // retry (the queries are kept). One read of the shared pair per flush, never per key.
+    if gate.parked() {
+        return fail(FlushParked.into(), &keys);
+    }
+    let fired = if found_keys.is_empty() {
+        action::fire_keys(env, rule, &keys, rule::ACTION, Value::Null, None, keys_hex).await
+    } else {
+        let mut all = (*keys).clone();
+        all.extend(found_keys);
+        action::fire_keys(env, rule, &all, rule::ACTION, Value::Null, None, keys_hex).await
+    };
     Outcome::Flush {
         fired,
         keep_queries: false,
@@ -3675,6 +5890,10 @@ mod batch_tests;
 mod stream_verdict_tests;
 
 #[cfg(test)]
+#[path = "tests/engine_undecodable_tests.rs"]
+mod undecodable_tests;
+
+#[cfg(test)]
 #[path = "tests/engine_hotpath_alloc_tests.rs"]
 mod hotpath_alloc_tests;
 
@@ -3683,9 +5902,27 @@ mod hotpath_alloc_tests;
 mod flush_alloc_tests;
 
 #[cfg(test)]
+#[path = "tests/engine_binary_key_tests.rs"]
+mod binary_key_tests;
+#[cfg(test)]
+#[path = "tests/engine_lossy_key_tests.rs"]
+mod lossy_key_tests;
+#[cfg(test)]
 #[path = "tests/engine_skip_kinds_tests.rs"]
 mod skip_kinds_tests;
 
 #[cfg(test)]
 #[path = "tests/engine_route_cache_tests.rs"]
 mod route_cache_tests;
+
+#[cfg(test)]
+#[path = "tests/engine_source_clock_tests.rs"]
+mod source_clock_tests;
+
+#[cfg(test)]
+#[path = "tests/engine_control_stall_tests.rs"]
+mod control_stall_tests;
+
+#[cfg(test)]
+#[path = "tests/engine_fire_gate_tests.rs"]
+mod fire_gate_tests;

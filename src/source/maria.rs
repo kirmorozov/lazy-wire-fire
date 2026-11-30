@@ -269,6 +269,11 @@ pub(crate) async fn snapshot_position(
     if fail_first.is_some_and(|n| try_no <= n) {
         bail!("injected snapshot fence failure");
     }
+    // The one transaction lazyview keeps on a source (lv-super ruling 2026-11-26): read-only, no
+    // row locks, and the only way MariaDB exposes the position readers can see
+    // (`binlog_snapshot_*`). This is a visibility wait before reads, not a replay anchor, so a
+    // plain position read (the raw write position passes commits in flight) would allow stale
+    // rows nothing later corrects: `tests/visibility.rs` `visibility_snapshot_fence_exact`.
     // The session reads with READ COMMITTED; the snapshot needs REPEATABLE READ.
     conn.query_drop("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
         .await?;
@@ -364,7 +369,7 @@ pub(crate) async fn default_collation(conn: &mut Conn, charset: &str) -> Result<
     }
     let v = conn
         .query_first::<Option<String>, _>(format!(
-            "SELECT CAST(COLLATION(CAST(CAST('' AS BINARY) AS CHAR CHARACTER SET {charset})) AS CHAR)"
+            "SELECT CAST(COLLATION(CAST(UNHEX('') AS CHAR CHARACTER SET {charset})) AS CHAR)"
         ))
         .await
         .with_context(|| format!("default collation of character set {charset}"))?;
@@ -519,6 +524,54 @@ pub(crate) fn dump_gtid_list(text: &str) -> Result<String> {
     Ok(out)
 }
 
+/// Whether MariaDB can locate a binlog dump on this cursor's set at all.
+///
+/// `SET @slave_connect_state` is not a set the server filters events out of: it is the state the
+/// dump starts *after*, and MariaDB answers it only for a state that names **every**
+/// `domain-server` pair the node has written. In `contains_all_slave_gtid` (`sql/sql_repl.cc`), a
+/// pair that a binlog file's `Gtid_list_log_event` carries but the requested state does not name
+/// means "this slave needs that domain from its very first transaction", so the server searches
+/// ever-older files; when none of the files it still has begins that domain, the dump dies with
+/// `Could not find GTID state requested by slave in any binlog files. Probably the slave state is
+/// too old and required binlog files have been purged` — and `@slave_gtid_strict_mode` never gets
+/// a say, because the request dies while the file is being chosen.
+///
+/// So a reader whose set does not name a pair this node has written cannot anchor on GTIDs at all
+/// — a writer with its own `gtid_domain_id`, a restored or multi-source history, a node whose
+/// `gtid_binlog_state` was reloaded by hand. The reader of this set is the one that has to know:
+/// a state the node cannot locate keeps the dump on its file/pos anchor, because the position asks
+/// for nothing the server has to recognize, so the resume still happens. `node_state` is
+/// `@@GLOBAL.gtid_binlog_state` and `saved` the cursor's `[g=…]` text; a node that has written
+/// nothing has no pair to name, so it answers true.
+pub fn dump_state_covers(node_state: &str, saved: &str) -> bool {
+    dump_state_unnamed(node_state, saved).is_none()
+}
+
+/// The pair [`dump_state_covers`] would refuse a dump over: the first `domain-server` pair this
+/// node's state carries that `saved` does not name, or `None` when the state can anchor a dump.
+///
+/// The engine logs it when one of its conditions holds a run back to the file/pos anchor, so an
+/// operator — and a test that has to say which rule fired — reads the pair out of the line instead
+/// of guessing from `set_bytes=0`. It is what `SHOW BINLOG EVENTS`' `Gtid_list` row names for that
+/// domain. Public because the rule is the engine's own: a test that expects one anchor or the other
+/// asks the product, rather than reading `sql_repl.cc` and writing its own copy of the check.
+pub fn dump_state_unnamed(node_state: &str, saved: &str) -> Option<String> {
+    let want = parse_gtid_set(saved);
+    let named = |pair: &str| {
+        want.get(pair)
+            .is_some_and(|ivals| ivals.iter().any(|&(_, hi)| hi > 0))
+    };
+    // Sorted, so the line an operator reads (and a test asserts on) names the same pair every time
+    // the same two states are compared: the map the parse yields has no order of its own.
+    let mut missing: Vec<String> = parse_gtid_set(node_state)
+        .into_iter()
+        .filter(|(pair, ivals)| ivals.iter().any(|&(_, hi)| hi > 0) && !named(pair))
+        .map(|(pair, _)| pair)
+        .collect();
+    missing.sort();
+    missing.into_iter().next()
+}
+
 /// The two session statements that make MariaDB answer the ordinary `COM_BINLOG_DUMP` of
 /// [`crate::binlog::stream`] (no file name, the minimum position) from a GTID position:
 /// `@slave_connect_state` is the list to resume after, and `@slave_gtid_strict_mode = 1` makes the
@@ -544,6 +597,89 @@ pub(crate) async fn prepare_dump(conn: &mut Conn, list: &str) -> Result<()> {
 /// `@@GLOBAL.gtid_binlog_state` include `saved`? Compared in flavor code over the parsed lists
 /// (MariaDB has no server-side subset function to hand the question to), reusing the shared
 /// interval rule through `mysql.rs`. A cursor with no set covers trivially.
+/// MariaDB's GTID visibility wait (read-endpoint plan PR G, sibling of
+/// [`mysql::gtid_wait`]): `MASTER_GTID_WAIT(<domain-server-seq list>, <ceil_s>)` — the wait is
+/// one statement per read batch, timed by the server itself, never a client loop. `Ok(Some(Some(0)))`:
+/// visible; anything else means "not approved", the caller owns the meaning (fail-closed).
+pub(crate) async fn gtid_wait(
+    conn: &mut Conn,
+    list: &str,
+    ceil_s: u64,
+) -> Result<Option<Option<i64>>> {
+    Ok(conn
+        .exec_first(
+            "SELECT MASTER_GTID_WAIT(?, ?)",
+            (list.to_string(), ceil_s as i64),
+        )
+        .await?)
+}
+
+/// The read-endpoint pre-flight of MariaDB (PR G §6), on the read connection, asked only when
+/// `LAZYVIEW_READ_DSN` is set. Refuses, never warns: an unfenceable reader would serve stale
+/// rows with no signal.
+pub(crate) async fn read_preflight(conn: &mut Conn, _ceil_s: u64) -> Result<()> {
+    // The wait itself, with timeout 0 (§6.3): function existence, grants and the GTID state all
+    // answer through it in the server's own words. `0-0-0` in the node's own domain id is
+    // trivially executed, so a healthy node answers 0.
+    let r: Option<Option<i64>> = conn
+        .exec_first(
+            "SELECT MASTER_GTID_WAIT(CONCAT(@@server_id, '-0-0'), 0)",
+            (),
+        )
+        .await
+        .context("the read endpoint cannot run MASTER_GTID_WAIT (grants? GTIDs?)")?;
+    match r {
+        Some(Some(0)) => {}
+        Some(Some(n)) => bail!(
+            "the read endpoint is refused: MASTER_GTID_WAIT answered {n} for a position it \
+             should already have — unset LAZYVIEW_READ_DSN"
+        ),
+        Some(None) | None => bail!(
+            "the read endpoint is refused: MASTER_GTID_WAIT answered NULL (GTID state unreadable) \
+             — a replica without GTIDs cannot be fenced exactly; unset LAZYVIEW_READ_DSN"
+        ),
+    }
+    // Galera (§6.4): the session-causal guard must exist; `init_read_session` sets it per read
+    // connection below.
+    if mysql::var_opt(conn, "SELECT CAST(@@GLOBAL.wsrep_on AS CHAR)")
+        .await?
+        .as_deref()
+        == Some("1")
+        && mysql::var_opt(conn, "SELECT CAST(@@GLOBAL.wsrep_sync_wait AS CHAR)")
+            .await?
+            .is_none()
+    {
+        bail!(
+            "the read endpoint is refused: a Galera node without wsrep_sync_wait cannot \
+                   give session-causal reads"
+        );
+    }
+    Ok(())
+}
+
+/// Prepares the read connection (PR G §3, Galera row): `wsrep_sync_wait=1` gives every read on
+/// it session-causal (monotonic) reads, server-side. The read connection carries nothing but
+/// read batches (PR G §2), so asking it once per connection is exactly the plan's "for the
+/// duration of one read batch" — zero statements per batch, zero per event. The provider's own
+/// bound is asked of `wsrep_sync_wait_timeout`; where the server does not know that variable the
+/// provider default stays (the batch's GTID wait above remains the freshness bound — a stalled
+/// applier hangs the read, it never answers stale).
+pub(crate) async fn init_read_session(conn: &mut Conn, ceil_s: u64) -> Result<()> {
+    if mysql::var_opt(conn, "SELECT CAST(@@GLOBAL.wsrep_on AS CHAR)")
+        .await?
+        .as_deref()
+        == Some("1")
+    {
+        conn.query_drop("SET SESSION wsrep_sync_wait = 1").await?;
+        // The bound is asked, not demanded: an older provider without the variable keeps its
+        // own default (see the doc line above).
+        let _ = conn
+            .query_drop(format!("SET SESSION wsrep_sync_wait_timeout = {ceil_s}"))
+            .await;
+    }
+    Ok(())
+}
+
 pub(crate) async fn gtid_covers(conn: &mut Conn, saved: Option<&str>) -> Result<bool> {
     let Some(saved) = saved.map(str::trim).filter(|s| !s.is_empty()) else {
         return Ok(true);

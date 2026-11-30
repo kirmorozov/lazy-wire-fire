@@ -501,11 +501,12 @@ fn the_statement_dml_line_carries_no_statement() {
     );
 }
 
-/// The versions that stopped writing VIRTUAL generated columns into UPDATE and DELETE row images
-/// are the ones lazywf refuses reads for — and only those: 10.6 and 10.11 (tested on 10.6.28 and
-/// 10.11.19) and the MySQL family (tested on 8.0.46, 8.4.13, 9.7.4, Percona 8.4.11) send them.
+/// The versions that stopped writing generated columns — VIRTUAL or STORED — into UPDATE and
+/// DELETE row images are the ones lazywf refuses reads for — and only those: 10.6 and 10.11
+/// (tested on 10.6.28 and 10.11.19) and the MySQL family (tested on 8.0.46, 8.4.13, 9.7.4,
+/// Percona 8.4.11) send them.
 #[test]
-fn maria_skips_virtual_reads_the_version() {
+fn maria_skips_generated_reads_the_version() {
     let skipped = [
         "11.4.0-MariaDB",
         "11.4.13-MariaDB-1:11.4.13+maria~ubu2404",
@@ -518,7 +519,7 @@ fn maria_skips_virtual_reads_the_version() {
         "5.5.5-13.0.2-MariaDB",
     ];
     for v in skipped {
-        assert!(maria_skips_virtual(v), "{v} writes no VIRTUAL columns");
+        assert!(maria_skips_generated(v), "{v} writes no VIRTUAL columns");
     }
     let writes = [
         "10.6.28-MariaDB-1:10.6.28+maria~ubu2204",
@@ -534,16 +535,16 @@ fn maria_skips_virtual_reads_the_version() {
         "unknown",
     ];
     for v in writes {
-        assert!(!maria_skips_virtual(v), "{v} writes them");
+        assert!(!maria_skips_generated(v), "{v} writes them");
     }
 }
 
 /// A rule is refused for the column it reads that the image shifted out — the VIRTUAL one itself
 /// and everything after it — and left alone when it reads only columns before it. A STORED column
-/// after a VIRTUAL one is refused too: the image skips the VIRTUAL one, so the STORED value moves
-/// up a place as well.
+/// after a generated one is refused too: the image skips the generated column, so the value that
+/// stood behind it moves up a place as well.
 #[test]
-fn unreadable_read_refuses_reads_past_the_virtual_column() {
+fn unreadable_read_refuses_reads_past_the_generated_column() {
     // id, price, price_x2 (VIRTUAL), name, stock
     let all = [
         ("id", 0usize),
@@ -554,7 +555,7 @@ fn unreadable_read_refuses_reads_past_the_virtual_column() {
     ];
     assert_eq!(
         unreadable_read(&all, false, 2),
-        Some(VirtualRead::Col("price_x2".into())),
+        Some(ShortRead::Col("price_x2".into())),
         "the VIRTUAL column itself is the first read that cannot be carried"
     );
     assert_eq!(
@@ -564,7 +565,7 @@ fn unreadable_read_refuses_reads_past_the_virtual_column() {
     );
     assert_eq!(
         unreadable_read(&[("id", 0), ("price_stored", 3)], false, 2),
-        Some(VirtualRead::Col("price_stored".into())),
+        Some(ShortRead::Col("price_stored".into())),
         "a STORED column after a VIRTUAL one is shifted too"
     );
     assert_eq!(
@@ -574,20 +575,20 @@ fn unreadable_read_refuses_reads_past_the_virtual_column() {
     );
     assert_eq!(
         unreadable_read(&[("id", 0)], true, 4),
-        Some(VirtualRead::Full),
-        "a Full key renders the whole row, so a table with a VIRTUAL column is refused outright"
+        Some(ShortRead::Full),
+        "a Full key renders the whole row, so a table with a generated column is refused outright"
     );
     assert_eq!(
         unreadable_read(&[("stock", 4), ("name", 3)], false, 3),
-        Some(VirtualRead::Col("stock".into())),
+        Some(ShortRead::Col("stock".into())),
         "the first unreadable read of the rule is the one reported"
     );
 }
 
-/// The VIRTUAL generated column of a table, in the order the layout is built in: `information_schema`
-/// says which columns are generated VIRTUAL, and the first of them is where the row image runs short.
+/// The first generated column of a table, in the order the layout is built in: `information_schema`
+/// says which columns are generated, and the first of them is where the row image runs short.
 #[test]
-fn virtual_first_of_finds_the_generated_column() {
+fn generated_first_of_finds_the_generated_column() {
     let rows = |pairs: &[(&str, &str)]| {
         pairs
             .iter()
@@ -595,7 +596,7 @@ fn virtual_first_of_finds_the_generated_column() {
             .collect::<Vec<_>>()
     };
     assert_eq!(
-        virtual_first_of(&rows(&[
+        generated_first_of(&rows(&[
             ("id", ""),
             ("price", "STATIC"),
             ("price_x2", "VIRTUAL GENERATED"),
@@ -606,27 +607,966 @@ fn virtual_first_of_finds_the_generated_column() {
         "the first VIRTUAL column, by its position among all columns"
     );
     assert_eq!(
-        virtual_first_of(&rows(&[("id", ""), ("price_stored", "STORED GENERATED")])),
-        None,
-        "a STORED column is in the image, so nothing is refused"
+        generated_first_of(&rows(&[("id", ""), ("price_hex", "STORED GENERATED")])),
+        Some((1, "price_hex".to_string())),
+        "a MariaDB that skips them skips the STORED ones too, so they decide as well"
     );
     assert_eq!(
-        virtual_first_of(&rows(&[
+        generated_first_of(&rows(&[
             ("a", "STORED GENERATED"),
             ("b", "VIRTUAL GENERATED"),
             ("c", "VIRTUAL GENERATED"),
         ])),
-        Some((1, "b".to_string())),
-        "with two of them, the first decides"
+        Some((0, "a".to_string())),
+        "with two kinds in the table, the column that stands first decides"
     );
     assert_eq!(
-        virtual_first_of(&rows(&[])),
+        generated_first_of(&rows(&[])),
         None,
         "a table with no columns"
     );
     assert_eq!(
-        virtual_first_of(&rows(&[("id", ""), ("n", "virtual generated")])),
+        generated_first_of(&rows(&[("id", ""), ("n", "virtual generated")])),
         Some((1, "n".to_string())),
         "the wording is matched whatever its case"
+    );
+    assert_eq!(
+        generated_first_of(&rows(&[
+            ("id", ""),
+            ("slug", "DEFAULT_GENERATED"),
+            ("n", "STORED GENERATED"),
+        ])),
+        Some((2, "n".to_string())),
+        "`DEFAULT_GENERATED` is MySQL's mark for an expression DEFAULT, not a column the \
+         image skips"
+    );
+}
+
+/// The one test both arms that resume a saved run share (`choose_start` after a restart,
+/// `add_rule` after an enable/disable): what a `reset_state` still asks for, and what it does not.
+#[test]
+fn an_unfinished_reset_names_its_reason() {
+    assert_eq!(
+        unfinished_reset("pending: reset_requested"),
+        Some("reset_requested".to_string()),
+        "a run that died before its first step was sent"
+    );
+    assert_eq!(
+        unfinished_reset("running: step 2/2 flush: continuity lost at binlog 4"),
+        Some("step 2/2 flush: continuity lost at binlog 4".to_string()),
+        "a run that died between its steps, reason and all"
+    );
+    assert_eq!(
+        unfinished_reset("running"),
+        Some("interrupted".to_string()),
+        "a state with no reason after it still resumes"
+    );
+    for over in ["", "done: 2026-11-24T00:00:00Z", "missing: new rule"] {
+        assert_eq!(
+            unfinished_reset(over),
+            None,
+            "{over:?} is not a run in flight"
+        );
+    }
+}
+
+/// The recognizer a boot into a still-standing request reads through: the saved line that lets
+/// it continue the requested run at the step it died in, and every line that keeps the walk
+/// starting over from step 1 — including a line whose digest no longer matches the loaded rule.
+#[test]
+fn a_saved_requested_run_resumes_only_from_what_the_line_vouches_for() {
+    let steps = || {
+        vec![
+            model::ResetStep {
+                name: "announce".into(),
+                kind: StepKind::Once,
+                template: None,
+            },
+            model::ResetStep {
+                name: "snapA".into(),
+                kind: StepKind::Snapshot,
+                template: None,
+            },
+            model::ResetStep {
+                name: "snapB".into(),
+                kind: StepKind::Snapshot,
+                template: None,
+            },
+        ]
+    };
+    // The rule the finished steps ran under, and the token `drive_reset` wrote with it: the
+    // walk continues only on a line whose token digests exactly this fingerprint.
+    const FP: &str = "target|steps|template";
+    let tok = format!("fp{}", fingerprint_digest(FP));
+    // The two lines `drive_reset` writes for a live step, carrying a reason only a run that
+    // serves the request writes: the walk continues at the step it was interrupted in.
+    assert_eq!(
+        resume_requested_reset(
+            &format!("running: step 3/3 {tok} snapB: reset_requested"),
+            &steps(),
+            FP
+        ),
+        Some(2),
+        "the line a step begins on names the step to continue from"
+    );
+    assert_eq!(
+        resume_requested_reset(
+            &format!("running: step 3/3 {tok} snapB: 250/1000 keys: reset_requested"),
+            &steps(),
+            FP
+        ),
+        Some(2),
+        "the batches line continues at the same step the loop-top line would"
+    );
+    assert_eq!(
+        resume_requested_reset(
+            &format!(
+                "running: step 2/3 {tok} snapA: reset_requested raised again while the finished reset was being cleared"
+            ),
+            &steps(),
+            FP
+        ),
+        Some(1),
+        "the re-run raised again in the clear window is a requested run too"
+    );
+    // The same step names under a different fingerprint — the step bodies, their listing SQL,
+    // a template or the target moved while the process was down — start the walk over: the
+    // finished steps ran under a contract the loaded rule no longer stands behind, exactly
+    // the drift `Engine::update_rule` restarts a live run for.
+    assert_eq!(
+        resume_requested_reset(
+            &format!("running: step 3/3 {tok} snapB: reset_requested"),
+            &steps(),
+            "target|steps|a DIFFERENT template"
+        ),
+        None,
+        "same step names, edited def: the finished steps are not this def's"
+    );
+    // A line from before the token existed vouches for nothing: it starts over too.
+    assert_eq!(
+        resume_requested_reset("running: step 3/3 snapB: reset_requested", &steps(), FP),
+        None,
+        "a line written without the digest token is no proof of the def it ran under"
+    );
+    // Everything else starts the walk over: no step was reached (or the line says nothing to
+    // trust), the run was not the request's own (its carry-over wordings are not the two a
+    // requested run writes), the def moved while the process was down, or the shape is odd.
+    // The tokened shapes carry the right digest, so each fails for its own reason, not the
+    // token's; `fpdeadbeef` is the one another rule's (or a re-hashed build's) line.
+    for state in [
+        "pending: reset_requested",
+        "running: step 2/3 snapA: continuity lost at binlog 4",
+        "running: step 2/3 snapA: reset_requested (resumed after restart)",
+        "running: step 2/3 snapA: reset_requested (resumed after the rule was added again)",
+        "running: step 2/3 snapA: reset_requested; restarted after the rule changed",
+        "running: step 2/3 snapA: 100/1000 keys: reset_requested (resumed after restart)",
+        "running: step 2/2 snapA: reset_requested",
+        "running: step 2/3 snapC: reset_requested",
+        "running: step 0/3 snapA: reset_requested",
+        "running: step 4/3 snapB: reset_requested",
+        "running: step 2/3",
+        "done: 2026-11-24T00:00:00Z",
+        "none",
+        "",
+        "running: step 2/3 fpdeadbeef snapA: reset_requested",
+        &format!("running: step 2/3 {tok} snapZ: reset_requested"),
+        &format!("running: step 2/4 {tok} snapA: reset_requested"),
+        // With the token in place these fail for their reason: a run that carries over a
+        // restart word is a run that already restarted, and one listing keys under a
+        // continuity reason was never the request's own.
+        &format!("running: step 2/3 {tok} snapA: reset_requested (resumed after restart)"),
+        &format!("running: step 2/3 {tok} snapA: reset_requested (resumed after the rule was added again)"),
+        &format!("running: step 2/3 {tok} snapA: reset_requested; restarted after the rule changed"),
+        &format!("running: step 2/3 {tok} snapA: 100/1000 keys: reset_requested (resumed after restart)"),
+        &format!("running: step 2/3 {tok} snapA: continuity lost at binlog 4"),
+    ] {
+        assert_eq!(
+            resume_requested_reset(state, &steps(), FP),
+            None,
+            "{state:?} is no saved run a restart may skip finished steps for"
+        );
+    }
+}
+
+/// The recognizer `choose_start`'s carry-over arm reads through for a run that started on
+/// its own: the same `running:` line and the same def proofs as the requested arm (#209),
+/// but the reason test inverted — the two requested reasons are the request's own and keep
+/// starting over (a leftover one under a cleared flag is `add_rule`'s to judge, and #209
+/// refuses it there), while every continuity reason, restart and re-add wording resumes at
+/// the step it died in. Whether the rule kept its position is the boot's to know
+/// (`choose_start`'s lost set), not the line's; a rule that lost it gets a fresh step-0 run
+/// and never reaches this test.
+#[test]
+fn an_unrequested_run_resumes_from_its_line_except_the_request_s_own() {
+    let steps = || {
+        vec![
+            model::ResetStep {
+                name: "announce".into(),
+                kind: StepKind::Once,
+                template: None,
+            },
+            model::ResetStep {
+                name: "snapA".into(),
+                kind: StepKind::Snapshot,
+                template: None,
+            },
+            model::ResetStep {
+                name: "snapB".into(),
+                kind: StepKind::Snapshot,
+                template: None,
+            },
+        ]
+    };
+    const FP: &str = "target|steps|template";
+    let tok = format!("fp{}", fingerprint_digest(FP));
+    // The reasons a run that started on its own writes, in the two shapes `drive_reset`
+    // puts on the line: each continues at the step it was interrupted in.
+    for (state, want) in [
+        (
+            format!("running: step 2/3 {tok} snapA: new rule"),
+            1,
+        ),
+        (
+            format!("running: step 3/3 {tok} snapB: 250/1000 keys: binlog position mysql-bin.000003:4 is no longer available"),
+            2,
+        ),
+        (
+            format!("running: step 1/3 {tok} announce: the server changed (position saved on old, this is new)"),
+            0,
+        ),
+        (
+            format!("running: step 2/3 {tok} snapA: its triggers work again after an error"),
+            1,
+        ),
+        // The carry-over wordings are runs that started on their own too: a crash inside
+        // one takes it up at its step again, exactly as a crash inside the first attempt.
+        (
+            format!("running: step 2/3 {tok} snapA: new rule (resumed after restart)"),
+            1,
+        ),
+        (
+            format!("running: step 2/3 {tok} snapA: new rule (resumed after the rule was added again)"),
+            1,
+        ),
+        (
+            format!("running: step 2/3 {tok} snapA: 100/1000 keys: new rule (resumed after restart)"),
+            1,
+        ),
+        // A run the live rule change restarted under these very steps is the loaded def's
+        // own again (its line carries this fingerprint), so it continues where it stood.
+        (
+            format!("running: step 2/3 {tok} snapA: new rule; restarted after the rule changed"),
+            1,
+        ),
+        // A requested line whose flag was cleared under the dead process became, when the
+        // boot took it up, an unrequested run like any other — the carry-over arms started
+        // it with `requested` false, so its own interruption resumes at its step.
+        (
+            format!("running: step 2/3 {tok} snapA: reset_requested (resumed after restart)"),
+            1,
+        ),
+    ] {
+        assert_eq!(
+            resume_unrequested_reset(&state, &steps(), FP),
+            Some(want),
+            "{state:?} is a saved unrequested run a restart continues at its step"
+        );
+    }
+    // The two texts a run serving the request writes are the request's own and never this
+    // arm's (with them, #209's `add_rule` arm is the judge: while the flag stands it
+    // resumes its own, and a leftover under a cleared flag starts over). Everything the
+    // line cannot vouch for — no step reached, no token, another def's token, a moved step
+    // name, a wrong count, a finished state — starts over too.
+    for state in [
+        "pending: new rule",
+        "done: 2026-11-24T00:00:00Z",
+        "missing: new rule",
+        "none",
+        "",
+        "running: step 2/3 snapA: new rule",
+        "running: step 2/3",
+        "running",
+        "running: step 2/3 fpdeadbeef snapA: new rule",
+        &format!("running: step 2/3 {tok} snapZ: new rule"),
+        &format!("running: step 2/4 {tok} snapA: new rule"),
+        &format!("running: step 0/3 {tok} snapA: new rule"),
+        &format!("running: step 4/3 {tok} snapB: new rule"),
+        &format!("running: step 2/3 {tok} snapA: reset_requested"),
+        &format!("running: step 2/3 {tok} snapA: 100/1000 keys: reset_requested"),
+        &format!("running: step 2/3 {tok} snapA: reset_requested raised again while the finished reset was being cleared"),
+        &format!("running: step 2/3 {tok} snapA: 1/3 keys: reset_requested raised again while the finished reset was being cleared"),
+    ] {
+        assert_eq!(
+            resume_unrequested_reset(state, &steps(), FP),
+            None,
+            "{state:?} is no saved unrequested run a restart may skip finished steps for"
+        );
+    }
+    // The line from a rule whose def moved while the process was down vouches for nothing,
+    // whatever its reason.
+    assert_eq!(
+        resume_unrequested_reset(
+            &format!("running: step 3/3 {tok} snapB: new rule"),
+            &steps(),
+            "target|steps|a DIFFERENT template"
+        ),
+        None,
+        "same step names, edited def: the finished steps are not this def's"
+    );
+}
+
+/// The other half of the carry-over arm's decision, the part the line cannot carry: whether
+/// THIS BOOT still holds the rule's position. A rule that lost continuity gets a fresh
+/// step-0 run from `lose_continuity` and this boot replays from the tail, not from at or
+/// below the rule's confirmed point — so nothing a finished step read is covered, and even a
+/// line this arm would otherwise resume continues nothing. `choose_start` passes `false` for
+/// every rule in its `lost` set; this pins that the run then starts over, not continues.
+#[test]
+fn a_rule_that_lost_continuity_on_this_boot_restarts_its_carry_over_run() {
+    let steps = || {
+        vec![
+            model::ResetStep {
+                name: "announce".into(),
+                kind: StepKind::Once,
+                template: None,
+            },
+            model::ResetStep {
+                name: "snapA".into(),
+                kind: StepKind::Snapshot,
+                template: None,
+            },
+            model::ResetStep {
+                name: "snapB".into(),
+                kind: StepKind::Snapshot,
+                template: None,
+            },
+        ]
+    };
+    const FP: &str = "target|steps|template";
+    let tok = format!("fp{}", fingerprint_digest(FP));
+    // The very line that resumes at step 3 for a rule that kept its position.
+    let line = format!("running: step 3/3 {tok} snapB: binlog position 4 is no longer available");
+    assert_eq!(
+        carried_reset_resume(true, &line, &steps(), FP),
+        Some(2),
+        "the line resumes for a rule that kept its position"
+    );
+    // The same line, the same rule, a boot that just lost its continuity: nothing resumes,
+    // so the arm's `start_reset` leaves the run at step 0 and the walk goes from the first.
+    assert_eq!(
+        carried_reset_resume(false, &line, &steps(), FP),
+        None,
+        "a boot that lost the rule's position may not skip its finished steps over"
+    );
+    // Same for the plain reasons: the position, not the reason text, is what the boot checks.
+    for reason in ["first start", "new rule", "the server changed (a, b)"] {
+        let line = format!("running: step 2/3 {tok} snapA: {reason}");
+        assert_eq!(
+            carried_reset_resume(true, &line, &steps(), FP),
+            Some(1),
+            "{reason:?} resumes with the position kept"
+        );
+        assert_eq!(
+            carried_reset_resume(false, &line, &steps(), FP),
+            None,
+            "{reason:?} starts over once this boot lost the position"
+        );
+    }
+}
+
+// ---------------------------------------- the XA commit fence (the lazyview #319 mirror)
+
+/// The engine's XA path, held to two guarantees it already gives and nothing proved:
+///
+/// * **A flush fences on the `XA COMMIT`'s own GTID.** [`Item::Gtid`] only *stages* a GTID
+///   (`txn_gtid`); [`Item::XaEnd`] ends the transaction, so `end_txn` publishes the staged one
+///   as `last_gtid` — the GTID [`Engine::spawn_flush`] puts in the flush's [`FenceSpec`] and
+///   [`crate::action::fence`] waits for with `WAIT_FOR_EXECUTED_GTID_SET`. A fence left standing
+///   on the `XA PREPARE`'s GTID (lazyview #319's gap on that side) would let the flush read the
+///   rows as they were *before* the commit.
+/// * **The branch's keys are marked by the commit itself, at the commit.** `XaEnd{commit: true}`
+///   applies what `XA PREPARE` parked (`apply(xa.marks, &pos, &xa.start)`): the XA COMMIT's
+///   position is the release point, the branch's own start is the floor, and no *later*
+///   transaction is needed to wake the keys — lazyview #319's other half, where a tail commit's
+///   keys waited for the next transaction to end.
+///
+/// The Items go into the real [`Engine::on_item`]: no server-side XA, no dump parsing. The rows'
+/// marks are staged into `txn_marks` the way the rows arm stages them (`Engine::on_rows` fills
+/// that same map from the decoded images; how a mark came to be is nothing to the fence, and a
+/// real rows event needs a TABLE_MAP off a live stream). The `BinlogReader` exists for the
+/// signature's sake: the arms these tests drive — `Gtid`, `XaStart`, `XaPrepare`, `XaEnd`,
+/// `Commit` — never read from it (only `TableMap`, `Rows` and `Heartbeat` do).
+///
+/// What the flush carries is read from the real path rather than from a copy of `spawn_flush`'s
+/// two lines: `spawn_flush` spawns `flush_job`, `flush_job` calls [`crate::action::fence`], and
+/// the fence asks the server. So these tests hand it a GTID the server has never executed (and,
+/// on the consistent-snapshot arm, a position it has not reached) and require the fence's own
+/// failure to name it. Like the other engine tests that build a real `Engine`, they need the
+/// suite's server and take it from [`crate::test_dsn`], the one gate: absent, they skip under
+/// `make test` and fail under `make test-e2e-all`, the run that starts the servers.
+struct XaEngine {
+    e: Engine,
+    rx: mpsc::UnboundedReceiver<Done>,
+    /// A live dump connection, held only to satisfy `on_item`'s signature (see above).
+    reader: BinlogReader,
+    /// The server's own binlog file and its position when the fixture opened: every position a
+    /// test feeds is that file with an offset, so "the server has not reached it" is the only
+    /// claim the fence's wait is decided by.
+    file: String,
+    head: u64,
+}
+
+impl XaEngine {
+    /// One item through the real `on_item`.
+    async fn drive(&mut self, item: Item) {
+        self.e
+            .on_item(&self.reader, item)
+            .await
+            .expect("the arm runs without error");
+    }
+
+    /// A position past the server's head: `head + off`, in the server's own file. `off` beyond
+    /// what the server can have executed makes the fence wait instead of answer.
+    fn pos(&self, off: u64) -> Position {
+        Position {
+            file: self.file.clone(),
+            pos: self.head + off,
+        }
+    }
+
+    /// Stages the branch's marks as the rows arm leaves them: `marks` of one rule, keyed by the
+    /// rule's own key spaces (the same `Buffer::locate` `apply` marks through).
+    fn stage_rows(&mut self, keys: &[&str]) {
+        let pairs: Vec<(key::SpaceId, key::Key)> = {
+            let st = self.e.rules.get_mut(XA_RULE).expect("the rule");
+            keys.iter().map(|k| st.buffer.locate(k)).collect()
+        };
+        let mut ids = IdSets::default();
+        for (s, k) in pairs {
+            ids.insert(s, k);
+        }
+        let m = Marks {
+            ids,
+            queries: IndexMap::new(),
+            rows: keys.len() as u64,
+            keys_hex: Some(false),
+        };
+        self.e.txn_marks.insert(XA_RULE.to_string(), m);
+    }
+
+    /// The rule's buffer, read-only.
+    fn buffer(&self) -> &Buffer {
+        &self.e.rules.get(XA_RULE).expect("the rule").buffer
+    }
+
+    /// The flush's fence outcome, from the spawned job's own `Done`: the fence ran against the
+    /// server, so its answer (or its failure) is what the flush really carried.
+    async fn flush_fired(&mut self) -> Fired {
+        self.e.spawn_flush(XA_RULE);
+        let done = tokio::time::timeout(Duration::from_secs(60), self.rx.recv())
+            .await
+            .expect("the job answers")
+            .expect("the channel is open");
+        assert_eq!(done.rule, XA_RULE, "the flush of the one rule");
+        match done.outcome {
+            Outcome::Flush { fired, .. } => fired,
+            _ => panic!("a flush answers with a flush outcome"),
+        }
+    }
+}
+
+const XA_RULE: &str = "orders_sync";
+/// An xid as the reader formats it (`crate::binlog::xid_string`).
+const XA_ID: &str = "x'7431',x'',1";
+/// The keys one branch marks: two, so "both marked" is told from "one marked".
+const XA_KEYS: [&str; 2] = ["order-00001", "order-00002"];
+
+/// A replica id of one fixture: the four tests run in parallel and the server drops a dump whose
+/// `server_id` another dump already holds, so each connection gets its own. The base is this
+/// process's, so a fixture never meets a sibling from another run.
+fn xa_server_id() -> u32 {
+    static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    let base = ((crate::time::unix_now() ^ std::process::id() as u64) % 40_000 + 20_000) as u32;
+    base + NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
+/// A real `Engine` with one watched rule and nothing in flight, on the suite's server.
+///
+/// `fence_flavor` is the flavor whose fence arm the test observes: the fence waits for a **GTID**
+/// on the MySQL family and for a **consistent-snapshot position** on the flavors whose snapshot
+/// position is a watermark ([`crate::source::Flavor::snapshot_position_is_watermark`]), so which
+/// half a server can answer is the server's own fact. The server is asked its product and a test
+/// whose flavor it is not says so and skips — the suite's other server runs it. `None`: the test
+/// observes no fence arm and runs on either server. The dump connection speaks the server's
+/// flavor (it exists only to satisfy `on_item`'s signature).
+async fn xa_engine(fence_flavor: Option<crate::source::Flavor>) -> Option<XaEngine> {
+    let dsn = crate::test_dsn::dsn_or_skip("the XA commit-fence tests")?;
+    let opts = crate::binlog::replica_opts(&dsn).expect("replica opts");
+    let server_id = xa_server_id();
+    let mut probe = mysql_async::Conn::new(opts.clone())
+        .await
+        .expect("connects (the suite's server)");
+    let info = crate::binlog::server_info(&mut probe)
+        .await
+        .expect("the server reports its version and binlog settings");
+    if let Some(need) = fence_flavor {
+        if info.flavor != need {
+            eprintln!(
+                "LAZYWF_TEST_DSN is {} — this half of the XA commit fence belongs to the other \
+                 server: the fence waits by GTID on the MySQL family and by consistent-snapshot \
+                 position on MariaDB.",
+                info.version
+            );
+            return None;
+        }
+    }
+    let flavor = fence_flavor.unwrap_or(info.flavor);
+    let head = crate::binlog::current_position(&mut probe)
+        .await
+        .expect("the server's binlog position");
+    drop(probe);
+    let control = mysql_async::Conn::new(opts.clone())
+        .await
+        .expect("the engine's control connection");
+    let pool = mysql_async::Pool::new(dsn.as_str());
+    let env = Arc::new(Env::new(
+        pool.clone(),
+        pool,
+        flavor,
+        std::time::Duration::ZERO,
+        1,
+    ));
+    let reader = BinlogReader::connect(
+        opts.clone(),
+        server_id,
+        flavor,
+        &head,
+        std::time::Duration::ZERO,
+    )
+    .await
+    .expect("a dump connection (the arms these tests drive never read it)");
+    let cfg = Config {
+        dsn: dsn.clone(),
+        binlog_dsn: dsn.clone(),
+        query_dsn: dsn.clone(),
+        query_account: false,
+        schema: "lwf_xa_fence".into(),
+        instance: "xa-fence-test".into(),
+        server_id,
+        server_id_fixed: true,
+        health_addr: None,
+        metrics_addr: None,
+        heartbeat: std::time::Duration::from_secs(30),
+        visibility_delay: std::time::Duration::ZERO,
+        pool_size: 2,
+        send_concurrency: 1,
+        config_poll: std::time::Duration::from_secs(30),
+        status_every: std::time::Duration::from_secs(5),
+        max_backoff: std::time::Duration::from_secs(30),
+        stop_grace: std::time::Duration::from_secs(5),
+        allowed_hosts: None,
+        health_token: None,
+    };
+    let (tx, rx) = mpsc::unbounded_channel();
+    let def = crate::model::RuleDef::placeholder(&crate::model::RawRule {
+        name: XA_RULE.into(),
+        enabled: true,
+        ..Default::default()
+    });
+    let rule = Arc::new(Rule {
+        def,
+        fingerprint: String::new(),
+        templates: crate::template::Templates::default(),
+        selects: Vec::new(),
+        triggers: Vec::new(),
+        target: None,
+        error: None,
+        trigger_error: None,
+    });
+    let st = RuleState {
+        rule,
+        incarnation: 1,
+        buffer: Buffer::default(),
+        lane: None,
+        prep: false,
+        skip_until: None,
+        frozen_at: None,
+        reset: None,
+        reset_state: String::new(),
+        last_error: None,
+        backoff: Backoff::default(),
+        pending_clear: false,
+        reset_request_seen: false,
+        counters: Counters::default(),
+        applied_ts: 0,
+        strikes: HashMap::new(),
+        written: None,
+        dirty: false,
+        mrule: None,
+        mpair: None,
+    };
+    let mut rules = BTreeMap::new();
+    rules.insert(XA_RULE.to_string(), st);
+    let now = Instant::now();
+    let e = Engine {
+        cfg,
+        lock: "lwf-xa-fence-test".into(),
+        opts: opts.clone(),
+        binlog_opts: opts,
+        control,
+        env,
+        gate: Arc::new(FireGate::default()),
+        control_conn_id: None,
+        next_control_try: now,
+        lock_denies: 0,
+        flavor,
+        identity: String::new(),
+        lower_names: false,
+        health: Arc::new(Health::new(None)),
+        metrics: None,
+        catalog: Catalog::default(),
+        boundary: head.clone(),
+        settled: head.clone(),
+        in_txn: false,
+        txn_foreign: false,
+        last_gtid: None,
+        txn_gtid: None,
+        last_event_ts: 0,
+        caught_up: true,
+        table_ids: HashMap::new(),
+        txn_marks: HashMap::new(),
+        key_scratch: KeyScratch::default(),
+        xa_current: None,
+        xa_pending: HashMap::new(),
+        rewinds: Vec::new(),
+        rewound: None,
+        shadows: HashMap::new(),
+        stmt_dml_last: HashMap::new(),
+        stmt_dml_ignored: 0,
+        stmt_dml_capped: false,
+        config_dirty: None,
+        config_fp: 0,
+        next_poll: now,
+        targets: HashMap::new(),
+        routes: HashMap::new(),
+        route_cache: RouteCache::default(),
+        rules,
+        saved: HashMap::new(),
+        incarnations: 0,
+        runs: 0,
+        target_backoff: HashMap::new(),
+        mismatched: HashSet::new(),
+        column_warnings: HashSet::new(),
+        maria_skips_generated: false,
+        generated_first: HashMap::new(),
+        generated_refusals: HashSet::new(),
+        binary_refusals: HashSet::new(),
+        key_kinds: HashMap::new(),
+        lossy_refusals: HashSet::new(),
+        tx,
+        last_persist: now,
+        clear_retry: None,
+        star_written: None,
+        render_warnings: 0,
+        invalid_keys: 0,
+        filter_checked: HashSet::new(),
+        binlog_filtered: BTreeSet::new(),
+        stream_error: None,
+        undecodable: UndecodableWatch::default(),
+        clock: SourceClock {
+            head_ts: crate::time::unix_now(),
+            ..SourceClock::default()
+        },
+        last_clock: now,
+    };
+    Some(XaEngine {
+        e,
+        rx,
+        reader,
+        file: head.file,
+        head: head.pos,
+    })
+}
+
+/// (a) The `XA COMMIT` fences on its own GTID and marks its keys itself. `Gtid g1 · XaStart ·
+/// rows · XaPrepare · Gtid g2 · XaEnd{commit: true}`, and nothing after the commit: `last_gtid`
+/// moves from g1 (which `XA PREPARE` published) to **g2** at the `XaEnd` alone, the boundary
+/// becomes the XA COMMIT's own position, and the branch's two keys are pending there with the
+/// branch's start as the floor. Then the flush goes out through the real `spawn_flush`, and the
+/// fence's own failure names g2 and not g1 — the flush waited for the commit, not for the
+/// prepare.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_xa_commit_fences_on_its_own_gtid() {
+    let Some(mut x) = xa_engine(Some(crate::source::Flavor::MySql)).await else {
+        return;
+    };
+    let (g1, g2) = (
+        "11111111-1111-1111-1111-111111111111:1",
+        "22222222-2222-2222-8222-222222222222:2",
+    );
+    let (prepare, commit) = (x.pos(200), x.pos(300));
+    let start = x.e.boundary.clone();
+
+    x.drive(Item::Gtid { gtid: g1.into() }).await;
+    assert_eq!(x.e.last_gtid, None, "a staged GTID fences on nothing");
+    x.drive(Item::XaStart { xid: XA_ID.into() }).await;
+    assert!(x.e.in_txn, "the branch is open");
+    x.stage_rows(&XA_KEYS);
+    x.drive(Item::XaPrepare {
+        xid: XA_ID.into(),
+        pos: prepare.clone(),
+    })
+    .await;
+    assert_eq!(
+        x.e.last_gtid.as_deref(),
+        Some(g1),
+        "XA PREPARE ended the branch's transaction, so the staged g1 is what a flush would wait on now"
+    );
+    assert!(
+        x.buffer().is_empty(),
+        "prepared rows are not visible: their marks wait, unmarked"
+    );
+    assert_eq!(x.e.xa_pending.len(), 1, "the branch waits with its marks");
+
+    // The commit itself: its GTID first, then the XA END. No third transaction.
+    x.drive(Item::Gtid { gtid: g2.into() }).await;
+    assert_eq!(
+        x.e.last_gtid.as_deref(),
+        Some(g1),
+        "the commit's GTID is only staged: a fence still reads the prepare's, so a flush here \
+         would read the rows as they stood before the commit"
+    );
+    x.drive(Item::XaEnd {
+        xid: XA_ID.into(),
+        commit: true,
+        pos: commit.clone(),
+    })
+    .await;
+
+    assert_eq!(
+        x.e.last_gtid.as_deref(),
+        Some(g2),
+        "the XA COMMIT's own GTID, not the prepare's and not an older one"
+    );
+    assert_eq!(x.e.boundary, commit, "the commit is a resumable boundary");
+    assert_eq!(x.e.settled, commit, "and it settles the stream");
+    assert!(!x.e.in_txn, "the branch is closed");
+    assert!(x.e.xa_pending.is_empty(), "nothing waits after the commit");
+    assert_eq!(x.buffer().pending_keys(), 2, "the branch's keys are marked");
+    assert_eq!(
+        x.buffer().core.pinned(),
+        Some(&start),
+        "marked at the commit and pinned at the branch's own start (the XA floor)"
+    );
+
+    // The flush, on the real path: its fence is handed g2, which this server has never executed,
+    // so the fence can only answer by waiting on it — and its failure says so by name.
+    let fired = x.flush_fired().await;
+    let err = fired.error.expect("a fence for an unseen GTID fails");
+    assert!(
+        err.contains(g2),
+        "the flush's fence did not wait for the XA COMMIT's GTID: {err}"
+    );
+    assert!(
+        !err.contains(g1),
+        "the flush's fence waited for the prepare's GTID (lazyview #319): {err}"
+    );
+    assert_eq!(
+        fired
+            .failed_keys
+            .iter()
+            .map(String::as_str)
+            .collect::<BTreeSet<_>>(),
+        XA_KEYS.iter().copied().collect::<BTreeSet<_>>(),
+        "the keys go back for the retry"
+    );
+    assert_eq!(
+        x.buffer().core.pinned(),
+        Some(&start),
+        "a generation in flight keeps pinning the floor"
+    );
+}
+
+/// (b) The same branch, `XA ROLLBACK`ed: the marks `XA PREPARE` parked are dropped, so nothing
+/// is pending, nothing holds the rule's position, and there is no flush to wait for anything
+/// (`due()` says nothing is due and the buffer is empty — a flush that cannot start fences on
+/// nothing).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_xa_rollback_marks_no_keys_and_waits_for_nothing() {
+    // No fence arm is observed here (nothing reaches one), so either server runs it.
+    let Some(mut x) = xa_engine(None).await else {
+        return;
+    };
+    let prepare = x.pos(200);
+    let rollback = x.pos(300);
+
+    x.drive(Item::Gtid {
+        gtid: "11111111-1111-1111-1111-111111111111:1".into(),
+    })
+    .await;
+    x.drive(Item::XaStart { xid: XA_ID.into() }).await;
+    x.stage_rows(&XA_KEYS);
+    x.drive(Item::XaPrepare {
+        xid: XA_ID.into(),
+        pos: prepare.clone(),
+    })
+    .await;
+    assert_eq!(x.buffer().pending_keys(), 0);
+    assert_eq!(x.e.xa_pending.len(), 1, "the branch holds its marks");
+
+    x.drive(Item::Gtid {
+        gtid: "33333333-3333-3333-8333-333333333333:3".into(),
+    })
+    .await;
+    x.drive(Item::XaEnd {
+        xid: XA_ID.into(),
+        commit: false,
+        pos: rollback.clone(),
+    })
+    .await;
+
+    assert_eq!(x.buffer().pending_keys(), 0, "a rollback marks no keys");
+    assert!(x.buffer().is_empty(), "nothing is pending at all");
+    assert_eq!(
+        x.buffer().core.pinned(),
+        None,
+        "and nothing holds the rule's position"
+    );
+    assert_eq!(
+        x.buffer()
+            .due(Duration::from_millis(100), Duration::from_secs(5)),
+        None,
+        "no flush is due, so there is no fence to wait for anything"
+    );
+    assert!(x.e.xa_pending.is_empty(), "the branch is gone");
+    assert!(x.e.xa_current.is_none(), "and none is open");
+    assert!(x.e.txn_marks.is_empty(), "no marks were left behind");
+    assert_eq!(
+        x.e.boundary, rollback,
+        "the rollback is still a resumable boundary: nothing changed, so the stream may resume \
+         past it"
+    );
+}
+
+/// (c) A one-phase XA (`XA COMMIT … ONE PHASE`) behaves exactly like an ordinary commit. The
+/// vendored reader has no XA item for it at all: on MySQL/Percona the branch opens with
+/// `Item::XaStart` (the `XA START` query) and the one-phase commit is `Item::Commit { pos }` —
+/// the `XA_PREPARE` event whose `one_phase` flag is set maps to `Commit`
+/// (`ty::XA_PREPARE` in `src/binlog/stream.rs`), and the statement form
+/// `XA COMMIT x'31',X'',1 ONE PHASE` classifies as `QueryKind::TxnEnd`, which `on_query` maps to
+/// the same `Item::Commit` (`src/binlog/tests.rs` holds both spellings). MariaDB logs it as a
+/// plain transaction, so it yields no `XaStart` either. Both shapes are driven here, because the
+/// MySQL shape is the one that could strand keys: `XaStart` takes `txn_marks` away, and
+/// `Item::Commit` drops `xa_current`, so only the commit's own `apply` can mark them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_one_phase_xa_commit_fences_like_an_ordinary_commit() {
+    for with_xa_start in [true, false] {
+        let Some(mut x) = xa_engine(Some(crate::source::Flavor::MySql)).await else {
+            return;
+        };
+        let gtid = "44444444-4444-4444-8444-444444444444:4";
+        let commit = x.pos(300);
+        let start = x.e.boundary.clone();
+        let shape = if with_xa_start {
+            "MySQL shape (XaStart … one-phase Commit)"
+        } else {
+            "MariaDB shape (an ordinary transaction)"
+        };
+
+        x.drive(Item::Gtid { gtid: gtid.into() }).await;
+        if with_xa_start {
+            x.drive(Item::XaStart { xid: XA_ID.into() }).await;
+        }
+        x.stage_rows(&XA_KEYS);
+        x.drive(Item::Commit {
+            pos: commit.clone(),
+        })
+        .await;
+
+        assert_eq!(
+            x.e.last_gtid.as_deref(),
+            Some(gtid),
+            "{shape}: the commit publishes its own GTID, as an ordinary commit does"
+        );
+        assert_eq!(x.e.boundary, commit, "{shape}: the commit is the boundary");
+        assert!(!x.e.in_txn, "{shape}: the transaction is closed");
+        assert!(x.e.xa_current.is_none(), "{shape}: no branch is left open");
+        assert_eq!(
+            x.buffer().pending_keys(),
+            2,
+            "{shape}: the rows are marked by the commit itself"
+        );
+        assert_eq!(
+            x.buffer().core.pinned(),
+            Some(&start),
+            "{shape}: pinned at the transaction's start, as an ordinary commit pins"
+        );
+
+        let fired = x.flush_fired().await;
+        let err = fired
+            .error
+            .expect("a fence for an unseen GTID fails")
+            .to_string();
+        assert!(
+            err.contains(gtid),
+            "{shape}: the fence waits on the commit's GTID: {err}"
+        );
+    }
+}
+
+/// (a′) The position half of the same fence, on the arm a flavor whose consistent-snapshot
+/// position is a watermark waits by — MariaDB's: the flush's [`FenceSpec`] carries the **XA
+/// COMMIT's own position**, so the fence waits up to that and not to the `XA PREPARE`'s. The
+/// position is pushed past the server's head so the wait has to time out, and its failure names
+/// the position the flush carried. The MySQL family decides its fence by GTID (test (a)) and
+/// never by the raw binlog write position — `crate::action::fence` says why — so this half runs
+/// on the suite's MariaDB and says so on the other server.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_xa_commit_fences_at_its_own_position() {
+    let Some(mut x) = xa_engine(Some(crate::source::Flavor::MariaDb)).await else {
+        return;
+    };
+    // A GTID is of no use on this arm (it waits by position); the offset is what the wait is
+    // decided by, so the commit is put far past the head.
+    let prepare = x.pos(200);
+    let commit = x.pos(10_000_000);
+    let start = x.e.boundary.clone();
+
+    x.drive(Item::Gtid {
+        gtid: "1-1-1001".into(),
+    })
+    .await;
+    x.drive(Item::XaStart { xid: XA_ID.into() }).await;
+    x.stage_rows(&XA_KEYS);
+    x.drive(Item::XaPrepare {
+        xid: XA_ID.into(),
+        pos: prepare.clone(),
+    })
+    .await;
+    x.drive(Item::XaEnd {
+        xid: XA_ID.into(),
+        commit: true,
+        pos: commit.clone(),
+    })
+    .await;
+    assert_eq!(x.e.boundary, commit, "the commit is the boundary");
+    assert_eq!(x.buffer().pending_keys(), 2, "the branch's keys are marked");
+
+    let fired = x.flush_fired().await;
+    let err = fired
+        .error
+        .expect("a fence for a position ahead of the server fails");
+    assert!(
+        err.contains(&commit.to_string()),
+        "the flush did not fence at the XA COMMIT's position {commit}: {err}"
+    );
+    assert!(
+        !err.contains(&prepare.to_string()),
+        "the flush fenced at the prepare's position: {err}"
+    );
+    assert_eq!(
+        x.buffer().core.pinned(),
+        Some(&start),
+        "and the floor stayed at the branch's start while it waited"
     );
 }

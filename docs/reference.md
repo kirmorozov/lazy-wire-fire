@@ -1112,7 +1112,10 @@ grows no native AMQP dependency.
   is a load error: they belong in `vars`), no query string, no fragment, and no
   `tls.server_name` (the endpoint's own host is the one checked). The entity is 1 to 260 letters,
   digits, `-`, `.` or `_`, does not start with `$` (the system nodes) and carries no
-  `/subscriptions/` segment: a sender writes to the topic and the namespace fans the copy out.
+  `/subscriptions/` segment: a sender writes to the topic and the namespace fans the copy out. The
+  `$` and the subscription are asked before that character set, so each is refused as the thing it
+  is (`an entity path does not start with $`, `send to the topic, not to a subscription`) and not
+  as a complaint about the characters they carry.
   The target creates nothing: a queue or topic that is not there refuses the target (below).
   The endpoint context names the entity (`endpoint.entity`) next to `host`, `port` and `url`, and
   [LAZYWF_ALLOWED_HOSTS](#security) matches the host.
@@ -1120,8 +1123,9 @@ grows no native AMQP dependency.
   for tests and self-hosted brokers — `sb://<host>:<port>/<address>`, the integration suite
   pointing it at its own RabbitMQ — where the path is the AMQP 1.0 address the broker is
   given verbatim (its leading `/` kept, `%` allowed for a percent-encoded segment: RabbitMQ's own
-  form is `/queues/<name>`) and `tls: disabled` is allowed. The `$` and subscription refusals
-  stand there too, so a typo cannot reach a system node.
+  form is `/queues/<name>`) and `tls: disabled` is allowed. Its own set is letters, digits, `-`,
+  `.`, `_`, `/` and `%`, and the `$` and subscription refusals are asked ahead of it there too, in
+  their own words (`an address does not start with $`), so a typo cannot reach a system node.
 * **Credentials: a SAS rule.** `vars.key_name` (the authorization rule name) together with
   `vars.key` (the key: a reference, `env:` or `file:`, never a literal; one without the other is
   a load error). The token is put to the connection's `$cbs` node and refreshed before it
@@ -1167,18 +1171,44 @@ grows no native AMQP dependency.
   refuses that message alone. Everything else is transient, because nothing there says the message
   did not arrive: `Released`, `Modified`, a server-busy or throttling condition, a condition this
   kind does not know, a timeout with no disposition, a missing ack, a lost link. Only a positive
-  verdict about a message costs that key a strike. A missing entity or an attach refused for lack
-  of the Send right (`amqp:not-found`, `amqp:unauthorized-access`) refuses the **whole target**
-  once per attempt — the target creates no entities and holds no rights — and so does a CBS reply
-  that refuses the token (400, 401, 403 or 404: a malformed token, a wrong key or rule name, no
-  right, an unknown audience, none of which a retry can fix) and a failed SASL PLAIN handshake;
-  any other CBS reply (5xx, a malformed answer, 408 or 429) says nothing about the token and stays
-  transient.
+  verdict about a message costs that key a strike. The condition of a **closed link** is read the
+  same way, whether it comes at the attach or on a link the broker takes away mid-batch, and the
+  three that speak about the entity and not about one message — `amqp:not-found`, an entity that is
+  not there, `amqp:unauthorized-access`, a claim that carries no right, and
+  `com.microsoft:entity-disabled`, a switched-off entity, the three states
+  [Microsoft's messaging-exceptions page](https://learn.microsoft.com/en-us/azure/event-hubs/event-hubs-messaging-exceptions)
+  describes and which the Azure SDKs refuse to retry — refuse the **whole target** once per
+  attempt: the target creates no entities, holds no rights and cannot enable one. As for any
+  refusal of a whole flush, nothing is struck there: the keys wait, with the refusal in
+  `last_error`. Every other condition, at the attach or on a closed link, stays transient with the
+  condition kept in `last_error`. A link lost *after* the sends is unknown, not refused: those
+  deliveries are already on the wire, so the unanswered messages go transient and a message the
+  peer had answered keeps its answer — a detach while answers are awaited ends the wait at once, on
+  the link and not on the budget — and such a close refuses the target only while the batch holds
+  no answer yet. A CBS reply that refuses the token (400, 401, 403 or 404: a malformed token, a
+  wrong key or rule name, no right, an unknown audience, none of which a retry can fix) refuses the
+  whole target the same way, as does a failed SASL PLAIN handshake; any other CBS reply (5xx, a
+  malformed answer, 408 or 429) says nothing about the token and stays transient.
+* **A settled send is not sent again.** A disposition the broker settles while the transfer is
+  still on its way reaches the client, so the send is answered and that message is not re-sent:
+  only an answer that really never came is the `no disposition within the target's …` timeout
+  above. This is what the `fe2o3-amqp` 0.18 line the kind ships is for — the 0.14 one registered a
+  delivery after its transfer frame had already left, and a disposition that arrived in that window
+  was lost, so a message the entity had taken went out a second time. Nothing to configure: no
+  `vars` field and no `expect` change is involved, and a reader that keeps the newest message per
+  key is still the contract.
 * **One send at a time.** One connection and one sender link per endpoint, held across actions
   behind the endpoint's lock, so one action at a time per endpoint (as `kafka` and `amqp` hold
   theirs) while different targets and rules run in parallel. Any failure that leaves the state
   unknown drops the connection: the next action reconnects, re-puts the token and re-attaches.
-  Every step of an action is bounded by the target's `timeout_ms`.
+  Every step of an action is bounded by the target's `timeout_ms`, one budget per stage and no
+  stage restarting another's clock: the socket's open gets its own, the CBS negotiation, the
+  session's begin and the sender attach share the one that starts once the socket stands (the step
+  still waiting when it runs out names itself — `no CBS reply within the target's time limit` for
+  the token put, `opening the session and sender link of <endpoint> timed out after …` for a begin
+  or an attach the broker never answers), a token refreshed mid-action gets its own for that one
+  exchange with `$cbs`, and the sends and dispositions of a batch are timed against the per-action
+  limit, which starts once the connection and the token stand.
 * **Reset steps.** The kind only appends: a message sent cannot be recalled and the target cannot
   list keys, so a `for_each: stray` step does not load. Still allowed: `once` (one batch of
   keyless messages, an announcement for example), `for_each: snapshot` (every key sent again, as
@@ -1300,12 +1330,14 @@ cannot exceed the target's entity message size, 262144 (256 KiB) by default, rai
 `vars.max_message_size` up to 104857600 ([Service Bus targets](#service-bus-targets)) |
 | `debounce_ms`, `max_delay_ms` | default 1000 and 5000: fire when nothing was marked for `debounce_ms`, at the latest `max_delay_ms` after the oldest pending change |
 | `reset_steps` | JSON array, [below](#reset-steps) |
-| `reset_requested` | set to 1 to run the reset steps; set back to 0 when they succeeded |
+| `reset_requested` | set to 1 to run the reset steps; set back to 0 when they succeeded. A 1 raised while a reset that started on its own is still running starts it over from step 1; one raised while a finished reset waits to clear the flag runs them again instead of being cleared. Writing 1 over a leftover 1 is no request — [Reset steps](#reset-steps) |
 | `vars` | JSON object, `vars` in templates |
 
 `:keys` becomes a list of parameters (padded to a power of two with the last key, so use it
 inside `IN (…)`). Keys are strings; MySQL compares them with integer columns as numbers and still
-uses the index.
+uses the index. The key of a `binary`-family column is the UPPERCASE hex text of its bytes and each
+of those parameters goes out as `UNHEX(?)`, so `WHERE code IN (:keys)` matches the binary column the
+key came from ([key columns](#triggers)).
 
 Unqualified table names in `selects`, `keys_sql` and `snapshot_keys_sql` resolve in the DSN's
 schema; when the source tables live in another schema, qualify them (`FROM app.orders o`).
@@ -1341,23 +1373,78 @@ the old image and with the new one. `keys_sql` runs at flush time, once per dist
 parameters, after the changes are visible. It reads the current state: for a delete, rows already
 gone are not found (have a trigger on that table too).
 
-On MariaDB 11.4 and newer an `UPDATE` or `DELETE` row image leaves `VIRTUAL` generated columns out
-(the server's own behaviour) while the table map still names them, and the reader pairs an image's
-values with the columns by position: such a column and every column after it would read as its
-neighbour's value, so a trigger reading one would mark keys that do not describe the row. lazywf
-refuses those triggers instead — the ones reading a column at or after the table's first `VIRTUAL`
-one (in `changed_columns`, in the key or as a `keys_sql` parameter) and, on a table that has such a
-column, the ones whose key is a Handlebars template, since that key may name any column of the row.
-The other triggers of the table keep running; a refused one marks nothing, is warned about once,
-and the rule carries the reason as its `last_error` (so on `/status` and in `lazy_wire_fire_status`):
+A key names one document at the target, so the columns it is built from must be ones lazywf can
+read exactly: `CHAR`/`VARCHAR`/`TEXT` in the utf8mb4 family or `ascii` (their bytes are valid
+UTF-8 by the server's promise, so they decode byte for byte) and in `latin1` — MySQL's own
+`latin1`, which is Windows cp1252, decoded by its table, so a `VARCHAR CHARACTER SET latin1` key
+of `É` matches the row it names — the integer types, `DECIMAL`, `FLOAT` and `DOUBLE`,
+`DATE`/`TIME`/`DATETIME`/`TIMESTAMP`/`YEAR`, `BIT` (rendered as the integer it holds), `JSON`,
+`ENUM` and `SET`; and the `binary` family, which keys on the hex text of its bytes (the first
+bullet below). A key column the catalog answers otherwise is refused before it can mark a wrong
+key:
 
-- a column at or after the first `VIRTUAL` one: `trigger <id>: \`<schema>\`.\`<table>\` reads \`<column>\`; this MariaDB leaves the VIRTUAL generated column \`<virtual>\` out of its UPDATE and DELETE row images, and every column after it moves up a place, so lazywf cannot read \`<column>\` and refuses the trigger (make \`<virtual>\` STORED, or read only columns before it)`
-- a Handlebars key template on a table that has such a column, where the whole row is unreadable: `trigger <id>: \`<schema>\`.\`<table>\` uses a Handlebars key template, which can read any column of the row, including the VIRTUAL generated column \`<virtual>\` and the columns after it that this MariaDB's UPDATE and DELETE row images shift; lazywf refuses the trigger (make \`<virtual>\` STORED, or use a plain {{new.col}} key over columns before it)`
+- A column of the `binary` charset — `BINARY`, `VARBINARY` or the `BLOB` family, which is also what
+  a text type declared `CHARACTER SET binary` becomes on both servers — carries its key as the
+  UPPERCASE hex text of its bytes, exactly what SQL's `HEX()` returns for it. No charset defines
+  those bytes, so hex is the only text that names them exactly, and it is the key everywhere
+  downstream: the dedup buffer, the document key at the target, what a key template renders, and the
+  `keys` and `docs[].key` of the payload. Every `:keys` of the rule's statements goes out as
+  `UNHEX(?)`, so the user's own `WHERE code IN (:keys)` matches the column the key came from and the
+  `_key` the statement returns comes back as the same hex text. The columns a `keys_sql` BINDS travel
+  the same way: the `?` of a `binary`-family parameter becomes `UNHEX(?)` when the route is built.
+  The bytes are asked about as a KEY only — a binary column inside a document renders as it always
+  did, as lossy UTF-8 text — since that value is the row's payload, not its name.
+- An opaque type (the `GEOMETRY` family, `VECTOR`) cannot carry a key at all: its bytes do not
+  survive the trip over the binlog at all, and the lossy UTF-8 decode turns every impossible byte
+  into a replacement character, so two rows can share a key and one row's `DELETE` removes another
+  row's document. The trigger is refused when the table's route is built: it marks nothing — no
+  document, no delete — and is warned about once; the rule's `last_error` names rule, table, column
+  and type, and the way out: a plain text column the application keeps, written as hex —
+  `code_hex CHAR(64)` filled with `HEX(code)`, and a key over it. Where the server's images do carry
+  generated columns (MySQL, Percona, MariaDB before 11.4) a `STORED` `HEX` projection works too —
+  `code_hex CHAR(32) AS (HEX(code)) STORED`.
+- A key that is half such bytes and half text is refused the same way, and so is a trigger whose
+  keys are of the other kind from another trigger of the SAME rule, on this table or another one:
+  one flush hands a rule's whole batch of keys to one statement, which binds every `:keys` of it
+  either as `UNHEX(?)` or as plain text, and the half that does not fit its answer matches no row
+  — so its `DELETE` removes another row's document. A rule therefore keys on bytes, or on text,
+  never on both; `last_error` names the refused trigger beside the one whose answer it contradicts,
+  and the trigger that keeps marking keys is always one its own table is right about.
+- A key column whose bytes are in a charset lazywf has no table for (`latin2`, `gbk`, `ujis`, …),
+  or in none the catalog named at all (a privilege gap, a table the catalog does not list, a race
+  with DDL), is refused per row at its decode: such a row marks nothing — neither a lookup, a
+  document nor a delete goes out for it — while the rest of the table is unaffected; the refusal is
+  warned about once per rule and trigger, and the rule carries the reason as its `last_error`. A
+  value that really holds a replacement character keeps its own key: its bytes are valid UTF-8, so
+  the character is the row's, not the decoder's. A `binary`-family key is never asked this: its hex
+  text no decoder made.
 
-Both name what is read and the way out: make the column `STORED`, or read only columns before it.
-MySQL, Percona and MariaDB before 11.4 write those columns into their images and refuse nothing; on
-every server a `STORED` generated column, and every column standing before the first `VIRTUAL` one,
-are read as usual.
+These refusals ask the key's own columns only — the `Seg::Col` names of a `Simple` key, the names a
+Handlebars key makes inside its `{{ }}` tags, and the `_key` column a `keys_sql` returns, since that
+key joins the same buffer — while `changed_columns` are never asked (they only compare two images of
+the same row) and the columns a `keys_sql` BINDS are not asked either (each is a parameter, sent
+through the placeholder of its own kind). Both fire only on what the catalog answered: a column whose
+charset or type was never read passes, rather than have a guess stop a working rule.
+
+On MariaDB 11.4 and newer an `UPDATE` or `DELETE` row image leaves generated columns out, `VIRTUAL`
+and `STORED` alike (the server's own behaviour) while the table map still names them, and the
+reader pairs an image's values with the columns by position: such a column and every column after
+it would read as its neighbour's value, so a trigger reading one would mark keys that do not
+describe the row. lazywf refuses those triggers instead — the ones reading a column at or after the
+table's first generated column, of either kind (in `changed_columns`, in the key or as a `keys_sql`
+parameter) and, on a table that has such a column, the ones whose key is a Handlebars template,
+since that key may name any column of the row. The other triggers of the table keep running; a
+refused one marks nothing, is warned about once, and the rule carries the reason as its
+`last_error` (so on `/status` and in `lazy_wire_fire_status`):
+
+- a column at or after the first generated column: `trigger <id>: \`<schema>\`.\`<table>\` reads \`<column>\`; this MariaDB leaves the generated column \`<generated>\` (VIRTUAL or STORED) out of its UPDATE and DELETE row images, and every column after it moves up a place, so lazywf cannot read \`<column>\` and refuses the trigger (move \`<generated>\` after every column this trigger reads, or read a plain column the application keeps)`
+- a Handlebars key template on a table that has such a column, where the whole row is unreadable: `trigger <id>: \`<schema>\`.\`<table>\` uses a Handlebars key template, which can read any column of the row, including the generated column \`<generated>\` and the columns after it that this MariaDB's UPDATE and DELETE row images shift; lazywf refuses the trigger (move \`<generated>\` after every column the template reads, or use a plain {{new.col}} key over columns before it)`
+
+Both name what is read and the two ways out: stand the generated column after every column the rule
+reads, or read a plain column the application keeps — making it `STORED` is not one of them, since
+this MariaDB leaves it out of those images like a `VIRTUAL` one. MySQL, Percona and MariaDB before
+11.4 write the generated columns into their images and refuse nothing; there a `STORED` generated
+column, and every column standing before the first generated one, are read as usual.
 
 ### Foreign key cascades
 
@@ -1522,7 +1609,60 @@ only when its own message says the requested position cannot be served: a purged
 binlog file, a position outside the file, or GTIDs the position needs are gone. Any other 1236
 keeps the position: the dump is retried with the capped backoff, the server's message is logged
 as a WARN and shown as `stream_error` on `/status` until the stream delivers events again
-([Status](#status)). An interrupted reset starts over after a restart.
+([Status](#status)). An event this build cannot decode is kept the same way — the position stays,
+nothing is skipped, and every round reads it again on the same capped ladder (500 ms doubling to
+5 s) rather than the 200 ms a stream that is moving earns, since every connect ends on the same
+refusal. It is not a source fault and it starts no reset: the reader waits for a build, not for the
+server. One WARN line names the stuck position, said again when the reader moves to a new stuck
+position or after the stream has delivered events again. What the reader cannot decode in the rows
+of a watched table is fatal: the process exits at once on one ERROR line naming the kind, the
+position and the decoder's own words (the table too, when the bytes name one), and every restart
+comes back to the same bytes — the instance stays down until a build that decodes them ships. An
+interrupted reset continues at its saved step after a restart when the rule kept its binlog
+position (see below), and a reset interrupted by disabling the rule is not dropped: it is taken up
+when the rule is enabled again, and its steps run from the first one — only a fresh process takes
+a run up at a later one.
+
+The requested reset is not the only run a restart continues. When the process dies in the steps of
+a `reset_requested` run and the flag still stands at boot, the new process takes that walk up at
+the step the rule's `reset_state` line shows: the steps before it finished — every batch of each
+came back answered, so the target confirmed their keys — are not sent again, and the step it died
+in runs again from its own beginning, at-least-once like every step (the keys still to send lived
+in memory and died with the process). What vouches for the two runs being the same reset is the
+`fp<8 hex>` token a `running:` line carries beside the step counter: a short digest of the rule's
+fingerprint — the fixed string the built rule keeps, made of its definition and its target's and of
+nothing else (its steps and their listing SQL, the templates, the selects, the batch sizes and the
+timings, the rule's own `vars`, values included, and the target: its name, kind, endpoints without
+their userinfo, TLS, timeout and `expect`, and its `vars` by name, not by value). The rule's name
+and its `enabled` and `reset_requested` are not in that string, and neither are its triggers. So
+editing the rule while the process was down — any part of what that string holds — starts the walk
+over from step 1, and so do a line an older version wrote without the token, a line whose token
+digests a different definition, and a run that never reached a step (`pending:`). A target var's
+value is not among those parts (a var can hold a credential, and rotating one must not re-walk
+the table),
+so changing one neither restarts a running reset nor stops a restart from resuming one: when the
+new value changes what is sent, raise `reset_requested`. A run that started on its own —
+continuity lost, a new rule, triggers working again after an error, any reason but the request's
+own — is continued at its saved step too, on a boot where the rule kept its binlog position: the
+steps before the interrupted one had every batch answered, so the target confirmed their keys, and
+the rule's saved position never runs ahead of what the target has not yet seen, so the boot's own
+replay covers everything after it. A rule that starts the boot without a usable position re-syncs
+from step 1, as it does for any lost position, and a rule enabled again still runs its steps from
+the first one.
+The new process logs `reset steps resume at step N` for both resumes.
+
+A `reset_requested` raised under a reset that is already running is not folded into it: a run
+that started on its own (continuity lost, a new rule) starts over from step 1 as the requested
+run, and the keys of the step it stood in go out again — at-least-once, as every step is, so
+nothing is lost. A run that already serves the flag is left to finish: the flag stays 1 until the
+steps succeed, so restarting on every reload would be a reset that never ends. A request raised
+while a finished reset waits to write the flag back to 0 is honoured too — the engine saw the
+write of that rule's row (every write that leaves the flag at 1 makes a row event), so it runs the
+steps again for that rule alone rather than erasing the ask. Two things this does not cover: a
+write whose row event has not arrived by the time the engine's own clear lands is still erased, and
+a 1 written over a leftover 1 changes nothing, so it makes no row event and is no request. An
+operator who raised the flag during a run raises it again once the rule's `reset_state` says
+`done`.
 
 ```json
 [
@@ -1573,7 +1713,7 @@ as a WARN and shown as `stream_error` on `/status` until the stream delivers eve
 |---|---|
 | `binlog_file`, `binlog_pos` | every action for changes before this point met `expect`. `*`: where the stream resumes. The position is a transaction boundary: the end of the last event that closed a transaction (`Xid`, `XA PREPARE`, `COMMIT` / `ROLLBACK`, a statement on its own), never the position of a statement inside one — the events that open a group differ per server, the ones that close it do not, so the boundary is the same rule whether GTIDs are on or off |
 | `lag_ms` | age of the oldest change not yet confirmed (or how far the stream is behind) |
-| `reset_state` | `none`, `pending: <reason>`, `running: step i/n …`, `done: <time>`, `missing: <reason>` (continuity lost, the rule has no reset steps) |
+| `reset_state` | `none`, `pending: <reason>`, `running: step i/n fp<digest> <step>: …`, `done: <time>`, `missing: <reason>` (continuity lost, the rule has no reset steps). The `fp…` token beside the step counter digests the rule's definition and its target: only a line whose token matches the rule as it is loaded now lets a restart take a requested reset up at that step — [Reset steps](#reset-steps) |
 | `last_error`, `last_error_at` | the last failure |
 | `server_identity` | `*` only: the server the positions belong to |
 | `updated_at` | written when the position moves, and at least every 30 s |
@@ -1587,14 +1727,84 @@ matches (constant-time compare, 401 with `WWW-Authenticate: Bearer` otherwise), 
 |---|---|
 | `pending_keys` | the keys in memory that still wait for a flush whose actions met `expect` |
 | `firing` | the rule's one lane is busy: a flush or a reset batch |
+| `source_lag_seconds` | how far behind the **source** this rule is, on the source's own clock: the source's `UNIX_TIMESTAMP()`, asked on the control connection at each connect and on each 30 s housekeeping tick, so no difference between this host's clock and the source's enters the number. It reads `0` only when the stream is proven at the source's head — a heartbeat, or the newest change the reader handed over, of any table, no older than one heartbeat period (the dump's `LAZYWF_HEARTBEAT_MS`) on that clock — the reader is connected with nothing half-read, and the rule has applied everything it was handed with nothing of its own left pending (no keys, no lane, no prep, no reset, no rule or trigger error, no freeze, no backoff of its own or its target's). Anything else is the real age: the age of the rule's last applied change on that clock, so a rule a slow target holds back ages here even while the stream is current. `lag_ms` and `stream_lag_ms` keep their meanings (ages on this host's clock), and nothing of this field is written to `lazy_wire_fire_status` |
 | `select_ms` | the time of the rule's selects in its last flush |
 | `events` | the row changes that matched one of the rule's triggers since start (a row matching two triggers counts twice) |
 | `actions_ok`, `actions_failed` | the actions sent since start: one action may carry a batch of keys, so they are not key counts |
-| `stream_error` | instance only, not per rule: a binlog dump 1236 whose message says nothing about the requested position: the server's message with the position it failed at, shown while the dump is retried with that position kept, until the stream delivers events again; [Reset steps](#reset-steps) |
+| `stream_error` | instance only, not per rule: the error the stream is currently kept through — a binlog dump 1236 whose message says nothing about the requested position (the server's message with the position it failed at), or a binlog event this build cannot decode (the decoder's own words with the position it sits at) — shown while the dump is retried with that position kept, until the stream delivers events again; [Reset steps](#reset-steps) |
+| `statement_events_ignored` | instance only, not per rule: the DML that reached this build as a **statement-format** `QUERY` event since the start — an `INSERT` / `REPLACE` / `UPDATE` / `DELETE` logged by a session that set its own `binlog_format` away from `ROW`, so its rows are not in the binlog at all and the rules on that table missed those changes until the target is rebuilt. Nothing is marked and no reset starts: the engine cannot see the rows. One WARN per table per minute names it (`DML logged in statement format: its rows are not in the binlog, the rules on this table missed this change`, with the kind, schema, table and position and never the statement text, which in this format carries the row values) and counts the events folded into it; past 1000 such tables the lines stop and only the count goes on |
+| `undecodable` | instance only, not per rule: the binlog events this build could not decode since the start, counted at both sites — the refused event a round backs off from (a reader that comes back to the same bytes counts it again each round), and the refused rows of a watched table, which exit the process. Non-zero with the stream's `position` not moving and a non-null `stream_error` is a reader stuck on bytes this build cannot read: it waits for a new build, not for the source; the number standing back at 0 after every restart, next to that ERROR line, is the crash loop itself; [Reset steps](#reset-steps) |
 | `binlog_filtered_schemas` | instance only, not per rule: the checked schemas the server's binlog filters drop (sorted); [Binlog filters](server-setup.md#binlog-filters) |
 
 The counters are in memory only: they start at 0 at each start and are not written to
 `lazy_wire_fire_status`, which keeps only what a restart needs.
+
+### The control connection
+
+The engine keeps one connection to the server for its own housekeeping: the rule, trigger and
+target tables it re-reads, the `lazy_wire_fire_status` writes, the instance lock (`GET_LOCK`,
+`IS_USED_LOCK`, `DO RELEASE_LOCK`) and the source's clock question (`SELECT UNIX_TIMESTAMP()`) that
+`source_lag_seconds` is measured on. The commit fence a flush rides before it delivers
+(`lazy_wire_fire_fence`) is not on that connection — it goes on a pooled one of the main account —
+but it is bounded the same way, because a flush that cannot fence is a flush that never returns.
+
+Every one of those statements is awaited under a **10 s** bound — the shutdown's `DO RELEASE_LOCK`
+included, so a held connection cannot hold the stop grace open either: the lock is the server's own
+session state and dies with the socket when the process exits. A statement that does not answer in
+time is treated as the transient fault the engine already had for a broken control connection, not
+as a hang:
+
+* it is logged **once per stall episode** rather than once per tick, and the connection is replaced
+  on the heal path (the abandoned statement's answer may still be unread on the socket, so a ping
+  that seems to answer proves nothing there);
+* the stream loop, which runs this work inline, keeps streaming in the gaps between the bounded
+  retries (they repeat every 5 s), so a control connection the server holds open without answering
+  costs a slice of each window instead of the node. `/livez` reads the main loop's own heartbeat and
+  never a control round-trip, so it stays green while the stream keeps going and
+  `lazywf healthcheck` keeps the container healthy;
+* **a timed-out status write marks nothing**: the write is one transaction and a rule's position
+  becomes written only after it answers, so the same keys are sent again on the next tick. A stalled
+  control plane costs latency and never costs data;
+* the connection the fence asks from the pool and every step on it (the GTID wait, the
+  consistent-snapshot probe, the fence probe and write) carry that same bound, so a step that never
+  answers is the transient failure the rule already retries rather than a job task lost for the
+  outage.
+
+Once the connection heals, the engine takes the **instance lock** again before it delivers
+anything:
+
+* the take waits up to **5 s** for the server to retire the session this node just closed: that
+  session owns the lock until the server notices the connection went away, so asking for it in the
+  same instant reads as somebody else holding it;
+* a refusal is then read, not counted: the server is asked **who** holds the lock
+  (`IS_USED_LOCK`). A holder that is not this node's own session is another instance, and the node
+  exits with the line it has always logged for that —
+  `the instance lock \`<lock>\` was taken by another instance while the control connection was down`;
+* an answer that proves nothing is retried before that same exit: no holder at all, this node's own
+  session the server is still closing, or a peer that holds the lock under the id this node recorded
+  before the server restarted and handed ids out again (which is the one case the answer cannot
+  settle). Two of those are waited out and the third is the exit; each has already waited the 5 s
+  above, so a peer the server cannot explain delays the exit by a bounded few rounds and cannot
+  escape it;
+* **no action fires while the lock is unconfirmed**: a due flush parks before its fence, its keys go
+  back to the buffer and no position moves — no strike is counted either. A node that is healing
+  streams and delivers nothing, and everything it held back arrives once the take succeeds. The gate
+  is read at two moments so a fault cannot slip between them: when the flush is spawned (one that
+  starts parked does not even ask for its fence) and again at the last instant before its first send,
+  after the fence and the `keys_sql` query have answered — and both of those ride the pools, not the
+  control connection, so either can answer for a node the control plane has already left behind. The
+  window that remains is the one no check can shut: a stall that begins after that read, with the
+  action already on its way, lets this flush through, because a check is never atomic with the send.
+  Both parks are the same shape and say the line below.
+
+The lines an operator sees, the first once per episode and the last when the wait ends:
+
+| line | meaning |
+|---|---|
+| `control statement \`…\` did not answer within 10s: treating it as a broken control connection (the stream loop keeps streaming; the connection is replaced on the heal path)` | one of the statements above hit its bound; the connection is being replaced |
+| `the control connection is stalled: firing waits for the heal path to confirm this node still holds the lock` | a flush parked — before its fence, or before its first send: its keys stay in the buffer, nothing is sent, no position moves |
+| `the instance lock is still held and the holder is no peer this node knows: streaming without firing until the take succeeds` (fields `denies`, `of`, `holder`, `own`) | a refusal that names no peer is being waited out; the node streams and fires nothing |
+| `the instance lock is taken again: deliveries resume` | the take succeeded: the parked keys fire and deliveries go on |
 
 ### Prometheus metrics
 
@@ -1608,7 +1818,10 @@ plain atomics.
 |---|---|---|
 | `lazywf_build_info` | gauge (always 1) | `version` |
 | `lazywf_binlog_lag_seconds` | gauge | — (the status table's stream lag, seconds) |
+| `lazywf_statement_events_ignored_total` | counter | — (DML that arrived as a statement-format QUERY event: a session switched its own `binlog_format` away from `ROW`, so its rows are not in the binlog and the rules on its table missed those changes until they are rebuilt. The same source as the `/status` `statement_events_ignored` field; the table belongs to the WARN line, not to a label) |
+| `lazywf_binlog_undecodable_total` | counter | — (binlog events this build could not decode: the reader keeps coming back to the position one of them sits at until a build that decodes it ships. The same source as the `/status` `undecodable` field; the position and the decoder's words stay in the log line) |
 | `lazywf_pending_keys` | gauge | `rule` |
+| `lazywf_source_lag_seconds` | gauge | `rule` (how far behind the source the rule is, on the source's own clock; the same source as the `/status` `source_lag_seconds` field, and deliberately **not** `lazywf_binlog_lag_seconds`, which is the reader's own distance) |
 | `lazywf_flush_total` | counter | `rule`, `target`, `outcome` (`success`: expect met, `retry`: transient, kept pending, `refused`: permanent refusal) |
 | `lazywf_dropped_keys_total` | counter | `rule`, `target` (keys dropped after the fifth refusal) |
 | `lazywf_flush_duration_seconds` | histogram | `rule` (the flush's wall time) |

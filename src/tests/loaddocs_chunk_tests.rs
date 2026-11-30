@@ -6,9 +6,11 @@
 //! produce are written out, including the two cases the handover could plausibly disturb — a key
 //! no select answered, and a key the select answered as a delete.
 //!
-//! These run against a real server (`LAZYWF_TEST_DSN`), the way `load_docs` actually runs: it
-//! prepares, selects and merges. Without the variable they skip. They own their current-thread
-//! runtime so the counted call runs on the counting thread (`alloc_measure` counts one thread).
+//! These run against a real server — through [`crate::test_dsn`], the one gate the lib's DSN-gated
+//! tests share — the way `load_docs` actually runs: it prepares, selects and merges. Without a DSN
+//! they skip: quietly under `make test`, and as a failure under `make test-e2e-all`, the run that
+//! starts the servers and the only one CI has a DSN for. They own their current-thread runtime so
+//! the counted call runs on the counting thread (`alloc_measure` counts one thread).
 
 use super::*;
 use crate::alloc_measure;
@@ -19,12 +21,6 @@ use serde_json::json;
 /// suite may hold the lock's server at the same time), and drops it again at the end.
 fn schema(tag: &str) -> String {
     format!("lwf_hotpath_f_{tag}")
-}
-
-fn dsn() -> Option<String> {
-    std::env::var("LAZYWF_TEST_DSN")
-        .ok()
-        .filter(|d| !d.is_empty())
 }
 
 /// The same dsn-to-options conversion the engine itself uses, so the client here is the client
@@ -103,6 +99,7 @@ async fn server(dsn: &str, tag: &str, n_rows: usize) -> (Env, Rule) {
                 sql: format!(
                     "SELECT id AS _key, sku, price FROM `{schema}`.items WHERE id IN (:keys)"
                 ),
+                key_hex: false,
             },
             Select {
                 name: "op".into(),
@@ -110,6 +107,7 @@ async fn server(dsn: &str, tag: &str, n_rows: usize) -> (Env, Rule) {
                     "SELECT id AS _key, CASE WHEN sku = 'gone' THEN 'delete' ELSE 'upsert' END \
                      AS _op FROM `{schema}`.items WHERE id IN (:keys)"
                 ),
+                key_hex: false,
             },
         ],
         triggers: Vec::new(),
@@ -152,14 +150,15 @@ fn rendered(ds: &[Doc]) -> Vec<String> {
 /// answered — the merger's verdict, which the flush's own re-shaping may not move.
 #[test]
 fn a_chunk_renders_the_pinned_docs() {
-    let Some(dsn) = dsn() else {
-        eprintln!("LAZYWF_TEST_DSN not set: skipping");
+    let Some(dsn) = crate::test_dsn::dsn_or_skip("the load_docs chunk tests") else {
         return;
     };
     let rt = runtime();
     let (env, rule) = rt.block_on(server(&dsn, "pinned", 4));
     let ks = keys(&["1", "2", "3", "4"]);
-    let docs = rt.block_on(load_docs(&env, &rule, &ks)).expect("loads");
+    let docs = rt
+        .block_on(load_docs(&env, &rule, &ks, false))
+        .expect("loads");
     let got: Vec<(String, bool, serde_json::Value)> = docs
         .iter()
         .map(|d| (d.key.clone(), d.delete, d.doc.clone()))
@@ -181,18 +180,17 @@ fn a_chunk_renders_the_pinned_docs() {
 /// selects, and a select run re-reads them rather than mutating them.
 #[test]
 fn a_second_run_of_the_same_chunk_renders_the_same_docs() {
-    let Some(dsn) = dsn() else {
-        eprintln!("LAZYWF_TEST_DSN not set: skipping");
+    let Some(dsn) = crate::test_dsn::dsn_or_skip("the load_docs chunk tests") else {
         return;
     };
     let rt = runtime();
     let (env, rule) = rt.block_on(server(&dsn, "twice", 4));
     let ks = keys(&["1", "2", "3", "4"]);
     let once = rt
-        .block_on(load_docs(&env, &rule, &ks))
+        .block_on(load_docs(&env, &rule, &ks, false))
         .expect("first load");
     let twice = rt
-        .block_on(load_docs(&env, &rule, &ks))
+        .block_on(load_docs(&env, &rule, &ks, false))
         .expect("second load");
     assert_eq!(rendered(&once), rendered(&twice), "same keys, same bytes");
     assert_eq!(rendered(&once).len(), 4);
@@ -205,17 +203,17 @@ fn a_second_run_of_the_same_chunk_renders_the_same_docs() {
 #[test]
 fn a_load_docs_chunk_reports_its_allocation_cost() {
     let n = 1000; // SELECT_CHUNK: the flush's own chunk size
-    let Some(dsn) = dsn() else {
-        eprintln!("LAZYWF_TEST_DSN not set: skipping");
+    let Some(dsn) = crate::test_dsn::dsn_or_skip("the load_docs chunk tests") else {
         return;
     };
     let rt = runtime();
     let (env, rule) = rt.block_on(server(&dsn, "cost", n));
     let ks: Vec<String> = (1..=n).map(|i| i.to_string()).collect();
     // one run to warm the pool and the server's prepared statements, then count a chunk
-    rt.block_on(load_docs(&env, &rule, &ks)).expect("warms up");
+    rt.block_on(load_docs(&env, &rule, &ks, false))
+        .expect("warms up");
     let (docs, m) = alloc_measure::count(|| {
-        rt.block_on(load_docs(&env, &rule, &ks))
+        rt.block_on(load_docs(&env, &rule, &ks, false))
             .expect("counts a chunk")
     });
     assert_eq!(docs.len(), n, "the chunk rendered every key");

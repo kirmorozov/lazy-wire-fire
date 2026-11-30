@@ -1,10 +1,25 @@
-//! Chaos seeds (PRs 1 and 2 of the chaos suite, design §2/§5): the engine runs as a real child
-//! process, in-process `FaultProxy`s separate it from the shared servers per role, and every
-//! fault transition is gated on an observed event (`/status` fields, proxy counters, mock
-//! deliveries), never on a wall-clock sleep. S1 `source_cut_mid_stream`, T1 `target_down`
-//! (with a healthy sibling rule that must keep advancing) and P1 `sigkill_mid_flush` exercise
-//! P1–P5 jointly; S2–S5 add the rest of the source class (stall, flapping, a cut inside a
-//! 50 000-row group, and an XA whose COMMIT lands across a cut and across a kill). `h1` and `h2`
+//! Chaos seeds (design §2/§5): the engine runs as a real child process, in-process
+//! `FaultProxy`s separate it from the shared servers per role, and every fault transition is
+//! gated on an observed event (`/status` fields, proxy counters, mock deliveries), never on a
+//! wall-clock sleep. S1 `source_cut_mid_stream`, T1 `target_down` (with a healthy sibling rule
+//! that must keep advancing) and P1 `sigkill_mid_flush` exercise P1–P5 jointly; S2–S5 add the
+//! rest of the source class (stall, flapping, a cut inside a 50 000-row group, and an XA whose
+//! COMMIT lands across a cut and across a kill); T2–T7 add the target class (T7
+//! `target_hung` the endpoint that accepts, reads and never answers, and the sibling that has to
+//! keep moving anyway). P2
+//! `sigkill_during_reset` interrupts a snapshot reset mid-step and requires it to start over
+//! after the restart, P2b `sigkill_during_requested_reset_resumes_the_saved_step` kills a
+//! requested reset at a later step and requires the restarted child to resume there — the
+//! finished steps answered no more, the interrupted one re-walked whole — P2c
+//! `sigkill_during_unrequested_reset_resumes_the_saved_step` holds the same proof for a reset
+//! that started on its own (the first start's walk, killed with the rule's position
+//! persisted), P3
+//! `graceful_sigterm` is the cheap shutdown control (exit 0 within the
+//! stop grace, running actions finished, position saved for the next child), C1
+//! `target_down_while_source_flaps` is the combined outage that proves "outage ≠ data loss"
+//! end to end, and E1 `control_stall_keeps_the_stream` holds the CONTROL role (backlog E-1:
+//! every control-connection statement carries the per-statement bound, so a held connection
+//! costs a once-logged transient heal and never the loop). `h1` and `h2`
 //! are harness self-tests, and they are the reason two of the sampler's invariants can be trusted:
 //! each forges a row that *should* be refused — a position below a declared XA floor, and a position
 //! at the checkpoint of a phase whose keys never arrived — and requires the refusal. An invariant
@@ -15,16 +30,35 @@
 
 mod common;
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::net::SocketAddr;
 use std::time::{Duration, Instant};
 
 use common::fault::{
-    drain, sweep_ran, sweep_xa_once, xa_recover_lwf, FaultLog, FaultProxy, Lazy, Sampler, XaGuard,
-    XaPin,
+    drain, environment_aborts, sweep_ran, sweep_xa_once, xa_recover_lwf, FaultLog, FaultProxy,
+    Lazy, Sampler, Stop, XaGuard, XaPin,
 };
 use common::*;
 use mysql_async::prelude::*;
+
+/// Brings the engine child to ready and ends the seed when the *environment* took it. `ready`
+/// has already printed the signal, the host load and the OOM counters and recorded the abort in
+/// `tmp/out/chaos/env-aborts.log`; every other way a child fails to start stays a panic inside
+/// `ready`. A seed whose child is gone can assert nothing, and reporting the kernel's OOM kill as
+/// a product failure is how a suite sends someone to bisect a commit that never moved.
+macro_rules! ready_or_skip {
+    ($lazy:expr, $secs:expr) => {{
+        if !$lazy.ready($secs).await {
+            eprintln!(
+                "SKIPPED BY ENVIRONMENT at {}:{} — the harness's child was taken; see \
+                 tmp/out/chaos/env-aborts.log",
+                file!(),
+                line!()
+            );
+            return;
+        }
+    }};
+}
 
 /// The design's `chaos_shop`: `shop()` tables plus the `items` table whose version column
 /// serves P4's (key, version) check for the later churn scenarios.
@@ -204,7 +238,7 @@ async fn s1_source_cut_mid_stream() {
         &proxy_env(&dsn_main, &dsn_bin, &dsn_q),
         Some(log.clone()),
     );
-    lazy.ready(60).await;
+    ready_or_skip!(lazy, 60);
     let sp = Sampler::start(&db, log.clone());
     sp.add_proxy(&mainp);
     sp.add_proxy(&binp);
@@ -297,7 +331,7 @@ async fn t1_target_down() {
         &proxy_env(&dsn_main, &dsn_bin, &dsn_q),
         Some(log.clone()),
     );
-    lazy.ready(60).await;
+    ready_or_skip!(lazy, 60);
     let sp = Sampler::start(&db, log.clone());
     sp.add_proxy(&mainp);
     sp.add_proxy(&binp);
@@ -371,6 +405,1075 @@ async fn t1_target_down() {
     sp.stop();
 }
 
+// ---------------------------------------------------------------------- T2 slow target
+
+/// `id:version` keys for a churn load: a row that comes back with a new version is a *new* key,
+/// which is what keeps the sampler's P4 check hard for a load that repeats (design §2 T2).
+fn version_keys(from: u32, to: u32, v: u32) -> BTreeSet<String> {
+    (from..=to).map(|i| format!("{i}:{v}")).collect()
+}
+
+fn union_keys(sets: &[BTreeSet<String>]) -> BTreeSet<String> {
+    sets.iter().flatten().cloned().collect()
+}
+
+/// Every key of `want` has to have reached `mock` at least once (P1's delivery side, for the
+/// keyed loads whose keys are not a plain range).
+fn assert_keys(mock: &Mock, want: &BTreeSet<String>, what: &str) {
+    let got = mock.keys_received();
+    let missing: Vec<&String> = want.iter().filter(|k| !got.contains(*k)).collect();
+    assert!(
+        missing.is_empty(),
+        "{what}: {} of {} keys were never delivered (e.g. {:?})",
+        missing.len(),
+        want.len(),
+        missing.iter().take(8).collect::<Vec<_>>()
+    );
+}
+
+/// Whether `mock` has read in full a request whose `{{join keys ","}}` body carries every key
+/// of `want`. A read request is what a `delay`-mode answer is made of (the mock answers every
+/// request it reads), so this is the mock's own record of "this round reached the target" —
+/// the condition T2 gates each round on. Unlike a firings counter, it cannot be satisfied by
+/// an earlier round's retry, and it does not assume how many requests the engine's debounce
+/// chose to make.
+fn mock_seen_keys(mock: &Mock, want: &BTreeSet<String>) -> bool {
+    mock.requests().iter().any(|r| {
+        let got: BTreeSet<&str> = r
+            .body
+            .split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .collect();
+        want.iter().all(|k| got.contains(k.as_str()))
+    })
+}
+
+/// (deliveries, keys that arrived more than once) for a seed's own report. P4's rule is the
+/// sampler's; the seed only has to say out loud what the run really delivered, because "no
+/// duplicates" claimed without a number is exactly how a lost fault hides (mutation M1).
+fn delivery_report(mock: &Mock) -> (usize, usize) {
+    let mut seen: BTreeMap<String, usize> = BTreeMap::new();
+    for (_, keys) in mock.deliveries() {
+        for k in keys {
+            *seen.entry(k).or_insert(0) += 1;
+        }
+    }
+    let repeated = seen.values().filter(|n| **n > 1).count();
+    (seen.values().sum(), repeated)
+}
+
+/// One re-update of the whole churn range: one statement, so one transaction and one group.
+async fn bump_items(db: &Db, from: u32, to: u32) {
+    db.exec(&format!(
+        "UPDATE items SET v = v + 1 WHERE id BETWEEN {from} AND {to}"
+    ))
+    .await;
+}
+
+/// The churn rule: keyed on `(id, v)`, body `{{join keys ","}}`, so the mock's request log shows
+/// every key of every version the engine believed it had sent.
+async fn version_rule(db: &Db, rule: &str, target: &str) {
+    db.exec_params(
+        "INSERT INTO lazy_wire_fire_rule (name, target, template, debounce_ms) VALUES (?, ?, 'POST /hook HTTP/1.1\n\n{{join keys \",\"}}', 100)",
+        (rule, target),
+    )
+    .await;
+    db.trigger(rule, "items", Some("{{new.id}}:{{new.v}}"), None)
+        .await;
+}
+
+/// The rule's own `last_error`, once it says `needle`. Gating on the text (rather than on
+/// "some error appeared") is what makes the fault's *shape* an assertion: an outage that shows
+/// up as the wrong error is a different bug, and a mutant that breaks the error path would see
+/// this wait time out with the text it did get.
+async fn wait_rule_error(db: &Db, rule: &str, needle: &str, secs: u64) -> String {
+    wait_for(
+        Duration::from_secs(secs),
+        &format!("rule {rule}'s last_error to name `{needle}`"),
+        || async {
+            db.status(rule)
+                .await
+                .and_then(|(_, _, _, e)| e)
+                .filter(|e| e.contains(needle))
+        },
+    )
+    .await
+}
+
+/// T2 (design §2): the target answers, but late. 300 `items` rows are re-updated six times —
+/// 1 800 events, 300 distinct `(key, version)` keys per round — in two stages. Stage A answers
+/// 400 ms after the request, inside the target's own 3 000 ms timeout: late, but in time, so
+/// everything is still delivered. Stage B answers 4 000 ms after it, past that timeout: the mock
+/// does write an answer, and no answer of that kind may be believed (`Mock::late_answers` counts
+/// them and they are never deliveries, design §1 P4), so the rule's position has to stay below
+/// the checkpoint of everything stage B left unconfirmed until the heal.
+///
+/// Asserted: the slow stage fires *at the mock* (an armed mode is not a fired one), stage A
+/// delivers its keys, nothing is late inside the client's own timeout, stage B leaves the row
+/// pinned below its first unconfirmed checkpoint while `/status` still shows pending keys and
+/// `last_error` names the client timeout, and after `heal()` the backlog drains inside the bound
+/// with every `(key, version)` key delivered and no key struck.
+///
+/// Each round waits for its own keys to be read at the mock before the next round is written:
+/// the rule's 100 ms debounce runs from the LAST mark, so a server that answers the harness's
+/// writes quickly lets several commits coalesce into one generation — the engine's designed
+/// behavior, and one request carries only one firing. Counting firings after a bulk write of
+/// all rounds made that legitimate coalescing look like "the fault never fired" (the original
+/// flake, seen on MariaDB 10.11 only, where the harness's own write path is fastest).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn t2_target_slow() {
+    let root = need_db!();
+    let db = Db::fresh(&root, "chaos_t2").await;
+    chaos_shop(&db).await;
+    let log = FaultLog::new();
+    let mock = Mock::start().await;
+    mock.set_fault_log(log.clone());
+    mock.tag("t2-slow");
+    let host = server_addr(&root);
+    let mainp = FaultProxy::start(&host, "main", Some(log.clone())).await;
+    let binp = FaultProxy::start(&host, "binlog", Some(log.clone())).await;
+    let qp = FaultProxy::start(&host, "query", Some(log.clone())).await;
+    db.target("slow", "http", &mock.url(), None, "{}").await;
+    version_rule(&db, "slow", "slow").await;
+    let rows: Vec<String> = (1..=300).map(|i| format!("({i}, 1, 'x', 1)")).collect();
+    db.exec(&format!("INSERT INTO items VALUES {}", rows.join(",")))
+        .await;
+    let (dsn_main, dsn_bin, dsn_q) = (
+        via(&root, mainp.addr(), &db.schema),
+        via(&root, binp.addr(), &db.schema),
+        via(&root, qp.addr(), &db.schema),
+    );
+    let mut lazy = Lazy::start(
+        "t2_target_slow",
+        &db,
+        &proxy_env(&dsn_main, &dsn_bin, &dsn_q),
+        Some(log.clone()),
+    );
+    ready_or_skip!(lazy, 60);
+    let sp = Sampler::start(&db, log.clone());
+    sp.add_proxy(&mainp);
+    sp.add_proxy(&binp);
+    sp.add_proxy(&qp);
+    sp.add_log(&lazy.log_path);
+
+    // ---- Stage A: 400 ms, inside the target's 3 000 ms timeout: late, but in time.
+    mock.delay(400, 3000);
+    let mut cps_a: Vec<(String, u64)> = Vec::new();
+    let mut want_a: Vec<BTreeSet<String>> = Vec::new();
+    for round in 1..=3u32 {
+        bump_items(&db, 1, 300).await;
+        let cp = binlog_end(&db).await;
+        db.tick().await;
+        let keys = version_keys(1, 300, round + 1);
+        sp.add_phase(
+            "slow",
+            &format!("stage A round {round} (v={})", round + 1),
+            cp.clone(),
+            keys.clone(),
+            &mock,
+        );
+        want_a.push(keys.clone());
+        cps_a.push(cp);
+        // The fault is a fact at the mock before the seed believes anything about the stage, and
+        // before the next round is written: this round's keys have to have reached the mock, and
+        // the record is the mock's own. Gating inside the loop is also what keeps the rounds
+        // separate on the wire: the rule's debounce is measured from the LAST mark
+        // (`due = (last + debounce).min(first + max_delay)` in src/engine.rs), so when the server
+        // answers the harness's writes fast all three commits land inside one debounce window
+        // and coalesce into a single generation — one request, one firing. That is the engine's
+        // designed behavior (it is the very debounce T2 exists to exercise), not a fault: a bulk
+        // write followed by a wait for three firings reads it as "the fault never fired", which
+        // is this seed's MariaDB flake. A round written after the previous one was seen at the
+        // mock always starts an empty buffer and so a generation of its own.
+        wait_for(
+            Duration::from_secs(60),
+            &format!("T2 stage A round {round}: the mock reading a request with this round's keys"),
+            || async { mock_seen_keys(&mock, &keys).then_some(()) },
+        )
+        .await;
+    }
+    drain(&sp, &lazy, &db, "slow", cps_a[2].clone(), 90).await;
+    let fired_a = mock.delay_firings();
+    let late_a = mock.late_answers();
+    assert!(
+        fired_a >= 3,
+        "T2 stage A: the slow stage never fired at the mock (delay_firings={fired_a}): the mode \
+         was armed and nothing answered late, so this half of the seed tested nothing"
+    );
+    assert_eq!(
+        late_a, 0,
+        "T2 stage A: 400 ms is inside the target's own 3 000 ms timeout, so nothing may be \
+         counted late (late_answers={late_a}): the harness would be calling a delivered key lost"
+    );
+    assert_keys(&mock, &union_keys(&want_a), "T2 stage A");
+    sp.check();
+
+    // ---- Stage B: 4 000 ms, past the 3 000 ms timeout: the mock answers, and the engine has
+    // already given up on the answer, so it is a fault event and not a delivery.
+    mock.delay(4000, 3000);
+    let mut cps_b: Vec<(String, u64)> = Vec::new();
+    let mut want_b: Vec<BTreeSet<String>> = Vec::new();
+    for round in 4..=6u32 {
+        bump_items(&db, 1, 300).await;
+        let cp = binlog_end(&db).await;
+        db.tick().await;
+        let keys = version_keys(1, 300, round + 1);
+        sp.add_phase(
+            "slow",
+            &format!("stage B round {} (v={})", round - 3, round + 1),
+            cp.clone(),
+            keys.clone(),
+            &mock,
+        );
+        want_b.push(keys.clone());
+        cps_b.push(cp);
+        // The same per-round gate as stage A: with `delay(4000)` armed, every request the mock
+        // reads is answered past the client's 3 000 ms timeout, so a read request is this
+        // round's fault event in the making. The gate keeps the three late answers counted
+        // below owed to three rounds, not to one coalesced burst of them and its retries.
+        wait_for(
+            Duration::from_secs(60),
+            &format!(
+                "T2 stage B round {}: the mock reading a request with this round's keys",
+                round - 3
+            ),
+            || async { mock_seen_keys(&mock, &keys).then_some(()) },
+        )
+        .await;
+    }
+    wait_for(
+        Duration::from_secs(90),
+        "T2 stage B: the mock answering past the client's own timeout",
+        || async { (mock.late_answers() >= 3).then_some(()) },
+    )
+    .await;
+    // The rule is visibly behind (an observed condition, then the heal).
+    wait_pending(&lazy, "slow", 30).await;
+    let (f, p, _, _) = db.status("slow").await.expect("slow rule row");
+    assert!(
+        (f.clone(), p) < cps_b[0],
+        "the slow rule reached {f}:{p} while stage B's first checkpoint {}:{} is still \
+         unconfirmed: an answer the client had already given up on was credited as a delivery",
+        cps_b[0].0,
+        cps_b[0].1
+    );
+    let err = wait_rule_error(&db, "slow", "no complete response within 3000 ms", 60).await;
+    log.add(format!(
+        "stage B observed pinned at {f}:{p} with {} late answers, healing the target",
+        mock.late_answers()
+    ));
+    mock.heal();
+    // Drain bound: the retry backoff is capped at 10 s, and every late stage costs the engine one
+    // more 4 s wait before the heal takes effect.
+    drain(&sp, &lazy, &db, "slow", cps_b[2].clone(), 120).await;
+    sp.check();
+    let mut all = want_a.clone();
+    all.extend(want_b.iter().cloned());
+    assert_keys(&mock, &union_keys(&all), "T2 target");
+    let (delivered, repeated) = delivery_report(&mock);
+    eprintln!(
+        "T2: 1800 events / 1800 (key, version) keys, delay firings={} late answers={} \
+         deliveries={} repeated keys={} (the late stage alone owes {} timeouts), \
+         last_error={err}",
+        mock.delay_firings(),
+        mock.late_answers(),
+        delivered,
+        repeated,
+        mock.late_answers()
+    );
+    assert_no_undelivered(&lazy);
+    lazy.kill();
+    sp.stop();
+}
+
+// ------------------------------------------------------------------ T3 target 5xx burst
+
+/// T3 (design §2): the mock answers the first 6 requests with `500 Internal Server Error` while
+/// 1 000 orders land in 4 phases. A 5xx is a *transient* failure and not a refusal — an unmet
+/// `expect` becomes `Fail::Transient` in `send_all`, so a bad status may never strike a key and
+/// may never let the position pass a checkpoint whose keys were refused. The burst is counted at
+/// the mock (`=500 fired` in the harness fault log) rather than trusted because it was armed, and
+/// the same keys come back on the retry, so the duplicate rule is the sampler's (P4) and every
+/// refusal it sees is a fault event in that log.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn t3_target_5xx_burst() {
+    let root = need_db!();
+    let db = Db::fresh(&root, "chaos_t3").await;
+    chaos_shop(&db).await;
+    let log = FaultLog::new();
+    let mock = Mock::start().await;
+    mock.set_fault_log(log.clone());
+    mock.tag("t3-burst");
+    let host = server_addr(&root);
+    let mainp = FaultProxy::start(&host, "main", Some(log.clone())).await;
+    let binp = FaultProxy::start(&host, "binlog", Some(log.clone())).await;
+    let qp = FaultProxy::start(&host, "query", Some(log.clone())).await;
+    db.target("burst", "http", &mock.url(), None, "{}").await;
+    join_rule(&db, "burst", "burst", "orders").await;
+    mock.respond_nth(6, 500);
+    let (dsn_main, dsn_bin, dsn_q) = (
+        via(&root, mainp.addr(), &db.schema),
+        via(&root, binp.addr(), &db.schema),
+        via(&root, qp.addr(), &db.schema),
+    );
+    let mut lazy = Lazy::start(
+        "t3_target_5xx_burst",
+        &db,
+        &proxy_env(&dsn_main, &dsn_bin, &dsn_q),
+        Some(log.clone()),
+    );
+    ready_or_skip!(lazy, 60);
+    let sp = Sampler::start(&db, log.clone());
+    sp.add_proxy(&mainp);
+    sp.add_proxy(&binp);
+    sp.add_proxy(&qp);
+    sp.add_log(&lazy.log_path);
+
+    let mut cps: Vec<(String, u64)> = Vec::new();
+    for phase in 0..4u32 {
+        let (from, to) = (1 + phase * 250, (phase + 1) * 250);
+        bulk_orders(&db, from, to).await;
+        let cp = binlog_end(&db).await;
+        db.tick().await;
+        sp.add_phase(
+            "burst",
+            &format!("phase {}", phase + 1),
+            cp.clone(),
+            keyset(from, to),
+            &mock,
+        );
+        cps.push(cp);
+    }
+
+    // The burst happened, exactly six times, at the mock — not "the mode was armed".
+    wait_for(
+        Duration::from_secs(60),
+        "T3: the mock refusing six requests with 500",
+        || async { (log.count("=500 fired") >= 6).then_some(()) },
+    )
+    .await;
+    assert_eq!(
+        log.count("=500 fired"),
+        6,
+        "T3: respond_nth(6, 500) refused {} requests; the mode is one-shot per request, so any \
+         other number means the burst the seed reports is not the burst the mock performed",
+        log.count("=500 fired")
+    );
+    // A 500 is transient and the rule says so, in the status row an operator would read.
+    let err = wait_rule_error(&db, "burst", "status 500", 60).await;
+    // P2 while the burst is unconfirmed: the sampler has watched every sample since the writes.
+    sp.check();
+    log.add(format!(
+        "burst observed: 6 refusals, last_error={err}, waiting for the drain"
+    ));
+    drain(&sp, &lazy, &db, "burst", cps[3].clone(), 90).await;
+    sp.check();
+    // The burst ended where it was armed, read a second time at the end of the run. The single
+    // read above is taken at one instant, and mutation M2 found that out: with `answered` never
+    // advancing it passed (the gate hands the seed the moment six refusals exist, and the counter
+    // still said six), and only the drain's own timeout killed the run. A second read at the end
+    // is what makes "six, and then it stopped" a claim the seed can actually make.
+    assert_eq!(
+        log.count("=500 fired"),
+        6,
+        "T3: by the end of the run the mock had refused {} requests with 500, not the 6 that \
+         `respond_nth(6, 500)` arms: the mode is one-shot per request and stops at six, so the \
+         fault the seed reports is not the fault the mock performed",
+        log.count("=500 fired")
+    );
+    assert_all_keys(&mock, 1, 1000, "T3 target");
+    let (delivered, repeated) = delivery_report(&mock);
+    eprintln!(
+        "T3: 1000 write-once keys, deliveries={delivered} (repeated keys={repeated}), {} requests \
+         at the mock of which 6 were refused with 500, last_error={err}",
+        mock.requests().len()
+    );
+    // P5: a 5xx is not a key's fault, so nothing may have been given up on.
+    assert_no_undelivered(&lazy);
+    lazy.kill();
+    sp.stop();
+}
+
+// ---------------------------------------------------------- T4 target cut mid answer
+
+/// T4 (design §2): the mock answers the first 5 requests with a response head and *half* the
+/// body, then resets the connection. `Content-Length` promised more than the client got, so the
+/// engine's read fails in the middle of an answer it had already begun to read — the child log
+/// says `POST http://127.0.0.1:PORT: Connection reset by peer`, with no `connecting to` in front
+/// of it, which is exactly the difference between this seed and a dead port (a refused endpoint
+/// reads `connecting to HOST:PORT: …`, src/http.rs, and the EOF twin of this error is
+/// `connection closed inside the response body`, src/http.rs:436). A connection error is
+/// transient: no strike, no position past an unconfirmed checkpoint, and every key arrives after
+/// the heal. The cuts are counted where the reset is performed (`Mock::cut_firings`), and a half
+/// answer is never a delivery (design §1 P4), so a phase cannot close on a lie.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn t4_target_cut_mid_answer() {
+    let root = need_db!();
+    let db = Db::fresh(&root, "chaos_t4").await;
+    chaos_shop(&db).await;
+    let log = FaultLog::new();
+    let mock = Mock::start().await;
+    mock.set_fault_log(log.clone());
+    mock.tag("t4-cut");
+    let host = server_addr(&root);
+    let mainp = FaultProxy::start(&host, "main", Some(log.clone())).await;
+    let binp = FaultProxy::start(&host, "binlog", Some(log.clone())).await;
+    let qp = FaultProxy::start(&host, "query", Some(log.clone())).await;
+    db.target("cut", "http", &mock.url(), None, "{}").await;
+    join_rule(&db, "cut", "cut", "orders").await;
+    // Arming before the child starts: the mode is in place before the engine's first flush, so
+    // the five cuts are five flushes and not a race with the first one.
+    mock.cut_mid_answer(5);
+    let (dsn_main, dsn_bin, dsn_q) = (
+        via(&root, mainp.addr(), &db.schema),
+        via(&root, binp.addr(), &db.schema),
+        via(&root, qp.addr(), &db.schema),
+    );
+    let mut lazy = Lazy::start(
+        "t4_target_cut_mid_answer",
+        &db,
+        &proxy_env(&dsn_main, &dsn_bin, &dsn_q),
+        Some(log.clone()),
+    );
+    ready_or_skip!(lazy, 60);
+    let sp = Sampler::start(&db, log.clone());
+    sp.add_proxy(&mainp);
+    sp.add_proxy(&binp);
+    sp.add_proxy(&qp);
+    sp.add_log(&lazy.log_path);
+
+    let mut cps: Vec<(String, u64)> = Vec::new();
+    for phase in 0..2u32 {
+        let (from, to) = (1 + phase * 100, (phase + 1) * 100);
+        bulk_orders(&db, from, to).await;
+        let cp = binlog_end(&db).await;
+        db.tick().await;
+        sp.add_phase(
+            "cut",
+            &format!("phase {}", phase + 1),
+            cp.clone(),
+            keyset(from, to),
+            &mock,
+        );
+        cps.push(cp);
+    }
+
+    // The five half answers are a fact at the mock: counted at the reset, not at the arming.
+    wait_for(
+        Duration::from_secs(60),
+        "T4: the mock cutting five answers in mid-body",
+        || async { (mock.cut_firings() >= 5).then_some(()) },
+    )
+    .await;
+    assert_eq!(
+        mock.cut_firings(),
+        5,
+        "T4: cut_mid_answer(5) fired {} times; the mode stops at n, so any other number means \
+         the fault the seed reports is not the fault the mock performed",
+        mock.cut_firings()
+    );
+    // And the engine's side of it: the read failed *inside* an answer whose head had already
+    // arrived. The bare reset is what the client reports (the kernel discards what linger-0 had
+    // not sent); the two forms this error has in src/http.rs are this and
+    // `connection closed inside the response body`, and neither is the `connecting to` form a
+    // dead port produces — that distinction is what separates this seed from T1/T5/T6, so both
+    // halves of it are asserted rather than one.
+    let err = wait_rule_error(&db, "cut", "Connection reset by peer", 60).await;
+    assert!(
+        !err.contains("connecting to"),
+        "T4: the rule reports `{err}`: a reset at the connect is an endpoint that is not there, \
+         while this seed is about an answer that stops in the middle (the mock counted {} such \
+         half answers, so the two stories are distinguishable and this one was not tested)",
+        mock.cut_firings()
+    );
+    sp.check();
+    log.add(format!(
+        "5 half answers observed, last_error={err}, waiting for the drain"
+    ));
+    drain(&sp, &lazy, &db, "cut", cps[1].clone(), 90).await;
+    sp.check();
+    assert_all_keys(&mock, 1, 200, "T4 target");
+    let (delivered, repeated) = delivery_report(&mock);
+    eprintln!(
+        "T4: 200 write-once keys, deliveries={delivered} (repeated keys={repeated} across the 5 \
+         half answers), cut firings={}, last_error={err}",
+        mock.cut_firings()
+    );
+    assert_no_undelivered(&lazy);
+    lazy.kill();
+    sp.stop();
+}
+
+// ---------------------------------------------------------------- T5 target flapping
+
+/// T5 (design §2): the target's port dies and lives again 8 times at 400 ms and then heals
+/// permanently, while 1 000 orders land in 4 phases. The storm counts its own flips inside the
+/// proxy (`FaultProxy::flips`) and every flip writes a fault-log event, so the seed gates on
+/// flips it can observe rather than on a wall-clock guess, and a duplicate inside the window has
+/// the event P4 demands. A refusal resets the connections the proxy was already relaying, so a
+/// keep-alive pool cannot make the outage fictional, and the refusals are counted where the reset
+/// is performed (`FaultProxy::refusals`).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn t5_target_flapping() {
+    let root = need_db!();
+    let db = Db::fresh(&root, "chaos_t5").await;
+    chaos_shop(&db).await;
+    let log = FaultLog::new();
+    let mock = Mock::start().await;
+    mock.set_fault_log(log.clone());
+    mock.tag("t5-flap");
+    let tprog = FaultProxy::start(&mock.addr.to_string(), "target-flap", Some(log.clone())).await;
+    let host = server_addr(&root);
+    let mainp = FaultProxy::start(&host, "main", Some(log.clone())).await;
+    let binp = FaultProxy::start(&host, "binlog", Some(log.clone())).await;
+    let qp = FaultProxy::start(&host, "query", Some(log.clone())).await;
+    db.target(
+        "flap",
+        "http",
+        &format!("http://{}/hook", tprog.addr()),
+        None,
+        "{}",
+    )
+    .await;
+    join_rule(&db, "flap", "flap", "orders").await;
+    let (dsn_main, dsn_bin, dsn_q) = (
+        via(&root, mainp.addr(), &db.schema),
+        via(&root, binp.addr(), &db.schema),
+        via(&root, qp.addr(), &db.schema),
+    );
+    let mut lazy = Lazy::start(
+        "t5_target_flapping",
+        &db,
+        &proxy_env(&dsn_main, &dsn_bin, &dsn_q),
+        Some(log.clone()),
+    );
+    ready_or_skip!(lazy, 60);
+    let sp = Sampler::start(&db, log.clone());
+    sp.add_proxy(&mainp);
+    sp.add_proxy(&binp);
+    sp.add_proxy(&qp);
+    sp.add_proxy(&tprog);
+    sp.add_log(&lazy.log_path);
+
+    tprog.flap_refuse(8, Duration::from_millis(400));
+    let mut cps: Vec<(String, u64)> = Vec::new();
+    for phase in 0..4u32 {
+        let (from, to) = (1 + phase * 250, (phase + 1) * 250);
+        bulk_orders(&db, from, to).await;
+        let cp = binlog_end(&db).await;
+        db.tick().await;
+        sp.add_phase(
+            "flap",
+            &format!("phase {}", phase + 1),
+            cp.clone(),
+            keyset(from, to),
+            &mock,
+        );
+        cps.push(cp);
+    }
+
+    // The storm is the gate: 8 flips, half of them the port dead, all of them logged.
+    wait_for(
+        Duration::from_secs(60),
+        "T5: the target port flipping 8 times",
+        || async { (tprog.flips() >= 8).then_some(()) },
+    )
+    .await;
+    assert_eq!(
+        tprog.flips(),
+        8,
+        "T5: flap_refuse(8) flipped {} times: the storm the seed reports is not the storm the \
+         proxy ran",
+        tprog.flips()
+    );
+    assert_eq!(
+        log.count("flap_refuse flip #"),
+        8,
+        "T5: {} of the 8 flips wrote a fault-log event; without them a duplicate in the window \
+         would be an accident of timing rather than a legitimate redelivery (P4)",
+        log.count("flap_refuse flip #")
+    );
+    // The engine's own pool was held across the flips, so at least one connection had to be
+    // refused service: counted where the reset is performed, in the accept loop and in the relay
+    // loop alike.
+    assert!(
+        tprog.refusals() >= 1,
+        "T5: the port died 4 times for 400 ms each while the engine kept retrying, and not one \
+         connection was refused (refusals=0): the outage never touched the wire"
+    );
+    // The engine's side of the storm, in the row an operator reads. The harness proxy accepts and
+    // then resets, so a refused connect is `connecting to HOST:PORT: Connection reset by peer`
+    // (src/http.rs) — the message has to name the port this seed took down.
+    let err = wait_rule_error(&db, "flap", "Connection reset by peer", 60).await;
+    assert!(
+        err.contains(&tprog.addr().to_string()),
+        "T5: the rule's last_error is `{err}`: it does not name the target's port ({}) whose \
+         port the storm killed, so nothing here ties the outage the seed made to the outage the \
+         rule reported",
+        tprog.addr()
+    );
+    sp.check();
+    log.add(format!(
+        "storm over: {} flips, {} refused connections, last_error={err}",
+        tprog.flips(),
+        tprog.refusals()
+    ));
+    // `heal()` ends the storm for good (design §2: heals permanently after 8 flips) — a task
+    // still flipping would inject a fault nobody asked for into the drain.
+    tprog.heal();
+    drain(&sp, &lazy, &db, "flap", cps[3].clone(), 120).await;
+    sp.check();
+    assert_all_keys(&mock, 1, 1000, "T5 target");
+    let (delivered, repeated) = delivery_report(&mock);
+    eprintln!(
+        "T5: 1000 write-once keys, deliveries={delivered} (repeated keys={repeated} inside the \
+         flap window), flips={}, refusals={}, last_error={err}",
+        tprog.flips(),
+        tprog.refusals()
+    );
+    assert_no_undelivered(&lazy);
+    lazy.kill();
+    sp.stop();
+}
+
+// ------------------------------------------------- T6 one of two endpoints down
+
+/// T6 (design §2): a target with two endpoints, where the second one's port is taken down after
+/// the first phase has flowed cleanly to both of them. `send_all` sends to every endpoint at once
+/// and the action is confirmed only when all of them answer (src/action.rs), so the healthy
+/// endpoint *does* take the keys and the whole action still fails: a healthy sibling endpoint
+/// cannot carry a rule whose other endpoint never answered. Asserted: the clean baseline both
+/// endpoints answer phase 1 and the row persists its confirmation before the fault, with nothing
+/// refused; the dead port then refuses and logs it (its own counter and its own log lines, not the
+/// mode string), the rule's `last_error` names the dead endpoint and not the healthy one, the
+/// position stays below the first checkpoint b could not confirm while `/status` still owes keys,
+/// and after the heal both endpoints have every one of the 1000 keys and no key was struck.
+///
+/// Reported, not asserted: how many times the *healthy* endpoint was redelivered during the
+/// outage. That is the product's designed shape (the fan-out above), and the harness cannot
+/// witness it either: a retry that reuses a pooled connection is refused inside the client's own
+/// connect/write path, so no accept reaches the proxy to be counted or logged, and registering
+/// a's keys as a sampler phase would have P4 demand a fault event that no component ever
+/// produced. The duplicate rule is therefore carried by b's phases, where it is sound — b is
+/// silent all outage and answers each key exactly once after the heal — and the reason a's side
+/// is reported rather than asserted is written where the phases are registered.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn t6_target_one_of_two_endpoints_down() {
+    let root = need_db!();
+    let db = Db::fresh(&root, "chaos_t6").await;
+    chaos_shop(&db).await;
+    let log = FaultLog::new();
+    let a = Mock::start().await;
+    a.set_fault_log(log.clone());
+    a.tag("t6-endpoint-a");
+    let b = Mock::start().await;
+    b.set_fault_log(log.clone());
+    b.tag("t6-endpoint-b");
+    let bprog = FaultProxy::start(&b.addr.to_string(), "endpoint-b", Some(log.clone())).await;
+    let host = server_addr(&root);
+    let mainp = FaultProxy::start(&host, "main", Some(log.clone())).await;
+    let binp = FaultProxy::start(&host, "binlog", Some(log.clone())).await;
+    let qp = FaultProxy::start(&host, "query", Some(log.clone())).await;
+    // Both endpoints of one target: the engine fans out to both and needs both to confirm.
+    db.target(
+        "two",
+        "http",
+        &format!("http://{}/hook,http://{}/hook", a.addr, bprog.addr()),
+        None,
+        "{}",
+    )
+    .await;
+    join_rule(&db, "two", "two", "orders").await;
+    // The outage is armed *after* phase 1 has flowed to both endpoints and its confirmation is
+    // read back from the status row. Two things depend on that order:
+    //
+    // * the harness's own — `refuse(true)` is only believed by an engine that is already holding a
+    //   keep-alive connection to the port, because that is the case it has to survive: the refusal
+    //   bumps the proxy's generation, which takes down the connections it was already relaying
+    //   (`relay` compares its own generation against the proxy's). Arming it before the child
+    //   exists means no such connection is ever born, the bump decides nothing, and the seed would
+    //   pass with or without it. Here, b's generation goes up while a live relay is serving the
+    //   engine's pool, and the mutant that drops the bump is the difference between the next
+    //   actions failing and everything going green.
+    // * and the sampler's — the phases registered below are watched from a moment when their keys
+    //   are still owed, which is only meaningful if they were not already all delivered.
+    //
+    // Phase 1 is therefore *not* a fault phase and has no sampler phase of its own: its keys must
+    // arrive cleanly (asserted below), and the first fault event happens after them.
+    let (dsn_main, dsn_bin, dsn_q) = (
+        via(&root, mainp.addr(), &db.schema),
+        via(&root, binp.addr(), &db.schema),
+        via(&root, qp.addr(), &db.schema),
+    );
+    let mut lazy = Lazy::start(
+        "t6_target_one_of_two_endpoints_down",
+        &db,
+        &proxy_env(&dsn_main, &dsn_bin, &dsn_q),
+        Some(log.clone()),
+    );
+    ready_or_skip!(lazy, 60);
+    let sp = Sampler::start(&db, log.clone());
+    sp.add_proxy(&mainp);
+    sp.add_proxy(&binp);
+    sp.add_proxy(&qp);
+    sp.add_proxy(&bprog);
+    sp.add_log(&lazy.log_path);
+
+    let mut cps: Vec<(String, u64)> = Vec::new();
+
+    // ---- Phase 1, both endpoints alive. No sampler phase, no fault: this is the baseline that
+    // makes the rest of the seed mean something. Both mocks have the whole set, and the status row
+    // has *persisted* the confirmation, so the engine is proved capable of fanning out and
+    // confirming before anything is taken away from it — and its HTTP pool is proved to be holding
+    // a live relay to b, which is what makes `refuse`'s generation bump below a load-bearing
+    // statement rather than an unused line.
+    bulk_orders(&db, 1, 250).await;
+    let cp1 = binlog_end(&db).await;
+    db.tick().await;
+    cps.push(cp1.clone());
+    let want1 = keyset(1, 250);
+    wait_for(
+        Duration::from_secs(60),
+        "T6 phase 1: both endpoints answering the first 250 keys",
+        || async {
+            (a.keys_received().len() >= 250 && b.keys_received().len() >= 250).then_some(())
+        },
+    )
+    .await;
+    assert_keys(&a, &want1, "T6 phase 1 at endpoint a");
+    assert_keys(&b, &want1, "T6 phase 1 at endpoint b");
+    wait_for(
+        Duration::from_secs(60),
+        "T6 phase 1: the confirmation persisted in the status row",
+        || async {
+            match db.status("two").await {
+                Some((f, p, _, _)) if (f.as_str(), p) >= (cp1.0.as_str(), cp1.1) => Some(()),
+                _ => None,
+            }
+        },
+    )
+    .await;
+    // Nothing has been refused yet, so everything the next lines claim about the outage is the
+    // outage's doing and not the state the seed started in.
+    assert_eq!(
+        bprog.refusals(),
+        0,
+        "T6: endpoint b's port had refused {} connections before the seed took it down, so the \
+         baseline is not clean and the outage cannot be attributed",
+        bprog.refusals()
+    );
+
+    // ---- Take the second endpoint down, with a live relay in hand.
+    log.add(format!(
+        "T6: phase 1 confirmed on both endpoints ({} keys at b), taking endpoint b's port down",
+        b.keys_received().len()
+    ));
+    bprog.refuse(true);
+
+    for phase in 1..4u32 {
+        let (from, to) = (1 + phase * 250, (phase + 1) * 250);
+        bulk_orders(&db, from, to).await;
+        let cp = binlog_end(&db).await;
+        db.tick().await;
+        // The fault phases are registered against the *dead* endpoint, and that choice is the point.
+        // P2 asks "while these keys have not reached that mock, the rule's position must stay
+        // below this checkpoint" — with b refusing, that is the live assertion this seed needs for
+        // the whole outage. P4's "a second delivery needs a fault event in between" then watches
+        // b's deliveries too, where it is sound: b is silent during the outage and answers every
+        // key once after the heal. It cannot watch a's, because `send_all` fans out and the
+        // action only confirms when both endpoints answer, so a redelivery at the healthy a is
+        // the expected shape — and the proxy cannot log an event for each of them: a retry that
+        // reuses a pooled connection is refused inside the client's own connect/write path, and
+        // no accept ever reaches the proxy to be counted or logged. A seed that registered a's
+        // phases would therefore fail on a redelivery the harness has no way to explain, which is
+        // a harness gap, not a product bug — so a's side is asserted by its own counters below
+        // and reported, and the duplicate rule here is carried by b.
+        sp.add_phase(
+            "two",
+            &format!("phase {} (endpoint b)", phase + 1),
+            cp.clone(),
+            keyset(from, to),
+            &b,
+        );
+        cps.push(cp);
+    }
+
+    // One endpoint is dead, and the port itself says so — counted where the reset is performed,
+    // and written to the fault log so that P4 has an event to point at.
+    wait_for(
+        Duration::from_secs(60),
+        "T6: endpoint b's port refusing connections",
+        || async { (bprog.refusals() >= 1).then_some(()) },
+    )
+    .await;
+    assert!(
+        log.count("proxy endpoint-b refused a connection") >= 1,
+        "T6: the port refused {} connections and wrote {} fault-log events for them: a refusal \
+         nobody logged is a refusal P4 cannot explain (the counters and the log are written at the \
+         same place on purpose, and this is the assert that notices if one of them moves)",
+        bprog.refusals(),
+        log.count("proxy endpoint-b refused a connection")
+    );
+    // The outage is the rule's own reason for not moving, and it names the dead endpoint.
+    let err = wait_rule_error(&db, "two", "Connection reset by peer", 60).await;
+    assert!(
+        err.contains(&bprog.addr().to_string()),
+        "T6: the rule's last_error is `{err}`: it does not name the dead endpoint \
+         ({}) the seed took down, so an operator reading the row could not find the outage",
+        bprog.addr()
+    );
+    assert!(
+        !err.contains(&a.addr.to_string()),
+        "T6: the rule's last_error is `{err}`: the healthy endpoint is reported as failing \
+         too, which is what the other half of the invariant forbids"
+    );
+    // The whole action fails, so nothing is confirmed: the position stays below the first
+    // checkpoint the engine could not confirm on *both* endpoints (phase 1's own checkpoint is
+    // already behind it, which is what the clean baseline above proved), and `/status` still owes
+    // keys.
+    wait_pending(&lazy, "two", 30).await;
+    let (f, p, _, _) = db.status("two").await.expect("two rule row");
+    assert!(
+        (f.clone(), p) < cps[1],
+        "the rule reached {f}:{p} while endpoint b was down and checkpoint {}:{} was unconfirmed: \
+         a healthy sibling endpoint cannot carry a rule whose other endpoint never answered",
+        cps[1].0,
+        cps[1].1
+    );
+    sp.check();
+    log.add(format!(
+        "endpoint b down: {} refused connections, rule pinned at {f}:{p}, healing b",
+        bprog.refusals()
+    ));
+    bprog.heal();
+    drain(&sp, &lazy, &db, "two", cps[3].clone(), 120).await;
+    sp.check();
+    assert_all_keys(&a, 1, 1000, "T6 endpoint a");
+    assert_all_keys(&b, 1, 1000, "T6 endpoint b");
+    let (delivered_a, repeated_a) = delivery_report(&a);
+    let (delivered_b, repeated_b) = delivery_report(&b);
+    eprintln!(
+        "T6: 1000 write-once keys, endpoint a deliveries={delivered_a} (repeated \
+         {repeated_a}), endpoint b deliveries={delivered_b} (repeated {repeated_b}), b's port \
+         refused {} connections while it was down, last_error={err}",
+        bprog.refusals()
+    );
+    // Both endpoints answered every key: `send_all` has no notion of one endpoint covering
+    // for the other, so a rule is confirmed only when both of them have the whole set.
+    assert_eq!(
+        a.keys_received().len(),
+        1000,
+        "T6: endpoint a received {} distinct keys, not the 1000 the rule sent",
+        a.keys_received().len()
+    );
+    assert_eq!(
+        b.keys_received().len(),
+        1000,
+        "T6: endpoint b received {} distinct keys, not the 1000 the rule sent",
+        b.keys_received().len()
+    );
+    assert_no_undelivered(&lazy);
+    lazy.kill();
+    sp.stop();
+}
+
+// ------------------------------------------------------------------- T7 target hung
+
+/// T7 (the lazyview #265 mirror): the target accepts the connection, reads the request in full
+/// and never answers. That is neither T1's dead port nor T2's late answer — `refuse` resets the
+/// connect so the request is never read at all, and `delay` does answer, which is what
+/// `late_answers` exists to refuse. A hang gives the engine nothing but its own per-request
+/// budget on the target row (3 000 ms in `Db::target`), and the seed's claim is that this budget
+/// bounds the damage and nothing beyond it: the sibling rule shares this child's runtime, its
+/// binlog reader, its query pool and its status plane, so the neighbour's four flushes must each
+/// reach their checkpoint (a status row moves only after its flush's fence has passed) while a
+/// send of the stuck rule sits frozen at the mock, and `/status` must keep answering throughout.
+///
+/// The freeze is armed before the child starts, so every flush the stuck rule ever makes is a
+/// hung one, and the seed gates on it firing (the mock's own record of the request, and `/status`
+/// showing the rule's lane `firing`) before it claims anything about the overlap. Its requests
+/// are the proof of that overlap: the mock records a request the moment it has read the head and
+/// the whole body, and it answers none of them, so requests read before the neighbour's last wait
+/// began with `delivery_count() == 0` and `late_answers() == 0` — two counters that only ever
+/// grow — means the hung endpoint was holding live requests throughout the window in which the
+/// sibling crossed its last checkpoint. The
+/// sampler holds the stuck rule below its first checkpoint for the whole outage; `last_error`
+/// must name the client's own timeout, because an outage that arrives as a connect refusal is a
+/// different fault and a different bug. After `heal()` the backlog drains inside the bound, with
+/// all 1 000 keys on both mocks and no key struck.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn t7_target_hung() {
+    let root = need_db!();
+    let db = Db::fresh(&root, "chaos_t7").await;
+    chaos_shop(&db).await;
+    let log = FaultLog::new();
+    let hung = Mock::start().await;
+    hung.set_fault_log(log.clone());
+    hung.tag("t7-hung");
+    let up = Mock::start().await;
+    up.set_fault_log(log.clone());
+    up.tag("t7-up");
+    let host = server_addr(&root);
+    let mainp = FaultProxy::start(&host, "main", Some(log.clone())).await;
+    let binp = FaultProxy::start(&host, "binlog", Some(log.clone())).await;
+    let qp = FaultProxy::start(&host, "query", Some(log.clone())).await;
+    db.target("hung", "http", &hung.url(), None, "{}").await;
+    db.target("free", "http", &up.url(), None, "{}").await;
+    join_rule(&db, "stuck", "hung", "orders").await;
+    join_rule(&db, "free", "free", "orders").await;
+    // Armed while the child does not exist yet: the first send the stuck rule ever makes is a
+    // frozen one. This is P1's freeze asked a different question — P1 SIGKILLs the child while a
+    // send is held, this seed touches nothing and asks who else is still moving.
+    hung.hold_after(0);
+    let (dsn_main, dsn_bin, dsn_q) = (
+        via(&root, mainp.addr(), &db.schema),
+        via(&root, binp.addr(), &db.schema),
+        via(&root, qp.addr(), &db.schema),
+    );
+    let mut lazy = Lazy::start(
+        "t7_target_hung",
+        &db,
+        &proxy_env(&dsn_main, &dsn_bin, &dsn_q),
+        Some(log.clone()),
+    );
+    ready_or_skip!(lazy, 60);
+    let sp = Sampler::start(&db, log.clone());
+    sp.add_proxy(&mainp);
+    sp.add_proxy(&binp);
+    sp.add_proxy(&qp);
+    sp.add_log(&lazy.log_path);
+
+    let mut cps: Vec<(String, u64)> = Vec::new();
+    for phase in 0..4u32 {
+        let (from, to) = (1 + phase * 250, (phase + 1) * 250);
+        bulk_orders(&db, from, to).await;
+        let cp = binlog_end(&db).await;
+        db.tick().await;
+        sp.add_phase(
+            "stuck",
+            &format!("phase {} (hung target)", phase + 1),
+            cp.clone(),
+            keyset(from, to),
+            &hung,
+        );
+        sp.add_phase(
+            "free",
+            &format!("phase {} (sibling)", phase + 1),
+            cp.clone(),
+            keyset(from, to),
+            &up,
+        );
+        cps.push(cp);
+    }
+
+    // Gate on the freeze itself before anything is claimed about it: the mock's own record of a
+    // request whose head and whole body it read and will never answer. `hold_after(0)` is armed,
+    // but an armed mode is not a fired one (T2's lesson).
+    wait_for(
+        Duration::from_secs(60),
+        "T7: the hung target freezing a request of the stuck rule",
+        || async {
+            (log.count("hold_after fired") > 0 && !hung.requests().is_empty()).then_some(())
+        },
+    )
+    .await;
+    // The stuck rule's lane is holding that send: `/status` says it is firing, which is an
+    // observed event rather than a sleep, and it is the state in which the seed now demands that
+    // everyone else keep moving.
+    wait_for(
+        Duration::from_secs(60),
+        "T7: the stuck rule's lane showing a send in flight",
+        || async {
+            let s = lazy.status().await;
+            (s["rules"]["stuck"]["firing"] == true).then_some(())
+        },
+    )
+    .await;
+    // Sampled here, before the neighbour's wait: `Mock`'s delivery list only ever grows, so the
+    // `delivery_count() == 0` asserted below says these requests were still unanswered at every
+    // moment after this one — including the whole window in which the sibling fenced its four
+    // flushes on and past `cps[3]`.
+    let held = hung.requests().len();
+
+    // The sibling rule on the answering target keeps advancing through the whole hang, and does
+    // it past the last checkpoint: four flushes fenced and confirmed while the other rule had a
+    // send frozen. Rules, lanes and targets never wait for each other.
+    wait_row_past(&db, "free", &cps[3], 30).await;
+    // The stuck rule is *visibly* stuck (an observed condition, then the heal): keys it has read
+    // and cannot confirm, and the fault named as the client's own budget rather than as a
+    // refusal — a hang that showed up as `refused to connect` would be T1 again, and would prove
+    // nothing about the timeout.
+    wait_pending(&lazy, "stuck", 30).await;
+    let err = wait_rule_error(&db, "stuck", "no complete response within 3000 ms", 60).await;
+    let (f, p, _, _) = db.status("stuck").await.expect("stuck rule row");
+    assert!(
+        (f.clone(), p) < cps[0],
+        "the stuck rule reached {f}:{p} while its first checkpoint {}:{} is unmet: an endpoint \
+         that answered nothing was credited with a delivery",
+        cps[0].0,
+        cps[0].1
+    );
+
+    // The overlap, which is the whole seed: a request the hung endpoint read in full before the
+    // neighbour's last wait began, and none of the endpoint's requests ever answered (below,
+    // where both counters are pinned at zero), so the neighbour fenced and advanced while an
+    // endpoint of this child was holding a request it would never complete.
+    assert!(
+        held >= 1,
+        "the hung target held no request while the sibling advanced: the seed proved only that a \
+         rule with nothing in flight stays out of everyone's way"
+    );
+    assert_eq!(
+        hung.delivery_count(),
+        0,
+        "a hung target delivered before the heal: nothing may arrive from a request that was \
+         never answered"
+    );
+    assert_eq!(
+        hung.late_answers(),
+        0,
+        "the hung target answered after the engine had gone: an answer of that kind is a fault \
+         event, never a delivery (design §1 P4)"
+    );
+    // The status plane kept answering the whole way (every wait above went through it), and the
+    // pool came through: a hung endpoint costs one lane, not the child.
+    let s = lazy.status().await;
+    assert!(
+        s["rules"]["free"].is_object() && s["rules"]["stuck"].is_object(),
+        "/status must keep naming both rules while one target hangs: {s}"
+    );
+    sp.check();
+    log.add(format!(
+        "hang observed: {held} requests read and none answered, stuck pinned at {f}:{p}, healing \
+         the target"
+    ));
+
+    hung.heal();
+    // Drain bound: the retry backoff is capped at 800 ms here and every frozen attempt had to run
+    // out its 3 000 ms budget first, so the backlog starts moving a timeout after the heal.
+    drain(&sp, &lazy, &db, "stuck", cps[3].clone(), 120).await;
+    sp.check();
+
+    assert_all_keys(&hung, 1, 1000, "T7 hung target");
+    assert_all_keys(&up, 1, 1000, "T7 sibling");
+    let (delivered_hung, repeated_hung) = delivery_report(&hung);
+    let (delivered_up, repeated_up) = delivery_report(&up);
+    eprintln!(
+        "T7: 1000 write-once keys per rule, the hung endpoint froze {held} request(s) and \
+         answered none of them while the sibling fenced its way to {}:{}, then delivered \
+         {delivered_hung} after the heal (repeated {repeated_hung}); sibling \
+         deliveries={delivered_up} (repeated {repeated_up}), held firings={}, \
+         last_error={err}",
+        cps[3].0,
+        cps[3].1,
+        log.count("hold_after fired"),
+    );
+    assert_no_undelivered(&lazy);
+    lazy.kill();
+    sp.stop();
+}
+
 // --------------------------------------------------------------------------- P1 process
 
 /// P1 (design §2): the mock answers nothing (accept-and-freeze) so the phase-2 flush can never
@@ -405,7 +1508,7 @@ async fn p1_sigkill_mid_flush() {
         &proxy_env(&dsn_main, &dsn_bin, &dsn_q),
         Some(log.clone()),
     );
-    lazy1.ready(60).await;
+    ready_or_skip!(lazy1, 60);
     let sp = Sampler::start(&db, log.clone());
     sp.add_proxy(&mainp);
     sp.add_proxy(&binp);
@@ -486,7 +1589,7 @@ async fn p1_sigkill_mid_flush() {
         &proxy_env(&dsn_main, &dsn_bin, &dsn_q),
         Some(log.clone()),
     );
-    lazy2.ready(60).await;
+    ready_or_skip!(lazy2, 60);
     sp.add_log(&lazy2.log_path);
     drain(&sp, &lazy2, &db, "o", cp2.clone(), 75).await;
     sp.check();
@@ -789,7 +1892,7 @@ async fn s2_source_stall() {
         probe_env.push(("RUST_LOG", "debug"));
     }
     let mut lazy = Lazy::start("s2_source_stall", &db, &probe_env, Some(log.clone()));
-    lazy.ready(60).await;
+    ready_or_skip!(lazy, 60);
     let sp = Sampler::start(&db, log.clone());
     sp.add_proxy(&mainp);
     sp.add_proxy(&binp);
@@ -1092,7 +2195,7 @@ async fn s3_source_flapping() {
         &proxy_env(&dsn_main, &dsn_bin, &dsn_q),
         Some(log.clone()),
     );
-    lazy.ready(60).await;
+    ready_or_skip!(lazy, 60);
     let sp = Sampler::start(&db, log.clone());
     sp.add_proxy(&mainp);
     sp.add_proxy(&binp);
@@ -1268,7 +2371,7 @@ async fn s4_source_cut_during_big_txn() {
         &proxy_env(&dsn_main, &dsn_bin, &dsn_q),
         Some(log.clone()),
     );
-    lazy.ready(60).await;
+    ready_or_skip!(lazy, 60);
     let sp = Sampler::start(&db, log.clone());
     sp.add_proxy(&mainp);
     sp.add_proxy(&binp);
@@ -1515,7 +2618,7 @@ async fn s5_source_cut_around_xa() {
         &proxy_env(&dsn_main, &dsn_bin, &dsn_q),
         Some(log.clone()),
     );
-    lazy.ready(60).await;
+    ready_or_skip!(lazy, 60);
     let sp = Sampler::start(&db, log.clone());
     sp.add_proxy(&mainp);
     sp.add_proxy(&binp);
@@ -1792,7 +2895,7 @@ async fn s5_source_cut_around_xa() {
         // Healed, so streaming is what the child should be doing again: `/status` is what `drain`
         // polls, and a child that stays non-ready from here on (ready = active AND streaming,
         // src/health.rs:87) is a real failure rather than a fault the seed asked for.
-        lazy.ready(60).await;
+        ready_or_skip!(lazy, 60);
         let refused1 = log.count("=500 fired");
         wait_for(
             Duration::from_secs(60),
@@ -1957,7 +3060,7 @@ async fn h1_sampler_pin_floor_still_bites() {
         &[],
         Some(log.clone()),
     );
-    lazy.ready(60).await;
+    ready_or_skip!(lazy, 60);
     let sp = Sampler::start(&db, log.clone());
     sp.add_log(&lazy.log_path);
 
@@ -1978,8 +3081,15 @@ async fn h1_sampler_pin_floor_still_bites() {
          spent, and an accepted regression would prove nothing"
     );
 
-    // Stop the child first: a row the engine still owns cannot stay forged.
-    lazy.term().await;
+    // Stop the child first: a row the engine still owns cannot stay forged. If the environment
+    // took the child instead (an OOM kill on a loaded box), `term` says so loudly — the signal,
+    // the host load, the OOM counters — and this self-test returns without a verdict: that is not
+    // a product failure, and `fault::environment_aborts()` plus `tmp/out/chaos/env-aborts.log`
+    // keep it from being a silent pass either.
+    if lazy.term().await.is_environment_kill() {
+        eprintln!("H1: SKIPPED BY ENVIRONMENT — the harness's child was taken; see tmp/out/chaos/env-aborts.log");
+        return;
+    }
     let (saved_file, saved_pos, _, _) = db
         .status("h")
         .await
@@ -2125,7 +3235,7 @@ async fn h2_sampler_checkpoint_check_still_bites() {
         &[],
         Some(log.clone()),
     );
-    lazy.ready(60).await;
+    ready_or_skip!(lazy, 60);
     let sp = Sampler::start(&db, log.clone());
     sp.add_log(&lazy.log_path);
 
@@ -2206,8 +3316,13 @@ async fn h2_sampler_checkpoint_check_still_bites() {
         sp.open_phases()
     );
 
-    // Forge to exactly the checkpoint, with the child gone so nobody writes the row back.
-    lazy.term().await;
+    // Forge to exactly the checkpoint, with the child gone so nobody writes the row back. The
+    // same rule as in h1: an environment kill is announced and the self-test returns, it is
+    // never reported as a product failure — and never dropped quietly either.
+    if lazy.term().await.is_environment_kill() {
+        eprintln!("H2: SKIPPED BY ENVIRONMENT — the harness's child was taken; see tmp/out/chaos/env-aborts.log");
+        return;
+    }
     log.add(format!(
         "h2: forging the rule row up to the checkpoint {cp:?} with its 10 keys still missing"
     ));
@@ -2266,4 +3381,1782 @@ async fn instance_row(db: &Db) -> Option<(String, u64)> {
 fn parse_pos(s: &str) -> Option<(String, u64)> {
     let (f, p) = s.rsplit_once(':')?;
     Some((f.to_string(), p.parse().ok()?))
+}
+
+// -------------------------------------------------------------------- h3 harness self-test
+
+/// Signals a pid from *outside* this process, through `/bin/sh`'s builtin so a box without procps
+/// can still run it (the h1/h2 incident was an `ENOENT` on the `kill` *program*, so the seed that
+/// tests what a foreign signal looks like must not depend on that program either). The harness
+/// never learns about this signal, which is exactly the point: an OOM kill and this are the same
+/// event to the harness, and what it makes of them is what `h3` is about.
+fn signal_from_outside(pid: u32, sig: &str) {
+    let cmd = format!("kill -{sig} {pid}");
+    match std::process::Command::new("/bin/sh")
+        .args(["-c", &cmd])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+    {
+        Ok(st) if st.success() => {}
+        Ok(st) => panic!(
+            "h3: `{cmd}` exited {st:?}: the seed cannot inject the fault it is about to assert \
+             about, so it has no verdict to report"
+        ),
+        Err(e) => panic!("h3: nothing here could signal a pid from outside the harness: {e}"),
+    }
+}
+
+/// h3, the harness self-test the h1/h2 finding asked for (`exited -1 on SIGTERM` was the suite
+/// reporting the *box* as a product regression). A chaos suite that reports an OOM kill as a
+/// regression sends someone to bisect a commit that never moved, and a harness that avoids that by
+/// calling every signal death an environment abort stops reporting crashes — so both halves are
+/// asserted, against real children of the real binary where a real child is what carries the
+/// meaning and against wait statuses built by hand where a real signal could not be delivered
+/// reliably from a test process:
+///
+/// * a SIGKILL from outside the harness — the shape of an OOM kill, and of anything else this
+///   process did not do — ends as [`Stop::EnvironmentKilled`], is named by [`environment_aborts`],
+///   and is written to `tmp/out/chaos/env-aborts.log`, because a dropped self-test must not be
+///   able to pass for the wrong reason either;
+/// * the same SIGKILL *sent by the harness* (`kill_no_wait`, the kill half of `hard_stop`) ends as
+///   [`Stop::HarnessSignalled`] and adds nothing to that list: the harness keeping its own teeth is
+///   what makes the first bullet a classifier and not a mute;
+/// * a wait status of signal 11, of exit code 9, and of exit 0 are judged panic, panic and
+///   [`Stop::Exited(0)`] — the crash and the nonzero exit still fail the seed, the clean shutdown
+///   still passes it, and so neither of the two bullets above is bought by a classifier that
+///   simply fails (or excuses) everything.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn h3_environment_kill_is_not_a_product_failure() {
+    let root = need_db!();
+    let db = Db::fresh(&root, "chaos_h3").await;
+    chaos_shop(&db).await;
+    let log = FaultLog::new();
+    // Counted by seed name rather than by length: the suite runs two seeds at a time, and
+    // another seed's environment kill is not this one's evidence.
+    let aborts_for = |name: &str| {
+        environment_aborts()
+            .iter()
+            .filter(|l| l.contains(name))
+            .count()
+    };
+
+    // (a) A death this process did not cause: the environment's, and not a product failure.
+    let mut foreign = Lazy::start("h3_environment_kill", &db, &[], Some(log.clone()));
+    ready_or_skip!(foreign, 60);
+    let pid = foreign.pid();
+    log.add(format!(
+        "h3: SIGKILLing {pid} from outside the harness (the shape of an OOM kill)"
+    ));
+    signal_from_outside(pid, "KILL");
+    let stop = foreign.wait_stop("watched by the seed").await;
+    assert!(
+        matches!(stop, Stop::EnvironmentKilled { signal: 9 }),
+        "h3: a SIGKILL the harness never sent was judged {stop:?}: this is the shape the finding \
+         reported as `exited -1 on SIGTERM`, and a seed that fails on it sends someone to bisect \
+         a commit that never moved"
+    );
+    assert_eq!(
+        aborts_for("h3_environment_kill"),
+        1,
+        "h3: an environment kill was not recorded exactly once for this seed ({} were): a \
+         self-test the environment took has to be visible in the run report, not only on the \
+         console",
+        aborts_for("h3_environment_kill")
+    );
+    let recorded = std::fs::read_to_string("tmp/out/chaos/env-aborts.log").unwrap_or_default();
+    assert!(
+        recorded.contains("h3_environment_kill") && recorded.contains("cgroup OOM counters"),
+        "h3: tmp/out/chaos/env-aborts.log does not carry the abort with the numbers that explain \
+         it (the signal, the host load, the OOM counters), so a reader after the run could not \
+         tell an environment kill from a regression"
+    );
+
+    // (b) The same signal from the harness itself is the harness's own doing — never an abort.
+    let mut ours = Lazy::start("h3_harness_kill", &db, &[], Some(log.clone()));
+    ready_or_skip!(ours, 60);
+    ours.kill_no_wait();
+    let stop = ours.wait_stop("the harness's own SIGKILL").await;
+    assert!(
+        matches!(stop, Stop::HarnessSignalled { signal: 9 }),
+        "h3: the harness's own SIGKILL was judged {stop:?}: a classifier that calls this an \
+         environment abort too has stopped distinguishing the box from the product, and every \
+         seed that kills its child would be skipped instead of checked"
+    );
+    assert_eq!(
+        aborts_for("h3_harness_kill"),
+        0,
+        "h3: the harness's own kill was recorded as an environment abort: the two halves of the \
+         classifier have collapsed into one"
+    );
+
+    // (c) A crash is the product's own doing, whatever else the box is doing. The last three
+    // verdicts come from wait statuses the seed built itself (`ExitStatusExt::from_raw`) rather
+    // than from a real signal: the first attempt at this seed injected a genuine `kill -SEGV` at a
+    // genuine child and watched it keep streaming for the full 15 s of the watch
+    // (tmp/out/lwf-worker-chaos-pr3/h3-run2.log), so a fault that does not land leaves the seed
+    // with no verdict to make its point with — whatever the reason it did not land, which this
+    // seed does not claim to know. The finding is about the classifier, and the classifier is a
+    // function of the wait status, so the wait status is what is asserted, on (b)'s child and
+    // beside the two deaths that really happened.
+    use std::os::unix::process::ExitStatusExt;
+    let said = |st: std::process::ExitStatus| {
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            ours.judge_stop(
+                st,
+                Ok("synthetic: the seed built this wait status".to_string()),
+                "a crash signal",
+            )
+        }))
+    };
+    let segv = said(std::process::ExitStatus::from_raw(11));
+    let err = match segv {
+        Err(e) => e,
+        Ok(stop) => panic!(
+            "h3: a child that died of SIGSEGV was judged {stop:?} instead of failing the seed: a \
+             SIGSEGV is not something an OOM killer does, so it is the product's own doing even on \
+             a box that is on fire"
+        ),
+    };
+    assert!(
+        err.downcast_ref::<String>()
+            .is_some_and(|m| m.contains("SIGSEGV")),
+        "h3: the crash death failed the seed for the wrong reason ({err:?}): the report has to \
+         name the signal, because \"the child died\" alone is how this whole class was misread \
+         before"
+    );
+    let nonzero = said(std::process::ExitStatus::from_raw(9 << 8));
+    assert!(
+        nonzero.is_err(),
+        "h3: a child that exited 9 was judged without failing the seed: a nonzero exit is the \
+         product's own verdict and no environment story excuses it"
+    );
+    // And the positive control: exit 0 after the stop is what a clean shutdown looks like. Without
+    // this the two asserts above could be satisfied by a classifier that fails everything.
+    let clean = ours.judge_stop(
+        std::process::ExitStatus::from_raw(0),
+        Ok("synthetic: the seed built this wait status".to_string()),
+        "SIGTERM",
+    );
+    assert!(
+        matches!(clean, Stop::Exited(0)),
+        "h3: exit 0 on SIGTERM was judged {clean:?}: a classifier that cannot call the clean \
+         stop clean is not classifying anything"
+    );
+    eprintln!(
+        "h3: foreign SIGKILL -> EnvironmentKilled, harness SIGKILL -> HarnessSignalled, SIGSEGV \
+         -> panic naming the signal ({} abort recorded for this seed)",
+        aborts_for("h3_environment_kill")
+    );
+}
+
+// --------------------------------------------------------------------------- P2 reset
+
+/// The engine's own reset-progress line, as it is persisted in the status row's
+/// `reset_state` column while a `for_each` step walks its batches (`src/engine.rs`):
+/// `running: step <i>/<n> fp<digest> <name>: <done>/<total> keys: <reason>`. Returns
+/// `(step, steps, name, done, total)`.
+fn reset_progress(state: &str) -> Option<(u32, u32, String, u64, u64)> {
+    let rest = state.strip_prefix("running: step ")?;
+    let (step, tail) = rest.split_once('/')?;
+    let (steps, tail) = tail.split_once(' ')?;
+    // Between the counter and the step name sits the fingerprint digest token
+    // (`fp<8 hex>`, see `resume_requested_reset`); step names in this suite never
+    // look like it, so a line that carries none is a parse failure, not a silent
+    // mis-parse of the name.
+    let (_, tail) = tail.split_once(' ')?;
+    let (name, tail) = tail.split_once(": ")?;
+    let (done, rest) = tail.split_once('/')?;
+    let (total, _) = rest.split_once(" keys:")?;
+    Some((
+        step.parse().ok()?,
+        steps.parse().ok()?,
+        name.to_owned(),
+        done.parse().ok()?,
+        total.parse().ok()?,
+    ))
+}
+
+/// How many times the application was asked at `path` during the run so far. The
+/// design §3 gate for a mid-step kill is "the step is not just claimed but observed
+/// to be producing calls", and this is the counter taken where those calls land.
+fn mock_path_hits(mock: &Mock, path: &str) -> usize {
+    mock.requests().iter().filter(|r| r.path == path).count()
+}
+
+/// The rule row's `reset_requested` flag — the operator's lever, read back from the
+/// table rather than trusted from the write.
+async fn reset_flag(db: &Db, rule: &str) -> Option<i64> {
+    let mut c = db.conn().await;
+    let r: Option<i64> = c
+        .exec_first(
+            "SELECT reset_requested FROM lazy_wire_fire_rule WHERE name = ?",
+            (rule,),
+        )
+        .await
+        .unwrap();
+    quit(c).await;
+    r
+}
+
+/// P2 (design §2): an operator asks for a full re-send (`reset_requested = 1`) while the
+/// engine is running, and the kernel does not cooperate: a SIGKILL lands while the
+/// snapshot step is demonstrably mid-batch — the status row carries the reset in flight
+/// and the step's own `/snap` calls are still arriving and advancing at the application.
+/// (The engine marks the row dirty at `pending:` and updates the `running:` progress in
+/// memory only — `drive_reset`, `src/engine.rs` — so the step's call counter, not the
+/// column, is the mid-step observation; the row is what ties the calls to this flip.)
+/// A reset is not a transaction.
+///
+/// Properties, each with the assertion that says it:
+/// * the fault fires inside a live reset: the gate is the in-flight row plus the step's
+///   own call counter at the mock, the child answers strictly fewer than all batches
+///   before the kill, and the flag is read back as `1` immediately before it (nothing is
+///   asserted about a reset nobody started);
+/// * the restarted child starts the interrupted reset over — the step re-runs from the
+///   beginning (`/snap` calls for the whole table again, `reset steps start` in its log)
+///   and completes with `done:` in the status row;
+/// * the engine clears the operator's flag itself after finishing (`reset_requested = 0`);
+/// * the saved position survives the crash: the second child boots on
+///   `starting from the saved positions`;
+/// * the work written while the reset was in flight — 200 `orders` keys on a second,
+///   disjoint rule — reaches the application exactly once after the restart, and the
+///   re-sent snapshot adds no unexplained duplicate (P4 is the sampler's, and the kill
+///   and the restart are its fault events).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn p2_sigkill_during_reset() {
+    let root = need_db!();
+    let db = Db::fresh(&root, "chaos_p2").await;
+    chaos_shop(&db).await;
+    let log = FaultLog::new();
+    let mock = Mock::start().await;
+    mock.set_fault_log(log.clone());
+    mock.tag("p2-reset");
+    let host = server_addr(&root);
+    let mainp = FaultProxy::start(&host, "main", Some(log.clone())).await;
+    let binp = FaultProxy::start(&host, "binlog", Some(log.clone())).await;
+    let qp = FaultProxy::start(&host, "query", Some(log.clone())).await;
+    db.target("hook", "http", &mock.url(), None, "{}").await;
+
+    // The reset rule: an announcement step, then a snapshot of all 5 000 `items` keys in
+    // batches of 250. The step's own template posts to `/snap`, so the step's calls are
+    // countable apart from the rule's ordinary flushes (which go to `/hook`). At the
+    // mock's armed delay every batch costs a third of a second, which makes the step
+    // last seconds — a window the kill can be *seen* to land inside, not guessed at.
+    let total = 5_000;
+    let steps = serde_json::json!([
+        {
+            "name": "announce",
+            "once": true,
+            "template": "POST /reset-announce HTTP/1.1\n\n"
+        },
+        {
+            "name": "snapshot",
+            "for_each": "snapshot",
+            "template": "POST /snap HTTP/1.1\n\n{{join keys \",\"}}"
+        }
+    ]);
+    db.exec_params(
+        "INSERT INTO lazy_wire_fire_rule (name, target, template, snapshot_keys_sql, \
+         batch_max_keys, reset_steps, debounce_ms) VALUES (?, ?, ?, ?, ?, ?, 100)",
+        (
+            "snap",
+            "hook",
+            "POST /hook HTTP/1.1\n\n{{join keys \",\"}}",
+            "SELECT id AS _key FROM items",
+            250u32,
+            steps.to_string(),
+        ),
+    )
+    .await;
+    db.trigger("snap", "items", Some("{{new.id}}"), None).await;
+    // The live rule owns the keys written during the reset window: its own table and
+    // key range keep the `items` accounting clean and give the window its own traffic.
+    join_rule(&db, "live", "hook", "orders").await;
+
+    bulk_items(&db, 1, total).await;
+    let (dsn_main, dsn_bin, dsn_q) = (
+        via(&root, mainp.addr(), &db.schema),
+        via(&root, binp.addr(), &db.schema),
+        via(&root, qp.addr(), &db.schema),
+    );
+    let mut lazy = Lazy::start(
+        "p2_sigkill_during_reset",
+        &db,
+        &proxy_env(&dsn_main, &dsn_bin, &dsn_q),
+        Some(log.clone()),
+    );
+    ready_or_skip!(lazy, 60);
+    let sp = Sampler::start(&db, log.clone());
+    sp.add_proxy(&mainp);
+    sp.add_proxy(&binp);
+    sp.add_proxy(&qp);
+    sp.add_log(&lazy.log_path);
+
+    // The precondition the design states: the engine must be genuinely live before the
+    // fault — every seeded row delivered once, and no reset already in progress (an
+    // old `running:` row would turn this seed into a resume test nobody asked for).
+    let cp0 = binlog_end(&db).await;
+    db.tick().await;
+    sp.add_phase("snap", "seeded rows", cp0.clone(), keyset(1, total), &mock);
+    drain(&sp, &lazy, &db, "snap", cp0.clone(), 180).await;
+    let before = db
+        .status("snap")
+        .await
+        .expect("snap row after the first drain");
+    assert!(
+        !before.2.starts_with("running") && !before.2.starts_with("pending"),
+        "a reset was already in progress before the fault: reset_state = {:?}",
+        before.2
+    );
+
+    // The operator's lever, pulled the normal way: an UPDATE of the rule row. The delay
+    // is armed first so the snapshot step is slow enough to observe and interrupt.
+    mock.delay(300, 3000);
+    log.add("operator requests a reset: reset_requested = 1");
+    db.exec("UPDATE lazy_wire_fire_rule SET reset_requested = 1 WHERE name = 'snap'")
+        .await;
+    let hits0 = mock_path_hits(&mock, "/snap");
+    let (state_at_gate, hits_at_gate) = wait_for(
+        Duration::from_secs(90),
+        "the reset to be observed in flight (the row says pending/running) with the \
+         snapshot step's own `/snap` calls at the mock advancing",
+        || async {
+            let r = db.status("snap").await.unwrap_or_default();
+            let hits = mock_path_hits(&mock, "/snap");
+            // Which line the row carries is the persist cadence's choice: `start_reset`
+            // marks the row dirty at `pending:` and `drive_reset` rewrites the column
+            // in memory without ever setting the dirty flag again (`src/engine.rs`), so
+            // a poll sees `pending:` or a `running:` frozen wherever the step had got
+            // to. The strongest mid-step observation is therefore the step's own calls
+            // landing at the application, which is what `hits > hits0` counts; the row
+            // standing on a live reset is what ties those calls to this flip.
+            let s = &r.2;
+            let inside = s.starts_with("pending:") || s.starts_with("running:");
+            (inside && hits > hits0).then(|| (s.clone(), hits))
+        },
+    )
+    .await;
+    let progress = reset_progress(&state_at_gate);
+    if let Some((_, _, _, _done, total_keys)) = &progress {
+        assert_eq!(
+            *total_keys, total as u64,
+            "the snapshot step must walk every row of the table, not a part of it"
+        );
+    }
+    assert_eq!(
+        reset_flag(&db, "snap").await,
+        Some(1),
+        "the kill must happen while the operator's flag is still set — the engine \
+         clears it only when the reset finishes"
+    );
+    let snap_hits_before = mock_path_hits(&mock, "/snap");
+    assert!(
+        snap_hits_before > hits0,
+        "the snapshot step had produced no new call at the mock when the kill was about \
+         to land ({hits0} calls before the flag, {snap_hits_before} after): the step was \
+         never observed running, and a kill outside it would test nothing"
+    );
+    assert!(
+        snap_hits_before < hits0 + total as usize / 250,
+        "the first child had already answered the whole snapshot ({snap_hits_before} calls, \
+         all {} batches) before the kill: the step was not in flight, and a kill after it \
+         would test nothing",
+        total as usize / 250
+    );
+
+    // Work written between the reset's start and the crash — the keys whose delivery
+    // after the restart is the point of the seed.
+    log.add(format!(
+        "killing child 1 mid-snapshot (row `{state_at_gate}`, {snap_hits_before} step calls \
+         answered at the mock), with orders 10001..=10100 written during the reset"
+    ));
+    bulk_orders(&db, 10_001, 10_100).await;
+    let cp_live1 = binlog_end(&db).await;
+    db.tick().await;
+    sp.add_phase(
+        "live",
+        "keys written during the reset",
+        cp_live1.clone(),
+        keyset(10_001, 10_100),
+        &mock,
+    );
+    lazy.kill();
+
+    // The restart finds the same unfinished state in the rule row (the flag is still 1)
+    // and in the status row (`running: step 2/2 ...`), and must run the reset to its
+    // end — from the beginning — before anything is believed delivered.
+    let mut lazy2 = Lazy::start(
+        "p2_sigkill_during_reset",
+        &db,
+        &proxy_env(&dsn_main, &dsn_bin, &dsn_q),
+        Some(log.clone()),
+    );
+    ready_or_skip!(lazy2, 60);
+    sp.add_log(&lazy2.log_path);
+    let starts: Vec<String> = lazy2.log_lines_matching("reset steps start");
+    assert!(
+        !starts.is_empty(),
+        "the restarted child started no reset at all: the rule row still said \
+         reset_requested = 1 and the status row still said `running:`, so it had to \
+         ({:?})",
+        db.status("snap").await.map(|r| r.2)
+    );
+    let saved = lazy2.log_lines_matching("starting from the saved positions");
+    assert!(
+        !saved.is_empty(),
+        "the restarted child did not boot on the saved positions: {:?}",
+        lazy2.log_path
+    );
+    // It does not resume the step where it stopped — the interrupted reset starts over,
+    // so the step posts the whole table again: the first child answered at most the
+    // chunks it got to (the gate saw `{done}`), and the second owes all 20 batches.
+    wait_for(
+        Duration::from_secs(120),
+        "the crashed reset to finish on the second child (reset_state `done:`)",
+        || async {
+            let r = db.status("snap").await.unwrap_or_default();
+            r.2.starts_with("done:").then_some(())
+        },
+    )
+    .await;
+    let snap_hits = mock_path_hits(&mock, "/snap");
+    assert!(
+        snap_hits >= snap_hits_before + total as usize / 250,
+        "the snapshot step produced only {} `/snap` calls across the crash ({snap_hits_before} \
+         before the kill): the restarted child must re-walk the whole table \
+         ({total} keys in batches of 250), not half of it",
+        snap_hits
+    );
+    let done_lines = lazy2.log_lines_matching("reset steps done");
+    assert!(
+        !done_lines.is_empty(),
+        "the status row says done but the child never logged it: {:?}",
+        lazy2.log_path
+    );
+    // The operator's request is answered, so the engine clears the flag itself.
+    wait_for(
+        Duration::from_secs(30),
+        "the engine to clear the operator's reset_requested flag after finishing",
+        || async { (reset_flag(&db, "snap").await == Some(0)).then_some(()) },
+    )
+    .await;
+
+    // And the window's work arrives: the keys written during the reset (still unconfirmed
+    // when the child died) and everything written after, each exactly once — the sampler
+    // has policed P4 across the kill (its fault events are in the log), and P1-style
+    // byte-exact resume is P1's own claim; here the boot line above is the guard that
+    // the second child really started from the saved positions and not from the tail.
+    bulk_orders(&db, 10_101, 10_200).await;
+    let cp_live2 = binlog_end(&db).await;
+    db.tick().await;
+    sp.add_phase(
+        "live",
+        "keys written after the reset",
+        cp_live2.clone(),
+        keyset(10_101, 10_200),
+        &mock,
+    );
+    drain(&sp, &lazy2, &db, "live", cp_live2.clone(), 120).await;
+    sp.check();
+    assert_all_keys(&mock, 10_001, 10_200, "P2 live (mid-reset window)");
+    assert_all_keys(&mock, 1, total, "P2 snapshot rows");
+    let (delivered, repeated) = delivery_report(&mock);
+    let at = progress
+        .map(|(_, _, _, d, t)| format!("{d}/{t} keys"))
+        .unwrap_or_else(|| format!("{hits_at_gate} step calls answered (row `{state_at_gate}`)"));
+    eprintln!(
+        "P2: killed mid-snapshot at {at}; /snap calls={snap_hits} \
+         ({snap_hits_before} before the kill, the rest is the second child's re-walk), \
+         deliveries={delivered} with {repeated} keys repeated across the kill window, \
+         200 live keys delivered through the crash"
+    );
+    assert_no_undelivered(&lazy);
+    assert_no_undelivered(&lazy2);
+    lazy2.kill();
+    sp.stop();
+}
+
+// ------------------------------------------------------------------------ P2b reset resume
+
+/// P2b (the resume half of P2): the same operator request and the same SIGKILL, but a rule
+/// whose reset is four steps — an announcement and three `for_each` snapshot steps of 10
+/// batches each over the 1 000 `items` keys (`batch_max_keys` = 100), each step posting to
+/// its own path. The kill is gated on the PERSISTED row standing on `running: step 3/4
+/// fp<digest> snapB: …` with that step's own calls advancing: a step advances only on
+/// answered chunks
+/// (`on_done`), and a persisted line never runs ahead of the walk, so at that gate the
+/// announcement and `snapA` were answered to their last batch. The restarted child must
+/// continue the run there — no further `/reset-announce` and no further `/snapA` call from
+/// it (the two counters that a walk-from-step-1 recovery moves: this is the assertion that
+/// reads red on main), the interrupted `snapB` re-walked whole because its key set died with
+/// the process (at-least-once), `snapC` run, the row finishing `done:` with the flag cleared
+/// by the engine, and every `items` key delivered at least once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn p2b_sigkill_during_requested_reset_resumes_the_saved_step() {
+    let root = need_db!();
+    let db = Db::fresh(&root, "chaos_p2b").await;
+    chaos_shop(&db).await;
+    let log = FaultLog::new();
+    let mock = Mock::start().await;
+    mock.set_fault_log(log.clone());
+    mock.tag("p2b-reset");
+    let host = server_addr(&root);
+    let mainp = FaultProxy::start(&host, "main", Some(log.clone())).await;
+    let binp = FaultProxy::start(&host, "binlog", Some(log.clone())).await;
+    let qp = FaultProxy::start(&host, "query", Some(log.clone())).await;
+    db.target("hook", "http", &mock.url(), None, "{}").await;
+
+    // Four steps, three of them chunked: the two chunk counts the resumed child must not
+    // repeat are the finished step's own (10 `/snapA` calls per walk), and the count it must
+    // owe in full is the interrupted step's (10 more `/snapB` calls).
+    let total = 1_000;
+    let batch = 100u32;
+    let chunks = (total / batch) as usize;
+    let steps = serde_json::json!([
+        {
+            "name": "announce",
+            "once": true,
+            "template": "POST /reset-announce HTTP/1.1\n\n"
+        },
+        {
+            "name": "snapA",
+            "for_each": "snapshot",
+            "template": "POST /snapA HTTP/1.1\n\n{{join keys \",\"}}"
+        },
+        {
+            "name": "snapB",
+            "for_each": "snapshot",
+            "template": "POST /snapB HTTP/1.1\n\n{{join keys \",\"}}"
+        },
+        {
+            "name": "snapC",
+            "for_each": "snapshot",
+            "template": "POST /snapC HTTP/1.1\n\n{{join keys \",\"}}"
+        }
+    ]);
+    db.exec_params(
+        "INSERT INTO lazy_wire_fire_rule (name, target, template, snapshot_keys_sql, \
+         batch_max_keys, reset_steps, debounce_ms) VALUES (?, ?, ?, ?, ?, ?, 100)",
+        (
+            "snapr",
+            "hook",
+            "POST /hook HTTP/1.1\n\n{{join keys \",\"}}",
+            "SELECT id AS _key FROM items",
+            batch,
+            steps.to_string(),
+        ),
+    )
+    .await;
+    db.trigger("snapr", "items", Some("{{new.id}}"), None).await;
+
+    bulk_items(&db, 1, total).await;
+    let (dsn_main, dsn_bin, dsn_q) = (
+        via(&root, mainp.addr(), &db.schema),
+        via(&root, binp.addr(), &db.schema),
+        via(&root, qp.addr(), &db.schema),
+    );
+    let mut lazy = Lazy::start(
+        "p2b_sigkill_during_requested_reset",
+        &db,
+        &proxy_env(&dsn_main, &dsn_bin, &dsn_q),
+        Some(log.clone()),
+    );
+    ready_or_skip!(lazy, 60);
+
+    // P2's precondition, taken the same way: the engine genuinely live, the first start's
+    // reset drained to `done:` with every step answered, and no reset in progress — an old
+    // `running:` row would turn the fault below into a resume nobody asked for.
+    wait_for(
+        Duration::from_secs(120),
+        "the first start's reset to finish (row `done:`, every step answered)",
+        || async {
+            let r = db.status("snapr").await.unwrap_or_default();
+            let walked = mock_path_hits(&mock, "/reset-announce") >= 1
+                && mock_path_hits(&mock, "/snapA") >= chunks
+                && mock_path_hits(&mock, "/snapB") >= chunks
+                && mock_path_hits(&mock, "/snapC") >= chunks;
+            (r.2.starts_with("done:") && walked).then_some(())
+        },
+    )
+    .await;
+    let before = db.status("snapr").await.expect("row after the first drain");
+    assert!(
+        !before.2.starts_with("running") && !before.2.starts_with("pending"),
+        "a reset was already in progress before the fault: reset_state = {:?}",
+        before.2
+    );
+
+    // The operator's lever, pulled the normal way, with the mock slow enough that the walk
+    // is a window the kill can be seen to land inside.
+    mock.delay(300, 3000);
+    log.add("operator requests a reset: reset_requested = 1");
+    db.exec("UPDATE lazy_wire_fire_rule SET reset_requested = 1 WHERE name = 'snapr'")
+        .await;
+
+    // The gate: the persisted row itself standing on step 3/4 — the third step's listing and
+    // batches are the only thing that can put it there — with that step's calls at the mock
+    // advancing. The row is written by the engine's own persist (every answered chunk marks
+    // it dirty), so this is a condition, not a sleep.
+    let snapb0 = mock_path_hits(&mock, "/snapB");
+    let (state_at_gate, snapb_at_gate) = wait_for(
+        Duration::from_secs(120),
+        "the persisted row to stand on `running: step 3/4 fp… snapB` with the step's calls advancing",
+        || async {
+            let r = db.status("snapr").await.unwrap_or_default();
+            let hits = mock_path_hits(&mock, "/snapB");
+            let inside = r.2.starts_with("running: step 3/4 ") && r.2.contains(" snapB: ");
+            (inside && hits > snapb0).then(|| (r.2.clone(), hits))
+        },
+    )
+    .await;
+    // The line a waiting chunk leaves in memory (the loop-top form, `drive_reset`) is what
+    // the persist cadence usually catches; accept it, and require the counts only when the
+    // batches form is what stood. Between the counter and the name sits the fingerprint
+    // digest token, so the name is matched as a word, not right after the counter.
+    assert!(
+        state_at_gate.starts_with("running: step 3/4 ")
+            && state_at_gate.contains(" snapB: ")
+            && reset_progress(&state_at_gate).is_none_or(|(step, n, name, _done, tot)| step == 3
+                && n == 4
+                && name == "snapB"
+                && tot == total as u64),
+        "the gate row must be the step-3 progress line of a full walk: {state_at_gate:?}"
+    );
+    assert_eq!(
+        reset_flag(&db, "snapr").await,
+        Some(1),
+        "the kill must happen while the operator's flag is still set — the engine clears \
+         it only when the reset finishes"
+    );
+    // What the gate has proven about the steps before it, read as counters: the requested
+    // run answered the announcement and all 10 `snapA` batches (its walk passed them — a
+    // step advances only on answered chunks).
+    let ann_frozen = mock_path_hits(&mock, "/reset-announce");
+    let snapa_frozen = mock_path_hits(&mock, "/snapA");
+    let snapc_gate = mock_path_hits(&mock, "/snapC");
+    assert_eq!(
+        snapa_frozen,
+        2 * chunks,
+        "the requested run had not answered the finished step's 10 batches at the gate \
+         ({snapa_frozen} `/snapA` calls, counting the first start's walk): the gate row did \
+         not stand on step 3 of a walk that had passed snapA"
+    );
+    assert_eq!(
+        ann_frozen, 2,
+        "the requested run had not answered the announcement at the gate: {ann_frozen}"
+    );
+
+    log.add(format!(
+        "killing child 1 mid-snapB (row `{state_at_gate}`, step calls at the gate: \
+         /snapA={snapa_frozen} /snapB={snapb_at_gate} /snapC={snapc_gate})"
+    ));
+    lazy.kill();
+
+    // The restart finds the flag still 1 and the row still on the interrupted step: the run
+    // that was serving that request continues at its step.
+    let mut lazy2 = Lazy::start(
+        "p2b_sigkill_during_requested_reset",
+        &db,
+        &proxy_env(&dsn_main, &dsn_bin, &dsn_q),
+        Some(log.clone()),
+    );
+    ready_or_skip!(lazy2, 60);
+    assert!(
+        !lazy2.log_lines_matching("reset steps start").is_empty(),
+        "the restarted child started no reset at all: the rule row still said \
+         reset_requested = 1 and the status row still said `running:`, so it had to \
+         ({:?})",
+        db.status("snapr").await.map(|r| r.2)
+    );
+    assert!(
+        !lazy2
+            .log_lines_matching("starting from the saved positions")
+            .is_empty(),
+        "the restarted child did not boot on the saved positions: {:?}",
+        lazy2.log_path
+    );
+    wait_for(
+        Duration::from_secs(180),
+        "the resumed reset to finish (status row `done:`)",
+        || async {
+            let r = db.status("snapr").await.unwrap_or_default();
+            r.2.starts_with("done:").then_some(())
+        },
+    )
+    .await;
+    assert!(
+        !lazy2.log_lines_matching("reset steps done").is_empty(),
+        "the status row says done but the child never logged it: {:?}",
+        lazy2.log_path
+    );
+    wait_for(
+        Duration::from_secs(30),
+        "the engine to clear the operator's reset_requested flag after finishing",
+        || async { (reset_flag(&db, "snapr").await == Some(0)).then_some(()) },
+    )
+    .await;
+
+    // THE proof, both read on counters the gate froze: the finished steps were not re-walked
+    // (a walk-from-step-1 recovery moves both of these), and the interrupted step re-ran
+    // whole. The chunk counts across the kill drop to the remaining steps, not the full one.
+    let snapa_after = mock_path_hits(&mock, "/snapA");
+    assert_eq!(
+        snapa_after, snapa_frozen,
+        "the restarted child re-sent the finished snapA step: {snapa_frozen} `/snapA` calls \
+         stood answered at the kill, {snapa_after} after the reset finished — the row still \
+         carried the request the saved run was serving, so its steps before the interrupted \
+         one had been target-confirmed and owe no second send"
+    );
+    let ann_after = mock_path_hits(&mock, "/reset-announce");
+    assert_eq!(
+        ann_after, ann_frozen,
+        "the restarted child re-sent the finished announcement step: {ann_frozen} calls at \
+         the kill, {ann_after} after"
+    );
+    let snapb_after = mock_path_hits(&mock, "/snapB");
+    assert!(
+        snapb_after >= snapb_at_gate + chunks,
+        "the interrupted step must be re-sent whole from its beginning ({chunks} batches): \
+         {snapb_at_gate} `/snapB` calls at the gate, {snapb_after} at done"
+    );
+    let snapc_after = mock_path_hits(&mock, "/snapC");
+    assert!(
+        snapc_after >= snapc_gate + chunks,
+        "the step after the interrupted one never ran: {snapc_gate} `/snapC` calls at the \
+         gate, {snapc_after} at done"
+    );
+    // The line the resume itself prints (`add_rule`, engine.rs), read last so the chunk
+    // counts above are what fails a walk-from-step-1 recovery.
+    assert!(
+        !lazy2
+            .log_lines_matching("reset steps resume at step")
+            .is_empty(),
+        "the restarted child logged no resume of the saved run: {:?}",
+        lazy2.log_path
+    );
+    assert_all_keys(&mock, 1, total, "P2b snapshot rows");
+    eprintln!(
+        "P2b: killed mid-snapB at `{state_at_gate}`; the restarted child resumed at step 3 \
+         (finished steps added 0 calls: /reset-announce {ann_frozen}->{ann_after}, /snapA \
+         {snapa_frozen}->{snapa_after}; interrupted + trailing steps answered {} /snapB and \
+         {} /snapC calls across the kill)",
+        snapb_after - snapb_at_gate,
+        snapc_after - snapc_gate
+    );
+    assert_no_undelivered(&lazy);
+    assert_no_undelivered(&lazy2);
+    lazy2.kill();
+}
+
+// ------------------------------------------------------------------------ P2c unrequested reset resume
+
+/// P2c (the resume half of the runs that started on their own): P2b's four steps, the same
+/// paths and chunk counts — but no operator request anywhere. The reset is the first start's
+/// own walk: the rule row stands in the table before the child ever starts, and the reason
+/// `choose_start` writes is "first start". The kill lands mid the third step once the rule
+/// and the instance rows are persisted — the restart must boot on their positions, which is
+/// the one thing the resume leans on (the rows are the rule's confirmed point, and the
+/// crashed child wrote them itself: nothing unconfirmed sits below them, `rule_pos` floors
+/// the persisted position at the core's oldest unflushed mark). The restarted child must
+/// continue the run there — no further `/reset-announce` and no further `/snapA` call from
+/// it (the two counters a walk-from-step-1 recovery moves: these read red on main), the
+/// interrupted `snapB` re-walked whole because its key set died with the process
+/// (at-least-once), `snapC` run, the row finishing `done:` — the proof P2b holds for the
+/// requested run, held now for one that started on its own. A boot that loses the rule's
+/// continuity again refuses this resume (no candidate, no `skip_until`, fresh step-0 run);
+/// that direction is P2's claim.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn p2c_sigkill_during_unrequested_reset_resumes_the_saved_step() {
+    let root = need_db!();
+    let db = Db::fresh(&root, "chaos_p2c").await;
+    chaos_shop(&db).await;
+    let log = FaultLog::new();
+    let mock = Mock::start().await;
+    mock.set_fault_log(log.clone());
+    mock.tag("p2c-reset");
+    let host = server_addr(&root);
+    let mainp = FaultProxy::start(&host, "main", Some(log.clone())).await;
+    let binp = FaultProxy::start(&host, "binlog", Some(log.clone())).await;
+    let qp = FaultProxy::start(&host, "query", Some(log.clone())).await;
+    db.target("hook", "http", &mock.url(), None, "{}").await;
+
+    // P2b's four steps, three of them chunked: the two chunk counts the resumed child must
+    // not repeat are the finished step's own (10 `/snapA` calls per walk), and the count it
+    // must owe in full is the interrupted step's (10 more `/snapB` calls). The row carries
+    // no request: this walk is the boot's own.
+    let total = 1_000;
+    let batch = 100u32;
+    let chunks = (total / batch) as usize;
+    let steps = serde_json::json!([
+        {
+            "name": "announce",
+            "once": true,
+            "template": "POST /reset-announce HTTP/1.1\n\n"
+        },
+        {
+            "name": "snapA",
+            "for_each": "snapshot",
+            "template": "POST /snapA HTTP/1.1\n\n{{join keys \",\"}}"
+        },
+        {
+            "name": "snapB",
+            "for_each": "snapshot",
+            "template": "POST /snapB HTTP/1.1\n\n{{join keys \",\"}}"
+        },
+        {
+            "name": "snapC",
+            "for_each": "snapshot",
+            "template": "POST /snapC HTTP/1.1\n\n{{join keys \",\"}}"
+        }
+    ]);
+    db.exec_params(
+        "INSERT INTO lazy_wire_fire_rule (name, target, template, snapshot_keys_sql, \
+         batch_max_keys, reset_steps, debounce_ms) VALUES (?, ?, ?, ?, ?, ?, 100)",
+        (
+            "snapu",
+            "hook",
+            "POST /hook HTTP/1.1\n\n{{join keys \",\"}}",
+            "SELECT id AS _key FROM items",
+            batch,
+            steps.to_string(),
+        ),
+    )
+    .await;
+    db.trigger("snapu", "items", Some("{{new.id}}"), None).await;
+
+    // The rows are seeded before the child ever starts: they are older than any position
+    // the stream could replay from, and the snapshot steps' own reads are their only
+    // coverage — the exact shape that would lose keys if a restart skipped finished steps
+    // it could not vouch for.
+    bulk_items(&db, 1, total).await;
+    // The mock is slow before the first walk begins: every answered chunk costs 600 ms, so
+    // a ten-chunk step runs some six seconds — wider than the five-second persist cycle —
+    // and the kill can be *seen* to land inside the step.
+    mock.delay(600, 3000);
+
+    let (dsn_main, dsn_bin, dsn_q) = (
+        via(&root, mainp.addr(), &db.schema),
+        via(&root, binp.addr(), &db.schema),
+        via(&root, qp.addr(), &db.schema),
+    );
+    let mut lazy = Lazy::start(
+        "p2c_sigkill_during_unrequested_reset",
+        &db,
+        &proxy_env(&dsn_main, &dsn_bin, &dsn_q),
+        Some(log.clone()),
+    );
+    ready_or_skip!(lazy, 60);
+
+    // The gate, read as P2b reads it: the persisted row standing on step 3/4 with the
+    // third step's own calls advancing — plus the two positions the resume needs, both
+    // status rows written. A "first start" boot claimed no position to begin with: only
+    // what the crashed child persisted itself can keep the restart's replay at or below
+    // every unconfirmed change, and these rows are that persisted word.
+    let (state_at_gate, snapb_at_gate) = wait_for(
+        Duration::from_secs(180),
+        "the first start's reset to stand on `running: step 3/4 fp… snapB` in the persisted \
+         row with the step's calls advancing and both status rows written",
+        || async {
+            let r = db.status("snapu").await.unwrap_or_default();
+            let star = db.status("*").await.unwrap_or_default();
+            let hits = mock_path_hits(&mock, "/snapB");
+            let inside = r.2.starts_with("running: step 3/4 ") && r.2.contains(" snapB: ");
+            let saved = !r.0.is_empty() && r.1 > 0 && !star.0.is_empty() && star.1 > 0;
+            (inside && saved && hits > 0).then(|| (r.2.clone(), hits))
+        },
+    )
+    .await;
+    // The batches form is what the persist cadence usually catches; the loop-top form is
+    // equally a step-3 line, and the counter only checks when keys are there to check.
+    assert!(
+        state_at_gate.starts_with("running: step 3/4 ")
+            && state_at_gate.contains(" snapB: ")
+            && reset_progress(&state_at_gate).is_none_or(|(step, n, name, _done, tot)| step == 3
+                && n == 4
+                && name == "snapB"
+                && tot == total as u64),
+        "the gate row must be the step-3 progress line of a full walk: {state_at_gate:?}"
+    );
+    assert_eq!(
+        reset_flag(&db, "snapu").await,
+        Some(0),
+        "this seed never asks for a reset — the walk under the kill must be the boot's own, \
+         not the operator's"
+    );
+    // What the gate has proven about the steps before it, read as counters: the walk
+    // answered the announcement and all 10 `snapA` batches (a step advances only on
+    // answered chunks, so its passing step 3 is the proof).
+    let ann_frozen = mock_path_hits(&mock, "/reset-announce");
+    let snapa_frozen = mock_path_hits(&mock, "/snapA");
+    let snapc_gate = mock_path_hits(&mock, "/snapC");
+    assert_eq!(
+        snapa_frozen, chunks,
+        "the first start's walk had not answered the finished step's 10 batches at the gate \
+         ({snapa_frozen} `/snapA` calls): the gate row did not stand on step 3 of a walk that \
+         had passed snapA"
+    );
+    assert_eq!(
+        ann_frozen, 1,
+        "the first start's walk had not answered the announcement at the gate: {ann_frozen}"
+    );
+
+    log.add(format!(
+        "killing child 1 mid-snapB of the first start's own reset (row `{state_at_gate}`, \
+         step calls at the gate: /snapA={snapa_frozen} /snapB={snapb_at_gate} \
+         /snapC={snapc_gate})"
+    ));
+    lazy.kill();
+
+    // The restart finds the row still on the interrupted step and no request in the rule
+    // row: the boot takes the run up as its own carry-over and continues it at its step.
+    let mut lazy2 = Lazy::start(
+        "p2c_sigkill_during_unrequested_reset",
+        &db,
+        &proxy_env(&dsn_main, &dsn_bin, &dsn_q),
+        Some(log.clone()),
+    );
+    ready_or_skip!(lazy2, 60);
+    assert!(
+        !lazy2.log_lines_matching("reset steps start").is_empty(),
+        "the restarted child started no reset at all: the status row still said `running:`, \
+         so it had to ({:?})",
+        db.status("snapu").await.map(|r| r.2)
+    );
+    assert!(
+        !lazy2
+            .log_lines_matching("first start (resumed after restart)")
+            .is_empty(),
+        "the restarted child did not take the crashed run up as the boot's carry-over: {:?}",
+        lazy2.log_path
+    );
+    assert!(
+        !lazy2
+            .log_lines_matching("starting from the saved positions")
+            .is_empty(),
+        "the restarted child did not boot on the saved positions — the resume reads a rule \
+         that kept its position, and a boot that lost it again would have replayed from the \
+         tail: {:?}",
+        lazy2.log_path
+    );
+    wait_for(
+        Duration::from_secs(180),
+        "the resumed reset to finish (status row `done:`)",
+        || async {
+            let r = db.status("snapu").await.unwrap_or_default();
+            r.2.starts_with("done:").then_some(())
+        },
+    )
+    .await;
+    assert!(
+        !lazy2.log_lines_matching("reset steps done").is_empty(),
+        "the status row says done but the child never logged it: {:?}",
+        lazy2.log_path
+    );
+
+    // THE proof, both read on counters the gate froze: the finished steps were not
+    // re-walked (a walk-from-step-1 recovery moves both of these), and the interrupted
+    // step re-ran whole. The chunk counts across the kill drop to the remaining steps, not
+    // the full one.
+    let snapa_after = mock_path_hits(&mock, "/snapA");
+    assert_eq!(
+        snapa_after, snapa_frozen,
+        "the restarted child re-sent the finished snapA step: {snapa_frozen} `/snapA` calls \
+         stood answered at the kill, {snapa_after} after the reset finished — the rule kept \
+         its position and the row carried this very def, so the steps before the interrupted \
+         one had been target-confirmed and owe no second send"
+    );
+    let ann_after = mock_path_hits(&mock, "/reset-announce");
+    assert_eq!(
+        ann_after, ann_frozen,
+        "the restarted child re-sent the finished announcement step: {ann_frozen} calls at \
+         the kill, {ann_after} after"
+    );
+    let snapb_after = mock_path_hits(&mock, "/snapB");
+    assert!(
+        snapb_after >= snapb_at_gate + chunks,
+        "the interrupted step must be re-sent whole from its beginning ({chunks} batches): \
+         {snapb_at_gate} `/snapB` calls at the gate, {snapb_after} at done"
+    );
+    let snapc_after = mock_path_hits(&mock, "/snapC");
+    assert!(
+        snapc_after >= snapc_gate + chunks,
+        "the step after the interrupted one never ran: {snapc_gate} `/snapC` calls at the \
+         gate, {snapc_after} at done"
+    );
+    // The line the resume itself prints (`choose_start`, engine.rs), read last so the
+    // chunk counts above are what fails a walk-from-step-1 recovery.
+    assert!(
+        !lazy2
+            .log_lines_matching("reset steps resume at step")
+            .is_empty(),
+        "the restarted child logged no resume of the saved run: {:?}",
+        lazy2.log_path
+    );
+    assert_all_keys(&mock, 1, total, "P2c snapshot rows");
+    eprintln!(
+        "P2c: killed mid-snapB of the first start's own reset at `{state_at_gate}`; the \
+         restarted child resumed at step 3 (finished steps added 0 calls: /reset-announce \
+         {ann_frozen}->{ann_after}, /snapA {snapa_frozen}->{snapa_after}; interrupted and \
+         trailing steps answered {} /snapB and {} /snapC calls across the kill)",
+        snapb_after - snapb_at_gate,
+        snapc_after - snapc_gate
+    );
+    assert_no_undelivered(&lazy);
+    assert_no_undelivered(&lazy2);
+    lazy2.kill();
+}
+
+// ------------------------------------------------------------------------ P3 SIGTERM
+
+/// P3 (design §2): the cheap shutdown control. The engine takes a SIGTERM while a batch
+/// is demonstrably in flight at the target (the mock is answering 1 500 ms late and has
+/// already taken the phase-3 request), and the stop-grace budget is `LAZYWF_STOP_GRACE_MS
+/// = 3000` (`fault::Lazy::start`). This is the only place the suite asserts the *exit
+/// code*: a chaos restart by SIGKILL never has one.
+///
+/// Properties, each with the assertion that says it:
+/// * `Stop::Exited(0)` — not a signal death, not nonzero (P3's exit-code half);
+/// * the stop took longer than the in-flight call's remaining wait (the engine really
+///   waited for the running action) and well inside the grace plus slack;
+/// * the child logged `shutdown requested` and `stopped` as JSON lines (the shutdown
+///   path ran, in order, on its own);
+/// * the in-flight batch was delivered exactly once and its keys survived into the next
+///   child — which is asserted behaviourally: the restarted child boots on
+///   `starting from the saved positions` at the saved row and replays nothing (every
+///   key of the run, 1..=301, counted exactly once at the mock).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn p3_graceful_sigterm() {
+    let root = need_db!();
+    let db = Db::fresh(&root, "chaos_p3").await;
+    chaos_shop(&db).await;
+    let log = FaultLog::new();
+    let mock = Mock::start().await;
+    mock.set_fault_log(log.clone());
+    mock.tag("p3-term");
+    let host = server_addr(&root);
+    let mainp = FaultProxy::start(&host, "main", Some(log.clone())).await;
+    let binp = FaultProxy::start(&host, "binlog", Some(log.clone())).await;
+    let qp = FaultProxy::start(&host, "query", Some(log.clone())).await;
+    db.target("hook", "http", &mock.url(), None, "{}").await;
+    join_rule(&db, "o", "hook", "orders").await;
+    let (dsn_main, dsn_bin, dsn_q) = (
+        via(&root, mainp.addr(), &db.schema),
+        via(&root, binp.addr(), &db.schema),
+        via(&root, qp.addr(), &db.schema),
+    );
+    let mut lazy = Lazy::start(
+        "p3_graceful_sigterm",
+        &db,
+        &proxy_env(&dsn_main, &dsn_bin, &dsn_q),
+        Some(log.clone()),
+    );
+    ready_or_skip!(lazy, 60);
+    let sp = Sampler::start(&db, log.clone());
+    sp.add_proxy(&mainp);
+    sp.add_proxy(&binp);
+    sp.add_proxy(&qp);
+    sp.add_log(&lazy.log_path);
+
+    // Two phases drain normally first: the saved position the next child must find.
+    for phase in 0..2u32 {
+        let (from, to) = (1 + phase * 100, (phase + 1) * 100);
+        bulk_orders(&db, from, to).await;
+        let cp = binlog_end(&db).await;
+        db.tick().await;
+        sp.add_phase(
+            "o",
+            &format!("phase {}", phase + 1),
+            cp.clone(),
+            keyset(from, to),
+            &mock,
+        );
+        drain(&sp, &lazy, &db, "o", cp.clone(), 60).await;
+    }
+
+    // The in-flight window: every request is answered 1 500 ms after it arrives, inside
+    // the target's own 3 000 ms timeout (a late-but-complete answer is still a delivery)
+    // and inside the stop grace. SIGTERM may only be sent once the mock has *taken* the
+    // phase-3 request and the rule is still unconfirmed — an event, never a sleep.
+    mock.delay(1_500, 3_000);
+    bulk_orders(&db, 201, 300).await;
+    let cp3 = binlog_end(&db).await;
+    db.tick().await;
+    sp.add_phase(
+        "o",
+        "phase 3 (in flight at the signal)",
+        cp3.clone(),
+        keyset(201, 300),
+        &mock,
+    );
+    wait_for(
+        Duration::from_secs(60),
+        "the phase-3 flush to be in flight at the mock (taken, unanswered, firing)",
+        || async {
+            let in_flight = mock
+                .requests()
+                .iter()
+                .any(|r| r.path == "/hook" && r.body.split(',').any(|k| k.trim() == "201"));
+            let row = db.status("o").await.map(|(f, p, _, _)| (f, p));
+            let firing = lazy.status().await["rules"]["o"]["firing"].as_bool() == Some(true);
+            (in_flight && firing && row.is_some_and(|r| r < cp3.clone())).then_some(())
+        },
+    )
+    .await;
+    log.add("SIGTERM sent while the phase-3 batch is in flight at the mock");
+    let t_stop = Instant::now();
+    let stop = lazy.term().await;
+    let elapsed = t_stop.elapsed();
+    if stop.is_environment_kill() {
+        eprintln!("P3: SKIPPED BY ENVIRONMENT — the harness's child was taken; see tmp/out/chaos/env-aborts.log");
+        return;
+    }
+    // The exit code, which only a clean shutdown has.
+    assert!(
+        matches!(stop, Stop::Exited(0)),
+        "P3: SIGTERM with an in-flight batch ended {stop:?}, not a clean exit 0"
+    );
+    // The running action was waited for, not abandoned: the mock answers 1 500 ms after
+    // the request arrives and the signal went out just after it did, so a stop that
+    // finished in a flash had not waited for the lane. And the whole stop fits inside
+    // the 3 000 ms grace with slack.
+    assert!(
+        elapsed >= Duration::from_millis(700),
+        "P3: the child exited {elapsed:?} after SIGTERM although the in-flight call was \
+         armed to answer 1 500 ms after arriving: the shutdown did not wait for the \
+         running action before persisting"
+    );
+    assert!(
+        elapsed <= Duration::from_millis(3_000 + 1_500),
+        "P3: the stop took {elapsed:?}, beyond the 3 000 ms stop grace plus 1 500 ms of \
+         harness slack — the engine ignored its deadline as much as a too-fast exit does"
+    );
+    // The child's own account of the shutdown, as JSON lines (`LAZYWF_LOG_FORMAT=json`).
+    let requested = lazy.log_lines_matching("shutdown requested");
+    assert_eq!(
+        requested.len(),
+        1,
+        "P3: {} `shutdown requested` lines (the watcher logs exactly one): {:?}",
+        requested.len(),
+        lazy.log_path
+    );
+    let v: serde_json::Value = serde_json::from_str(&requested[0]).expect("json log line");
+    assert_eq!(
+        v["fields"]["message"].as_str(),
+        Some("shutdown requested"),
+        "the line matching `shutdown requested` is not the watcher's message: {v}"
+    );
+    let stopped = lazy.log_lines_matching("\"stopped\"");
+    assert!(
+        stopped.iter().any(|l| {
+            serde_json::from_str::<serde_json::Value>(l)
+                .ok()
+                .filter(|v| v["fields"]["message"].as_str() == Some("stopped"))
+                .is_some()
+        }),
+        "P3: no `stopped` message after the lane drained: {:?}",
+        lazy.log_path
+    );
+    // The in-flight batch landed exactly once despite the signal — no lost and no
+    // double-sent answer on the shutdown path.
+    sp.check();
+    assert_all_keys(&mock, 1, 300, "P3 (in-flight batch delivered)");
+
+    // The position the next child resumes from: read after the clean exit, and the pair
+    // `choose_start` takes its minimum over (P1's reading).
+    db.tick().await;
+    wait_row_past(&db, "o", &cp3.clone(), 30).await;
+    let (pf, pp, _, _) = db.status("o").await.expect("rule row after the clean stop");
+    let (sf, spos) = instance_row(&db)
+        .await
+        .expect("instance row after the clean stop");
+    let (ef, ep) = if (sf.as_str(), spos) <= (pf.as_str(), pp) {
+        (sf.clone(), spos)
+    } else {
+        (pf.clone(), pp)
+    };
+
+    // The second child: boots on the saved positions and re-delivers nothing — the
+    // behavioural form of "the batch that confirmed before the exit was saved". One
+    // more key proves the child is really streaming (an absence asserted against a
+    // child that never woke would prove nothing), and then the exact-once count over
+    // the whole run is the replay check.
+    let mut lazy2 = Lazy::start(
+        "p3_graceful_sigterm",
+        &db,
+        &proxy_env(&dsn_main, &dsn_bin, &dsn_q),
+        Some(log.clone()),
+    );
+    ready_or_skip!(lazy2, 60);
+    sp.add_log(&lazy2.log_path);
+    let starts = lazy2.log_lines_matching("starting from the saved positions");
+    assert!(
+        !starts.is_empty(),
+        "the restarted child did not boot on the saved positions: {:?}",
+        lazy2.log_path
+    );
+    let line = starts.last().unwrap().clone();
+    let v: serde_json::Value = serde_json::from_str(&line).expect("json log line");
+    assert_eq!(
+        v["fields"]["position"].as_str(),
+        Some(format!("{ef}:{ep}").as_str()),
+        "the restarted child did not resume at the minimum of the two saved rows \
+         (instance {sf}:{spos}, rule {pf}:{pp})"
+    );
+    bulk_orders(&db, 301, 301).await;
+    let cp4 = binlog_end(&db).await;
+    db.tick().await;
+    sp.add_phase(
+        "o",
+        "phase 4 (second child)",
+        cp4.clone(),
+        keyset(301, 301),
+        &mock,
+    );
+    drain(&sp, &lazy2, &db, "o", cp4.clone(), 60).await;
+    sp.check();
+    assert_all_keys(&mock, 1, 301, "P3 (second child)");
+    let mut seen: BTreeMap<String, usize> = BTreeMap::new();
+    for (_, keys) in mock.deliveries() {
+        for k in keys {
+            *seen.entry(k).or_insert(0) += 1;
+        }
+    }
+    let replayed: Vec<String> = (1..=301)
+        .map(|i| i.to_string())
+        .filter(|k| seen.get(k).copied().unwrap_or(0) != 1)
+        .collect();
+    assert!(
+        replayed.is_empty(),
+        "P3: {} keys were not delivered exactly once across the graceful stop and restart \
+         (e.g. {:?}): a key whose flush confirmed before the SIGTERM must not be re-sent \
+         by the next child, and one that was lost has no excuse either",
+        replayed.len(),
+        replayed.iter().take(5).collect::<Vec<_>>()
+    );
+    eprintln!(
+        "P3: exit 0 in {elapsed:?} (stop grace 3 s, in-flight call 1.5 s), {} deliveries for \
+         301 keys, each exactly once; the next child resumed at {ef}:{ep}",
+        mock.delivery_count()
+    );
+    assert_no_undelivered(&lazy);
+    assert_no_undelivered(&lazy2);
+    lazy2.kill();
+    sp.stop();
+}
+
+// -------------------------------------------------------------------------- C1 combined
+
+/// The drain bound after the combined outage heals — measured, not guessed (design §3).
+/// Three runs on MySQL 8.4 (`tmp/out/lwf-worker-chaos-pr4/evidence/run-c1_target_down_while_source_flaps.rep{1,2,3}.log`)
+/// drained in 1.068 s, 1.082 s and 1.099 s; the bound is the measured figure with the
+/// headroom a loaded box needs, and the seed prints the elapsed drain so a regression in
+/// it stays visible. A heal that never lets the rules catch up is a hang this catches.
+const C1_DRAIN_BOUND_SECS: u64 = 60;
+
+/// C1 (design §2): the combined outage — the target is dead (`refuse`) for the whole
+/// window while the binlog dump port flaps (6 resets, the S3 storm), under a load that
+/// keeps both the key space and the versions moving: 6 × 250 write-once `orders`, 200
+/// `customers` rows inserted and then re-updated twice (the `id:version` key template,
+/// so every bump is a new key), and a sibling rule on healthy `items` traffic that must
+/// keep advancing while everything else burns. "Outage ≠ data loss" end to end.
+///
+/// Properties:
+/// * both faults are facts where they are performed — `flap_cuts`/`flap_resets` at the
+///   dump proxy (and its mode back to `live`), `refusals()` at the target proxy, and the
+///   stuck rules' `last_error` naming the refused port;
+/// * the stuck rules' rows stay pinned below their first unconfirmed checkpoint all
+///   window (the sampler's P2, checked here once per phase and at the end), while the
+///   sibling rule's row walks past the last checkpoint *through* the window — the
+///   combined claim that a dead target never waits for the stream and vice versa;
+/// * after the heal everything drains within the bound: every orders key, every
+///   `id:version` key, every sibling key, positions at or above their checkpoints, no
+///   key given up on (P5), and any redelivery inside the window sits between the
+///   storm's own fault events (P4).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn c1_target_down_while_source_flaps() {
+    let root = need_db!();
+    let db = Db::fresh(&root, "chaos_c1").await;
+    chaos_shop(&db).await;
+    // The customers table gains the version column the `id:version` key template rides on.
+    db.exec("ALTER TABLE customers ADD COLUMN v INT NOT NULL DEFAULT 1")
+        .await;
+    let log = FaultLog::new();
+    let down = Mock::start().await;
+    down.set_fault_log(log.clone());
+    down.tag("c1-down");
+    let up = Mock::start().await;
+    up.set_fault_log(log.clone());
+    up.tag("c1-up");
+    let tprog = FaultProxy::start(&down.addr.to_string(), "c1-target", Some(log.clone())).await;
+    let host = server_addr(&root);
+    let mainp = FaultProxy::start(&host, "main", Some(log.clone())).await;
+    let binp = FaultProxy::start(&host, "binlog", Some(log.clone())).await;
+    let qp = FaultProxy::start(&host, "query", Some(log.clone())).await;
+    db.target(
+        "down",
+        "http",
+        &format!("http://{}/hook", tprog.addr()),
+        None,
+        "{}",
+    )
+    .await;
+    db.target("free", "http", &up.url(), None, "{}").await;
+    join_rule(&db, "o", "down", "orders").await;
+    // The version-bump rule: one rule that takes both writes and key updates.
+    db.exec_params(
+        "INSERT INTO lazy_wire_fire_rule (name, target, template, debounce_ms) VALUES (?, ?, ?, 100)",
+        ("v", "down", "POST /hook HTTP/1.1\n\n{{join keys \",\"}}"),
+    )
+    .await;
+    db.trigger("v", "customers", Some("{{new.id}}:{{new.v}}"), None)
+        .await;
+    join_rule(&db, "sib", "free", "items").await;
+    tprog.refuse(true);
+    let (dsn_main, dsn_bin, dsn_q) = (
+        via(&root, mainp.addr(), &db.schema),
+        via(&root, binp.addr(), &db.schema),
+        via(&root, qp.addr(), &db.schema),
+    );
+    let mut lazy = Lazy::start(
+        "c1_target_down_while_source_flaps",
+        &db,
+        &proxy_env(&dsn_main, &dsn_bin, &dsn_q),
+        Some(log.clone()),
+    );
+    ready_or_skip!(lazy, 60);
+    let sp = Sampler::start(&db, log.clone());
+    sp.add_proxy(&mainp);
+    sp.add_proxy(&binp);
+    sp.add_proxy(&qp);
+    sp.add_proxy(&tprog);
+    sp.add_log(&lazy.log_path);
+    wait_for(
+        Duration::from_secs(30),
+        "the engine to be streaming before the storm starts",
+        || async {
+            lazy.status().await["streaming"]
+                .as_bool()
+                .unwrap_or(false)
+                .then_some(())
+        },
+    )
+    .await;
+
+    // The storm first, so its cuts fall in the first half of the window and the writes
+    // are interleaved with it (S3's pacing: every phase is gated on the proxy's own
+    // count of reset connections, never on the clock).
+    binp.flap(6);
+    log.add("combined outage: dump port flapping (6 cuts) while the target port is dead");
+    let mut cps: Vec<(String, u64)> = Vec::new();
+    let mut cust_sets: Vec<BTreeSet<String>> = Vec::new();
+    for phase in 0..6u32 {
+        let (from, to) = (1 + phase * 250, (phase + 1) * 250);
+        bulk_orders(&db, from, to).await;
+        // Customers: inserted in phase 1, bumped twice after — each bump mints 200
+        // fresh `id:version` keys on the stuck rule.
+        match phase {
+            0 => {
+                let rows: Vec<String> = (1..=200).map(|i| format!("({i}, 'c{i}', 1)")).collect();
+                db.exec(&format!(
+                    "INSERT INTO customers (id, name, v) VALUES {}",
+                    rows.join(",")
+                ))
+                .await;
+                cust_sets.push(version_keys(1, 200, 1));
+            }
+            1 | 2 => {
+                db.exec("UPDATE customers SET v = v + 1 WHERE id BETWEEN 1 AND 200")
+                    .await;
+                cust_sets.push(version_keys(1, 200, phase + 1));
+            }
+            _ => {}
+        }
+        // The sibling's healthy traffic, 100 fresh items keys per phase.
+        let (ifrom, ito) = (6_001 + phase * 100, 6_100 + phase * 100);
+        bulk_items(&db, ifrom, ito).await;
+        let cp = binlog_end(&db).await;
+        db.tick().await;
+        sp.add_phase(
+            "o",
+            &format!("orders phase {}", phase + 1),
+            cp.clone(),
+            keyset(from, to),
+            &down,
+        );
+        if let Some(keys) = cust_sets.get(phase as usize) {
+            sp.add_phase(
+                "v",
+                &format!("customers v={}", phase + 1),
+                cp.clone(),
+                keys.clone(),
+                &down,
+            );
+        }
+        sp.add_phase(
+            "sib",
+            &format!("sibling phase {}", phase + 1),
+            cp.clone(),
+            keyset(ifrom, ito),
+            &up,
+        );
+        cps.push(cp);
+        // Pacing on the proxy's own counter (S3's pattern), capped at the six cuts the
+        // storm makes: the later phases write after the storm, while the target is
+        // still dead — the outage keeps its second half without the storm.
+        let seen = ((phase as u64 + 1) * 2).min(6);
+        binp.wait(
+            move |s| s.flap_cuts >= seen,
+            &format!("{seen} dump connections reset by the storm"),
+        )
+        .await;
+    }
+    binp.wait(
+        |s| s.flap_cuts == 6 && s.mode == "live",
+        "the storm to be over: 6 reset connections and the port live again",
+    )
+    .await;
+
+    // Both faults observed, each counted where it is performed. The target count is
+    // gated on the engine's own attempt first: `last_error` naming the refused port is
+    // the event that says a connect happened, and only then is "the port refused it"
+    // this proxy's claim to make.
+    let st = binp.stat();
+    assert_eq!(
+        st.flap_cuts, 6,
+        "the storm claimed {} cuts, not the design's 6",
+        st.flap_cuts
+    );
+    assert_eq!(
+        st.flap_resets, 6,
+        "the storm counted {} cuts but reset only {} sockets: a number, not a fault",
+        st.flap_cuts, st.flap_resets
+    );
+    wait_pending(&lazy, "o", 30).await;
+    wait_pending(&lazy, "v", 30).await;
+    let err = wait_rule_error(&db, "o", &tprog.addr().to_string(), 60).await;
+    assert!(
+        tprog.refusals() >= 1,
+        "the target port was refused {} connections while the rule's own last_error says \
+         the engine dialled it ({err}): a dead endpoint nobody refused is not an outage",
+        tprog.refusals()
+    );
+    // The stuck rules stay pinned below their first unconfirmed checkpoint while the
+    // storm is over and the target is still dead; the sibling walked through it.
+    let (fo, po, _, _) = db.status("o").await.expect("stuck o row");
+    assert!(
+        (fo.clone(), po) < cps[0].clone(),
+        "the stuck rule reached {fo}:{po} while its first checkpoint {}:{} is unconfirmed",
+        cps[0].0,
+        cps[0].1
+    );
+    let (fv, pv, _, _) = db.status("v").await.expect("stuck v row");
+    assert!(
+        (fv.clone(), pv) < cps[0].clone(),
+        "the version rule reached {fv}:{pv} while its first checkpoint {}:{} is unconfirmed",
+        cps[0].0,
+        cps[0].1
+    );
+    sp.check();
+    wait_row_past(&db, "sib", &cps[5], 90).await;
+    sp.check();
+    log.add(format!(
+        "combined outage observed: {} refusals at the target, 6 dump cuts, o pinned at \
+         {fo}:{po}, sibling past the last checkpoint — healing the target",
+        tprog.refusals()
+    ));
+    let t_drain = Instant::now();
+    tprog.heal();
+    // The bound: the retry backoff is capped at 800 ms (LAZYWF_MAX_BACKOFF_MS), the
+    // storm is over, so what remains is one backoff plus the queued flushes.
+    drain(&sp, &lazy, &db, "o", cps[5].clone(), C1_DRAIN_BOUND_SECS).await;
+    let drained_in = t_drain.elapsed();
+    sp.check();
+    wait_row_past(&db, "v", &cps[2], 90).await;
+    assert_all_keys(&down, 1, 1_500, "C1 orders");
+    assert_keys(&down, &union_keys(&cust_sets), "C1 customers");
+    assert_all_keys(&up, 6_001, 6_600, "C1 sibling");
+    let (delivered, repeated) = delivery_report(&down);
+    let (sib_delivered, sib_repeated) = delivery_report(&up);
+    eprintln!(
+        "C1: {} orders + {} customer-version + 600 sibling write-once keys through a dead \
+         target and a 6-cut dump storm; target deliveries={delivered} (repeated keys=\
+         {repeated}, inside the outage's fault events), sibling deliveries={sib_delivered} \
+         (repeated={sib_repeated}), refusals={}, dump cuts={}, drained in {:?} \
+         (bound {C1_DRAIN_BOUND_SECS} s), last_error={err}",
+        1_500,
+        cust_sets.iter().map(|s| s.len()).sum::<usize>(),
+        tprog.refusals(),
+        st.flap_cuts,
+        drained_in
+    );
+    assert_no_undelivered(&lazy);
+    lazy.kill();
+    sp.stop();
+}
+
+// --------------------------------------------------------------------------- E1 control
+
+/// E1 (design §2, backlog E-1): the control role held — the `LAZYWF_DSN` proxy answers
+/// nothing on any connection, new or already relayed — while the binlog and query roles stay
+/// live. The engine runs every control-connection statement inline on the stream loop's own
+/// task (the config reload, the status write behind `lock::verify`, the source-clock
+/// question, the reset clear) and fences every flush on the same role's pool, so one
+/// unbounded await parks the loop inside the first of them that comes due: the binlog stops
+/// being read, nothing fires again, and `/livez` — a separate task — keeps answering 200 for
+/// 60 s and then 503 "main loop stalled". The per-statement bound must turn that hold into a
+/// once-logged transient control error on the existing heal path. Properties:
+/// * the fault is a fact where it is performed — zero server→client bytes through the
+///   control proxy for the whole hold (its own counter, S2's pattern) — and a NEW control
+///   connection is accepted there while the hold still stands: the engine's own heal
+///   attempt, not anything the seed did;
+/// * the loop keeps beating for the whole hold, past the 60 s floor of `health::STALL`:
+///   every `/livez` probe of the hold answers 200 (on main the park makes it 503);
+/// * a flush that cannot fence does not deliver: the keys written during the hold are NOT
+///   at the mock while the hold stands — and they are not lost either, they all arrive after
+///   the heal. The suppression is the engine's own: a flush that comes due while the control
+///   plane is not trusted parks (`FlushParked`) rather than fire, because `action::fence`
+///   rides a pool connection of that same role and a fence answered there would be a fire on
+///   a boundary whose lock the heal path has not confirmed; the fence's own per-step bound is
+///   what covers a flush that started before the stall was known;
+/// * never advance a position on a timed-out write: the rule row sits unmoved (read twice a
+///   status period apart) and below the checkpoint of the writes made during the hold, and
+///   never backwards (P6);
+/// * the stall is logged once per episode, not once per due tick;
+/// * after the heal everything drains within the bound: the row walks past the checkpoint,
+///   all 400 keys are delivered, and no undelivered event (P5) remains.
+///
+/// Red on main: without the bound the loop parks in the first persist/reload due after
+/// arming and never beats again, so the probes of the hold read `/livez` 503 "main loop
+/// stalled for Ns"; nothing names the stall in the log and no heal connection is ever tried.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn e1_control_stall_keeps_the_stream() {
+    let root = need_db!();
+    let db = Db::fresh(&root, "chaos_e1").await;
+    chaos_shop(&db).await;
+    let log = FaultLog::new();
+    let mock = Mock::start().await;
+    mock.set_fault_log(log.clone());
+    mock.tag("e1-hook");
+    let host = server_addr(&root);
+    let mainp = FaultProxy::start(&host, "main", Some(log.clone())).await;
+    let binp = FaultProxy::start(&host, "binlog", Some(log.clone())).await;
+    let qp = FaultProxy::start(&host, "query", Some(log.clone())).await;
+    db.target("hook", "http", &mock.url(), None, "{}").await;
+    join_rule(&db, "o", "hook", "orders").await;
+    let (dsn_main, dsn_bin, dsn_q) = (
+        via(&root, mainp.addr(), &db.schema),
+        via(&root, binp.addr(), &db.schema),
+        via(&root, qp.addr(), &db.schema),
+    );
+    let mut lazy = Lazy::start(
+        "e1_control_stall_keeps_the_stream",
+        &db,
+        &proxy_env(&dsn_main, &dsn_bin, &dsn_q),
+        Some(log.clone()),
+    );
+    ready_or_skip!(lazy, 60);
+    let sp = Sampler::start(&db, log.clone());
+    sp.add_proxy(&mainp);
+    sp.add_proxy(&binp);
+    sp.add_proxy(&qp);
+    sp.add_log(&lazy.log_path);
+
+    // Phase 1 flows cleanly first, so the hold is the only thing that can stop phase 2
+    // and the status row has a real baseline to sit on while the writes time out.
+    bulk_orders(&db, 1, 200).await;
+    let cp1 = binlog_end(&db).await;
+    db.tick().await;
+    sp.add_phase("o", "phase 1", cp1.clone(), keyset(1, 200), &mock);
+    drain(&sp, &lazy, &db, "o", cp1.clone(), 60).await;
+
+    // The fault: the control role held. The binlog and query roles stay live — what can
+    // stop the loop is an inline control statement, and the harness runs the persist
+    // (LAZYWF_STATUS_MS=200) and the reload (LAZYWF_CONFIG_POLL_MS=1000) due every
+    // heartbeat, so the loop reaches one within a second of arming.
+    let conns_at_arm = mainp.conns();
+    let delivered_at_arm = mainp.delivered_s2c();
+    mainp.stall(true);
+    log.add("control role held: the main proxy accepts every connection, relays nothing");
+    let (pinned_f, pinned_p, _, _) = db.status("o").await.expect("row at the moment of arming");
+
+    // Phase 2 is written after a wait on the FAULT's period (the first due lands well
+    // inside these 3 s), not on any delivery: what races here is "did the loop reach a
+    // control statement yet", never "did the binlog catch up".
+    sleep_ms(3_000).await;
+    bulk_orders(&db, 201, 400).await;
+    let cp2 = binlog_end(&db).await;
+    db.tick().await;
+    sp.add_phase(
+        "o",
+        "phase 2 (written during the hold)",
+        cp2.clone(),
+        keyset(201, 400),
+        &mock,
+    );
+
+    // The fault where it is implemented: while armed the control proxy handed the engine
+    // no answer bytes at all — the proxy's own counter, the one measurement that can say
+    // "the engine was allowed to see nothing" without racing the engine's pipeline.
+    let delivered_now = mainp.delivered_s2c();
+    assert_eq!(
+        delivered_now,
+        delivered_at_arm,
+        "the control proxy passed {} more server->client bytes to the engine while held \
+         ({} at arming): the control role was never deaf, so every claim below is about a \
+         connection that was still being answered",
+        delivered_now - delivered_at_arm,
+        delivered_at_arm
+    );
+
+    // The hold, past the floor. `/livez` is served by a task of its own, so it answers for
+    // as long as the loop beats: this is the loop's own heartbeat measured from outside, and
+    // it is what the bound buys. On main the loop parks in the first control statement due
+    // after arming and never beats again, so the probe reads 503 "main loop stalled for Ns"
+    // once the 60 s floor of `health::STALL` has passed — the hold therefore has to outlive
+    // the floor, and every probe of it is an assertion.
+    let held = Instant::now();
+    let mut probes = 0usize;
+    while held.elapsed() < Duration::from_secs(70) {
+        assert!(
+            lazy_wire_fire::health::probe(lazy.health, "/livez").await,
+            "/livez stopped answering {} s into the hold: the stream loop waits for a control \
+             statement inline and stopped beating",
+            held.elapsed().as_secs()
+        );
+        probes += 1;
+        sleep_ms(2_000).await;
+    }
+    assert!(
+        probes >= 25,
+        "the hold was meant to outlive the 60 s floor of health::STALL and managed only \
+         {probes} /livez probes: the fault did not stay armed for the whole window"
+    );
+
+    // The keys written during the hold are NOT at the mock yet — and must not be. A flush
+    // fences on this same held role before it fires (`action::fence` runs on the main
+    // account's pool), and a flush that cannot fence delivers nothing: the honest shape of
+    // this fault is a loop that keeps beating and buffering while the deliveries wait for
+    // the role, not deliveries bought by firing through a fence that never answered. That
+    // none of them was lost is the drain below.
+    let got = mock.keys_received();
+    let early: Vec<String> = (201..=400)
+        .map(|i| i.to_string())
+        .filter(|k| got.contains(k))
+        .collect();
+    assert!(
+        early.is_empty(),
+        "{early:?} of the phase-2 keys reached the mock while the fence could not answer: a \
+         flush must not fire on a boundary it was never allowed to fence"
+    );
+
+    // And the suppression is the engine's own decision, not an accident of the fence timing:
+    // a flush that comes due while the control plane is not trusted parks (`FlushParked`)
+    // instead of asking a fence it cannot trust — the fence rides a pool connection of the
+    // same role, so it is exactly the thing that could answer on a session whose lock the
+    // heal path has not confirmed. Its line is the record of that call being made.
+    let parked_lines = lazy
+        .log_lines_matching("firing waits for the heal path")
+        .len();
+    assert!(
+        parked_lines >= 1,
+        "no flush of the hold said why it did not fire: the loop is expected to park behind \
+         the unconfirmed lock (FlushParked) rather than fire on a fence it cannot trust"
+    );
+
+    // And the heal never once mistook its own closing session for a peer: waiting for the server
+    // to finish with the session that owned the lock is what the take's wait is for, and the
+    // sentence that means "a peer has taken my place" is fatal — this node is still streaming (the
+    // probes above), so it must never have been said. The peer's own case is proven the other way
+    // by e2e's `instance_lock_taken_during_control_loss_is_fatal`, which dies on exactly it.
+    let peer_lines = lazy.log_lines_matching("taken by another instance");
+    assert!(
+        peer_lines.is_empty(),
+        "the heal path declared a peer that took the lock while this node went on streaming: the \
+         refusal came from its own session the server had not reaped, and only a holder that is \
+         not that session may be called a peer ({peer_lines:?})"
+    );
+
+    // The fault stayed a fact for the whole window: still no answer bytes through the
+    // control proxy since arming — the proxy's own counter, not the engine's word.
+    let delivered_now = mainp.delivered_s2c();
+    assert_eq!(
+        delivered_now,
+        delivered_at_arm,
+        "the control proxy passed {} more server->client bytes over the hold ({} at arming): \
+         the control role was not held for the whole window",
+        delivered_now - delivered_at_arm,
+        delivered_at_arm
+    );
+
+    // The heal is the engine's own initiative: a NEW control connection arrived at the proxy
+    // while the hold still stood (S2's pattern — the proxy's counter is what makes "the
+    // engine retried" the proxy's claim to make, not the seed's hope).
+    let conns_end = mainp.conns();
+    assert!(
+        conns_end > conns_at_arm,
+        "the engine never asked for the control connection back over {} s of the hold ({} \
+         accepts at arming, {conns_end} at its end): a loop parked in one unbounded await \
+         never reaches the heal path",
+        held.elapsed().as_secs(),
+        conns_at_arm
+    );
+
+    // The stall is reported, once: the timed-out statement is named in the child's log.
+    // Every due tick of the hold ran a bounded attempt, so per-due logging would put this
+    // count in the dozens across the window above; per episode it is one.
+    let stall_lines = lazy.log_lines_matching("control statement `").len();
+    assert!(
+        (1..=5).contains(&stall_lines),
+        "the held control connection was named in the child's log {stall_lines} times: the \
+         honest answer is between 1 and 5 — once per episode, not once per due tick, not never"
+    );
+
+    // Never advance a position on a timed-out write: the rule row, read twice a status
+    // period apart, unmoved — and below the checkpoint of the writes made during the hold,
+    // whose keys the loop had buffered but could not fire. It never went backwards over the
+    // fault either (P6).
+    let (f1, p1, _, _) = db.status("o").await.expect("row during the hold");
+    sleep_ms(600).await;
+    let (f2, p2, _, _) = db
+        .status("o")
+        .await
+        .expect("row during the hold, second read");
+    assert_eq!(
+        (f2.clone(), p2),
+        (f1.clone(), p1),
+        "the rule row advanced while every status write was timing out: {f1}:{p1} and \
+         then {f2}:{p2} — a write that timed out must never count as written"
+    );
+    assert!(
+        (f2.clone(), p2) < cp2.clone(),
+        "the rule row reached {f2}:{p2}, at or past the checkpoint of the writes made \
+         during the hold ({}:{}), while every persist attempt ended as a timeout",
+        cp2.0,
+        cp2.1
+    );
+    assert!(
+        (f2.clone(), p2) >= (pinned_f.clone(), pinned_p),
+        "P6: the rule row went backwards over the hold: it is {f2}:{p2} and was \
+         {pinned_f}:{pinned_p} when the hold was armed"
+    );
+
+    // Heal. The stream never stopped, so what remains is the held writes landing and the
+    // row walking past the checkpoint.
+    log.add("control role healed");
+    mainp.heal();
+    drain(&sp, &lazy, &db, "o", cp2.clone(), 90).await;
+    assert_all_keys(&mock, 1, 400, "E1");
+    let (delivered, repeated) = delivery_report(&mock);
+    eprintln!(
+        "E1: 400 write-once keys through a held control connection: the loop kept \
+         streaming and beating, {parked_lines} flushes parked rather than fire on a fence it \
+         could not trust, the row sat at {f2}:{p2} through the hold (stall logged \
+         {stall_lines}x), after the heal everything drained (deliveries={delivered}, \
+         repeated={repeated})",
+    );
+    assert_no_undelivered(&lazy);
+    lazy.kill();
+    sp.stop();
 }

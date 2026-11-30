@@ -255,17 +255,30 @@ pub fn placeholders(sql: &str) -> Vec<Placeholder> {
 /// Replaces every placeholder with `?` repeated `count(name)` times (comma separated), returning
 /// the new statement and the placeholder names in parameter order (one entry per `?`).
 pub fn expand(sql: &str, count: impl Fn(&str) -> usize) -> (String, Vec<String>) {
+    expand_with(sql, count, |_| "?")
+}
+
+/// [`expand`] with the placeholder text chosen per name: `"?"` for a value the server reads as
+/// it is, [`crate::catalog::HEX_PARAM`] (`UNHEX(?)`) for one whose bytes travel as hex text
+/// (see [`crate::rows::hex_text`]), which the server then decodes back to those bytes. The
+/// parameters stay positional and in the same order either way.
+pub fn expand_with(
+    sql: &str,
+    count: impl Fn(&str) -> usize,
+    param: impl Fn(&str) -> &str,
+) -> (String, Vec<String>) {
     let mut out = String::with_capacity(sql.len() + 16);
     let mut names = Vec::new();
     let mut last = 0;
     for p in placeholders(sql) {
         out.push_str(&sql[last..p.start]);
         let n = count(&p.name).max(1);
+        let text = param(&p.name);
         for k in 0..n {
             if k > 0 {
                 out.push_str(", ");
             }
-            out.push('?');
+            out.push_str(text);
             names.push(p.name.clone());
         }
         last = p.end;

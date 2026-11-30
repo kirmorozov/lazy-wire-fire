@@ -1,0 +1,240 @@
+# Deployment
+
+Running lazywf in production: how many copies to run, what the source server needs, what to alert
+on, and what a restart costs. Nothing here is new behaviour — it is the [reference](reference.md)
+and the [server setup](server-setup.md) read as an operator's checklist.
+
+## One active instance per schema and instance name
+
+lazywf takes one **instance lock** on its control connection at start:
+`GET_LOCK('lazywf:<schema>:<instance>', …)`, where `<schema>` is the DSN's schema and `<instance>`
+is `LAZYWF_INSTANCE` (`default` when unset, at most 64 characters, never `*`). A second copy with
+that pair finds the lock taken and stands by. A copy with a **different** name in the same schema
+takes a **different** lock and runs as a second active instance: its own status rows, its own
+positions, and it fires at the targets too. That is right for two unrelated installations and wrong
+for a standby — a standby is the same `LAZYWF_DSN` and the same `LAZYWF_INSTANCE` as the active
+copy. Two on one host have to be given their own listeners (`LAZYWF_HEALTH_ADDR` and
+`LAZYWF_METRICS_ADDR`): both default to fixed ports.
+
+| | |
+|---|---|
+| the lock is the server's session state | it belongs to the connection that took it and dies with the session — the socket closing, the process exiting, or the server ending it — so nothing has to be cleaned up after a node that is gone |
+| no pooling proxy in between | the binlog dump and the named lock both need one session: RDS Proxy and any pooling proxy are unsupported, and the host is the writer, never a reader ([server setup](server-setup.md#amazon-rds-and-aurora)) |
+| the name | `lazywf:<schema>:<instance>`, hashed to `lazywf:<40 hex>` when that would exceed the 64 characters a lock name may have |
+| what one instance holds on the server | the control connection, one binlog dump connection (on the `LAZYWF_BINLOG_*` account when one is set), and up to `LAZYWF_POOL_SIZE` pooled connections on the main account and the same again on a query account: about `2 × LAZYWF_POOL_SIZE + 2` per active instance, and **one** for a standby |
+
+### What a standby does while the active holds the lock
+
+It has already run the part of the startup that comes before the lock — including creating any
+missing tables — and then it waits for the lock:
+
+* the question is `SELECT GET_LOCK('<lock>', 0)`: ask at once, never hold the server's wait open,
+  because a slow answer there is a stuck connection and not a wait. It repeats every **250 ms**,
+  doubling to at most **5 s**;
+* it reads no binlog, writes no status row and fires nothing: its rules are not loaded yet and its
+  pools are not even open;
+* a control connection that dies under it is replaced and the wait goes on
+  (`standby: control connection lost (…); reconnecting`);
+* the standby's line is logged **once**, not once per probe:
+  `another lazywf instance holds \`lazywf:app:default\`; standing by to take over`. A long standby
+  is silent after it, so watch `/readyz` rather than the log.
+
+What the operator sees:
+
+| | the active instance | a standby |
+|---|---|---|
+| `/livez` | 200 `ok` | 200 `ok` — the wait beats the loop, so a standby is a healthy container; the image's health check probes `/livez` |
+| `/readyz` | 200 `ok` | 503 `standby, binlog not connected` |
+| `/status` | `"phase": "streaming"`, `"streaming": true`, the per-rule summaries | `"phase": "standby"`, `"streaming": false`, no rules |
+| the log | | the standby's line above, once; then `took over as the active instance` |
+
+### How a standby takes over
+
+The moment `GET_LOCK` answers `1`, the standby walks the rest of the startup exactly as a fresh
+process does: it reads the rule, trigger and target tables, asks the server its version, binlog
+settings and identity, works out where to start from the positions in `lazy_wire_fire_status`, and
+starts streaming. `/readyz` turns 200 at that point.
+
+* **After a clean stop, or a crash that closed the socket**: the server saw the session end and the
+  lock is free, so the standby has it on its next probe — at most its 5 s wait.
+* **After a partition** (no FIN reached the server): the server still counts the old session as
+  alive and the lock stays with it. The standby waits, silently, until the server ends that session
+  — `wait_timeout` for a session that is idle, `net_write_timeout` for a write the client will not
+  take ([the source server's timeouts](#timeouts-and-what-a-half-open-session-costs)). Set those
+  for the failover time you can live with: they are what bounds this case.
+* A takeover is **at-least-once**, like every other delivery: the new active resumes from the
+  positions that were written, so an action the old one had sent but not yet written goes out
+  again.
+* A copy that *had* the lock and loses it does not keep working. The heal path exits as soon as the
+  server names another holder —
+  `the instance lock \`<lock>\` was taken by another instance while the control connection was
+  down` — and a status write that finds the lock in someone else's hands is fatal too (`lost the
+  instance lock \`<lock>\``, then `fatal: …` and exit 1). Two processes never deliver under one
+  instance name: the one that lost its place stops
+  ([the control connection](reference.md#the-control-connection)).
+
+## The source server
+
+The full list, with what is checked at start and the RDS and Aurora lines, is in
+[server setup](server-setup.md#binlog-settings). What an operator has to get right:
+
+| setting | value | why |
+|---|---|---|
+| `log_bin` | on | lazywf reads the binlog; without it the start is refused |
+| `binlog_format` | `ROW` | refused at start otherwise, with a line naming the variable and the fix. A session may still set its **own** format: that DML reaches the binlog without rows, and it is counted — see [`statement_events_ignored`](#what-to-alert-on) |
+| `binlog_row_image` | `FULL` | refused at start otherwise. An image's values are paired with the table map's columns **by position**, so anything the server leaves out shifts every column after it — a key or a `changed_columns` test would read its neighbour's value |
+| `binlog_row_metadata` | `FULL` (recommended) | the table map then carries the column names, so a DDL of a watched table does not disturb decoding, and the engine can check its own `reset_requested` write by name. Without it the names come from `information_schema` and a column-count mismatch between the binlog and the catalog stops the rules of that table: `table \`s\`.\`t\` has N columns in the binlog but M in information_schema (a DDL changed it; set binlog_row_metadata=FULL to decode across DDL)` — [reference → Notes](reference.md#notes) |
+| `gtid_mode`, `enforce_gtid_consistency` (MySQL, Percona) | `ON` | the exact visibility fence; without them a flush rides the [commit fence](server-setup.md#commit-fence) or waits `LAZYWF_VISIBILITY_DELAY_MS` |
+| binlog retention (`binlog_expire_logs_seconds`; RDS: `binlog retention hours`) | longer than the longest outage to ride out | a restart that finds its position purged runs every rule's reset steps |
+
+The account, with the grants to run once as an admin: [server setup → Account](server-setup.md#account).
+
+| what | needs |
+|---|---|
+| reading the binlog | `REPLICATION SLAVE, REPLICATION CLIENT` on `*.*` (MariaDB: `BINLOG MONITOR` too); may live on the separate `LAZYWF_BINLOG_*` account |
+| its own tables | `SELECT, INSERT, UPDATE, DELETE, CREATE` on the DSN's schema — `CREATE` only matters while the tables are missing, since they are created at start and `lazy_wire_fire_fence` on the first flush; an administrator can create them once and drop the right again |
+| what the rules read | `SELECT` on the source tables — best on the separate `LAZYWF_QUERY_*` account, which then needs nothing more ([query account](server-setup.md#query-account)) |
+| anything else | nothing: no admin rights, no trigger privilege |
+
+### Timeouts, and what a half-open session costs
+
+lazywf's control connection is **bounded**: every statement on it — the config reads, the status
+writes, `GET_LOCK` / `IS_USED_LOCK` / `DO RELEASE_LOCK`, the source's clock question — is awaited
+under **10 s**, the connection is replaced on the heal path, and a replacement is retried every
+**5 s**. It never hangs the node, and a statement that timed out marks nothing
+([the control connection](reference.md#the-control-connection)). So what a TCP session that is open
+but will never answer costs a running instance is bounded, and it is this:
+
+* at most 10 s of each window of the stream loop per stalled statement, plus a bounded reconnect
+  every 5 s while it stays broken — the stream keeps going and `/livez` stays green, so container
+  health never sees it;
+* **delivery waits**: while the control plane is stalled, or the lock has been replaced without
+  being taken back, a due flush parks and its keys go back to the buffer — nothing is sent, no
+  position moves and no strike is counted. It can park at either of the two gate reads, before its
+  fence or at the last instant before its first send. A stalled control connection costs latency and
+  never costs data;
+* what the session costs the **server** is one connection and one named lock until something ends
+  it. Every MySQL connection lazywf makes to its own servers — the control connection, the pool the
+  config reads and status writes ride, the query account's pool and the dump connection — is built by
+  one function, which asks the kernel for TCP keepalive with a **30 s** idle time unless the DSN
+  already sets it (the number and interval of the probes themselves are the OS's own defaults, not
+  lazywf's). A node whose peer has vanished is found by those probes. The connection a `sql` target's
+  pool opens to *its* server is built separately and carries no keepalive of its own. lazywf sets no
+  `wait_timeout`, `net_read_timeout` or `net_write_timeout` of its own on any connection, so those
+  three are the server's values — and whichever of them ends the session is also what frees the
+  instance lock, because the lock is session state
+  ([MySQL: server system variables](https://dev.mysql.com/doc/refman/8.4/en/server-system-variables.html),
+  [aborted connections](https://dev.mysql.com/doc/refman/8.4/en/communication-errors.html),
+  [MariaDB: same](https://mariadb.com/kb/en/server-system-variables/)). `wait_timeout` covers a
+  session that is idle; a dump connection the server is busy writing to is ended by
+  `net_write_timeout`.
+
+The binlog dump has its own watchdog, so a frozen stream is found without waiting for the server:
+no event and no heartbeat for **max(3 × `LAZYWF_HEARTBEAT_MS`, 15 s)** (15 s by default) logs
+`no binlog event or heartbeat for …; reconnecting` and reconnects on the ladder of 500 ms doubling
+to 5 s. A quiet table is not a dead stream: the server sends heartbeats every
+`LAZYWF_HEARTBEAT_MS`, and they count.
+
+## What to alert on
+
+Everything below exists today, on `/metrics` (with `LAZYWF_METRICS_ADDR` set; the same
+`LAZYWF_HEALTH_TOKEN` gates it as `/status` does) and on `/status`
+([Prometheus metrics](reference.md#prometheus-metrics), [Status](reference.md#status)). Both
+listeners speak plain HTTP with no TLS: expose them internally.
+
+| signal | where | alert when |
+|---|---|---|
+| `lazywf_source_lag_seconds{rule}` | `/metrics`; `/status` `source_lag_seconds` | above your delivery SLO for longer than you accept. This is the per-rule number to alert on: it is measured on the **source's** clock, and it ages when a slow target holds the rule back even while the stream is current. It is `0` only when the stream is proven at the source's head, so **non-zero alone is not a fault** — do not alert on the number simply being above zero |
+| `lazywf_binlog_lag_seconds`, `/status` `stream_lag_ms`, status table `lag_ms` | `/metrics`, `/status`, `lazy_wire_fire_status` | the reader's own distance behind the server, and (for `lag_ms`) the age of the oldest change not yet confirmed — both on this host's clock. Watch them next to the per-rule lag to tell a stream that is behind from a rule that is; thresholds are yours. `source_lag_seconds` is never written to the status table |
+| `lazywf_pending_keys{rule}` | `/metrics`; `/status` `pending_keys` | it climbs and never drains, for longer than your SLO: keys are held in memory until a flush's actions met `expect`, so a line that only grows is a rule that is not delivering (a target refusing, a lane held, backoff). They are memory only: a restart replays them |
+| `lazywf_dropped_keys_total{rule,target}` | `/metrics` | **any increase**: a key is dropped only after the fifth genuine refusal of its target, so this is data the target never got. The key, the refusal and the strike count are in the WARN `undelivered key dropped` on the event target `lazywf::undelivered`, and the reason is the rule's `last_error` ([Undelivered keys](../README.md#undelivered-keys)) |
+| `lazywf_flush_total{outcome="refused"}` | `/metrics` | rising while `lazywf_dropped_keys_total` stays flat: a whole flush is being refused, which is a template or a target at fault rather than one bad key |
+| `lazywf_binlog_undecodable_total`, `/status` `undecodable` | `/metrics`, `/status` | non-zero **and** `/status` `position` not moving **and** `stream_error` set: the reader is standing on bytes this build cannot decode and waits for a build, not for the source. And when the number stands back at `0` after every restart, next to that ERROR line, what you are alerting on is the crash loop itself |
+| `/status` `stream_error` | `/status` (instance only) | it is set while the dump is being kept through a fault whose message says nothing about the position, and it clears when the stream delivers events again. It standing there with `position` not moving is the case to page on |
+| `lazywf_statement_events_ignored_total`, `/status` `statement_events_ignored` | `/metrics`, `/status` | **any increase**: a session logged DML in `STATEMENT` format, so its rows are not in the binlog at all and the rules on that table missed those changes until the target is rebuilt. The WARN names the table; the fix is the application's session, then a reset of the rules on it |
+| `lazy_wire_fire_status` `last_error`, `last_error_at`, `reset_state` | SQL, `/status` `last_error`, `reset` | `last_error_at` recent and moving; `reset_state` standing at `running: …` past the time your steps should take, or at `missing: …`, which means continuity was lost and the rule has no reset steps — its destination stays stale until it has some |
+| `lazy_wire_fire_status` `updated_at` | SQL | much older than **30 s** on a row that should be live: positions are rewritten when they move and at least every 30 s, so a row that has not moved is an instance that is not writing — read `/status`'s `phase` and `streaming` and the container's log |
+| `/livez`, `/readyz` | the health listener | `/livez` 503 means the main loop has not beaten within 60 s. `/readyz` 503 says why in its body: the phase (`starting`, `standby`, `stopping`), with `, binlog not connected` while the dump is down, or `stalled` when the loop has stopped beating — which is how you tell a standby from a node that is not streaming |
+| `lazywf_build_info{version}` | `/metrics` | a rollout that did not take: the version each scrape reports is the running one (`lazywf --version` for the binary) |
+
+Where a threshold is not given above, it is yours to set: the tool can say how far behind it is, not
+how far behind your readers may be.
+
+## Upgrades and restarts
+
+**What survives a restart** is exactly what `lazy_wire_fire_status` holds: each rule's confirmed
+binlog position, the instance row (`rule = '*'`) with where the stream resumes and the server those
+positions belong to, `lag_ms`, `reset_state` and the last error and when. The configuration is rows
+in the tool's tables, so it survives too. What does **not** survive: the keys still waiting for a
+delivery (memory only), the strikes of a target's refusals (memory only), and the counters `/status`
+and `/metrics` report since start. A restart is therefore at-least-once, never at-most-once: the
+stream resumes from the lowest saved position, rules ahead skip what they confirmed, and a rule
+whose position is gone (purged binlog, another server, a new rule) runs its reset steps
+([How it behaves](../README.md#how-it-behaves), [Reset steps](reference.md#reset-steps)).
+
+**A reset that was interrupted comes back.** If the process dies in the steps of a
+`reset_requested` run and the flag still stands, the new process takes that walk up at the step the
+rule's `reset_state` line shows; a run that started on its own (continuity lost, a new rule) is
+continued at its saved step too, on a boot where the rule kept its binlog position. What vouches
+for the two runs being the same reset is the `fp<8 hex>` token in the `running:` line — a digest of
+the rule's definition and its target — so editing the rule while the process was down, or a line an
+older version wrote without the token, starts the walk at step 1. The new process says
+`reset steps resume at step N` for either case
+([Reset steps](reference.md#reset-steps)).
+
+**The stop grace.** SIGTERM (or Ctrl-C) logs `shutdown requested`, stops claiming to be ready, lets
+the running flushes and reset batches finish up to `LAZYWF_STOP_GRACE_MS` (10 s by default), writes
+the positions, releases the instance lock under the same 10 s bound as every other control
+statement, logs `stopped` and exits 0. Two things follow:
+
+* give a supervisor **more** than the grace: the drain of running actions is bounded by it and the
+  position write and the lock release come *after* it, so a run whose actions used the whole grace can
+  still be writing its positions when a SIGKILL lands `LAZYWF_STOP_GRACE_MS` after the SIGTERM — and
+  the next start replays that much more (at-least-once, so nothing is lost — but it is sent twice);
+* a stopped node never holds the lock open past its own socket: if the release does not answer, the
+  lock dies with the session anyway.
+
+An engine that cannot be told to stop does not run at all: a SIGTERM handler that cannot be
+registered is a startup failure — `configuration error: registering the SIGTERM handler: <reason>`
+and **exit 2**, the code a bad configuration gets. Exit codes are otherwise **0** for a clean stop,
+**1** for a fatal engine error (`fatal: …`), for a panicked engine task (`lazywf: the engine task
+panicked; see the message above`), and for `lazywf healthcheck` when nothing answers `/livez`; and
+**2** for a bad configuration or an unknown
+argument ([Operations](../README.md#operations)).
+
+**Rolling a version.** The configuration and the positions are rows, so the smoothest path with a
+standby is the standby's own: stop the active with SIGTERM, and the standby is streaming again within
+its poll interval. Verify what is running with `lazywf --version` or the `lazywf_build_info{version}`
+a scrape reports. After the upgrade, check three things: `undecodable` is still `0`; no rule has
+walked into `running: …` on its own, which is what a build that reads the binlog differently looks
+like — the rules losing their positions and their reset steps starting, or their `reset_state` going
+to `missing: …` where a rule has none; and the rules' positions are moving.
+
+Three upgrade hazards are worth knowing before you start:
+
+* **every `LAZYWF_*` setting is read once, at start.** Rules, triggers and targets change without a
+  restart; the environment does not. `LAZYWF_ALLOWED_HOSTS` in particular is applied when a target
+  is built, so widening it takes a restart, after which the rule resumes from its confirmed
+  position ([Upgrading to 0.3.0](../README.md#upgrading-to-030)).
+* **the tool's tables are created, never migrated.** A build that needs a column an existing
+  `lazy_wire_fire_*` table does not have fails at start, naming the table it could not read
+  (`reading lazy_wire_fire_rule: …` with the server's own "Unknown column" text), and there is no
+  migration step to run: either add the column the release names, or stay on the version the tables
+  were made for. The policy, and what a release may change without a major version, is in
+  [compatibility](compatibility.md#the-control-schema-migration-policy).
+* **a rollback is a configuration decision too.** A row an older build cannot read does not stop it:
+  that rule keeps its triggers, so its keys go on being marked and nothing is lost, and it fires
+  nothing until its row parses — the reason shows only as that rule's `error` in `/status`. The rule's
+  `name` is its key, so there is no older row beside it to fall back to: keep the definitions the
+  previous version understood outside the table (the SQL you apply, or a dump taken before the
+  upgrade) and put them back when you roll back.
+
+Finally, do not add columns to the tool's own tables. They are the engine's, and one part of the
+stream loop reads `lazy_wire_fire_rule`'s row image by column **position**: the `name` and
+`reset_requested` of a written row, at the positions the tool's own `CREATE TABLE` gave them, with an
+image of any other column count not read at all. So a hand-added column costs one thing, silently: a
+`reset_requested` raised again while a finished reset is still waiting to clear its flag is not
+remembered, and the clear then erases that second ask — the rule runs its reset once where the
+operator asked twice, and nothing complains. The four names, and the `lazy_wire_fire_` prefix, are
+also registered as reserved, so the vendored view planner refuses them as view sources: these tables
+are the engine's, not a source to build on. Ask for what you need instead of changing them.

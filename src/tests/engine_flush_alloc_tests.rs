@@ -2,8 +2,9 @@
 //! flush costs, and that a job which dies still brings its keys and its queries back.
 //!
 //! `spawn_flush`, `spawn_job` and `on_done` are the production functions here, unmodified. They
-//! need a real `Engine`, and an `Engine` needs a connected `control`, so these run against a
-//! server (`LAZYWF_TEST_DSN`) and skip without one — the same gate the integration suite uses.
+//! need a real `Engine`, and an `Engine` needs a connected `control`, so these ask
+//! [`crate::test_dsn`] for the suite's server and skip without one — the same gate the integration
+//! suite uses, and the one `make test-e2e-all` requires, since it is the only CI run with a DSN.
 //! The numbers they print are the numbers the PR body quotes, taken on the commit the branch
 //! started from and on the branch.
 
@@ -58,20 +59,17 @@ fn rule() -> Arc<Rule> {
     })
 }
 
-fn dsn() -> Option<String> {
-    std::env::var("LAZYWF_TEST_DSN")
-        .ok()
-        .filter(|d| !d.is_empty())
-}
-
 /// An engine with one rule whose buffer holds `n_keys` keys and `n_queries` pending queries,
 /// ready for `schedule` to flush: the state `spawn_flush` is called in. The receiver of the
 /// done channel is handed back so a test can deliver an outcome to `on_done` itself.
+///
+/// The gate is called here rather than in each test so the three of them cannot drift apart; the
+/// `who` is what names these tests when a run that promised a server has no DSN.
 async fn engine_with_flush_ready(
     n_keys: usize,
     n_queries: usize,
 ) -> Option<(Engine, mpsc::UnboundedReceiver<Done>)> {
-    let dsn = dsn()?;
+    let dsn = crate::test_dsn::dsn_or_skip("the flush-allocation tests")?;
     let opts = crate::binlog::replica_opts(&dsn).expect("replica opts");
     let control = mysql_async::Conn::new(opts.clone())
         .await
@@ -121,7 +119,9 @@ async fn engine_with_flush_ready(
         last_error: None,
         backoff: Backoff::default(),
         pending_clear: false,
+        reset_request_seen: false,
         counters: Counters::default(),
+        applied_ts: 0,
         strikes: HashMap::new(),
         written: None,
         dirty: false,
@@ -154,6 +154,10 @@ async fn engine_with_flush_ready(
         binlog_opts: opts,
         control,
         env,
+        gate: Arc::new(FireGate::default()),
+        control_conn_id: None,
+        next_control_try: Instant::now(),
+        lock_denies: 0,
         flavor: crate::source::Flavor::MySql,
         identity: String::new(),
         lower_names: false,
@@ -192,9 +196,12 @@ async fn engine_with_flush_ready(
         target_backoff: HashMap::new(),
         mismatched: HashSet::new(),
         column_warnings: HashSet::new(),
-        maria_skips_virtual: false,
-        virtual_first: HashMap::new(),
-        virtual_refusals: HashSet::new(),
+        maria_skips_generated: false,
+        generated_first: HashMap::new(),
+        generated_refusals: HashSet::new(),
+        binary_refusals: HashSet::new(),
+        key_kinds: HashMap::new(),
+        lossy_refusals: HashSet::new(),
         tx,
         last_persist: now,
         clear_retry: None,
@@ -204,6 +211,14 @@ async fn engine_with_flush_ready(
         filter_checked: HashSet::new(),
         binlog_filtered: BTreeSet::new(),
         stream_error: None,
+        undecodable: UndecodableWatch::default(),
+        // Same seed as `Engine::run`: a rule measured before the first connect ages from the
+        // seed, not from the epoch (see the clock tests).
+        clock: SourceClock {
+            head_ts: crate::time::unix_now(),
+            ..SourceClock::default()
+        },
+        last_clock: Instant::now(),
     };
     Some((e, rx))
 }
@@ -213,19 +228,23 @@ async fn engine_with_flush_ready(
 #[tokio::test(flavor = "current_thread")]
 async fn starting_a_flush_reports_its_allocation_cost() {
     let Some((mut e, _rx)) = engine_with_flush_ready(200, 20).await else {
-        eprintln!("LAZYWF_TEST_DSN not set: skipping");
         return;
     };
     let ((), n) = alloc_measure::count(|| e.spawn_flush(RULE));
     eprintln!("spawn_flush of 200 keys and 20 keys_sql queries: {n} allocations");
-    // The bound, not the print: the same flush on the commit this branch starts from
-    // (91ef9e7) costs 1,005 allocations and on this branch 825, the 180 between them being
-    // the deep copy of the 20 `KeyQuery` parameter sets. A reintroduced `queries.clone()`
-    // in `spawn_flush` walks the count back over this line.
+    // The bound, not the print. The same flush costs 1,005 allocations on the commit PR-F
+    // started from (91ef9e7: the query payloads and the keys were both copied up front) and
+    // 417 on main after PR-F — measured three times, and accounted for part by part: 201 for
+    // `buf.keys.render` (one String per key, necessary), 201 for the armed fallback's
+    // `keys.clone()`, the rest the lane and the `Arc`s. Here it costs 216: the fallback is a
+    // closure `spawn_job` calls only if the task died, so a flush that goes out well renders
+    // its keys once. A reintroduced up-front copy — `queries.clone()` or `keys.clone()` —
+    // walks the count back over this line.
     assert!(
-        n <= 900,
-        "the flush is copying its query payloads again: {n} allocations against base 1,005 \
-         and 825 as measured here; the up-front queries clone is back"
+        n <= 300,
+        "the flush is copying its own data again: {n} allocations against main's 417 and the \
+         216 measured here (201 to render the keys, the rest the lane and the Arcs); an \
+         up-front keys or queries clone is back"
     );
     // it really flushed: the lane holds the generation and the buffer gave it up
     assert!(matches!(e.rules[RULE].lane, Some(Lane::Flush { .. })));
@@ -239,15 +258,20 @@ async fn starting_a_flush_reports_its_allocation_cost() {
 #[tokio::test(flavor = "current_thread")]
 async fn a_panicked_job_still_reports_its_keys() {
     let Some((_e, _rx)) = engine_with_flush_ready(1, 0).await else {
-        eprintln!("LAZYWF_TEST_DSN not set: skipping");
         return;
     };
     let keys = flush_keys(3);
     let (tx, mut rx) = mpsc::unbounded_channel();
-    let failed = Outcome::Flush {
-        fired: Fired::failed(keys.clone()),
-        keep_queries: true,
-        resolved: Vec::new(),
+    // The shape a real flush arms: the key list lives in one `Arc` the task holds too, and
+    // the fallback is a closure `spawn_job` calls only because the task died.
+    let armed = Arc::new(keys.clone());
+    let failed = {
+        let armed = Arc::clone(&armed);
+        move || Outcome::Flush {
+            fired: Fired::failed((*armed).clone()),
+            keep_queries: true,
+            resolved: Vec::new(),
+        }
     };
     // the shared payloads a real flush would have handed to both sides
     let shared = Arc::new(flush_queries(3));
@@ -300,7 +324,6 @@ async fn a_panicked_job_still_reports_its_keys() {
 #[tokio::test(flavor = "current_thread")]
 async fn a_failed_flush_goes_back_to_the_buffer_with_its_position() {
     let Some((mut e, _rx)) = engine_with_flush_ready(50, 6).await else {
-        eprintln!("LAZYWF_TEST_DSN not set: skipping");
         return;
     };
     let keys = flush_keys(50);

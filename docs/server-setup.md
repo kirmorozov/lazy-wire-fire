@@ -54,6 +54,15 @@ When `binlog_order_commits` is `OFF`, or when the probe or the write fails, a fl
 - the probe failed (for example no `CREATE` on the schema while the table is missing): `commit fence probe failed: …; flushes wait LAZYWF_VISIBILITY_DELAY_MS instead`
 - the write failed: `commit fence write failed: …; flushes wait LAZYWF_VISIBILITY_DELAY_MS instead`
 
+Those three are a step that answered and said no. A step that never answered is kept apart: the
+probe and the write are bounded statements like the control connection's (10 s each), and one
+parked behind a held lock until that bound is not a failed step — none of the lines above is
+logged, no flush is waved through on the delay, and the keys stay in the buffer with no position
+moved. The flush fails transiently instead, naming the step and the bound —
+`the fence step \`the commit-fence write\` did not answer within 10s` (or `the fence step
+\`the commit-fence probe\` …`) — behind a `flush failed: …; retrying in …` and as the rule's
+`last_error`, and the flush retries.
+
 MariaDB and the GTID path do not change.
 
 lazywf connects as a replica with its own `server_id` (`LAZYWF_SERVER_ID`, random by default).
