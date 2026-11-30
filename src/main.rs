@@ -166,23 +166,56 @@ async fn start(term: std::io::Result<Signal>) -> ExitCode {
     let health = Arc::new(lazy_wire_fire::health::Health::new(
         cfg.health_token.clone(),
     ));
-    if let Some(addr) = cfg.health_addr {
-        tokio::spawn(lazy_wire_fire::health::serve(addr, health.clone()));
-    }
+    // Both endpoints bind here, before the engine starts reading the binlog — so nothing has
+    // been consumed or committed when a refused bind stops the process (owner ruling,
+    // 2026-11-29: it is a startup ERROR, misconfiguration on the user's end, not an endless
+    // retry: a process whose probes are answered by whoever holds the port is worse than one
+    // that stops). `bind_endpoint` leaves the one ERROR line the operator needs, naming the
+    // variable, the address and the OS error; the code is the fatal startup error's 1, not the
+    // configuration's 2 — the setting parsed fine, the machine refused it.
+    let health_listener = match cfg.health_addr {
+        Some(addr) => {
+            match lazy_wire_fire::health::bind_endpoint("LAZYWF_HEALTH_ADDR", addr).await {
+                Ok(listener) => Some((addr, listener)),
+                Err(_) => return ExitCode::FAILURE,
+            }
+        }
+        None => None,
+    };
     // Opt-in Prometheus exposition on its own listener (the unauthenticated status surface stays
     // narrow). Unset = off entirely: no listener, and the engine keeps no counters (a `None`
     // registry makes every flush/drop site a skipped branch). A scrape names the rules and targets
     // of the configuration, so it is gated by the same token `/status` is: one setting, both
     // listeners.
-    let metrics = cfg.metrics_addr.map(|addr| {
-        let m = Arc::new(lazy_wire_fire::metrics::Metrics::default());
-        tokio::spawn(lazy_wire_fire::metrics::serve(
+    let metrics_listener = match cfg.metrics_addr {
+        Some(addr) => {
+            match lazy_wire_fire::health::bind_endpoint("LAZYWF_METRICS_ADDR", addr).await {
+                Ok(listener) => Some((addr, listener)),
+                Err(_) => return ExitCode::FAILURE,
+            }
+        }
+        None => None,
+    };
+    if let Some((addr, listener)) = health_listener {
+        tokio::spawn(lazy_wire_fire::health::serve(
+            listener,
             addr,
-            m.clone(),
-            cfg.health_token.clone(),
+            health.clone(),
         ));
-        m
-    });
+    }
+    let metrics = match metrics_listener {
+        Some((addr, listener)) => {
+            let m = Arc::new(lazy_wire_fire::metrics::Metrics::default());
+            tokio::spawn(lazy_wire_fire::metrics::serve(
+                listener,
+                addr,
+                m.clone(),
+                cfg.health_token.clone(),
+            ));
+            Some(m)
+        }
+        None => None,
+    };
     let (tx, rx) = watch::channel(false);
     tokio::spawn(shutdown_signal(term, tx));
     match lazy_wire_fire::engine::run(cfg, health, metrics, rx).await {
@@ -326,6 +359,18 @@ mod tests {
         Logged { code, log }
     }
 
+    /// `Env::set` is process-wide, so the tests that drive `start` with a configured environment
+    /// run one at a time: read in parallel, one test's `LAZYWF_SERVER_ID=0` (a refusal the
+    /// configuration is asked for on purpose) would become another test's configuration, and
+    /// "startup stopped at the configuration" and "startup stopped at the bind" would trade
+    /// places at random.
+    static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    fn env_lock() -> std::sync::MutexGuard<'static, ()> {
+        // A test that panicked while holding it poisoned nothing the next one cannot read.
+        ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     fn runtime() -> tokio::runtime::Runtime {
         tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -369,6 +414,7 @@ mod tests {
     /// or dials a database from a unit test.
     #[test]
     fn a_registration_that_works_is_not_a_startup_failure() {
+        let _env = env_lock();
         let _dsn = Env::set("LAZYWF_DSN", "mysql://app:pw@127.0.0.1:3306/shop");
         let _server_id = Env::set("LAZYWF_SERVER_ID", "0");
         let rt = runtime();
@@ -392,6 +438,155 @@ mod tests {
             r.code,
             ExitCode::from(2),
             "the configuration's code:\n{}",
+            r.log
+        );
+    }
+
+    /// A port another process holds is a startup ERROR, not a background retry (owner ruling,
+    /// 2026-11-29): `start` binds `LAZYWF_HEALTH_ADDR` before the engine reads any binlog, and a
+    /// bind it cannot make leaves one `error!` line — the variable, the address, what the OS
+    /// said, and the plain hint — and stops the process with the fatal startup error's exit 1
+    /// (`ExitCode::FAILURE`; a bad *configuration* is the one that gets 2). The DSN names a
+    /// port that refuses at once on loopback, so no server is dialed either way: the branch
+    /// never reaches `engine::run`, and a startup that walked past the held port — main's
+    /// behaviour — is caught by the 20 s timeout as exit 9, a red that reads as itself.
+    #[test]
+    fn a_health_port_held_by_another_process_is_a_startup_error() {
+        let _env = env_lock();
+        let held = std::net::TcpListener::bind("127.0.0.1:0").expect("a port to hold");
+        let addr = held.local_addr().expect("its address");
+        let _dsn = Env::set("LAZYWF_DSN", "mysql://app:pw@127.0.0.1:1/shop");
+        let _health = Env::set("LAZYWF_HEALTH_ADDR", &addr.to_string());
+        let _metrics = Env::set("LAZYWF_METRICS_ADDR", "off");
+        let rt = runtime();
+        let r = logged(|| {
+            rt.block_on(async {
+                let term = register_sigterm().expect("SIGTERM registers on a normal system");
+                match tokio::time::timeout(std::time::Duration::from_secs(20), start(Ok(term)))
+                    .await
+                {
+                    Ok(code) => code,
+                    // Still running after 20 s: the bind was not before the engine, or its
+                    // failure was swallowed into a retry. Named as such, not as a wrong code.
+                    Err(_) => ExitCode::from(9),
+                }
+            })
+        });
+        assert_eq!(
+            r.code,
+            ExitCode::FAILURE,
+            "the fatal startup error's exit 1:\n{}",
+            r.log
+        );
+        assert!(
+            r.log
+                .contains(&format!("LAZYWF_HEALTH_ADDR={addr}: cannot listen:")),
+            "the one error line, naming the variable and the address:\n{}",
+            r.log
+        );
+        assert!(
+            r.log.contains("Address already in use"),
+            "the line quotes the OS's own reason — it must name the cause:\n{}",
+            r.log
+        );
+        assert!(
+            r.log.contains("ERROR"),
+            "an error, not a warning:\n{}",
+            r.log
+        );
+        assert!(
+            r.log.contains(
+                "(the port is in use or not permitted; choose a free address, or set it to `off`)"
+            ),
+            "and carries the plain hint:\n{}",
+            r.log
+        );
+        assert_eq!(
+            r.log.matches("cannot listen").count(),
+            1,
+            "exactly one line — the refusal is made once:\n{}",
+            r.log
+        );
+        assert!(!r.log.contains("retrying"), "nothing retries:\n{}", r.log);
+        assert!(
+            !r.log.contains("health endpoint on"),
+            "the endpoint line belongs to a bind that worked:\n{}",
+            r.log
+        );
+        assert!(
+            !r.log.contains("streaming the binlog"),
+            "nothing was read from the binlog before the bind:\n{}",
+            r.log
+        );
+    }
+
+    /// The same ruling for `LAZYWF_METRICS_ADDR`, which has a listener of its own: the health
+    /// endpoint is `off` here, so the refused bind — and the startup's stop — is the metrics
+    /// listener's own.
+    #[test]
+    fn a_metrics_port_held_by_another_process_is_a_startup_error() {
+        let _env = env_lock();
+        let held = std::net::TcpListener::bind("127.0.0.1:0").expect("a port to hold");
+        let addr = held.local_addr().expect("its address");
+        let _dsn = Env::set("LAZYWF_DSN", "mysql://app:pw@127.0.0.1:1/shop");
+        let _health = Env::set("LAZYWF_HEALTH_ADDR", "off");
+        let _metrics = Env::set("LAZYWF_METRICS_ADDR", &addr.to_string());
+        let rt = runtime();
+        let r = logged(|| {
+            rt.block_on(async {
+                let term = register_sigterm().expect("SIGTERM registers on a normal system");
+                match tokio::time::timeout(std::time::Duration::from_secs(20), start(Ok(term)))
+                    .await
+                {
+                    Ok(code) => code,
+                    Err(_) => ExitCode::from(9),
+                }
+            })
+        });
+        assert_eq!(
+            r.code,
+            ExitCode::FAILURE,
+            "the fatal startup error's exit 1:\n{}",
+            r.log
+        );
+        assert!(
+            r.log
+                .contains(&format!("LAZYWF_METRICS_ADDR={addr}: cannot listen:")),
+            "the one error line names the variable this setting is:\n{}",
+            r.log
+        );
+        assert!(
+            r.log.contains("Address already in use"),
+            "and quotes the OS's own reason — it must name the cause:\n{}",
+            r.log
+        );
+        assert!(
+            r.log.contains("ERROR"),
+            "an error, not a warning:\n{}",
+            r.log
+        );
+        assert!(
+            r.log.contains(
+                "(the port is in use or not permitted; choose a free address, or set it to `off`)"
+            ),
+            "and carries the plain hint:\n{}",
+            r.log
+        );
+        assert_eq!(
+            r.log.matches("cannot listen").count(),
+            1,
+            "exactly one line — the refusal is made once:\n{}",
+            r.log
+        );
+        assert!(!r.log.contains("retrying"), "nothing retries:\n{}", r.log);
+        assert!(
+            !r.log.contains("metrics endpoint on"),
+            "the endpoint line belongs to a bind that worked:\n{}",
+            r.log
+        );
+        assert!(
+            !r.log.contains("streaming the binlog"),
+            "nothing was read from the binlog before the bind:\n{}",
             r.log
         );
     }

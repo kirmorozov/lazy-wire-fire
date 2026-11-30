@@ -54,25 +54,15 @@ async fn endpoint(h: Arc<Health>) -> (SocketAddr, tokio::task::JoinHandle<()>) {
     (addr, tokio::spawn(serve_listener(listener, h)))
 }
 
-/// The same through the public [`serve`], which binds the address itself: the entry point the
-/// process actually starts. The number comes from a listener dropped at once, so a competitor
-/// that takes it in the gap leaves `serve` in its retry sleep — then the try is abandoned and
-/// another number taken.
+/// The same through the public [`serve`], over the listener the process's startup would have
+/// bound through [`serve`]'s companion [`bind`](super::bind_endpoint) — the entry point the
+/// process actually starts on. The bind belongs to the startup now (a refused one stops it,
+/// naming the setting), and a port of the kernel's choosing cannot be taken in a gap, so the
+/// number-dropping retry loop this helper used is gone with the retry it guarded.
 async fn served(h: Arc<Health>) -> (SocketAddr, tokio::task::JoinHandle<()>) {
-    for _ in 0..5 {
-        let spare = TcpListener::bind("127.0.0.1:0").await.expect("a free port");
-        let addr = spare.local_addr().expect("its address");
-        drop(spare);
-        let task = tokio::spawn(serve(addr, h.clone()));
-        for _ in 0..200 {
-            if TcpStream::connect(addr).await.is_ok() {
-                return (addr, task);
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-        task.abort();
-    }
-    panic!("the health endpoint never listened on a port of its own")
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("a free port");
+    let addr = listener.local_addr().expect("its address");
+    (addr, tokio::spawn(serve(listener, addr, h)))
 }
 
 /// Sends `request` as written and returns the whole answer.

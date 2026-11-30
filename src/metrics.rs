@@ -590,19 +590,18 @@ async fn handle(mut s: TcpStream, m: Arc<Metrics>, token: Option<String>) {
     let _ = s.shutdown().await;
 }
 
-/// Serves `/metrics` until the process ends; a bind failure is logged and retried (like health).
-/// `token` is `LAZYWF_HEALTH_TOKEN` — the same token that gates `/status`: set, it admits only a
-/// request carrying `Authorization: Bearer <token>`; unset, the listener stays open.
-pub async fn serve(addr: SocketAddr, m: Arc<Metrics>, token: Option<String>) {
-    let listener = loop {
-        match TcpListener::bind(addr).await {
-            Ok(l) => break l,
-            Err(e) => {
-                tracing::warn!("metrics endpoint: cannot listen on {addr}: {e}; retrying in 5 s");
-                tokio::time::sleep(Duration::from_secs(5)).await;
-            }
-        }
-    };
+/// Serves `/metrics` until the process ends, over a listener the startup bound through
+/// [`crate::health::bind_endpoint`] — the bind belongs to `main`, before the engine reads
+/// anything, and a refused bind is one ERROR line and a failed startup, not a retry (like
+/// health). `token` is `LAZYWF_HEALTH_TOKEN` — the same token that gates `/status`: set, it
+/// admits only a request carrying `Authorization: Bearer <token>`; unset, the listener stays
+/// open.
+pub async fn serve(
+    listener: TcpListener,
+    addr: SocketAddr,
+    m: Arc<Metrics>,
+    token: Option<String>,
+) {
     // The gate the log promises must be the gate the listener applies, so both read the token
     // through the same normalization.
     let token = crate::health::token_of(token);
