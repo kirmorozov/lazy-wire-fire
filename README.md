@@ -221,12 +221,16 @@ triggers. To filter for dropped keys in a log pipeline, match the top-level `tar
   `/status`, and what survives a restart.
 * SIGTERM stops gracefully: running actions finish (up to `LAZYWF_STOP_GRACE_MS`), positions are
   saved, exit 0. A non-zero exit means a real failure (bad configuration, lost instance lock,
-  missing privileges), and two of them name themselves as they happen: a SIGTERM handler that
+  missing privileges), and three of them name themselves as they happen: a SIGTERM handler that
   cannot be registered is a startup failure — the log line
   `configuration error: registering the SIGTERM handler: <reason>` and exit 2, the code a bad
-  configuration gets, because an engine that cannot be told to stop must not run — and a panicked
+  configuration gets, because an engine that cannot be told to stop must not run — a panicked
   engine task prints `lazywf: the engine task panicked; see the message above` on stderr before
-  exit 1. Every other exit code is unchanged.
+  exit 1 — and an endpoint listener the machine will not bind, `LAZYWF_HEALTH_ADDR` or
+  `LAZYWF_METRICS_ADDR` on a port already in use or not permitted, is one ERROR naming the
+  variable, the address and the OS error before exit 1, with no retry, because probes answered by
+  whoever else holds the port are worse than a node that stops
+  ([the listeners](docs/reference.md#status)). Every other exit code is unchanged.
 * `/livez`: the main loop turns — a control statement of the engine's own that never answers cannot
   take it down: the stream keeps going and container health stays green through such a stall
   ([the control connection](docs/reference.md#the-control-connection)). `/readyz`: this instance is
