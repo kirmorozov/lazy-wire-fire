@@ -1,0 +1,114 @@
+name: chaos (nightly + main)
+
+# The chaos seeds (tests/chaos.rs) on both servers of the default set — MySQL 8.4 and MariaDB
+# 10.11 — nightly and on every push to main. There is NO `pull_request` trigger, and this is
+# its own workflow file rather than jobs inside ci.yml, so it is structurally absent from the
+# edge and release `needs` there: a red chaos run reports (annotation, summary, artifacts) and
+# blocks no publish. Owner ruling Q-1 (2026-11-29): "Nightly + on main pushes".
+#
+# Every step before the run is ci.yml's `integration` job's, as written — the reserved test
+# ports, `docker compose up -d --quiet-pull` for the two default servers, the pinned toolchain,
+# the `e2e` rust-cache read (this job never writes it), the `KEEP_SERVERS=1` hand-off (the job
+# pre-starts the services, reads `docker compose logs` after a failure, ends with
+# `make servers-down`), and `scripts/ci-summary.sh` for the summary. Only the target differs:
+# `make test-chaos-all` runs the engine as a child process behind in-process fault proxies with
+# `--test-threads=2`, instead of `make test-e2e-all`.
+#
+# The schedule and the concurrency group are lazyview's nightly.yml shape (`cancel-in-progress:
+# false`: a scheduled run is the only proof of its night, and a push to main that arrives while a
+# nightly is running queues behind it instead of killing it).
+on:
+  push:
+    branches: [main]
+  schedule:
+    # Nightly, 02:37 UTC — before the 03:23 ghcr-cleanup and the 05:47 advisory scan, and off
+    # the hour like every other schedule in this repo.
+    - cron: "37 2 * * *"
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash # -eo pipefail
+
+env:
+  # Keep in step with the rust image in the Dockerfile, as in ci.yml.
+  RUST_TOOLCHAIN: "1.100.0"
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+  RUST_BACKTRACE: "1"
+  COMPOSE_FILE: docker-compose.test.yml
+
+jobs:
+  chaos:
+    name: chaos (MySQL 8.4.13 (LTS), MariaDB 10.11.19 (LTS))
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    env:
+      # `make test-chaos-all` keeps the services it started: the job pre-starts them, reads
+      # `docker compose logs` after a failed run, and ends with `make servers-down` (Makefile).
+      KEEP_SERVERS: "1"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # Test ports (docker-compose.test.yml) stay out of the ephemeral range — ci.yml's step.
+      - name: reserve the test ports
+        run: sudo sysctl -w net.ipv4.ip_local_reserved_ports=34070-34881
+      - name: start the servers (in the background)
+        run: docker compose up -d --quiet-pull mysql84 mariadb1011
+      - name: rust ${{ env.RUST_TOOLCHAIN }}
+        run: |
+          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal
+          rustup default "$RUST_TOOLCHAIN"
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          # Reads what the integration job wrote (the same dependency tree, the same lockfile;
+          # the chaos binary itself is a different target, so this is the shared part). It
+          # never writes: ci.yml's integration job is the one writer of `e2e`.
+          shared-key: e2e
+          save-if: false
+      - name: build the chaos tests
+        run: CARGO_BUILD_JOBS=4 cargo test --locked --test chaos --no-run
+      - name: wait for the servers
+        run: docker compose up -d --wait --wait-timeout 300 mysql84 mariadb1011
+      - name: server versions
+        run: scripts/ci-summary.sh versions mysql84 mariadb1011 | tee versions.md
+      - name: make test-chaos-all
+        timeout-minutes: 75
+        run: make test-chaos-all 2>&1 | tee chaos.log
+      - name: summary
+        if: always()
+        run: |
+          scripts/ci-summary.sh report "Chaos: MySQL 8.4.13 (LTS), MariaDB 10.11.19 (LTS)" chaos.log versions.md \
+            >> "$GITHUB_STEP_SUMMARY"
+      - name: collect server logs
+        if: failure()
+        run: |
+          mkdir -p server-logs
+          docker compose logs --no-color --timestamps mysql84 mariadb1011 > server-logs/compose.log 2>&1 || true
+          docker compose ps --all > server-logs/compose-ps.txt 2>&1 || true
+      # The whole nightly's evidence, green or red: `chaos.log` is the cargo run, `tmp/out/chaos/`
+      # the engine children's own logs the harness writes (tests/common/fault.rs), which is what
+      # a seed that failed has to be read from. 14 days, so a flake reported on Monday is still
+      # there on Monday's review.
+      - name: upload chaos logs
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: chaos-logs
+          path: |
+            server-logs/
+            chaos.log
+            tmp/out/chaos/
+          retention-days: 14
+          if-no-files-found: ignore
+      - name: stop the servers
+        if: always()
+        run: make servers-down

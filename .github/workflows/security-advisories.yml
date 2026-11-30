@@ -1,0 +1,116 @@
+name: security advisories
+
+# The daily RustSec scan of Cargo.lock, plus a manual run. It REPORTS and gates nothing:
+# there is no `pull_request` and no `push` trigger, so it cannot appear in a publish job's
+# `needs` and cannot hold a merge — ci.yml's jobs and Dependabot's weekly bumps
+# (.github/dependabot.yml) stay the only things a PR has to pass. Owner ruling Q-9
+# (2026-11-29): "there is dependabot and we can have our separate daily sec job".
+#
+# What it runs is `cargo-deny check advisories` — the tool lazyview's supply-chain job runs
+# (lazyview .github/workflows/ci.yml's `deny` job), installed the same way here and the way
+# ci.yml installs cargo-llvm-cov 0.9.1: an exact version, downloaded, `sha256sum --check`ed,
+# unpacked under tmp/, executed by path. No `cargo install`, no floating tag.
+#
+# The config is deny.toml: `[advisories]` only, `ignore = []`. An entry in that list is the
+# owner's decision, so a finding here stays red until the owner ignores it or the lockfile
+# moves; the step summary names every advisory, its crate and version, its severity and the
+# fix cargo-deny offers, so the run page says what to do without opening the log.
+#
+# Modelled on lazyview's nightly.yml for the schedule and the concurrency group, and on
+# ci.yml's lint job for the toolchain step.
+on:
+  schedule:
+    # Daily, 05:47 UTC. RustSec merges advisories as upstreams disclose them, so a day is
+    # the most a finding should wait; the minute is off the hour like every other schedule
+    # here (ci.yml 04:17 Mon, ghcr-cleanup 03:23) to keep the runners off the :00 spike.
+    - cron: "47 5 * * *"
+  workflow_dispatch:
+
+# A scheduled run is the only proof of its day, so a newer run never cancels one in flight —
+# lazyview's nightly.yml rule (`cancel-in-progress: false`). ci.yml cancels by ref because
+# there a new push supersedes the old; here nothing supersedes a day.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash # -eo pipefail
+
+env:
+  # Keep in step with the rust image in the Dockerfile, as in ci.yml: cargo-deny asks cargo
+  # for the dependency graph, so the scan reads the tree the same compiler sees.
+  RUST_TOOLCHAIN: "1.100.0"
+  # Pinned supply-chain tool: exact version + the sha256 of the release tarball (lazyview's
+  # `deny` job keeps these two together for the same reason). Dependabot bumps the actions,
+  # not this: moving the scanner is a deliberate edit.
+  CARGO_DENY_VERSION: "0.22.2"
+  CARGO_DENY_SHA256: "9f831cfb5d03a5093c0810091a7bd3b5e4724a1288cbe5718d8ce8cef2590adf"
+
+jobs:
+  advisories:
+    name: cargo-deny check advisories
+    runs-on: ubuntu-24.04
+    # The advisory database is a git clone (~1 min on a cold cache) and the graph comes from
+    # `cargo metadata`; nothing compiles.
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: rust ${{ env.RUST_TOOLCHAIN }}
+        run: |
+          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal
+          rustup default "$RUST_TOOLCHAIN"
+      - name: install pinned cargo-deny ${{ env.CARGO_DENY_VERSION }}
+        run: |
+          mkdir -p tmp/security
+          curl -fsSLo tmp/security/cargo-deny.tar.gz \
+            "https://github.com/EmbarkStudios/cargo-deny/releases/download/${CARGO_DENY_VERSION}/cargo-deny-${CARGO_DENY_VERSION}-x86_64-unknown-linux-musl.tar.gz"
+          echo "${CARGO_DENY_SHA256}  tmp/security/cargo-deny.tar.gz" | sha256sum --check
+          tar -xzf tmp/security/cargo-deny.tar.gz -C tmp/security
+          # The tarball unpacks to a directory named after the version, so run it by that exact
+          # path: nothing here can pick up another cargo-deny on PATH.
+          DENY="tmp/security/cargo-deny-${CARGO_DENY_VERSION}-x86_64-unknown-linux-musl/cargo-deny"
+          "$DENY" --version
+      - name: scripts/ci-security-summary.py --self-test
+        # The summary is the whole product of this job, so the renderer is checked before it
+        # is trusted — the repo's own habit (scripts/test-check-panic-sites.sh next to the
+        # panic gate, lazyview's scripts/chaos-gate.sh --self-test). It proves a finding
+        # cannot render as an empty table, and that an unparseable scan fails instead of
+        # passing quietly.
+        run: python3 scripts/ci-security-summary.py --self-test
+      - name: cargo-deny check advisories
+        id: deny
+        run: |
+          # `-f json` writes the diagnostics to stderr (the human report goes there too), so the
+          # JSON is captured to a file first and only then printed: a process substitution can
+          # still be writing when the step ends, and the summary step would get a short file.
+          # A finding exits non-zero and this step fails — that red is the report. The exit code
+          # goes to the summary step too: it is what tells an empty file "clean" from "the scan
+          # never ran", which are otherwise the same bytes.
+          DENY="tmp/security/cargo-deny-${CARGO_DENY_VERSION}-x86_64-unknown-linux-musl/cargo-deny"
+          status=0
+          "$DENY" -f json --color never check advisories 2> tmp/security/deny.json || status=$?
+          echo "status=$status" >> "$GITHUB_OUTPUT"
+          cat tmp/security/deny.json
+          exit "$status"
+      - name: summary
+        if: always()
+        run: |
+          # `|| 1`, not `|| 0`: a run that never got to record its status (killed, timed out) must
+          # read as "the scan did not finish", never as "no advisories today".
+          python3 scripts/ci-security-summary.py \
+            --check-status '${{ steps.deny.outputs.status || 1 }}' tmp/security/deny.json \
+            >> "$GITHUB_STEP_SUMMARY"
+      - name: deny.json (kept 14 days)
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: security-advisories-json
+          path: tmp/security/deny.json
+          retention-days: 14
+          if-no-files-found: ignore
