@@ -476,10 +476,12 @@ async fn a_config_line_that_is_not_a_region_is_not_one() {
     );
 }
 
-/// The one spelling of the default profile our parser does not read, kept in the tree as the
-/// acceptance criterion for the fix rather than dropped with the PR. See the ignore reason.
+/// The AWS spelling of the default profile section, `[profile default]`, kept in the tree as
+/// the acceptance criterion of the fix in #194 and run since it landed: the aws-config we
+/// depend on reads it and lets it override `[default]`
+/// (aws-runtime-1.10.4/src/env_config/normalize.rs:98 strips the profile prefix, :100 and
+/// :126-136 give the prefixed one priority), so we read it and give it priority too.
 #[test]
-#[ignore = "product bug (PR #191): config_region at src/aws.rs:521 accepts only [default] for the default profile, while the aws-config we depend on reads [profile default] and lets it override [default] (aws-runtime-1.10.4/src/env_config/normalize.rs:98 strips the profile prefix, :100 and :126-136 give the prefixed one priority)"]
 fn the_bracketed_profile_default_spelling_of_the_default_profile_is_read_too() {
     // `aws-config` — in our tree as `aws_runtime::env_config`, re-exported by
     // `aws-config-1.13.2/src/profile.rs:24` — normalizes a config file's section names by
@@ -488,14 +490,13 @@ fn the_bracketed_profile_default_spelling_of_the_default_profile_is_read_too() {
     // and `default` is no exception: :100 says "A profile named `profile default` takes priority
     // over a profile named `default`", and :126-136 drops `[default]` with
     // `profile `[default]` ignored because `[profile default]` was found which takes priority`.
-    // Ours takes the other branch for this one name — src/aws.rs:521-526 is
-    // `if profile == "default" { "default" } else { format!("profile {profile}") }`, so the
-    // prefix that is required for every other profile is forbidden for this one. The consequence
-    // is a user-visible start failure: a shared config whose only `region` sits under
-    // `[profile default]`, which the user's other AWS tooling reads, answers `not here` here, and
-    // `resolve_region` refuses with "no AWS region: give it in the endpoint". A dependency update
-    // cannot fix that: `config_region` is a hand-written parser and nothing asks `aws-runtime`.
-    // Un-ignore this when the parser accepts the form; the expectation is the AWS one, not ours.
+    // `config_region` used to take the other branch for this one name — the prefix that is
+    // required for every other profile was forbidden for this one. The consequence was a
+    // user-visible start failure: a shared config whose only `region` sits under
+    // `[profile default]`, which the user's other AWS tooling reads, answered `not here` here,
+    // and `resolve_region` refused with "no AWS region: give it in the endpoint". A dependency
+    // update cannot fix that: `config_region` is a hand-written parser and nothing asks
+    // `aws-runtime`. The expectation below is the AWS one, not ours.
     assert_eq!(
         config_region("[profile default]\nregion = us-east-2\n", "default"),
         Some("us-east-2".into()),

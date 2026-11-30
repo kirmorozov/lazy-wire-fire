@@ -518,20 +518,61 @@ fn config_file_text() -> Option<String> {
 }
 
 /// `region` of `profile` in the text of a shared config file (`[default]`, `[profile <name>]`).
+///
+/// The default profile is spelled both ways in shared config files, and the AWS tools read both, so
+/// we read both too: `aws-runtime-1.10.4/src/env_config/normalize.rs:98` strips the `profile` prefix
+/// from a config-file section name, `:100` states "A profile named `profile default` takes priority
+/// over a profile named `default`", and `:126-138` discard `[default]` entirely once a
+/// `[profile default]` section exists — the prefixed one *replaces* it rather than adding to it, so a
+/// `region` left only under `[default]` does not answer then. That is priority, not first-wins: the two
+/// sections win in either order in the file. Every other profile keeps its prefix, so `[foo]` is not
+/// the profile `foo`, and one `profile` word is stripped rather than two, so
+/// `[profile profile default]` is the profile `profile default` and never the default.
+///
+/// A file that opens both sections for the default profile says so once, in the same sentence
+/// `normalize.rs:136` writes when it drops `[default]`: the user whose region now comes only
+/// from `[profile default]` is reading a file every other AWS tool warns about.
 pub fn config_region(text: &str, profile: &str) -> Option<String> {
-    let wanted = if profile == "default" {
-        "default".to_string()
-    } else {
-        format!("profile {profile}")
-    };
+    // The collision belongs to the file, not to the profile being asked about — as in the SDK,
+    // whose normalize walks the whole file — so it is said whichever profile is being read.
+    // `resolve_region` parses a file's text once, which makes this one line per file read.
+    if has_section(text, "profile default") && has_section(text, "default") {
+        tracing::warn!(
+            "profile `[default]` ignored because `[profile default]` was found which takes priority"
+        );
+    }
+    if profile == "default" {
+        // Asking only the prefixed section when the file has one is what makes it win over
+        // `[default]` wherever the two sit, and it is how the SDK drops the unprefixed one.
+        let wanted = if has_section(text, "profile default") {
+            "profile default"
+        } else {
+            "default"
+        };
+        return region_of(text, wanted);
+    }
+    region_of(text, &format!("profile {profile}"))
+}
+
+/// Whether the text of a shared config file opens a `[name]` section.
+fn has_section(text: &str, name: &str) -> bool {
+    text.lines()
+        .map(str::trim)
+        .filter(|line| !line.starts_with('#') && !line.starts_with(';'))
+        .any(|line| section_name(line) == Some(name))
+}
+
+/// The `region` of the `[name]` section of a shared config file, or `None` when the section is
+/// absent or has no region to give — a blank or a commented-out one counts as nothing to give.
+fn region_of(text: &str, name: &str) -> Option<String> {
     let mut in_profile = false;
     for line in text.lines() {
         let line = line.trim();
         if line.starts_with('#') || line.starts_with(';') || line.is_empty() {
             continue;
         }
-        if let Some(name) = line.strip_prefix('[').and_then(|l| l.strip_suffix(']')) {
-            in_profile = name.trim() == wanted;
+        if let Some(section) = section_name(line) {
+            in_profile = section == name;
             continue;
         }
         if let (true, Some((k, v))) = (in_profile, line.split_once('=')) {
@@ -541,6 +582,12 @@ pub fn config_region(text: &str, profile: &str) -> Option<String> {
         }
     }
     None
+}
+
+/// The name inside a `[bracketed]` section header, and `None` for any other line.
+fn section_name(line: &str) -> Option<&str> {
+    let name = line.strip_prefix('[')?.strip_suffix(']')?;
+    Some(name.trim())
 }
 
 /// The error code of an AWS answer: the `x-amzn-ErrorType` header, else the `__type` field of a
@@ -678,6 +725,10 @@ pub async fn batch_items(
 #[cfg(test)]
 #[path = "tests/aws_provider_tests.rs"]
 mod provider_tests;
+
+#[cfg(test)]
+#[path = "tests/aws_config_region_tests.rs"]
+mod config_region_tests;
 
 #[cfg(test)]
 mod sigv4_tests {
