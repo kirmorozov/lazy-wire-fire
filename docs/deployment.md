@@ -154,7 +154,7 @@ listeners speak plain HTTP with no TLS: expose them internally.
 | `lazywf_statement_events_ignored_total`, `/status` `statement_events_ignored` | `/metrics`, `/status` | **any increase**: a session logged DML in `STATEMENT` format, so its rows are not in the binlog at all and the rules on that table missed those changes until the target is rebuilt. The WARN names the table; the fix is the application's session, then a reset of the rules on it |
 | `lazy_wire_fire_status` `last_error`, `last_error_at`, `reset_state` | SQL, `/status` `last_error`, `reset` | `last_error_at` recent and moving; `reset_state` standing at `running: …` past the time your steps should take, or at `missing: …`, which means continuity was lost and the rule has no reset steps — its destination stays stale until it has some |
 | `lazy_wire_fire_status` `updated_at` | SQL | much older than **30 s** on a row that should be live: positions are rewritten when they move and at least every 30 s, so a row that has not moved is an instance that is not writing — read `/status`'s `phase` and `streaming` and the container's log |
-| `/livez`, `/readyz` | the health listener | `/livez` 503 means the main loop has not beaten within 60 s. `/readyz` 503 says why in its body: the phase (`starting`, `standby`, `stopping`), with `, binlog not connected` while the dump is down, or `stalled` when the loop has stopped beating — which is how you tell a standby from a node that is not streaming |
+| `/livez`, `/readyz` | the health listener | `/livez` 503 means the main loop has not beaten within 60 s. `/readyz` 503 says why in its body: the phase (`starting`, `standby`, `stopping`), with `, binlog not connected` while the dump is down, or `stalled` when the loop has stopped beating — which is how you tell a standby from a node that is not streaming. Both answer only if startup got past the listener's bind: with `LAZYWF_HEALTH_ADDR` set the listener is bound before the binlog is read, and a bind the machine refuses (the port in use, or not permitted) is one ERROR naming the variable, the address and the OS error and **exit 1**, with no retry — so a probe is never answered by whoever else holds the port ([Status](reference.md#status)) |
 | `lazywf_build_info{version}` | `/metrics` | a rollout that did not take: the version each scrape reports is the running one (`lazywf --version` for the binary) |
 
 Where a threshold is not given above, it is yours to set: the tool can say how far behind it is, not
@@ -198,9 +198,11 @@ An engine that cannot be told to stop does not run at all: a SIGTERM handler tha
 registered is a startup failure — `configuration error: registering the SIGTERM handler: <reason>`
 and **exit 2**, the code a bad configuration gets. Exit codes are otherwise **0** for a clean stop,
 **1** for a fatal engine error (`fatal: …`), for a panicked engine task (`lazywf: the engine task
-panicked; see the message above`), and for `lazywf healthcheck` when nothing answers `/livez`; and
-**2** for a bad configuration or an unknown
-argument ([Operations](../README.md#operations)).
+panicked; see the message above`), for `lazywf healthcheck` when nothing answers `/livez`, and for
+`LAZYWF_HEALTH_ADDR` or `LAZYWF_METRICS_ADDR` naming an address the machine will not bind, the port
+in use or not permitted — a bind taken before the binlog is read, reported as one ERROR naming the
+variable, the address and the OS error, with no retry ([Status](reference.md#status)); and **2** for
+a bad configuration or an unknown argument ([Operations](../README.md#operations)).
 
 **Rolling a version.** The configuration and the positions are rows, so the smoothest path with a
 standby is the standby's own: stop the active with SIGTERM, and the standby is streaming again within

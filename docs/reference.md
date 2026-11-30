@@ -1419,12 +1419,18 @@ key:
   the character is the row's, not the decoder's. A `binary`-family key is never asked this: its hex
   text no decoder made.
 
-These refusals ask the key's own columns only — the `Seg::Col` names of a `Simple` key, the names a
-Handlebars key makes inside its `{{ }}` tags, and the `_key` column a `keys_sql` returns, since that
-key joins the same buffer — while `changed_columns` are never asked (they only compare two images of
-the same row) and the columns a `keys_sql` BINDS are not asked either (each is a parameter, sent
-through the placeholder of its own kind). Both fire only on what the catalog answered: a column whose
-charset or type was never read passes, rather than have a guess stop a working rule.
+These refusals ask, of each trigger, the columns it names its keys with — the `Seg::Col` names of
+a `Simple` key, the names a Handlebars key makes inside its `{{ }}` tags, and the `_key` column a
+`keys_sql` returns, since that key joins the same buffer — and the columns a `keys_sql` BINDS as
+well wherever the refusal is about the bytes rather than the naming: a bound parameter of an opaque
+type is refused with the trigger, and a bound value whose bytes no charset decodes stops that row's
+query, since it would reach the statement as replacement characters and answer with another row's
+`_key`. The one thing bound columns never decide is the kind — hex or text — which the key's own
+columns and the returned `_key` settle alone: each bound value goes out through the placeholder of
+its own kind (`UNHEX(?)` for the bytes of a `binary`-family column). `changed_columns` are never
+asked (they only compare two images of the same row). Each refusal fires only on what the catalog
+answered: a column whose charset or type was never read passes, rather than have a guess stop a
+working rule.
 
 On MariaDB 11.4 and newer an `UPDATE` or `DELETE` row image leaves generated columns out, `VIRTUAL`
 and `STORED` alike (the server's own behaviour) while the table map still names them, and the
@@ -1739,6 +1745,19 @@ matches (constant-time compare, 401 with `WWW-Authenticate: Bearer` otherwise), 
 The counters are in memory only: they start at 0 at each start and are not written to
 `lazy_wire_fire_status`, which keeps only what a restart needs.
 
+The health listener itself (`LAZYWF_HEALTH_ADDR`, `off` to disable) is bound in `main` **before**
+the engine opens the binlog dump, so a refused bind costs nothing: no row has been read, marked or
+committed. If the address is already in use or not permitted, `lazywf` logs one ERROR naming the
+variable, the address and the OS error —
+`LAZYWF_HEALTH_ADDR=<addr>: cannot listen: <os error> (the port is in use or not permitted; choose a
+free address, or set it to \`off\`)` — and exits with code **1**, the fatal-startup-error code (a
+malformed `host:port` is still the configuration's exit **2**). It does **not** retry: a probe
+answered by whoever else holds the port is worse than a node that stops, so the refusal is read as
+misconfiguration on the user's end. Setting either variable to `off` (or empty) binds nothing at
+all — as leaving `LAZYWF_METRICS_ADDR` unset does — and the INFO line naming an endpoint's URL
+comes only after a bind that worked. `LAZYWF_METRICS_ADDR` is bound the same way, before the engine
+reads anything ([Prometheus metrics](#prometheus-metrics)).
+
 ### The control connection
 
 The engine keeps one connection to the server for its own housekeeping: the rule, trigger and
@@ -1811,8 +1830,13 @@ The lines an operator sees, the first once per episode and the last when the wai
 With `LAZYWF_METRICS_ADDR=host:port` set, `GET /metrics` answers on that **own listener**
 (separate from the health one) in the Prometheus text exposition format. Opt-in: unset or `off`
 means the endpoint does not exist at all — no listener, no counters, no cost; a malformed
-`host:port` is a startup error. The exposition is rendered by hand and the hot-path state is
-plain atomics.
+`host:port` is a startup error (exit 2). Like the health listener, it is bound in `main` **before**
+the engine opens the binlog dump, so a bind the OS refuses — the port in use, or not permitted —
+logs one ERROR naming the variable, the address and the OS error,
+`LAZYWF_METRICS_ADDR=<addr>: cannot listen: <os error> (the port is in use or not permitted; choose
+a free address, or set it to \`off\`)`, and stops the start with exit **1**, with no retry; the
+metrics INFO line comes only after a bind that worked ([Status](#status)). The exposition is
+rendered by hand and the hot-path state is plain atomics.
 
 | signal | type | labels |
 |---|---|---|
