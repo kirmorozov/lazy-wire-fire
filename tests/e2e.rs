@@ -13806,6 +13806,35 @@ fn warn_grew(needles: &[&str], reasons: &[&str], base: &[usize]) -> Option<Strin
     })
 }
 
+/// Every WARN claim above reads the capture, so a capture that quietly holds the wrong levels makes
+/// a test red for a reason that is not the engine's. It once held `WARN` and dropped `ERROR` — the
+/// guard read `tracing`'s ordering backwards, and `Level::ERROR < Level::WARN` there — and an
+/// `ERROR` a test waited for stayed invisible while the same line printed on the test's own output.
+/// Two log lines are a cheap thing to spend against that.
+#[tokio::test]
+async fn the_capture_keeps_both_of_the_levels_a_test_reads() {
+    logs();
+    let mine = "lwf_capture_levels";
+    tracing::error!("{mine}: an error is kept");
+    tracing::warn!("{mine}: a warning is kept");
+    tracing::info!("{mine}: an info line is not");
+    let kept = warn_lines(&[mine]);
+    assert!(
+        kept.iter()
+            .any(|l| l.starts_with("ERROR") && l.contains("an error is kept")),
+        "an ERROR never reached the capture: {kept:?}"
+    );
+    assert!(
+        kept.iter()
+            .any(|l| l.starts_with("WARN") && l.contains("a warning is kept")),
+        "a WARN never reached the capture: {kept:?}"
+    );
+    assert!(
+        !kept.iter().any(|l| l.contains("an info line is not")),
+        "the capture holds a line below WARN: {kept:?}"
+    );
+}
+
 /// Records the path of every request the mock ANSWERS, in order, and answers 2xx. The record is
 /// the answer, not the arrival: a request the mock held and then reset is in `requests()` but
 /// was never answered, so it is not here — which is the difference between "the engine sent the
@@ -16147,7 +16176,10 @@ fn via(root: &str, proxy: std::net::SocketAddr, schema: &str) -> String {
     format!("{scheme}://{creds}@{proxy}/{schema}?prefer_socket=false")
 }
 
-/// One column of the instance (`*`) status row, as the engine wrote it.
+/// One column of the instance (`*`) status row, as the engine wrote it; empty for NULL. The nested
+/// `Option` is the shape `query_first` has: the outer one is "no such row", the inner one is the
+/// column's own NULL, and asking for `String` straight would panic on it — as it did on a server
+/// with GTIDs off, where the cursor column is legitimately empty.
 async fn star_column(db: &Db, column: &str) -> String {
     assert!(
         column
@@ -16156,14 +16188,33 @@ async fn star_column(db: &Db, column: &str) -> String {
         "not a column name: {column}"
     );
     let mut c = db.conn().await;
-    let v: Option<String> = c
+    let v: Option<Option<String>> = c
         .query_first(format!(
             "SELECT {column} FROM lazy_wire_fire_status WHERE rule = '*'"
         ))
         .await
         .unwrap();
     quit(c).await;
-    v.unwrap_or_default()
+    v.flatten().unwrap_or_default()
+}
+
+/// Whether the status table has the column, as the server itself answers (`information_schema`, the
+/// same question `model::ensure` asks before it considers the `ALTER`). A test that claims the tool
+/// never named a column it does not have proves it by that column still being absent afterwards:
+/// a statement that had named it would have failed the flush it was in, and a startup `ALTER` that
+/// had run would have made it exist.
+async fn cursor_column_exists(db: &Db) -> bool {
+    let mut c = db.conn().await;
+    let found: Option<String> = c
+        .query_first(
+            "SELECT COLUMN_NAME FROM information_schema.COLUMNS \
+             WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'lazy_wire_fire_status' \
+               AND COLUMN_NAME = 'binlog_cursor'",
+        )
+        .await
+        .unwrap();
+    quit(c).await;
+    found.is_some()
 }
 
 /// The server's own identity, the way the engine reads it (`SELECT CAST(@@server_uuid AS CHAR)`,
@@ -16397,8 +16448,13 @@ async fn a_saved_server_identity_that_is_not_this_server_starts_from_now() {
     db.exec("INSERT INTO orders VALUES (9, 1, 'new', 9)").await;
     db.exec("INSERT INTO customers VALUES (9, 'dan')").await;
     let other = "00000000-0000-0000-0000-00000000dead";
+    // The consumed set is cleared beside the identity: this test is the case where the new server
+    // has NOTHING to be verified against, which is the case that must go on starting from now
+    // exactly as it did before the set existed. The covered case — the same server under a new
+    // identity, set and all — is `a_covered_new_identity_resumes_by_gtid_and_no_rule_rebuilds`.
     db.exec(&format!(
-        "UPDATE lazy_wire_fire_status SET server_identity = '{other}' WHERE rule = '*'"
+        "UPDATE lazy_wire_fire_status SET server_identity = '{other}', binlog_cursor = NULL \
+         WHERE rule = '*'"
     ))
     .await;
     let base = warn_baselines(&["rule=idetc"], &["the server changed"]);
@@ -16479,6 +16535,726 @@ async fn a_saved_server_identity_that_is_not_this_server_starts_from_now() {
         );
     }
     inst.stop().await;
+}
+
+/// Whether this server can take part in a resume by GTID at all. MySQL/Percona need
+/// `gtid_mode=ON`: the `mysql80` CI variant runs with GTIDs off, every transaction in its binlog is
+/// anonymous, and there is no set for any server to cover — so a resume asked of it has nothing to
+/// decide. MariaDB carries GTIDs in the binlog by construction. A test whose subject is that resume
+/// `return`s here, the way the commit fence's test skips the servers it cannot run on; the reason is
+/// printed by this function, once, so the callers cannot word it four ways.
+async fn gtid_resume_available(db: &Db) -> bool {
+    let mut c = db.conn().await;
+    let version: String = c
+        .query_first("SELECT VERSION()")
+        .await
+        .unwrap()
+        .unwrap_or_default();
+    let mode: Option<String> = if version.contains("MariaDB") {
+        Some("ON".to_string())
+    } else {
+        c.query_first("SELECT @@GLOBAL.gtid_mode").await.unwrap()
+    };
+    quit(c).await;
+    let on = mode.as_deref() == Some("ON");
+    if !on {
+        eprintln!(
+            "skipping the GTID resume: this server runs with gtid_mode = {:?}, so its binlog \
+             carries no GTIDs for a new server's set to cover",
+            mode
+        );
+    }
+    on
+}
+
+/// The GTID set of a flavor this server has never heard of, in that flavor's own grammar, with the
+/// source id a refusal has to name: the not-covered half of the resume tests. A cursor the server
+/// cannot parse at all would also be refused, and for a different reason — what is being asked here
+/// is that the server's OWN answer says it never executed these transactions.
+async fn foreign_set(db: &Db) -> (String, String) {
+    let mut c = db.conn().await;
+    let version: String = c
+        .query_first("SELECT VERSION()")
+        .await
+        .unwrap()
+        .unwrap_or_default();
+    quit(c).await;
+    if version.contains("MariaDB") {
+        ("9-999999-1-5".to_string(), "9-999999".to_string())
+    } else {
+        (
+            "00000000-0000-0000-0000-00000000ffff:1-5".to_string(),
+            "00000000-0000-0000-0000-00000000ffff".to_string(),
+        )
+    }
+}
+
+/// The set a cursor text carries, out of its bracket: the `[g=…]` half of `file:pos[g=…]`.
+fn cursor_set(cursor: &str) -> String {
+    cursor
+        .split_once("[g=")
+        .map(|(_, rest)| rest.trim_end_matches(']').to_string())
+        .unwrap_or_default()
+}
+
+/// The source ids a set text names: what a transaction number belongs to, `uuid` on MySQL/Percona
+/// (`uuid:1-5`) and `domain-server` on MariaDB (`7-3-15`). Deliberately ignorant of the numbers,
+/// which is what makes it safe to ask of two texts read moments apart.
+fn set_sources(text: &str) -> std::collections::BTreeSet<String> {
+    text.split(',')
+        .map(|item| item.trim())
+        .filter(|item| !item.is_empty())
+        .map(|item| match item.split_once(':') {
+            // MariaDB's list has no colon: the domain and the server id are its first two fields.
+            Some((src, _)) => src.to_string(),
+            None => item.split('-').take(2).collect::<Vec<_>>().join("-"),
+        })
+        .collect()
+}
+
+/// The resume this plan exists for: the instance's saved position was written by another server —
+/// a promoted replica, a restored backup, a container that came back with a new uuid — and this
+/// server's own words say it holds every transaction the instance consumed. Then the rules keep
+/// their continuity: no reset steps, no `missing:` row, and the transactions the instance missed
+/// while it was down are read, not skipped.
+///
+/// The forged identity is the engine's own column, read back first (`real_identity`), so the
+/// comparison is between two values something actually set; everything else about the run is what
+/// the tool does by itself.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_covered_new_identity_resumes_by_gtid_and_no_rule_rebuilds() {
+    let root = need_db!();
+    let db = Db::fresh(&root, "gtidkeep").await;
+    if !gtid_resume_available(&db).await {
+        return; // printed by the helper: nothing to cover without GTIDs
+    }
+    shop(&db).await;
+    let mock = Mock::start().await;
+    pair_of_rules(&db, &mock, "gto", "gtc").await;
+    let log = answer_log(&mock);
+    // Everything the two rules' rows say before the forged restart, for the assertions afterwards
+    // to compare against: a resume must leave these as they were.
+    let t_first = server_now(&db).await;
+
+    let inst = Instance::ready(config(&db, &[])).await;
+    db.exec("INSERT INTO customers VALUES (1, 'ann')").await;
+    db.exec("INSERT INTO orders VALUES (1, 1, 'new', 1)").await;
+    wait_for(
+        Duration::from_secs(20),
+        "both rules before the restart",
+        || async {
+            (answered(&log, "/reset-gto") >= 1
+                && fired(&mock.requests(), "/gto") == ["1"]
+                && fired(&mock.requests(), "/gtc") == ["1"])
+            .then_some(())
+        },
+    )
+    .await;
+    inst.quiet().await;
+    // What the rule with no `reset_steps` says it lost BEFORE anything here forges an identity: the
+    // first start's own record, which the resume below has no reason to rewrite.
+    let lost_before = wait_for(
+        Duration::from_secs(25),
+        "gtc's row from the first start",
+        || async { status_row(&db, "gtc", &t_first).await.map(|r| r.2) },
+    )
+    .await;
+    // The instance row's cursor is the whole resume: the position AND the set of what was consumed
+    // at it, and `/status` shows an operator the same set. Both are read here, and what is asserted
+    // is what holds while the instance is LIVE: each names a set of this server's transactions, for
+    // the same source ids. Exact text equality is NOT asserted, and cannot be: the row carries the
+    // pair the last save believed together and the status shows the set as it stands NOW, and the
+    // set grows without the instance doing anything visible — the engine's own writes to
+    // `lazy_wire_fire_status` are transactions on this server, so an idle instance still consumes
+    // GTIDs. That the two come from ONE rendering (`Consumed::text`, the row through the cursor
+    // text and `/status` through the same string) is `saved_status_carries_the_same_text`'s claim,
+    // made where a server cannot move underneath it.
+    let (saved, shown) = wait_for(
+        Duration::from_secs(25),
+        "the instance row to carry a consumed set and /status to show one of the same sources",
+        || async {
+            let t = star_column(&db, "binlog_cursor").await;
+            let set = cursor_set(&t);
+            if set.is_empty() {
+                return None;
+            }
+            let s = inst.health.status();
+            let live = s["gtid"].as_str().unwrap_or_default().to_string();
+            (!live.is_empty() && set_sources(&live) == set_sources(&set)).then_some((t, s))
+        },
+    )
+    .await;
+    assert!(
+        saved.contains("[g=") && !cursor_set(&saved).is_empty(),
+        "the cursor carries no consumed set: {saved}"
+    );
+    assert_ne!(
+        shown["position"],
+        serde_json::Value::Null,
+        "an ordinary start on its own server names the position its set stands at: {shown}"
+    );
+    let real = real_identity(&db).await;
+    let reset_base = answered(&log, "/reset-gto");
+    inst.stop().await;
+
+    // Rows written while the engine is down. A resume by GTID READS them — the dump starts after
+    // the set, and a key the instance never read is a key the rules must still be told about. This
+    // is the opposite of the `starts_from_now` tests, and the difference is the set.
+    db.exec("INSERT INTO orders VALUES (9, 1, 'new', 9)").await;
+    db.exec("INSERT INTO customers VALUES (9, 'dan')").await;
+    let other = "00000000-0000-0000-0000-00000000dead";
+    db.exec(&format!(
+        "UPDATE lazy_wire_fire_status SET server_identity = '{other}' WHERE rule = '*'"
+    ))
+    .await;
+    let after = server_now(&db).await;
+    let base = warn_baselines(&[], &["the server changed", "cannot resume by GTID"]);
+
+    let inst = Instance::ready(config(&db, &[])).await;
+    for path in ["/gto", "/gtc"] {
+        let until = std::time::Instant::now() + deadline(Duration::from_secs(30));
+        loop {
+            if fired(&mock.requests(), path).contains(&"9".to_string()) {
+                break;
+            }
+            if std::time::Instant::now() > until {
+                panic!(
+                    "no key 9 on {path} after 30s: a resume on the consumed set reads what the \
+                     binlog held while the engine was down. The mock saw {seen}; the engine is \
+                     ready={ready} and reports {report}; {rows}",
+                    seen = traffic(&mock, &log),
+                    ready = inst.health.is_ready(),
+                    report = inst.health.status(),
+                    rows = status_dump(&db).await,
+                );
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+    // Nothing was lost, so nothing is rebuilt: the rule with `reset_steps` never ran them, and the
+    // rule without them never recorded a loss.
+    assert_eq!(
+        answered(&log, "/reset-gto"),
+        reset_base,
+        "a rule ran its reset steps after a resume the set covered: {}",
+        traffic(&mock, &log)
+    );
+    assert!(
+        warn_grew(&[], &["the server changed", "cannot resume by GTID"], &base).is_none(),
+        "the engine said it lost something it did not lose: {}",
+        status_dump(&db).await
+    );
+    let row = wait_for(
+        Duration::from_secs(30),
+        "gtc's row to be written after the restart",
+        || async { status_row(&db, "gtc", &after).await },
+    )
+    .await;
+    // The rule's `missing:` text is the FIRST start's own record, and the resume leaves history
+    // alone. What it must not do is record a loss of its own: a rule whose continuity the set
+    // preserved would otherwise say "the server changed" and be rebuilt at the next restart for a
+    // gap that never happened.
+    assert!(
+        !row.2.contains("the server changed"),
+        "the rule recorded a loss the resume did not cause: {row:?} (it carried {lost_before:?} \
+         before the forged restart)"
+    );
+    assert_eq!(
+        row.2, lost_before,
+        "the resume changed what the rule says it lost"
+    );
+    // The new identity is adopted, with the set that proved it: the next restart compares against
+    // this server, not the one that is gone.
+    let adopted = wait_for(
+        Duration::from_secs(25),
+        "the instance row to carry this server's identity",
+        || async {
+            let s = star_column(&db, "server_identity").await;
+            (s == real).then_some(s)
+        },
+    )
+    .await;
+    assert_eq!(adopted, real);
+    assert!(
+        !star_column(&db, "binlog_cursor").await.is_empty(),
+        "the resume lost the set the next resume needs"
+    );
+    // And it is still a live stream: a key written now reaches both rules.
+    db.exec("INSERT INTO orders VALUES (10, 1, 'new', 10)")
+        .await;
+    db.exec("INSERT INTO customers VALUES (10, 'kim')").await;
+    wait_for(
+        Duration::from_secs(25),
+        "both rules after the resume",
+        || async {
+            let r = mock.requests();
+            (fired(&r, "/gto").contains(&"10".to_string())
+                && fired(&r, "/gtc").contains(&"10".to_string()))
+            .then_some(())
+        },
+    )
+    .await;
+    inst.stop().await;
+}
+
+/// The same forged identity, with a set this server has never executed: the answer is exactly what
+/// these builds did before the set existed — every rule loses continuity, the rule with reset steps
+/// re-reads its table, the rule without them says so, and what the binlog held while the engine was
+/// down is not replayed. The refusal is the product, and it is the reason the covered case above
+/// can be trusted.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_new_identity_that_does_not_cover_the_set_rebuilds_every_rule() {
+    let root = need_db!();
+    let db = Db::fresh(&root, "gtidmiss").await;
+    if !gtid_resume_available(&db).await {
+        return; // printed by the helper: nothing to cover without GTIDs
+    }
+    shop(&db).await;
+    let mock = Mock::start().await;
+    pair_of_rules(&db, &mock, "mto", "mtc").await;
+    let log = answer_log(&mock);
+
+    let inst = Instance::ready(config(&db, &[])).await;
+    db.exec("INSERT INTO customers VALUES (1, 'ann')").await;
+    db.exec("INSERT INTO orders VALUES (1, 1, 'new', 1)").await;
+    wait_for(
+        Duration::from_secs(20),
+        "both rules before the restart",
+        || async {
+            (answered(&log, "/reset-mto") >= 1
+                && fired(&mock.requests(), "/mto") == ["1"]
+                && fired(&mock.requests(), "/mtc") == ["1"])
+            .then_some(())
+        },
+    )
+    .await;
+    inst.quiet().await;
+    let saved = wait_for(
+        Duration::from_secs(25),
+        "the instance row to carry a consumed GTID set",
+        || async {
+            let t = star_column(&db, "binlog_cursor").await;
+            (!t.is_empty()).then_some(t)
+        },
+    )
+    .await;
+    let real = real_identity(&db).await;
+    let reset_base = answered(&log, "/reset-mto");
+    inst.stop().await;
+
+    db.exec("INSERT INTO orders VALUES (9, 1, 'new', 9)").await;
+    db.exec("INSERT INTO customers VALUES (9, 'dan')").await;
+    let other = "00000000-0000-0000-0000-00000000dead";
+    let (set, id) = foreign_set(&db).await;
+    assert!(
+        saved.contains("[g=") && !cursor_set(&saved).is_empty() && !saved.contains(&id),
+        "the row carried no set of its own to be replaced by the foreign one: {saved}"
+    );
+    db.exec(&format!(
+        "UPDATE lazy_wire_fire_status SET server_identity = '{other}', \
+         binlog_cursor = 'binlog.000001:4[g={set}]' WHERE rule = '*'"
+    ))
+    .await;
+    let after = server_now(&db).await;
+    let base = warn_baselines(&[], &["cannot resume by GTID"]);
+
+    let inst = Instance::ready(config(&db, &[])).await;
+    let refused = wait_for(
+        Duration::from_secs(30),
+        "the refusal to resume by GTID",
+        || async { warn_grew(&[], &["cannot resume by GTID"], &base) },
+    )
+    .await;
+    assert!(
+        refused.contains(&id),
+        "the refusal does not name the set this server never executed ({set}): {refused}"
+    );
+    // Today's behavior, in both its arms.
+    wait_for(
+        Duration::from_secs(30),
+        "the reset of mto after the restart",
+        || async { (answered(&log, "/reset-mto") > reset_base).then_some(()) },
+    )
+    .await;
+    let recorded = wait_for(
+        Duration::from_secs(60),
+        "mtc's status row to record the loss",
+        || async {
+            status_row(&db, "mtc", &after)
+                .await
+                .map(|(_, _, s, _)| s)
+                .filter(|s| s.starts_with("missing: the server changed"))
+        },
+    )
+    .await;
+    assert!(
+        recorded.contains(other) && recorded.contains(&real),
+        "the row does not name both identities (saved {other}, this server {real}): {recorded}"
+    );
+    // From the current position: what the engine missed while it was down is not replayed.
+    db.exec("INSERT INTO orders VALUES (10, 1, 'new', 10)")
+        .await;
+    db.exec("INSERT INTO customers VALUES (10, 'kim')").await;
+    for path in ["/mto", "/mtc"] {
+        wait_for(
+            Duration::from_secs(25),
+            "the row written after the restart",
+            || async {
+                fired(&mock.requests(), path)
+                    .contains(&"10".to_string())
+                    .then_some(())
+            },
+        )
+        .await;
+    }
+    let r = mock.requests();
+    for path in ["/mto", "/mtc"] {
+        assert!(
+            !fired(&r, path).contains(&"9".to_string()),
+            "{path} replayed what the binlog held from before the engine started: {r:?}"
+        );
+    }
+    inst.stop().await;
+}
+
+/// Covered is not enough: the set is the set of the instance position only if every rule was AT
+/// that position when it was saved. One rule dragged below it (a reset still running, a rule that
+/// never caught up) makes the set a claim about work the rules have not done, so the resume is
+/// refused and every rule rebuilds as it did before.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_rule_behind_the_instance_position_is_not_resumed_by_gtid() {
+    let root = need_db!();
+    let db = Db::fresh(&root, "gtidbehind").await;
+    if !gtid_resume_available(&db).await {
+        return; // printed by the helper: nothing to cover without GTIDs
+    }
+    shop(&db).await;
+    let mock = Mock::start().await;
+    pair_of_rules(&db, &mock, "bto", "btc").await;
+    let log = answer_log(&mock);
+
+    let inst = Instance::ready(config(&db, &[])).await;
+    db.exec("INSERT INTO customers VALUES (1, 'ann')").await;
+    db.exec("INSERT INTO orders VALUES (1, 1, 'new', 1)").await;
+    wait_for(
+        Duration::from_secs(20),
+        "both rules before the restart",
+        || async {
+            (answered(&log, "/reset-bto") >= 1
+                && fired(&mock.requests(), "/bto") == ["1"]
+                && fired(&mock.requests(), "/btc") == ["1"])
+            .then_some(())
+        },
+    )
+    .await;
+    inst.quiet().await;
+    let saved = wait_for(
+        Duration::from_secs(25),
+        "the instance row to carry a consumed GTID set",
+        || async {
+            let t = star_column(&db, "binlog_cursor").await;
+            (!t.is_empty()).then_some(t)
+        },
+    )
+    .await;
+    let reset_base = answered(&log, "/reset-bto");
+    inst.stop().await;
+
+    let other = "00000000-0000-0000-0000-00000000dead";
+    db.exec(&format!(
+        "UPDATE lazy_wire_fire_status SET server_identity = '{other}' WHERE rule = '*'"
+    ))
+    .await;
+    // The set is the covered one this server saved; only the rule's own position disagrees with it.
+    assert!(
+        !cursor_set(&saved).is_empty(),
+        "no set to be covered: {saved}"
+    );
+    db.exec("UPDATE lazy_wire_fire_status SET binlog_pos = 1 WHERE rule = 'btc'")
+        .await;
+    let base = warn_baselines(&[], &["cannot resume by GTID"]);
+
+    let inst = Instance::ready(config(&db, &[])).await;
+    let refused = wait_for(
+        Duration::from_secs(30),
+        "the refusal to resume with a rule behind",
+        || async { warn_grew(&[], &["cannot resume by GTID"], &base) },
+    )
+    .await;
+    assert!(
+        refused.contains("behind") && refused.contains("btc"),
+        "the refusal does not name the rule that was behind: {refused}"
+    );
+    wait_for(
+        Duration::from_secs(30),
+        "the reset of bto after the refused resume",
+        || async { (answered(&log, "/reset-bto") > reset_base).then_some(()) },
+    )
+    .await;
+    inst.stop().await;
+}
+
+/// An install whose status table predates `binlog_cursor`, run by the account the documentation
+/// grants (`SELECT, INSERT, UPDATE, DELETE, CREATE` on its own schema, the replication grants, and
+/// NO `ALTER`): the tool starts, streams, fires and resumes by file and position, and says ONCE per
+/// start which statement it could not run and what grant it needs. Then the operator runs that
+/// statement, and the next start stores the set and resumes a moved source by it — without the
+/// account gaining anything.
+///
+/// This is the migration's whole contract. `docs/server-setup.md` grants no `ALTER`, so a fatal one
+/// would stop every correctly granted install at the upgrade; the degraded run below is what such
+/// an install does instead, and the two halves of what it must NOT do are checked where the server
+/// can see them: the column is still absent afterwards (no `ALTER` ran, and a flush that had named
+/// the column would have failed), and `/status` carries no set (nothing was saved to be resumed on).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_missing_cursor_column_degrades_the_resume_and_says_so_once() {
+    let root = need_db!();
+    let db = Db::fresh(&root, "gtidnoalt").await;
+    if !gtid_resume_available(&db).await {
+        return; // printed by the helper: nothing to cover without GTIDs
+    }
+    shop(&db).await;
+    let mock = Mock::start().await;
+    pair_of_rules(&db, &mock, "nto", "ntc").await;
+    let log = answer_log(&mock);
+    assert!(
+        cursor_column_exists(&db).await,
+        "`shop` creates the tool's tables from the DDL, which has the column: the state below \
+         would not be an install missing one"
+    );
+
+    // The account exactly as `docs/server-setup.md` documents it (the same set
+    // `least_privilege_account` builds, which is where the absence of `ALTER` comes from).
+    let user = "'lwf_noalter'@'%'";
+    db.exec(&format!("DROP USER IF EXISTS {user}")).await;
+    db.exec(&format!("CREATE USER {user} IDENTIFIED BY 'noalt-pw'"))
+        .await;
+    let mariadb = {
+        let mut c = db.conn().await;
+        let v: Option<String> = c.query_first("SELECT VERSION()").await.unwrap();
+        quit(c).await;
+        v.unwrap_or_default().contains("MariaDB")
+    };
+    db.exec(&format!(
+        "GRANT REPLICATION SLAVE, REPLICATION CLIENT{} ON *.* TO {user}",
+        if mariadb { ", BINLOG MONITOR" } else { "" }
+    ))
+    .await;
+    db.exec(&format!(
+        "GRANT SELECT, INSERT, UPDATE, DELETE, CREATE ON `{}`.* TO {user}",
+        db.schema
+    ))
+    .await;
+    let (scheme, rest) = root.split_once("://").unwrap();
+    let host = rest.rsplit_once('@').map_or(rest, |(_, h)| h);
+    let weak = Db {
+        schema: db.schema.clone(),
+        dsn: format!(
+            "{scheme}://lwf_noalter:noalt-pw@{host}/{}?prefer_socket=false",
+            db.schema
+        ),
+    };
+
+    // The install as the upgrade finds it: a status table without the column. Root drops it, which
+    // is both how the state is made and how it is confirmed — and from here no statement this run
+    // issues may name it.
+    db.exec("ALTER TABLE lazy_wire_fire_status DROP COLUMN binlog_cursor")
+        .await;
+    assert!(
+        !cursor_column_exists(&db).await,
+        "the column is still there: the run below would prove nothing"
+    );
+
+    // What the engine says about it: ONE line, naming the statement and the grant. Counted from a
+    // baseline taken now — the ring is process-wide, so this test counts its own lines only, and no
+    // other test creates this schema.
+    let said_before = warn_lines(&[&db.schema, "binlog_cursor", "GRANT ALTER"]).len();
+    let base = warn_baselines(&[&db.schema, "binlog_cursor"], &["GRANT ALTER"]);
+    let inst = Instance::ready(config(&weak, &[])).await;
+    let said = warn_grew(&[&db.schema, "binlog_cursor"], &["GRANT ALTER"], &base)
+        .expect("the degraded start logged nothing about the column it could not add");
+    assert!(
+        said.contains("ALTER TABLE `lazy_wire_fire_status` ADD COLUMN `binlog_cursor`"),
+        "the ERROR does not name the statement to run: {said}"
+    );
+    assert!(
+        said.contains(&format!("GRANT ALTER ON `{}`.*", db.schema)),
+        "the ERROR does not name the grant the statement needs: {said}"
+    );
+    assert_eq!(
+        warn_lines(&[&db.schema, "binlog_cursor", "GRANT ALTER"]).len(),
+        said_before + 1,
+        "the degraded start did not say it exactly once: {said}"
+    );
+
+    // It works: rules fire, on the account that cannot ALTER.
+    db.exec("INSERT INTO customers VALUES (1, 'ann')").await;
+    db.exec("INSERT INTO orders VALUES (1, 1, 'new', 1)").await;
+    wait_for(
+        Duration::from_secs(20),
+        "both rules under the account with no ALTER",
+        || async {
+            (answered(&log, "/reset-nto") >= 1
+                && fired(&mock.requests(), "/nto") == ["1"]
+                && fired(&mock.requests(), "/ntc") == ["1"])
+            .then_some(())
+        },
+    )
+    .await;
+    // Nothing was saved to resume on: `/status` shows no set, and the column is STILL absent — the
+    // proof that no statement named it (a flush that had would have failed, a startup `ALTER` that
+    // had run would have added it).
+    assert_eq!(
+        inst.health.status()["gtid"],
+        serde_json::Value::Null,
+        "an install with nowhere to store the set showed one: {}",
+        inst.health.status()
+    );
+    assert!(
+        !cursor_column_exists(&db).await,
+        "something added the column back while the instance ran on the account that cannot ALTER"
+    );
+    // The position it does keep is a real one, which is what the next start resumes from.
+    let (file, pos) = wait_for(
+        Duration::from_secs(20),
+        "the instance row to hold a file and position",
+        || async {
+            let (f, p, _, _) = db.status("*").await?;
+            (!f.is_empty() && p > 4).then_some((f, p))
+        },
+    )
+    .await;
+    inst.stop().await;
+
+    // The resume that remains — and it is the ordinary one, not a start from now: what was written
+    // while the instance was down is READ, from that file and position. `binlog_end` before the
+    // restart is the point the row has to reach: an instance that started at the head would fire
+    // neither key and never move that far.
+    db.exec("INSERT INTO orders VALUES (9, 1, 'new', 9)").await;
+    db.exec("INSERT INTO customers VALUES (9, 'dan')").await;
+    let end = binlog_end(&db).await;
+    let said2 = warn_lines(&[&db.schema, "binlog_cursor", "GRANT ALTER"]).len();
+    let lost2 = warn_baselines(&[], &["the server changed", "cannot resume by GTID"]);
+    let inst = Instance::ready(config(&weak, &[])).await;
+    for path in ["/nto", "/ntc"] {
+        wait_for(
+            deadline(Duration::from_secs(30)),
+            &format!(
+                "key 9 on {path} after the position resume (the row stood at {file}:{pos} when \
+                 the instance stopped)"
+            ),
+            || async {
+                fired(&mock.requests(), path)
+                    .contains(&"9".to_string())
+                    .then_some(())
+            },
+        )
+        .await;
+    }
+    let reached = wait_for(
+        Duration::from_secs(20),
+        &format!("the instance row to reach {end:?}, read from {file}:{pos}"),
+        || async {
+            let (f, p, _, _) = db.status("*").await?;
+            ((f.as_str(), p) >= (end.0.as_str(), end.1)).then_some((f, p))
+        },
+    )
+    .await;
+    assert!(
+        reached.0 >= file,
+        "the row went backwards over a position resume: {file}:{pos} then {reached:?}"
+    );
+    // One line per start: the second degraded start says it again, exactly once, and it claims no
+    // loss — nothing was lost, and a run that said otherwise would be the silent wrong story the
+    // resume bar forbids.
+    assert_eq!(
+        warn_lines(&[&db.schema, "binlog_cursor", "GRANT ALTER"]).len(),
+        said2 + 1,
+        "the second degraded start did not say it exactly once"
+    );
+    assert!(
+        warn_grew(
+            &[],
+            &["the server changed", "cannot resume by GTID"],
+            &lost2
+        )
+        .is_none(),
+        "the degraded start claimed a loss it did not have: {}",
+        status_dump(&db).await
+    );
+    inst.stop().await;
+
+    // The operator runs the statement the ERROR named. Nothing else changes — same account, same
+    // rows — and the next start needs no complaint and keeps a set from the first flush.
+    db.exec(lazy_wire_fire::model::ADD_CURSOR_COLUMN).await;
+    assert!(
+        cursor_column_exists(&db).await,
+        "root could not add the column the ERROR named"
+    );
+    let base3 = warn_baselines(&[&db.schema, "binlog_cursor"], &["GRANT ALTER"]);
+    let inst = Instance::ready(config(&weak, &[])).await;
+    let saved = wait_for(
+        Duration::from_secs(25),
+        "the instance row to carry a cursor once the column exists",
+        || async {
+            let t = star_column(&db, "binlog_cursor").await;
+            (!t.is_empty() && t.contains("[g=") && !cursor_set(&t).is_empty()).then_some(t)
+        },
+    )
+    .await;
+    assert!(
+        saved.contains("[g=") && !cursor_set(&saved).is_empty(),
+        "the cursor the run now stores carries no consumed set: {saved}"
+    );
+    assert!(
+        warn_grew(&[&db.schema, "binlog_cursor"], &["GRANT ALTER"], &base3).is_none(),
+        "the start that FOUND the column still complained about it: {}",
+        warn_grew(&[&db.schema, "binlog_cursor"], &["GRANT ALTER"], &base3).unwrap()
+    );
+    // And the resume the column exists for, on this same install: another server's identity, this
+    // server's set covers what was consumed, so no rule is rebuilt and what was missed is read.
+    let reset_base = answered(&log, "/reset-nto");
+    inst.stop().await;
+    db.exec("INSERT INTO orders VALUES (12, 1, 'new', 12)")
+        .await;
+    db.exec("INSERT INTO customers VALUES (12, 'eve')").await;
+    db.exec(
+        "UPDATE lazy_wire_fire_status SET server_identity = \
+         '00000000-0000-0000-0000-00000000dead' WHERE rule = '*'",
+    )
+    .await;
+    let base4 = warn_baselines(&[], &["the server changed", "cannot resume by GTID"]);
+    let inst = Instance::ready(config(&weak, &[])).await;
+    for path in ["/nto", "/ntc"] {
+        wait_for(
+            deadline(Duration::from_secs(30)),
+            &format!("key 12 on {path} after the resume by GTID"),
+            || async {
+                fired(&mock.requests(), path)
+                    .contains(&"12".to_string())
+                    .then_some(())
+            },
+        )
+        .await;
+    }
+    assert_eq!(
+        answered(&log, "/reset-nto"),
+        reset_base,
+        "a rule ran its reset steps after a resume the set covered: {}",
+        traffic(&mock, &log)
+    );
+    assert!(
+        warn_grew(
+            &[],
+            &["the server changed", "cannot resume by GTID"],
+            &base4
+        )
+        .is_none(),
+        "the engine said it lost something it did not lose: {}",
+        status_dump(&db).await
+    );
+    inst.stop().await;
+    db.exec(&format!("DROP USER {user}")).await;
 }
 
 /// A reset a previous run never finished is finished at start, and only for the rule whose status

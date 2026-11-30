@@ -359,6 +359,8 @@ fn the_status_shows_the_counter_and_the_stuck_position() {
         2,
         Map::new(),
         Vec::new(),
+        // No consumed set in these: the keys under test are the stream's own.
+        Value::Null,
     );
     assert_eq!(
         v["undecodable"], 2,
@@ -373,9 +375,25 @@ fn the_status_shows_the_counter_and_the_stuck_position() {
     assert_eq!(v["position"], "binlog.000001:4");
 
     // Nothing stuck: the keys are there and quiet, so a dashboard's query does not change shape.
-    let quiet = status_json("acme", &pos(4), 0, None, 0, 0, Map::new(), Vec::new());
+    let quiet = status_json(
+        "acme",
+        &pos(4),
+        0,
+        None,
+        0,
+        0,
+        Map::new(),
+        Vec::new(),
+        Value::Null,
+    );
     assert!(quiet["undecodable"].is_number(), "0, not absent");
     assert!(quiet["stream_error"].is_null());
+    // The consumed set is a key too, and it is null rather than absent before there is one:
+    // a dashboard's query must not change shape between the two.
+    assert!(
+        quiet["gtid"].is_null(),
+        "no set yet, but the key is there: {quiet}"
+    );
 }
 
 /// The counter is memory only (CLAUDE.md: counters appear on `/status`, never in the tool's
@@ -438,6 +456,8 @@ fn a_reader_that_gets_unstuck_is_said_to_be_stuck_again() {
         w.seen,
         Map::new(),
         Vec::new(),
+        // No consumed set in these: the keys under test are the stream's own.
+        Value::Null,
     );
     assert!(
         shown["stream_error"]
@@ -464,6 +484,8 @@ fn a_reader_that_gets_unstuck_is_said_to_be_stuck_again() {
         w.seen,
         Map::new(),
         Vec::new(),
+        // No consumed set in these: the keys under test are the stream's own.
+        Value::Null,
     );
     assert!(
         shown["stream_error"].is_null(),

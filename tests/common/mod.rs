@@ -363,8 +363,11 @@ struct Capture;
 impl<S: tracing::Subscriber> tracing_subscriber::layer::Layer<S> for Capture {
     fn on_event(&self, ev: &tracing::Event<'_>, _ctx: tracing_subscriber::layer::Context<'_, S>) {
         let meta = ev.metadata();
-        // `Level` orders from `ERROR` down, so everything below `WARN` is not the test's business.
-        if *meta.level() < tracing::Level::WARN {
+        // The two levels are named, not compared: `tracing` orders `Level` with the severe end
+        // first, so `Level::ERROR < Level::WARN`, and "keep at least WARN" written as a comparison
+        // drops exactly the line a test most needs. `capture_keeps_both_levels` in `e2e.rs` holds
+        // that back.
+        if !matches!(*meta.level(), tracing::Level::WARN | tracing::Level::ERROR) {
             return;
         }
         let mut fields = Vec::new();
