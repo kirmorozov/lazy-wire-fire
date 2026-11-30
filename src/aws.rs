@@ -919,9 +919,9 @@ mod config_region_tests {
 
     /// The acceptance case for the bug: the one spelling of the default profile this parser used to
     /// refuse, which the user's other AWS tooling reads while `resolve_region` answered "no AWS
-    /// region" over it. PR #191 carries the same assertion, ignored, as
+    /// region" over it. The environment-guarded provider suite runs the same assertion in
     /// `the_bracketed_profile_default_spelling_of_the_default_profile_is_read_too` at
-    /// `src/tests/aws_provider_tests.rs:482`.
+    /// `src/tests/aws_provider_tests.rs`, un-ignored by this fix.
     #[test]
     fn the_prefixed_spelling_of_the_default_profile_is_read() {
         assert_eq!(
