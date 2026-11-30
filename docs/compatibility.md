@@ -48,21 +48,55 @@ today stop working, or work differently:
 * delivering less than it promised (a key that used to reach its target and now does not) or
   breaking the at-least-once contract in either direction.
 
-Two things deliberately **not** counted as breaking, with the reason:
+The stance behind this list, and behind the refusals lazywf makes (the owner's ruling of
+2026-11-29: *"we allow maximum flexibility, users may cause a problem for themselves"*) is that
+**lazywf does not refuse a configuration to protect its operator from their own choices.** What it
+can carry out, it carries out; what a legal-but-dangerous setting costs is said rather than
+prevented — one line at startup nobody can miss, and the consequence written down here.
+`LAZYWF_TLS=disabled` against a host off loopback says the binlog stream carries every watched row;
+an unset `LAZYWF_ALLOWED_HOSTS` says target egress is denied and every target will fail at load,
+and `LAZYWF_ALLOWED_HOSTS=*` says a target row can then reach any address; a server binlog filter
+over a watched schema says its triggers will never fire; a rule with no `reset_steps` that loses its
+position says the changes in between are not covered. A refusal is kept only where **lazywf itself
+could not produce correct output** — where the alternative to refusing is sending the wrong
+document or deleting another row's. All three in force stop a trigger from acting on values lazywf
+cannot read: each leaves what it cannot read unmarked, is warned about once, and leaves the reason
+as the rule's `last_error`:
 
-* **a new load refusal for a configuration whose actions were wrong anyway** — a key read from a
-  column this build cannot decode, a target whose credential is a literal, a stray step on an
-  append-only kind. The actions it stops were producing wrong output or leaking a secret, so the
-  release is a fix and is written up as one;
-* **an added check that only refuses what could not have worked** — a grammar no stored row uses,
-  a `vars` field the running kind ignores.
+* **a MariaDB 11.4 or newer, for a trigger reading a generated column or any column standing after
+  one** (and, on a table that has such a column, a trigger whose key is a Handlebars template,
+  which may name any column): that server leaves generated columns of either kind out of its
+  `UPDATE` and `DELETE` images while the table map still names them, and the reader pairs an image's
+  values with the columns by position, so such a trigger would key the row on its neighbour's value
+  (`refuse_generated_reads`; [Triggers](reference.md#triggers)). It is the reader's limit, not the
+  configuration's fault, and it lifts when the reader learns those short images;
+* **a key column whose bytes no charset lazywf decodes can turn into text** — `latin2`, `gbk`,
+  `ujis`, or none named at all: the decode invents a replacement character the row never held, so
+  that key marks nothing and its delete can carry another row's key. Such a row is refused at its
+  decode (`Layout::key_is_lossy`) and the rest of the table is unaffected;
+* **a key column of the `binary` charset or an opaque type** — `BINARY`, `VARBINARY`, the `BLOB`
+  family, the `GEOMETRY` family, `VECTOR` — for the same reason: `Layout::key_unsafe` answers it
+  when the table's route is built and `refuse_binary_keys` refuses the trigger, the way out being a
+  plain text column the application keeps, written as hex. This is the one the hex-keys work is to
+  retire.
+
+A refusal of that kind is a fix when a release adds one, and is written up as one: what it stops was
+producing output that was wrong. The same goes for an added check that only refuses what could not
+have worked — a grammar no stored row uses, a `vars` field the running kind ignores. A refusal whose
+only job is to keep an operator from a consequence they could as well read about here is not the
+tool's way, and a release that turns one of those into a warning is no more breaking than a
+rewording.
 
 The versioning rule the surface list feeds:
 
 * while the version is `0.x`, a breaking change lands in a **minor** version, and each one gets an
   `Upgrading to X.Y.0` section in the README saying what it changes, what an operator meets by doing
   nothing, and the opt-out — the 0.3.0 section is the model, and the contract here is what makes
-  that section necessary rather than optional;
+  that section necessary rather than optional. There is **no freeze before `1.0`**: a breaking
+  change goes in when it is ready rather than being held for a date, and every one of them carries
+  its own section, whatever else the release contains. lazywf is not fully GA yet, and moving fast
+  is what `0.x` says out loud; what makes that safe for an operator is the section, never a
+  schedule;
 * from `1.0.0`: a **major** for anything above, a **minor** for an addition that leaves today's
   behaviour the default, and a **patch** for fixes that change no shape at all.
 

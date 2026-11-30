@@ -383,7 +383,7 @@ refuses one.
 make test                      # unit tests
 make test-grpc                 # the grpc streaming suite alone (the kind's client against an in-process h2 server; `make test` runs it too)
 make servers                   # MySQL 8.4, MariaDB 10.11, Redis, Valkey, PostgreSQL, S3 (docker)
-make test-e2e                  # integration tests on MySQL 8.4; test-e2e-all: MySQL 8.4 and MariaDB 10.11
+make test-e2e                  # integration tests on MySQL 8.4; test-e2e-all: MySQL 8.4 and MariaDB 10.11, and on each the twelve unit tests that need a live server
 make test-matrix               # every other blocking line of "Supported servers", one at a time
 make test-prerelease           # the advisory MariaDB 13.1 RC and 13.2 preview
 make test-e2e-search           # OpenSearch, Elasticsearch 7 and 8, one at a time
@@ -393,6 +393,16 @@ make coverage                  # unit tests + e2e under cargo-llvm-cov 0.9.1 int
 docker buildx build -t lazywf:dev --load .   # static musl binary on distroless
 make docker-smoke docker-e2e   # the loaded lazywf:dev: no shell, uid 65532; a row fires through Redis
 ```
+
+Twelve of the unit tests build a real `Engine` and so need a server: the fire gate's last-instant
+read, the bound on a flush's allocations, the `load_docs` chunk, and the four XA commit-fence tests.
+Without `LAZYWF_TEST_DSN` they skip, which is all `make test` and CI's unit job ever showed them —
+so `test-e2e-all` runs them on each server's own DSN, before that server's e2e run and inside the
+same suite lock, under `LAZYWF_TEST_REQUIRE_DSN=1`: on such a run a gated test that finds no DSN
+**fails** rather than passing by skipping (`crate::test_dsn`, which has a test of its own, so
+neither direction of the flag can pass vacuously). A test that skips for a reason of its own keeps
+its skip and its own message: one half of the XA commit fence belongs to the other flavor and says
+so.
 
 The integer key sets have two backends: a hash set by default, and 64-bit roaring bitmaps
 behind the `roaring` Cargo feature (`cargo build --release --features roaring`). `make test`
@@ -417,8 +427,9 @@ recreating each other's containers. The lock is `tmp/out/lwf-heavy-suite.lock` o
 
 CI ([ci.yml](.github/workflows/ci.yml)) runs on every push and pull request, weekly and on demand:
 lint, unit tests (with the grpc streaming suite: `make test` runs `make test-grpc`), the
-integration suite on the default servers (Varnish included), on every other server (one runner
-each, pre-releases advisory), with the search engines, with the queue
+integration suite on the default servers (Varnish included; the twelve unit tests that need a live
+server run there too, one run per server, so one that skipped fails CI), on every other server (one
+runner each, pre-releases advisory), with the search engines, with the queue
 emulators (SQS, Kinesis, AMQP, Service Bus, RabbitMQ Streams, Pub/Sub, SMTP, Kafka (Redpanda),
 EventBridge (moto) and SNS (moto)), with the PostgreSQL source tests (`make test-e2e-pgsrc` in
 the advisory `postgres-src` job: the pgoutput `pg_*` tests against a logical-decoding
