@@ -43,6 +43,11 @@ pub struct KeysSql {
     pub sql: Arc<str>,
     /// Column of the image bound to each `?`.
     pub columns: Vec<String>,
+    /// Whether the statement's `_key` column is the bytes of a `binary`-family column: its
+    /// values are named by their hex text (see [`crate::docs::key_is_hex_column`]), the same
+    /// text the engine marks a binary key with, so the keys it finds are keys the flush can
+    /// fire and bind back through `UNHEX(?)`.
+    pub key_hex: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -57,6 +62,10 @@ pub struct Select {
     pub name: String,
     /// Statement with `:keys` still in it (expanded per batch size).
     pub sql: String,
+    /// Whether this select's `_key` column is the bytes of a `binary`-family column
+    /// ([`docs::key_is_hex_column`]): a key whose values are those bytes is named by their hex
+    /// text, so the `:keys` bound for it go out through `UNHEX(?)` (see [`Rule::keys_hex`]).
+    pub key_hex: bool,
 }
 
 pub struct Rule {
@@ -75,6 +84,25 @@ pub struct Rule {
 impl Rule {
     pub fn name(&self) -> &str {
         &self.def.name
+    }
+
+    /// Whether the rule's own statements say that their `_key` is bytes: any `selects` or
+    /// `keys_sql` whose `_key` column is the bytes of a `binary`-family column
+    /// ([`docs::key_is_hex_column`]). The key of such a statement is named by its hex text —
+    /// the same text the engine marks a binary key with — so a flush of this rule binds every
+    /// `:keys` parameter through [`crate::catalog::HEX_PARAM`] and the user's
+    /// `WHERE code IN (:keys)` matches the column the key came from. The route of the table the
+    /// keys were marked from answers the same question (`Watched::key_hexes`); either answer is
+    /// enough, and the keys of a `snapshot_keys_sql` — which no route marked — have only this
+    /// one. Every `:keys` of a flush is bound the same way, because one statement holds them
+    /// all: a rule whose keys are half bytes and half text has no answer, and such a trigger is
+    /// refused when its route is built (see `Engine::refuse_binary_keys`).
+    pub fn keys_hex(&self) -> bool {
+        self.selects.iter().any(|s| s.key_hex)
+            || self
+                .triggers
+                .iter()
+                .any(|t| t.keys_sql.as_ref().is_some_and(|k| k.key_hex))
     }
 
     /// Keys per action group (and per reset batch).
@@ -103,11 +131,19 @@ impl Rule {
     }
 }
 
-/// Column names and types a statement returns, from a prepare (nothing runs).
-async fn columns(conn: &mut Conn, sql: &str) -> Result<Vec<docs::Field>> {
+/// Column names and types a statement returns, from a prepare (nothing runs), with whether its
+/// `_key` column is the bytes of a `binary`-family column ([`docs::key_is_hex_column`]): the
+/// statement says so itself, and a key whose values are those bytes is named by their hex text
+/// (the same text the engine marks and binds back as `UNHEX(?)`).
+async fn columns(conn: &mut Conn, sql: &str) -> Result<(Vec<docs::Field>, bool)> {
     let stmt = conn.prep(sql).await?;
-    let out = stmt
-        .columns()
+    let cols = stmt.columns();
+    let key_hex = cols
+        .iter()
+        .position(|c| c.name_str() == "_key")
+        .and_then(|i| cols.get(i))
+        .is_some_and(|c| docs::key_is_hex_column(Some(c)));
+    let out = cols
         .iter()
         .map(|c| {
             docs::Field::new(
@@ -119,7 +155,7 @@ async fn columns(conn: &mut Conn, sql: &str) -> Result<Vec<docs::Field>> {
         })
         .collect();
     conn.close(stmt).await.ok();
-    Ok(out)
+    Ok((out, key_hex))
 }
 
 /// `:keys` (the only placeholder selects take) expanded to `n` parameters.
@@ -141,7 +177,7 @@ async fn compile_selects(
                 bail!("{}: `:{}` (selects take only `:keys`)", s.name, p.name);
             }
         }
-        let cols = columns(conn, &expand_keys(&s.sql, 1))
+        let (cols, key_hex) = columns(conn, &expand_keys(&s.sql, 1))
             .await
             .with_context(|| format!("{} does not prepare", s.name))?;
         let plan = Plan::with_fields(&cols).with_context(|| s.name.clone())?;
@@ -153,6 +189,7 @@ async fn compile_selects(
         out.push(Select {
             name: s.name.clone(),
             sql: s.sql.clone(),
+            key_hex,
         });
     }
     docs::check_owners(&plans)?;
@@ -350,7 +387,7 @@ async fn compile_trigger(
                 .iter()
                 .map(|n| n.split_once('.').map_or(n.clone(), |(_, c)| c.to_string()))
                 .collect();
-            let cols = self::columns(conn, &sql)
+            let (cols, key_hex) = self::columns(conn, &sql)
                 .await
                 .with_context(|| format!("trigger {} `keys_sql` does not prepare", t.id))?;
             if !cols.iter().any(|c| c.column == "_key") {
@@ -359,6 +396,7 @@ async fn compile_trigger(
             Some(KeysSql {
                 sql: sql.into(),
                 columns,
+                key_hex,
             })
         }
     };
@@ -408,7 +446,10 @@ pub async fn compile(
     };
     if let Some(q) = &def.snapshot_keys_sql {
         match columns(conn, q).await {
-            Ok(c) if c.iter().any(|c| c.column == "_key") => {}
+            // The `_key` flag of the snapshot query itself is not asked: it only PRODUCES keys,
+            // and every statement that CONSUMES them — the rule's `selects` and any `keys_sql` —
+            // is asked its own (see [`Rule::keys_hex`]).
+            Ok((c, _)) if c.iter().any(|c| c.column == "_key") => {}
             Ok(_) => errors.push("`snapshot_keys_sql` returns no `_key` column".into()),
             Err(e) => errors.push(format!("`snapshot_keys_sql` does not prepare: {e:#}")),
         }

@@ -173,6 +173,7 @@ async fn a_flush_parks_rather_than_fire_on_an_unconfirmed_lock() {
         Arc::clone(&keys),
         &[],
         false,
+        false,
         Arc::new(FireGate::default()),
     )
     .await;

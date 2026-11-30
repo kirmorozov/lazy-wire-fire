@@ -13,7 +13,7 @@ use std::collections::HashMap;
 
 use anyhow::{bail, Result};
 use indexmap::IndexMap;
-use mysql_async::consts::ColumnType;
+use mysql_async::consts::{ColumnFlags, ColumnType};
 use mysql_async::{Column, Value as My};
 use serde_json::{Map, Value};
 
@@ -577,10 +577,67 @@ fn number_or_text(b: &[u8], text: impl FnOnce() -> String) -> Value {
         .map_or_else(|_| Value::String(text()), Value::Number)
 }
 
-/// A key as text (`_key` columns, snapshot keys): integers in decimal, bytes as UTF-8.
-pub fn key_text(v: &My) -> Option<String> {
+/// The `binary` charset as the wire names it: collation id 63 (`my_charset_bin`). A column that
+/// carries it holds bytes no charset defines; every other collation id *is* a charset, whose
+/// bytes the driver reads as text.
+const BINARY_COLLATION: u16 = 63;
+
+/// Whether the values of `col` are the bytes of a `binary`-family column — BINARY, VARBINARY or
+/// one of the BLOBs — whose only exact text is their hex ([`crate::rows::hex_text`]). It is the
+/// statement's own side of [`Layout::key_is_hex`](crate::rows::Layout), which answers the same
+/// question from `information_schema` for the binlog's images; here the server says it itself,
+/// with the binary flag and the `binary` collation on a type that carries bytes.
+///
+/// What the measured metadata keeps out (both servers, 2026-11-30):
+///
+/// * `VARCHAR(32) BINARY`, which the wire reports as a `VAR_STRING` with the binary flag but in
+///   utf8mb4 (collation id 45, `utf8mb4_bin`): a binary *collation* is not the binary charset,
+///   its bytes are text, and the id is what says so;
+/// * `HEX(col)`, the way a rule writes a hex key by hand today, which both servers report as
+///   utf8mb4 text with no binary flag — hex-rendering that would send the hex of the hex;
+/// * `JSON`, which on MySQL carries both marks as type `JSON` (and on MariaDB is a utf8mb4
+///   `longtext`), and `SET`, `ENUM` and `BIT`, which carry neither mark;
+/// * numbers and dates, which carry the `binary` collation with no flag at all (an `INT` answers
+///   id 63) and are not one of the six byte types.
+///
+/// So a column counts only with both marks *and* a type that holds bytes.
+pub fn key_is_hex_column(col: Option<&Column>) -> bool {
+    let Some(c) = col else {
+        return false;
+    };
+    if !c.flags().contains(ColumnFlags::BINARY_FLAG) || c.character_set() != BINARY_COLLATION {
+        return false;
+    }
+    matches!(
+        c.column_type(),
+        ColumnType::MYSQL_TYPE_TINY_BLOB
+            | ColumnType::MYSQL_TYPE_BLOB
+            | ColumnType::MYSQL_TYPE_MEDIUM_BLOB
+            | ColumnType::MYSQL_TYPE_LONG_BLOB
+            | ColumnType::MYSQL_TYPE_STRING
+            | ColumnType::MYSQL_TYPE_VAR_STRING
+    )
+}
+
+/// [`to_json`] for a `_key` column: the bytes of a [`key_is_hex_column`] as the uppercase hex
+/// text SQL's `HEX()` returns, every other value exactly as [`to_json`] renders it. This is what
+/// makes `SELECT code AS _key … WHERE code IN (:keys)` name the row whose key the engine marked
+/// from the row's bytes — both sides are the same hex text, and the document arrives under the
+/// key that was fired rather than being read as a key no row has.
+pub fn to_json_key(v: My, col: Option<&Column>) -> Value {
+    if let (My::Bytes(b), true) = (&v, key_is_hex_column(col)) {
+        return Value::String(crate::rows::hex_text(b));
+    }
+    to_json(v, col)
+}
+
+/// The text of a `_key` value (`_key` columns, snapshot keys): integers in decimal, the bytes of
+/// a `binary`-family column as their hex text, every other bytes value as UTF-8. `hex` is
+/// [`key_is_hex_column`] of the column the values came from, asked once per row set.
+pub fn key_text(v: &My, hex: bool) -> Option<String> {
     match v {
         My::NULL => None,
+        My::Bytes(b) if hex => Some(crate::rows::hex_text(b)),
         My::Bytes(b) => Some(String::from_utf8_lossy(b).into_owned()),
         My::Int(i) => Some(i.to_string()),
         My::UInt(u) => Some(u.to_string()),

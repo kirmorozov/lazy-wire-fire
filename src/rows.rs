@@ -39,12 +39,14 @@ pub enum Charset {
     /// difference between a latin1 key that matches its row and one that loses to U+FFFD,
     /// marks nothing, and has its live document deleted as a missing row (backlog B-1).
     Latin1,
-    /// The `binary` charset: BINARY, VARBINARY and the BLOB family, and the text types with
-    /// the BINARY attribute. Their bytes are not text at all — no charset defines them — so
-    /// `convert` renders them exactly as [`Charset::Utf8`] does (lossily), and the variant
-    /// exists only so [`Layout::key_unsafe`] can see them: bytes no charset defines cannot
-    /// make an exact key, and a key that does not describe its row deletes another row's
-    /// document (backlog B-1, refusal [A]).
+    /// The `binary` charset: BINARY, VARBINARY and the BLOB family (a text column asked for
+    /// `CHARACTER SET binary` becomes one of these on both servers, so this charset is how the
+    /// bytes-only columns are named). Their bytes are not text at all — no charset defines them
+    /// — so `convert` renders them exactly as [`Charset::Utf8`] does (lossily) for a document,
+    /// and a key over them is their hex text instead (see [`Layout::key_is_hex`]): bytes no
+    /// charset defines cannot make an exact key, and a key that does not describe its row
+    /// deletes another row's document (backlog B-1, refusal [A]; #232 refused these columns,
+    /// lazyview #394 answered them as hex, and this is lazywf following it).
     Binary,
     /// No charset lazywf decodes, and no charset at all where the server named none: `latin2`,
     /// `gbk`, `ujis`, the geometry types' `NULL`, and any name added after this list. It
@@ -70,6 +72,30 @@ pub fn col_charset(name: Option<&str>) -> Charset {
         Some("utf8mb4") | Some("utf8mb3") | Some("utf8") | Some("ascii") => Charset::Utf8,
         _ => Charset::Unknown,
     }
+}
+
+/// The bytes of a `binary`-family column as the text that names them: UPPERCASE hex, exactly
+/// what SQL's `HEX()` returns — `0xF09F9880` is `"F09F9880"`. The key of such a column, the
+/// value bound to the user's statement (whose placeholder is `UNHEX(?)`, see
+/// [`crate::catalog::HEX_PARAM`]) and the `_key` the statement returns are all this one text,
+/// so the bytes survive every character set and every server: they never pass through a
+/// charset on the way, which is what #394 fixed in lazyview and #232 refused here.
+///
+/// A mirror of `src/catalog.rs`'s private `hex_text` — that file is a vendored copy of lazyview
+/// and may not be edited, and the helper is not visible outside its module, so this is the one
+/// copy lazywf's own key sites share (both of them: [`Layout::key_value`] and
+/// [`crate::docs::key_text`]). It returns `String` rather than `Vec<u8>` because both want
+/// text and `Value::Bytes` takes this same buffer through `into_bytes`. One allocation per
+/// binary key value; a text key never calls it. Delete this when lazyview makes its helper
+/// `pub(crate)` (asked 2026-11-30) and use the copy's.
+pub(crate) fn hex_text(b: &[u8]) -> String {
+    const DIGITS: &[u8; 16] = b"0123456789ABCDEF";
+    let mut s = String::with_capacity(2 * b.len());
+    for &x in b {
+        s.push(DIGITS[usize::from(x >> 4)] as char);
+        s.push(DIGITS[usize::from(x & 0x0F)] as char);
+    }
+    s
 }
 
 /// MySQL's latin1 is Windows cp1252: `0x00..0x7F` and `0xA0..0xFF` are their own code
@@ -166,24 +192,84 @@ impl Layout {
     }
 
     /// Whether a key on column `i` could not be made from the row's bytes exactly, with the
-    /// reason (`None` = safe): a `binary`-charset column (BINARY, VARBINARY, the BLOB family,
-    /// the text types with the BINARY attribute — no charset defines their bytes) or one of
-    /// the geometry types (opaque WKB under a NULL charset) and `VECTOR`. All of them come
-    /// through the binlog as bytes and render through `String::from_utf8_lossy`, which turns
-    /// every impossible byte into U+FFFD: two rows can then share a key, and a DELETE can
-    /// carry another row's key. A column whose charset or type was never read passes — the
-    /// refusal only fires on what the catalog answered, never on a guess.
+    /// reason (`None` = safe): one of the geometry types (opaque WKB under a NULL charset) or
+    /// `VECTOR`. They come through the binlog as bytes and render through
+    /// `String::from_utf8_lossy`, which turns every impossible byte into U+FFFD: two rows can
+    /// then share a key, and a DELETE can carry another row's key. Nor can they be bound back
+    /// as a parameter at all — the catalog's [`ColKind::Opaque`](crate::catalog::ColKind) says
+    /// the server compares them as a different value — so they are neither keys nor images, and
+    /// hex would not help: the bytes themselves do not survive the round trip.
+    ///
+    /// The `binary` family is *not* on this list: its bytes do survive, and a key over it is
+    /// their hex text (see [`Layout::key_is_hex`]), which is what SQL's `HEX()` returns and
+    /// what `UNHEX(?)` binds back (#394 in lazyview, which this follows; #232 here refused it).
+    ///
+    /// A column whose charset or type was never read passes — the refusal only fires on what the
+    /// catalog answered, never on a guess.
     pub fn key_unsafe(&self, i: usize) -> Option<&'static str> {
-        if self.charsets.get(i).copied() == Some(Charset::Binary) {
-            return Some("its charset is `binary`: the bytes are not text");
-        }
         match self.column_type(i)? {
-            "binary" | "varbinary" | "tinyblob" | "blob" | "mediumblob" | "longblob"
-            | "geometry" | "point" | "linestring" | "polygon" | "multipoint"
-            | "multilinestring" | "multipolygon" | "geomcollection" | "geometrycollection"
-            | "gis" | "vector" => Some("no charset defines its bytes"),
+            "geometry" | "point" | "linestring" | "polygon" | "multipoint" | "multilinestring"
+            | "multipolygon" | "geomcollection" | "geometrycollection" | "gis" | "vector" => {
+                Some("no charset defines its bytes")
+            }
             _ => None,
         }
+    }
+
+    /// Whether a key on column `i` is the column's bytes as the hex text of SQL's `HEX()`:
+    /// the `binary` family — BINARY, VARBINARY and the BLOB family — named by its `binary`
+    /// charset, and by its `DATA_TYPE` for a server that reports the charset as `NULL`. Their
+    /// bytes are not text in any charset, so the only text that says them exactly is their
+    /// hex: the key, the `?` of the user's statement (bound through [`hex_text`]'s counterpart
+    /// `UNHEX(?)`, see [`crate::catalog::HEX_PARAM`]) and the `_key` the statement returns all
+    /// carry the same uppercase hex.
+    ///
+    /// A text column with the `BINARY` *attribute* is not one of them: on both servers
+    /// `VARCHAR(32) BINARY` is utf8mb4 with a binary collation (measured 2026-11-30), so it has
+    /// a charset and its bytes are text; `CHARACTER SET binary` on a text column is turned into
+    /// the BINARY type itself, which is.
+    ///
+    /// A plain column (the only kind whose binlog payload is bytes of a charset, or of none) —
+    /// numbers, dates, enums, bitmaps render as something else entirely and are never hex.
+    pub fn key_is_hex(&self, i: usize) -> bool {
+        if self.kinds.get(i) != Some(&ColKind::Plain) {
+            return false;
+        }
+        if self.charsets.get(i).copied() == Some(Charset::Binary) {
+            return true;
+        }
+        matches!(
+            self.column_type(i),
+            Some("binary" | "varbinary" | "tinyblob" | "blob" | "mediumblob" | "longblob")
+        )
+    }
+
+    /// One column of a row image as JSON, as a **key** reads it: the bytes of a `binary`-family
+    /// column as the uppercase hex text SQL's `HEX()` returns ([`Layout::key_is_hex`],
+    /// [`hex_text`]), every other column exactly as [`Layout::value`] renders it.
+    ///
+    /// Only keys read this way. A binary column that appears in a document keeps today's
+    /// rendering (lossy text through [`crate::docs::to_json_ref`]) — that value is the row's
+    /// payload, not its name, and changing it would change every document that holds one.
+    pub fn key_value(&self, row: &BinlogRow, i: usize) -> Value {
+        if self.key_is_hex(i) {
+            if let Some(BinlogValue::Value(My::Bytes(b))) = row.as_ref(i) {
+                return Value::String(hex_text(b));
+            }
+        }
+        self.value(row, i)
+    }
+
+    /// The whole image as an object, as a Full (Handlebars) key reads it: every column through
+    /// [`Layout::key_value`], so a binary column reaches the template as its hex text. Built
+    /// only for a table that has a Full-key trigger (see [`Layout::object`] for the document
+    /// form, which renders a binary column as it always has).
+    pub fn key_object(&self, row: &BinlogRow) -> Value {
+        let mut m = Map::with_capacity(self.names.len());
+        for (i, n) in self.names.iter().enumerate() {
+            m.insert(n.clone(), self.key_value(row, i));
+        }
+        Value::Object(m)
     }
 
     /// Whether `v` is text the decoder invented for column `i` rather than what the column's
@@ -191,8 +277,9 @@ impl Layout {
     /// character *and* whose row bytes are not valid UTF-8 — so that character is the decoder's
     /// own, not the row's. Nothing else can produce it: `utf8mb4` bytes are valid UTF-8 by the
     /// server's promise, `latin1` is decoded exactly and cp1252 has no replacement character to
-    /// give, the `binary` family is refused as a key at load, and the other kinds (masks, label
-    /// lists, bitmaps) never render bytes as text.
+    /// give, a `binary`-family key never asks a charset about its bytes at all (it is hex, see
+    /// [`Layout::key_is_hex`]), and the other kinds (masks, label lists, bitmaps) never render
+    /// bytes as text.
     ///
     /// A key built from such text does not describe its row: it marks nothing, and its DELETE
     /// can carry another row's key and remove that row's document. This is the decode-point
@@ -212,10 +299,7 @@ impl Layout {
         if self.kinds.get(i) != Some(&ColKind::Plain) {
             return false;
         }
-        if !matches!(
-            self.charsets.get(i),
-            Some(Charset::Unknown) | Some(Charset::Binary)
-        ) {
+        if self.charsets.get(i) != Some(&Charset::Unknown) {
             return false;
         }
         // The two scans, last: the text must hold a replacement character at all, and the bytes

@@ -69,7 +69,7 @@ src/engine.rs	let (Some(b), Some(a)) = (images[0], images[1]) else {
 src/engine.rs	let Some(img) = images[ii] else {
 src/engine.rs	let chunk = pending.clone().expect("set above");	2
 src/engine.rs	let moved_away = pairs[..k].iter().any(|(f, _)| f == to);
-src/engine.rs	let obj = objs[ii].get_or_insert_with(|| w.layout.object(img)).clone();
+src/engine.rs	let obj = objs[hex as usize][ii]
 src/engine.rs	let pos = self.rule_pos(&self.rules[name]);
 src/engine.rs	let reset = json!({"step": rule.def.reset_steps[i].name, "keys": []});
 src/engine.rs	let reset = json!({"step": rule.def.reset_steps[i].name, "keys": chunk});
@@ -135,6 +135,8 @@ src/response.rs	let c = self.cond.as_ref().expect("a condition");
 src/rows.rs	Ok(i) if i <= labels.len() => Value::String(labels[i - 1].clone()),
 src/rows.rs	Value::from((*i as u64) & mask)
 src/rows.rs	let have = tme.map(|t| t.columns_count() as usize);
+src/rows.rs	s.push(DIGITS[usize::from(x & 0x0F)] as char);
+src/rows.rs	s.push(DIGITS[usize::from(x >> 4)] as char);
 src/secrets.rs	Some(at) => format!("{head}***@{}", &rest[at + 1..]),
 src/secrets.rs	Some(i) => (&s[..i + 3], &s[i + 3..]),
 src/secrets.rs	diff |= (x ^ y) as usize;

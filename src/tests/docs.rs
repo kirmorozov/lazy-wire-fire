@@ -137,8 +137,8 @@ fn values() {
         to_json(My::Time(true, 1, 2, 3, 4, 500_000), None),
         json!("-26:03:04.500000")
     );
-    assert_eq!(key_text(&My::UInt(7)).as_deref(), Some("7"));
-    assert_eq!(key_text(&My::NULL), None);
+    assert_eq!(key_text(&My::UInt(7), false).as_deref(), Some("7"));
+    assert_eq!(key_text(&My::NULL, false), None);
 }
 
 fn col(ty: ColumnType, decimals: u8) -> Option<Column> {
@@ -366,20 +366,20 @@ fn to_json_follows_the_column_type() {
     );
 
     // A key is text: integers in decimal, bytes as UTF-8, anything else as the document form.
-    assert_eq!(key_text(&My::Int(-3)).as_deref(), Some("-3"));
+    assert_eq!(key_text(&My::Int(-3), false).as_deref(), Some("-3"));
     assert_eq!(
-        key_text(&My::Bytes(b"sku-1".to_vec())).as_deref(),
+        key_text(&My::Bytes(b"sku-1".to_vec()), false).as_deref(),
         Some("sku-1")
     );
     assert_eq!(
-        key_text(&My::Bytes(vec![0xff, b'A'])).as_deref(),
+        key_text(&My::Bytes(vec![0xff, b'A']), false).as_deref(),
         Some("\u{FFFD}A")
     );
     assert_eq!(
-        key_text(&My::Date(2024, 1, 2, 3, 4, 5, 0)).as_deref(),
+        key_text(&My::Date(2024, 1, 2, 3, 4, 5, 0), false).as_deref(),
         Some("2024-01-02 03:04:05")
     );
-    assert_eq!(key_text(&My::Float(1.5)).as_deref(), Some("1.5"));
+    assert_eq!(key_text(&My::Float(1.5), false).as_deref(), Some("1.5"));
 }
 
 /// The `_path` columns a rule cannot mean: a path with `[]` in the middle, a blank one, an
