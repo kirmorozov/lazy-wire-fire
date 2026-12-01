@@ -31,6 +31,7 @@ test:
 	$(CARGO) test --bins
 	$(CARGO) test --test reserved
 	$(MAKE) --no-print-directory test-grpc
+	$(MAKE) --no-print-directory test-otel
 	$(MAKE) --no-print-directory test-roaring
 
 test-roaring:
@@ -42,6 +43,16 @@ test-roaring:
 # containers, no environment variables: it runs with the unit tests, locally and on CI.
 test-grpc:
 	$(CARGO) test --test grpc_stream
+
+# The off-is-free proof of the OpenTelemetry copy set (tests/otel_off_free.rs): a counting
+# allocator says what the instrumented binlog hot path costs while `OTEL_CONFIG_FILE` is unset —
+# zero allocations, and provably no provider and no exporter in the process. No servers and no
+# DSN: the counting allocator is this process's own, so the zero it asserts is the hot path's cost
+# and nothing else's. One thread because the suite writes to its own environment. CI gives the
+# suite a named step as well (.github/workflows/ci.yml, the `unit` job), because a suite no step
+# names is a proof nobody can point to.
+test-otel:
+	$(CARGO) test --test otel_off_free -- --test-threads=1
 
 # The lazyview copies (vendor/lazyview.lock) are checked against the lock, and on CI
 # (CI=true) also against lazyview itself at the locked commit.

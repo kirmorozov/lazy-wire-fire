@@ -39,6 +39,7 @@ use crate::keyspace::{op_text, text_set, IdSets, KeySpaces};
 use crate::lock;
 use crate::metrics::{FlushOutcome, Metrics, PairHandle, RuleHandle};
 use crate::model::{self, On, RuleDef, StepKind, TargetDef, TriggerDef};
+use crate::otel;
 use crate::rows::{table_map_names, Catalog, Layout, LayoutMismatch};
 use crate::rule::{self, KeyTemplate, Rule};
 use crate::source::{self, Flavor, Item, Position, RowsKind};
@@ -2046,7 +2047,22 @@ pub async fn run(
     // The consumed set's seed, unless the start above already came with one (a resume on the
     // saved set). Asked of the server, never assumed.
     e.seed_consumed(&start).await;
+    // Telemetry is opt-in (`OTEL_CONFIG_FILE`, default off) and starts here, once the source's
+    // identity is known: the resource carries it, and everything the copy-set module may not read
+    // for itself arrives as a parameter of `init` (see `src/otel.rs`'s header). Off — no file
+    // named, or a path that is not one — this builds no provider and no exporter at all. The
+    // instance name is deliberately not offered: it names the tool's lock and cursor rows, and
+    // telemetry must not use it (lazyview's ruling of 2026-11-22 for this same module).
+    otel::init(&otel::Host {
+        config_file: e.cfg.otel_config_file.as_deref(),
+        service_name: "lazy-wire-fire",
+        service_version: env!("CARGO_PKG_VERSION"),
+        source: (!e.identity.is_empty()).then_some(e.identity.as_str()),
+    });
     let r = e.stream(start, rx, &mut shutdown).await;
+    // The last spans go out on the exit path, bounded by a timeout inside the module so a collector
+    // that has gone cannot hold a shutdown open. A no-op with telemetry off.
+    otel::shutdown();
     pool.disconnect().await.ok();
     if query_account {
         query.disconnect().await.ok();
@@ -3389,6 +3405,14 @@ impl Engine {
                 }
                 if quiet && !self.in_txn {
                     self.caught_up = true;
+                    // The read batch ends here: everything the reader had is read and handed to the
+                    // flush scheduler below, which is lazywf's "between two flushes" (the flush of a
+                    // rule runs as its own job, so the copy's call cannot sit in it). The vendored
+                    // reader opens one `lazyview.binlog.read_batch` span per batch and one
+                    // `lazyview.binlog.transaction` span per source transaction inside it, and ends
+                    // them on this call or when the reader is dropped — nothing here opens a span of
+                    // its own, and with telemetry off this is one relaxed load.
+                    reader.end_read_batch();
                 }
                 if failed_at.as_ref().is_some_and(|p| self.boundary > *p) {
                     item_failures = 0;

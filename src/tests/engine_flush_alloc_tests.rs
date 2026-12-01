@@ -103,6 +103,9 @@ async fn engine_with_flush_ready(
         stop_grace: std::time::Duration::from_secs(5),
         allowed_hosts: None,
         health_token: None,
+        // The flush's allocation budget is measured with telemetry off (the off path is what
+        // `tests/otel_off_free.rs` proves free); this engine names no telemetry file either.
+        otel_config_file: None,
     };
     let (tx, rx) = mpsc::unbounded_channel();
 

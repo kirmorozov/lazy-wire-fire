@@ -19314,3 +19314,254 @@ async fn a_health_port_held_by_another_process_stops_the_child_before_the_binlog
     );
     let _ = std::fs::remove_file(&log_path);
 }
+
+// --------------------------------------------------------------------------- OpenTelemetry
+
+/// Where the two otel tests put the declarative-config file a run is pointed at: under the target
+/// directory, never `/tmp` and never beside the sources (the rule the copy's own tests follow in
+/// `src/otel/tests.rs`).
+fn otel_config_path(name: &str) -> std::path::PathBuf {
+    let mut dir = std::env::temp_dir();
+    if let Ok(t) = std::env::var("CARGO_TARGET_DIR") {
+        dir = std::path::PathBuf::from(t);
+    }
+    dir = dir.join("lwf-otel-e2e");
+    std::fs::create_dir_all(&dir).unwrap_or_else(|e| panic!("create {}: {e}", dir.display()));
+    dir.join(name)
+}
+
+fn write_otel_config(name: &str, text: &str) -> std::path::PathBuf {
+    let path = otel_config_path(name);
+    std::fs::write(&path, text).unwrap_or_else(|e| panic!("write {}: {e}", path.display()));
+    path
+}
+
+/// One watched table, one rule, one http target: what a run has to do anyway, so the spans the
+/// next two tests read are the spans of a run that is doing its job.
+async fn otel_shop(db: &Db, rule: &str) -> Mock {
+    shop(db).await;
+    let hook = Mock::start().await;
+    hook.respond(|_| (200, "{}".into()));
+    db.target("hook", "http", &hook.url(), None, "{}").await;
+    db.exec_params(
+        "INSERT INTO lazy_wire_fire_rule (name, target, template, debounce_ms) VALUES (?, ?, 'POST /hook HTTP/1.1\n\n{{join keys \",\"}}', 100)",
+        (rule, "hook"),
+    )
+    .await;
+    db.trigger(rule, "orders", Some("{{new.id}}"), None).await;
+    hook
+}
+
+/// `OTEL_CONFIG_FILE` on a real run: the standard variable is the switch *and* the config, and the
+/// spans the copied `src/binlog/stream.rs` opens leave the process. The child is the real binary
+/// (not the in-process engine) because that is the thing an operator turns on: `src/config.rs`
+/// gates the file, `src/engine.rs` hands it to `otel::init` with lazywf's own identity, and the
+/// exporter the file names sends `ExportTraceServiceRequest` to the collector in
+/// [`common::otlp`], which keeps the bytes and answers grpc-status 0.
+///
+/// What is asserted is the product's half of that: the two span names the copy defines (one per
+/// read batch, one per source transaction) with their position attribute; `service.name` =
+/// `lazy-wire-fire`, which only `otel::init`'s [`lazy_wire_fire::otel::Host`] can put there; and
+/// `service.instance.id` from the standard `OTEL_RESOURCE_ATTRIBUTES`, which reaches the resource
+/// only through the file's `${…}` substitution — so the file is proven to be the only config
+/// source, and the standard environment to be the only place an operator's identity comes from
+/// (there is no `LAZYWF_*` setting for any of it). An OTLP message is protobuf, so these are
+/// searched as the readable strings they are stored as (see [`common::otlp`]'s header).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn otel_config_file_exports_the_binlog_spans_of_a_run() {
+    let root = need_db!();
+    let db = Db::fresh(&root, "otel_export").await;
+    let hook = otel_shop(&db, "otel").await;
+
+    let collector = common::otlp::Collector::start().await;
+    let file = write_otel_config(
+        "on.json",
+        r#"{
+  "file_format": "1.2",
+  "resource": { "attributes_list": "${OTEL_RESOURCE_ATTRIBUTES}" },
+  "propagator": ["tracecontext", "baggage"],
+  "tracer_provider": {
+    "sampler": "always_on",
+    "processors": [
+      { "simple": { "exporter": { "otlp_grpc": {
+          "endpoint": "${OTEL_EXPORTER_OTLP_ENDPOINT:-http://localhost:4317}",
+          "timeout": "5s" } } } }
+    ],
+    "limits": { "attribute_count_limit": 128, "event_count_limit": 128, "link_count_limit": 128 }
+  }
+}"#,
+    );
+    let endpoint = collector.endpoint();
+    let mut inst = common::fault::Lazy::start(
+        "otel_export",
+        &db,
+        &[
+            ("OTEL_CONFIG_FILE", file.to_str().expect("a utf-8 path")),
+            ("OTEL_EXPORTER_OTLP_ENDPOINT", endpoint.as_str()),
+            (
+                "OTEL_RESOURCE_ATTRIBUTES",
+                "service.instance.id=lwf-otel-e2e",
+            ),
+        ],
+        None,
+    );
+    assert!(
+        inst.ready(60).await,
+        "the child with telemetry on never became ready (the environment took it)"
+    );
+
+    db.exec("INSERT INTO orders VALUES (4101, 7, 'new', 1)")
+        .await;
+    db.exec("INSERT INTO orders VALUES (4102, 7, 'new', 2)")
+        .await;
+    wait_for(
+        Duration::from_secs(20),
+        "the action of the two rows",
+        || async {
+            let k = hook.keys_received();
+            (k.contains("4101") && k.contains("4102")).then_some(())
+        },
+    )
+    .await;
+
+    // Condition-based, as everywhere in this suite: the spans arrive when the reader ends a
+    // transaction, and a batch's span when the read loop goes quiet outside one.
+    let sent = || collector.body_text();
+    wait_for(
+        Duration::from_secs(30),
+        "the collector to see a read batch span",
+        || async { sent().contains("lazyview.binlog.read_batch").then_some(()) },
+    )
+    .await;
+    wait_for(
+        Duration::from_secs(30),
+        "the collector to see a source transaction span",
+        || async { sent().contains("lazyview.binlog.transaction").then_some(()) },
+    )
+    .await;
+    let body = sent();
+    for (needle, what) in [
+        (
+            "lazy-wire-fire",
+            "the service name lazywf's `init` gives the resource",
+        ),
+        ("service.name", "its attribute name"),
+        (
+            "service.instance.id",
+            "the standard attribute the file substituted",
+        ),
+        (
+            "lwf-otel-e2e",
+            "its value, from the operator's OTEL_RESOURCE_ATTRIBUTES",
+        ),
+        (
+            "lazyview.source.position",
+            "the position attribute of the read batch",
+        ),
+        (
+            "telemetry.sdk.language",
+            "the SDK's own resource attributes",
+        ),
+    ] {
+        assert!(
+            body.contains(needle),
+            "{what} ({needle}) is not in what the collector was given:\n{}",
+            body.chars().take(4000).collect::<String>()
+        );
+    }
+    // The one RPC it makes is the OTLP one, over gRPC.
+    assert!(
+        collector.calls() > 0,
+        "the collector answered no export at all"
+    );
+    for p in collector.paths() {
+        assert_eq!(
+            p,
+            common::otlp::TRACE_EXPORT_PATH,
+            "exported somewhere else"
+        );
+    }
+    assert!(
+        collector
+            .header("content-type")
+            .is_some_and(|c| c.starts_with("application/grpc")),
+        "the exporter did not speak gRPC: {:?}",
+        collector.header("content-type")
+    );
+
+    // The exit path flushes: SIGTERM (the harness's own child, whose pid it recorded) runs
+    // `otel::shutdown`, which must not hang on a collector that has stopped answering.
+    let stop = inst.term().await;
+    assert!(
+        !stop.is_environment_kill(),
+        "the environment took the child before the exit path could be checked"
+    );
+    collector.stop();
+}
+
+/// A file that is there and readable but is not valid JSON is lazyview's answer, kept verbatim:
+/// one `WARN`, a normal start, the pipeline running, and no telemetry — never a failed start
+/// (`src/otel.rs`'s header: telemetry must not be able to stop a pipeline). So this asserts the
+/// opposite of an error: the child becomes ready, its action fires, the collector is asked for
+/// nothing, and the log says once what went wrong. (That one sentence does not name the path —
+/// `read_text` has no path to name; the two cases that do, a file that cannot be read and a path
+/// that is not a file, are covered by `src/config.rs`'s gate test and the copy's own tests.)
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_malformed_otel_config_warns_and_the_run_goes_on_without_telemetry() {
+    let root = need_db!();
+    let db = Db::fresh(&root, "otel_malformed").await;
+    let hook = otel_shop(&db, "otelbad").await;
+
+    // The collector is up so that "no telemetry" is an observed fact, not an absence of proof.
+    let collector = common::otlp::Collector::start().await;
+    let file = write_otel_config(
+        "malformed.json",
+        r#"{ "file_format": "1.2", "tracer_provider": { "processors": [ ---"#,
+    );
+    let endpoint = collector.endpoint();
+    let mut inst = common::fault::Lazy::start(
+        "otel_malformed",
+        &db,
+        &[
+            ("OTEL_CONFIG_FILE", file.to_str().expect("a utf-8 path")),
+            ("OTEL_EXPORTER_OTLP_ENDPOINT", endpoint.as_str()),
+        ],
+        None,
+    );
+    assert!(
+        inst.ready(60).await,
+        "a malformed telemetry file stopped the start: it must leave a WARN and a normal run"
+    );
+
+    db.exec("INSERT INTO orders VALUES (4201, 8, 'new', 1)")
+        .await;
+    wait_for(Duration::from_secs(20), "the action of the row", || async {
+        hook.keys_received().contains("4201").then_some(())
+    })
+    .await;
+
+    let log = std::fs::read_to_string(&inst.log_path)
+        .unwrap_or_else(|e| panic!("read {}: {e}", inst.log_path.display()));
+    assert!(
+        log.contains("not valid JSON"),
+        "the run said nothing about the file it refused:\n{}",
+        log.lines().rev().take(30).collect::<Vec<_>>().join("\n")
+    );
+    assert!(
+        log.contains("OpenTelemetry"),
+        "the WARN must say which subsystem stayed off:\n{log}"
+    );
+    assert_eq!(
+        collector.calls(),
+        0,
+        "a refused file still exported {} batch(es)",
+        collector.calls()
+    );
+
+    let stop = inst.term().await;
+    assert!(
+        !stop.is_environment_kill(),
+        "the environment took the child before the exit path could be checked"
+    );
+    collector.stop();
+}

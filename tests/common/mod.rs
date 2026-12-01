@@ -6,6 +6,7 @@
 pub mod fault;
 pub mod grpc_server;
 pub mod kafka_broker;
+pub mod otlp;
 pub mod queues;
 
 use std::collections::{BTreeSet, VecDeque};
