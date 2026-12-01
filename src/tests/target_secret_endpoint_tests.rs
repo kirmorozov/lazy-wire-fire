@@ -131,8 +131,8 @@ async fn a_reference_endpoint_loads_and_shows_only_its_origin() {
     );
 
     for endpoint in [
-        "env:LWF_UNIT_WEBHOOK_URL".to_string(),
-        format!("file:{}/teams", dir.display()),
+        "env://LWF_UNIT_WEBHOOK_URL".to_string(),
+        format!("file://{}/teams", dir.display()),
     ] {
         let t = load("http", &endpoint, "{}", "").unwrap();
         let ctx = &t.endpoints[0].ctx;
@@ -151,33 +151,36 @@ async fn a_reference_endpoint_loads_and_shows_only_its_origin() {
     }
 
     // The reference is what a `{:?}` shows, never the value it names.
-    let def = TargetDef::from_row(&raw_target("http", "env:LWF_UNIT_WEBHOOK_URL", "{}")).unwrap();
+    let def = TargetDef::from_row(&raw_target("http", "env://LWF_UNIT_WEBHOOK_URL", "{}")).unwrap();
     let shown = format!("{def:?}");
-    assert!(shown.contains("env:LWF_UNIT_WEBHOOK_URL"), "{shown}");
+    assert!(shown.contains("env://LWF_UNIT_WEBHOOK_URL"), "{shown}");
     assert!(!shown.contains(MARKER), "{shown}");
 
     // A value that is not a plain http URL, or carries userinfo, is a load error that names
     // the reference and not the secret.
     std::env::set_var("LWF_UNIT_WEBHOOK_BAD", format!("ftp://{HOST}/x/{MARKER}"));
-    let e = load_err("http", "env:LWF_UNIT_WEBHOOK_BAD", "{}", "");
+    let e = load_err("http", "env://LWF_UNIT_WEBHOOK_BAD", "{}", "");
     let msg = chain(&e);
-    assert!(msg.contains("endpoint `env:LWF_UNIT_WEBHOOK_BAD`"), "{msg}");
+    assert!(
+        msg.contains("endpoint `env://LWF_UNIT_WEBHOOK_BAD`"),
+        "{msg}"
+    );
     assert!(msg.contains("full http(s) URL"), "{msg}");
     assert!(!msg.contains(MARKER), "{msg}");
     std::env::set_var(
         "LWF_UNIT_WEBHOOK_PW",
         format!("https://u:{MARKER}@{HOST}/x"),
     );
-    let e = load_err("http", "env:LWF_UNIT_WEBHOOK_PW", "{}", "");
+    let e = load_err("http", "env://LWF_UNIT_WEBHOOK_PW", "{}", "");
     let msg = chain(&e);
     // One fixed message for anything `BaseUrl::parse` refuses: its own words would
     // quote the authority it was given, which can be a piece of the secret.
     assert!(msg.contains("not valid"), "{msg}");
     assert!(!msg.contains(MARKER), "{msg}");
-    let e = load_err("http", &format!("file:{}/wrong", dir.display()), "{}", "");
+    let e = load_err("http", &format!("file://{}/wrong", dir.display()), "{}", "");
     assert!(!chain(&e).contains("not a url"), "{e:#}");
     // A reference that names nothing at all is a load error too.
-    let e = load_err("http", "env:LWF_UNIT_WEBHOOK_MISSING", "{}", "");
+    let e = load_err("http", "env://LWF_UNIT_WEBHOOK_MISSING", "{}", "");
     assert!(chain(&e).contains("LWF_UNIT_WEBHOOK_MISSING"), "{e:#}");
 }
 
@@ -188,7 +191,7 @@ async fn the_secret_path_reaches_the_wire_and_no_message() {
         "LWF_UNIT_WEBHOOK_URL",
         format!("https://{HOST}/services/T0000/B0000/{MARKER}"),
     );
-    let t = load("http", "env:LWF_UNIT_WEBHOOK_URL", "{}", "").unwrap();
+    let t = load("http", "env://LWF_UNIT_WEBHOOK_URL", "{}", "").unwrap();
     let rendered = "POST / HTTP/1.1\nContent-Type: application/json\n\n{\"text\":\"out of stock\"}";
 
     // Every message one of these requests can produce.
@@ -260,7 +263,7 @@ async fn the_endpoint_s_path_and_query_are_the_request_line() {
         "LWF_UNIT_WEBHOOK_URL",
         format!("http://{addr}/services/T0000/B0000/{MARKER}"),
     );
-    let t = load("http", "env:LWF_UNIT_WEBHOOK_URL", "{}", "").unwrap();
+    let t = load("http", "env://LWF_UNIT_WEBHOOK_URL", "{}", "").unwrap();
     t.send(0, "POST / HTTP/1.1\n\nhello").await.unwrap();
     // A query in the endpoint's URL, and a path below it.
     std::env::set_var(
@@ -322,7 +325,7 @@ async fn the_allow_list_checks_the_resolved_host() {
     let dir = secret_dir();
     std::fs::create_dir_all(&dir).unwrap();
     std::env::set_var("LAZYWF_SECRET_DIRS", dir.display().to_string());
-    let file = format!("file:{}/rotate", dir.display());
+    let file = format!("file://{}/rotate", dir.display());
 
     // An endpoint whose host is not allowed never loads.
     std::fs::write(dir.join("rotate"), "https://hooks.example.test/a/b\n").unwrap();
@@ -355,18 +358,18 @@ async fn the_allow_list_checks_the_resolved_host() {
 async fn a_reference_endpoint_is_for_the_http_kinds_only() {
     for kind in ["http", "http.basic", "http.bearer", "http.header"] {
         let vars = match kind {
-            "http.basic" => r#"{"username":"u","password":"env:LWF_UNIT_PW"}"#,
-            "http.bearer" => r#"{"token":"env:LWF_UNIT_PW"}"#,
-            "http.header" => r#"{"header":"X-Key","value":"env:LWF_UNIT_PW"}"#,
+            "http.basic" => r#"{"username":"u","password":"env://LWF_UNIT_PW"}"#,
+            "http.bearer" => r#"{"token":"env://LWF_UNIT_PW"}"#,
+            "http.header" => r#"{"header":"X-Key","value":"env://LWF_UNIT_PW"}"#,
             _ => "{}",
         };
         assert!(
-            TargetDef::from_row(&raw_target(kind, "env:LWF_UNIT_ANY", vars)).is_ok(),
+            TargetDef::from_row(&raw_target(kind, "env://LWF_UNIT_ANY", vars)).is_ok(),
             "{kind}"
         );
     }
     let err = |kind: &str, vars: &str| {
-        TargetDef::from_row(&raw_target(kind, "env:LWF_UNIT_ANY", vars))
+        TargetDef::from_row(&raw_target(kind, "env://LWF_UNIT_ANY", vars))
             .unwrap_err()
             .to_string()
     };
@@ -378,16 +381,22 @@ async fn a_reference_endpoint_is_for_the_http_kinds_only() {
         ("lambda", "{}"),
         ("eventbridge", "{}"),
         ("sns", "{}"),
-        ("amqp", r#"{"username":"u","password":"env:LWF_UNIT_PW"}"#),
-        ("smtp", r#"{"username":"u","password":"env:LWF_UNIT_PW"}"#),
+        ("amqp", r#"{"username":"u","password":"env://LWF_UNIT_PW"}"#),
+        ("smtp", r#"{"username":"u","password":"env://LWF_UNIT_PW"}"#),
         ("pubsub", r#"{"topic":"t"}"#),
         ("kafka", "{}"),
-        ("mysql", r#"{"username":"u","password":"env:LWF_UNIT_PW"}"#),
-        ("pgsql", r#"{"username":"u","password":"env:LWF_UNIT_PW"}"#),
+        (
+            "mysql",
+            r#"{"username":"u","password":"env://LWF_UNIT_PW"}"#,
+        ),
+        (
+            "pgsql",
+            r#"{"username":"u","password":"env://LWF_UNIT_PW"}"#,
+        ),
     ] {
         let e = err(kind, vars);
         assert!(
-            e.contains("endpoint reference") && e.contains("env:LWF_UNIT_ANY"),
+            e.contains("endpoint reference") && e.contains("env://LWF_UNIT_ANY"),
             "{kind}: {e}"
         );
     }

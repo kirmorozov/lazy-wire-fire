@@ -117,7 +117,7 @@ pub fn check(vars: &Map<String, Value>, endpoints: &[String]) -> Result<()> {
     Addr::parse(url)?;
     if let Some(r) = vars.get("credentials_ref").and_then(Value::as_str) {
         if !crate::secrets::is_reference(r) {
-            bail!("`vars.credentials_ref` must be a reference (`env:NAME` or `file:/path`), never a literal");
+            return Err(crate::secrets::not_reference("`vars.credentials_ref`", r));
         }
     }
     if let Some(v) = vars.get("ordering") {
@@ -283,7 +283,10 @@ impl Client {
             def.vars.get("credentials_ref").and_then(Value::as_str),
             &addr.endpoint,
         ) {
-            (Some(r), _) => Some(Auth::new(Source::Key(r.to_string()))),
+            (Some(r), _) => Some(Auth::new(Source::Key(crate::secrets::parse_reference(
+                "credentials_ref",
+                r,
+            )?))),
             (None, None) => Some(Auth::new(Source::Adc)),
             (None, Some(_)) => None,
         };

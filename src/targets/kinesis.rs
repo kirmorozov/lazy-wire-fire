@@ -104,7 +104,7 @@ pub(crate) fn build(def: &TargetDef) -> Result<(Value, Transport, aws::Sign)> {
         prefix: String::new(),
         host_header,
     };
-    let provider = aws::Provider::new(aws_refs(def), &region);
+    let provider = aws::Provider::new(aws_refs(def)?, &region);
     let sign = aws::Sign {
         service: "kinesis",
         region,

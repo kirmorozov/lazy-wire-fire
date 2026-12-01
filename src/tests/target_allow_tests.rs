@@ -108,21 +108,21 @@ fn each_kind_checks_its_effective_host() {
             "mysql",
             "mysql://db.example.test:3306/app",
             // The password arrives as a reference: a secret-bearing var never holds the secret.
-            r#"{"username":"u","password":"env:LWF_TEST_TARGET_PW"}"#,
+            r#"{"username":"u","password":"env://LWF_TEST_TARGET_PW"}"#,
             "db.example.test",
         ),
         (
             "pgsql",
             "postgres://pg.example.test:5432/app",
             // The password arrives as a reference: a secret-bearing var never holds the secret.
-            r#"{"username":"u","password":"env:LWF_TEST_TARGET_PW"}"#,
+            r#"{"username":"u","password":"env://LWF_TEST_TARGET_PW"}"#,
             "pg.example.test",
         ),
         (
             "amqp",
             "amqp://mq.example.test:5672/",
             // The password arrives as a reference: a secret-bearing var never holds the secret.
-            r#"{"username":"u","password":"env:LWF_TEST_TARGET_PW"}"#,
+            r#"{"username":"u","password":"env://LWF_TEST_TARGET_PW"}"#,
             "mq.example.test",
         ),
         (
@@ -178,7 +178,7 @@ fn the_grpc_host_and_port_are_matched() {
     std::fs::write(&desc, crate::targets::grpc::contract::DESCRIPTOR).unwrap();
     std::env::set_var("LAZYWF_SECRET_DIRS", &dir);
     let vars = format!(
-        r#"{{"descriptor_set":"file:{}","item_type":"lazywf.v1.Item"}}"#,
+        r#"{{"descriptor_set":"file://{}","item_type":"lazywf.v1.Item"}}"#,
         desc.display()
     );
     let ep = "grpcs://ingest.example.test:9000/lazywf.v1.Sink/Push";

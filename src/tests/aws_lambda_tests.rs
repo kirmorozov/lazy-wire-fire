@@ -176,7 +176,7 @@ fn the_lambda_kind_takes_exactly_one_endpoint() {
     assert!(e.contains("the region goes in the endpoint"), "{e}");
     let mut literal = Map::new();
     literal.insert("access_key_ref".into(), json!("AKIDLITERAL"));
-    literal.insert("secret_key_ref".into(), json!("env:LWF_TEST_LAMBDA_SK"));
+    literal.insert("secret_key_ref".into(), json!("env://LWF_TEST_LAMBDA_SK"));
     let e = format!(
         "{:#}",
         check(&["aws-lambda://orders".into()], &literal, Kind::Lambda).unwrap_err()

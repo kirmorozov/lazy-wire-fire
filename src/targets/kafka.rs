@@ -281,7 +281,7 @@ fn sasl_of(vars: &Map<String, Value>) -> Result<Option<(Sasl, String, String)>> 
             let password = var(vars, "password")
                 .ok_or_else(|| anyhow!("kind kafka with `vars.sasl` needs `vars.password`"))?;
             if !crate::secrets::is_reference(password) {
-                bail!("`vars.password` must be a reference (`env:NAME` or `file:/path`), never a literal");
+                return Err(crate::secrets::not_reference("`vars.password`", password));
             }
             Ok(Some((mech, username, password.to_string())))
         }

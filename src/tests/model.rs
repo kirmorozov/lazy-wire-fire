@@ -45,7 +45,7 @@ fn targets() {
     let t = TargetDef::from_row(&RawTarget {
             name: "s3".into(),
             kind: Some("http.s3".into()),
-            vars: Some(r#"{"bucket":"b","region":"r","access_key_ref":"env:A","secret_key_ref":"env:S","prefix":"p"}"#.into()),
+            vars: Some(r#"{"bucket":"b","region":"r","access_key_ref":"env://A","secret_key_ref":"env://S","prefix":"p"}"#.into()),
             ..Default::default()
         })
         .unwrap();
@@ -57,7 +57,7 @@ fn targets() {
         name: "s3".into(),
         kind: Some("http.s3".into()),
         vars: Some(
-            r#"{"bucket":"b","region":"r","access_key_ref":"AKIA","secret_key_ref":"env:S"}"#
+            r#"{"bucket":"b","region":"r","access_key_ref":"AKIA","secret_key_ref":"env://S"}"#
                 .into(),
         ),
         ..Default::default()
@@ -75,7 +75,7 @@ fn targets() {
         name: "r".into(),
         kind: Some("redis".into()),
         endpoints: Some(r#"["cache:6379/0","cache:6379/1"]"#.into()),
-        vars: Some(r#"{"password":"env:REDIS_PW","prefix":"69d_"}"#.into()),
+        vars: Some(r#"{"password":"env://REDIS_PW","prefix":"69d_"}"#.into()),
         ..Default::default()
     })
     .unwrap();
@@ -94,7 +94,7 @@ fn signing_vars_load_and_hide() {
     };
     let http = |vars: &str| row("http", "http://a.example", vars);
     let t = TargetDef::from_row(&http(
-        r#"{"sign": "standard", "sign_secret_ref": "env:HOOK_SECRET", "note": "visible"}"#,
+        r#"{"sign": "standard", "sign_secret_ref": "env://HOOK_SECRET", "note": "visible"}"#,
     ))
     .unwrap();
     // The secret reference never reaches templates; the scheme and the rest do.
@@ -104,7 +104,7 @@ fn signing_vars_load_and_hide() {
     );
     let e = |vars: &str| TargetDef::from_row(&http(vars)).unwrap_err().to_string();
     // The load checks name the setting.
-    assert!(e(r#"{"sign": "ed25519", "sign_secret_ref": "env:A"}"#).contains("`vars.sign`"));
+    assert!(e(r#"{"sign": "ed25519", "sign_secret_ref": "env://A"}"#).contains("`vars.sign`"));
     assert!(e(r#"{"sign": "standard"}"#).contains("`vars.sign_secret_ref`"));
     assert!(
         e(r#"{"sign": "standard", "sign_secret_ref": "a-literal"}"#).contains("never a literal")
@@ -113,7 +113,7 @@ fn signing_vars_load_and_hide() {
     let sqs_err = TargetDef::from_row(&row(
         "sqs",
         "aws-sqs://eu-west-1/123456789012/orders",
-        r#"{"sign": "hmac", "sign_secret_ref": "env:A"}"#,
+        r#"{"sign": "hmac", "sign_secret_ref": "env://A"}"#,
     ))
     .unwrap_err()
     .to_string();

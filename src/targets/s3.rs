@@ -76,7 +76,7 @@ pub(crate) fn build(def: &TargetDef) -> Result<(Vec<(Value, Transport)>, aws::Si
             },
         ));
     }
-    let provider = aws::Provider::new(aws_refs(def), &spec.region);
+    let provider = aws::Provider::new(aws_refs(def)?, &spec.region);
     let sign = aws::Sign {
         service: "s3",
         region: spec.region.clone(),

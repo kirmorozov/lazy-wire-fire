@@ -237,7 +237,7 @@ fn from_row_checks() {
     assert!(TargetDef::from_row(&raw(
         "smtp://m",
         None,
-        r#"{"username": "u", "password": "env:X"}"#
+        r#"{"username": "u", "password": "env://X"}"#
     ))
     .is_ok());
     // vars.recipients.

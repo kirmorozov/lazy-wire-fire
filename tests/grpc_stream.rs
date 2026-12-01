@@ -60,7 +60,7 @@ fn descriptor_set() -> String {
 /// asks for.
 fn vars(extra: &[(&str, Value)]) -> String {
     let mut m = json!({
-        "descriptor_set": format!("file:{}", descriptor_set()),
+        "descriptor_set": format!("file://{}", descriptor_set()),
         "item_type": grpc_server::ITEM_TYPE,
     });
     for (k, v) in extra {
@@ -147,7 +147,7 @@ fn owns(v: &[&str]) -> Vec<String> {
 
 /// The reference `vars.token` holds for a server that wants a token.
 fn token_var() -> Value {
-    Value::String(format!("file:{}/token", secrets_dir().display()))
+    Value::String(format!("file://{}/token", secrets_dir().display()))
 }
 
 /// `ok`, or the reason the key is waiting or gone: one string per key.
@@ -433,7 +433,7 @@ async fn an_env_token_is_read_at_open_and_reaches_the_peer_as_bearer() {
     let (items, server) = flush(
         policy,
         &["a"],
-        &[("token", Value::String("env:LWF_E2E_GRPC_TOKEN".into()))],
+        &[("token", Value::String("env://LWF_E2E_GRPC_TOKEN".into()))],
     )
     .await;
     assert_eq!(outcomes(&items), vec!["ok"]);

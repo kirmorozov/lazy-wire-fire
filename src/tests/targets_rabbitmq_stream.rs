@@ -22,7 +22,7 @@ fn raw(endpoints: &str, tls: Option<&str>, vars: &str) -> RawTarget {
     }
 }
 
-const CREDS: &str = r#"{"username": "lwf", "password": "env:LWF_TEST_RMQSTREAM_PW"}"#;
+const CREDS: &str = r#"{"username": "lwf", "password": "env://LWF_TEST_RMQSTREAM_PW"}"#;
 
 #[test]
 fn endpoints() {
@@ -119,9 +119,9 @@ fn credentials() {
     assert!(e.contains("reference"), "{e}");
     assert!(creds(&vars(CREDS)).is_ok());
     for missing in [
-        r#"{"password": "env:X"}"#,
+        r#"{"password": "env://X"}"#,
         r#"{"username": "u"}"#,
-        r#"{"username": "", "password": "env:X"}"#,
+        r#"{"username": "", "password": "env://X"}"#,
     ] {
         assert!(creds(&vars(missing)).is_err(), "accepted {missing}");
     }
