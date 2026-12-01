@@ -47,7 +47,7 @@ env:
 
 jobs:
   chaos:
-    name: chaos (MySQL 8.4.13 (LTS), MariaDB 10.11.19 (LTS))
+    name: chaos (MySQL 8.4.13 (LTS), MariaDB 10.11.20 (LTS))
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     env:
@@ -86,7 +86,7 @@ jobs:
       - name: summary
         if: always()
         run: |
-          scripts/ci-summary.sh report "Chaos: MySQL 8.4.13 (LTS), MariaDB 10.11.19 (LTS)" chaos.log versions.md \
+          scripts/ci-summary.sh report "Chaos: MySQL 8.4.13 (LTS), MariaDB 10.11.20 (LTS)" chaos.log versions.md \
             >> "$GITHUB_STEP_SUMMARY"
       - name: collect server logs
         if: failure()

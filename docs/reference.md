@@ -26,29 +26,36 @@ SQS queue, below), `kinesis` (SigV4, an Amazon Kinesis stream, below), `lambda` 
 Lambda function, below), `eventbridge` (SigV4, an Amazon EventBridge event bus, below), `sns`
 (SigV4, an Amazon SNS topic, below), `amqp` (an AMQP 0-9-1
 broker with publisher confirms, below), `smtp` (an SMTP server, one mail per action, below), `pubsub` (a Google Cloud Pub/Sub topic, below), `kafka` (a broker of the Kafka protocol — Apache Kafka, Redpanda, MSK, Event Hubs — below), `rabbitmq-stream` (a RabbitMQ stream or super stream over the native stream protocol, below), `grpc` (a server of the gRPC protocol, reached over one long-lived bidirectional stream, below), `servicebus` (an Azure Service Bus queue or topic over AMQP 1.0, below), `redis` (`vars.password`, optional `vars.username` for ACLs), `mysql` (also `mariadb`) / `pgsql` (also `postgres`, `postgresql`) (`vars.username`, `vars.password`; [SQL targets](#sql-targets)) |
-| `endpoints` | list. http: base URLs `http(s)://host:port[/prefix]` (the prefix is put before every path), or, for the four plain http kinds only, one `env:` / `file:` reference whose value is the whole URL ([secret http endpoints](#secret-http-endpoints)). redis: `host:port/db` (or `redis://…`, `rediss://…` for TLS). mysql / pgsql: `host:port/database` (the scheme, `mysql://` / `postgres://`, … is optional). `http.s3`: optional, the service URL; derived from `vars` when empty. `sqs`: exactly one: `aws-sqs://[<region>/]<account-id>/<queue-name>`. `kinesis`: exactly one: `aws-kinesis://[<region>/]<stream-name>`. `lambda`: exactly one: `aws-lambda://[<region>/]<function-name>[:<qualifier>]` (the `aws-` URL form, `?endpoint=`, `?invocation=` and the region: below). `eventbridge`: exactly one: `aws-eventbridge://[<region>/]<event-bus-name-or-arn>` (the `aws-` URL form and the region: below). `sns`: exactly one: `aws-sns://[<region>/]<account-id>/<topic-name>` (the `aws-` URL form and the region: below). `amqp`: `amqp(s)://host[:port][/vhost]` (no credentials in the URL). `smtp`: `smtp(s)://host[:port]` (no credentials in the URL, no path or query; port 587 for `smtp://`, 465 for `smtps://`). `pubsub`: exactly one: `gc-pubsub://<project>/<topic>` (`?endpoint=` for the emulator: below). `kafka`: exactly one: `kafka(s)://<broker>[:port][,<broker>[:port]…]/<topic>` (no credentials in the URL: below). `rabbitmq-stream`: exactly one: `rabbitmq-stream://<host>[:port]/[<vhost>/]<stream>` or `rabbitmq-stream+tls://…` (ports 5552 / 5551; no credentials in the URL: below). `servicebus`: exactly one: `sb://<namespace>.servicebus.windows.net/<queue-or-topic>` (no credentials in the URL, TLS on port 5671, the local-broker form: below). `grpc`: exactly one: `grpc(s)://<host>[:port]/<package.Service>/<Method>` (default ports 80 / 443; no credentials, no query string, no fragment and no bracketed IPv6 literal: below). An action goes to every endpoint |
-| `tls` | empty (TLS for `https://` / `rediss://` / `amqps://` / `smtps://` / `kafkas://`, verified), `disabled`, `required` (no certificate checks), `verify-ca`, `verify-full`, or `{"mode": "verify-full", "ca": "/path/ca.pem", "server_name": "…"}` (`amqp` takes only `verify-full` / empty / `disabled` on `amqp://`: [below](#amqp-targets); `smtp` takes them all but refuses `disabled` on `smtps://`: [below](#smtp-targets); `kafka` takes them all but refuses `disabled` on `kafkas://` and any `tls.server_name`: [below](#kafka-targets); `rabbitmq-stream` takes only `verify-full` with exactly one `tls.ca` file: [below](#rabbitmq-stream-targets); `servicebus` takes them all but refuses `disabled` on a `servicebus.windows.net` endpoint and any `tls.server_name`: [below](#service-bus-targets); `grpc` takes them all but refuses `disabled` on a `grpcs://` endpoint: [below](#grpc-targets)) |
+| `endpoints` | list. http: base URLs `http(s)://host:port[/prefix]` (the prefix is put before every path), or, for the four plain http kinds only, one `env://` / `file://` reference whose value is the whole URL ([secret http endpoints](#secret-http-endpoints)). redis: `host:port/db` (or `redis://…`, `rediss://…` for TLS). mysql / pgsql: `host:port/database` (the scheme, `mysql://` / `postgres://`, … is optional). `http.s3`: optional, the service URL; derived from `vars` when empty. `sqs`: exactly one: `aws-sqs://[<region>/]<account-id>/<queue-name>`. `kinesis`: exactly one: `aws-kinesis://[<region>/]<stream-name>`. `lambda`: exactly one: `aws-lambda://[<region>/]<function-name>[:<qualifier>]` (the `aws-` URL form, `?endpoint=`, `?invocation=` and the region: below). `eventbridge`: exactly one: `aws-eventbridge://[<region>/]<event-bus-name-or-arn>` (the `aws-` URL form and the region: below). `sns`: exactly one: `aws-sns://[<region>/]<account-id>/<topic-name>` (the `aws-` URL form and the region: below). `amqp`: `amqp(s)://host[:port][/vhost]` (no credentials in the URL). `smtp`: `smtp(s)://host[:port]` (no credentials in the URL, no path or query; port 587 for `smtp://`, 465 for `smtps://`). `pubsub`: exactly one: `gc-pubsub://<project>/<topic>` (`?endpoint=` for the emulator: below). `kafka`: exactly one: `kafka(s)://<broker>[:port][,<broker>[:port]…]/<topic>` (no credentials in the URL: below). `rabbitmq-stream`: exactly one: `rabbitmq-stream://<host>[:port]/[<vhost>/]<stream>` or `rabbitmq-stream+tls://…` (ports 5552 / 5551; no credentials in the URL: below). `servicebus`: exactly one: `sb://<namespace>.servicebus.windows.net/<queue-or-topic>` (no credentials in the URL, TLS on port 5671, the local-broker form: below). `grpc`: exactly one: `grpc(s)://<host>[:port]/<package.Service>/<Method>` (default ports 80 / 443; no credentials, no query string, no fragment and no bracketed IPv6 literal: below). An action goes to every endpoint |
+| `tls` | empty (TLS for `https://` / `rediss://` / `amqps://` / `smtps://` / `kafkas://`, verified), `disabled`, `required` (no certificate checks), `verify-ca`, `verify-full`, or `{"mode": "verify-full", "ca": "/path/ca.pem", "server_name": "…"}` — `tls.ca` names a file as a plain path, taken as written, or as its `file:///absolute/path` URL, which is how the rest of the setup spells a file; a CA is not a credential, so it is not confined to `LAZYWF_SECRET_DIRS` (`amqp` takes only `verify-full` / empty / `disabled` on `amqp://`: [below](#amqp-targets); `smtp` takes them all but refuses `disabled` on `smtps://`: [below](#smtp-targets); `kafka` takes them all but refuses `disabled` on `kafkas://` and any `tls.server_name`: [below](#kafka-targets); `rabbitmq-stream` takes only `verify-full` with exactly one `tls.ca` file: [below](#rabbitmq-stream-targets); `servicebus` takes them all but refuses `disabled` on a `servicebus.windows.net` endpoint and any `tls.server_name`: [below](#service-bus-targets); `grpc` takes them all but refuses `disabled` on a `grpcs://` endpoint: [below](#grpc-targets)) |
 | `timeout_ms` | per action and endpoint, default 10000 |
 | `expect` | success criterion: a SQL condition over the response, below |
 | `vars` | JSON object: credentials for `kind` and anything templates need (`target.vars`). Credentials never reach templates |
 
-A credential in `vars` is a literal or a reference: `env:NAME`, or `file:/path` (trailing newline
-dropped, read on every use so rotated secrets apply). References are recommended when other users
-can read the database. **Since 0.3.0 the fields whose value is the target's password, token or
-key accept a reference only** — a literal is refused at load, naming the field (the one table is
+A credential in `vars` is a literal or a reference, and a reference is a URL: `env://NAME`, or
+`file:///absolute/path` (trailing newline dropped, read on every use so rotated secrets apply). The
+schemes are one registry (`env` and `file`, both in `src/secrets.rs`), so a value of any other
+scheme is the literal it has always been — and a field that takes a reference refuses it by name,
+naming the two schemes it does take. `file://` is RFC 8089: its authority is empty (hence the three
+slashes) or `localhost`, which name the same file, and the bytes after it are the path taken as
+written — nothing is percent-decoded, so no escape language enters the table. The 0.3.0 spellings,
+`env:NAME` and `file:/path`, are refused at load and the error names the field and the spelling to
+write ([Upgrading to 0.4.0](../README.md#upgrading-to-040)). References are recommended when other
+users can read the database. **Since 0.3.0 the fields whose value is the target's password, token
+or key accept a reference only** — a literal is refused at load, naming the field (the one table is
 `Kind::secret_ref_fields`, enforced in `TargetDef::from_row`): `vars.password` of `http.basic`,
 `redis`, `mysql`, `pgsql`, `amqp`, `smtp`, `kafka` and `rabbitmq-stream`, `vars.token` of
 `http.bearer` and `grpc`, `vars.value` of `http.header`, and `vars.key` with `vars.password` of
 `servicebus`; the AWS kinds take `vars.access_key_ref`, `vars.secret_key_ref` and
 `vars.session_token_ref` and `pubsub` `vars.credentials_ref` (these were references-only before
 0.3.0), and so are the oauth option's `vars.credentials_ref`, `vars.client_secret_ref` and
-`vars.signing_key_ref` ([OAuth access tokens](#oauth-access-tokens)). Names and identifiers are
-not secrets and a literal is fine for them (`vars.username`, `vars.header`, `vars.client_id`,
-`vars.key_name`); references work there too. For the four plain http kinds an `endpoints` entry
-may be a reference too, and there it is the **whole** URL — for an incoming webhook the URL
-below the host *is* the credential: [secret http endpoints](#secret-http-endpoints). Every other
-kind refuses a reference endpoint at load: it takes its address in plain text and keeps its
-credentials in `vars`.
+`vars.signing_key_ref` ([OAuth access tokens](#oauth-access-tokens)). Names and identifiers are not
+secrets and a literal is fine for them (`vars.username`, `vars.header`, `vars.client_id`,
+`vars.key_name`); references work there too. For the four plain http kinds an `endpoints` entry may
+be a reference too, and there it is the **whole** URL — for an incoming webhook the URL below the
+host *is* the credential: [secret http endpoints](#secret-http-endpoints). Every other kind refuses
+a reference endpoint at load: it takes its address in plain text and keeps its credentials in
+`vars`.
 
 **`http.s3`**: `vars.bucket`, `vars.region`, optional `vars.endpoint` (MinIO, R2, …),
 `vars.path_style` (default false: virtual-hosted, `bucket.host`), `vars.access_key_ref`,
@@ -140,7 +147,7 @@ message, message *i* answered by key *i*: [below](#service-bus-targets).
 **`grpc`**: the endpoint is the method to call, as
 `grpc(s)://<host>[:port]/<package.Service>/<Method>` (exactly one, default ports 80 / 443, no
 credentials in the URL). The schema is a protobuf
-descriptor set the target names: `vars.descriptor_set` (a `file:` reference) with `vars.item_type`
+descriptor set the target names: `vars.descriptor_set` (a `file://` reference) with `vars.item_type`
 (the message a document becomes), both required. One action is one `lazywf.v1.Envelope` of items
 written onto the target's one long-lived bidirectional stream, the server's acknowledgements
 answering it item by item: [below](#grpc-targets).
@@ -196,12 +203,12 @@ takes only those two schemes); each refusal names the expected form.
 ### Secret http endpoints
 
 For the four plain http kinds (`http`, `http.basic`, `http.bearer`, `http.header`) an entry of
-`endpoints` may itself be a reference — `env:NAME` or `file:/path` — whose value is the **whole**
-http(s) URL. It is for an incoming webhook whose path or query *is* the credential (Slack,
-Microsoft Teams Workflows, Google Chat, Discord), where keeping the origin in `endpoints` and
-putting the secret path in the template leaves the credential in a plain column that anyone who
-can read the rule table can see. No other kind takes a reference endpoint: it names its address
-in plain text and keeps its secrets in `vars`, so a reference there would only hide the address.
+`endpoints` may itself be a reference — `env://NAME` or `file:///absolute/path` — whose value is
+the **whole** http(s) URL. It is for an incoming webhook whose path or query *is* the credential
+(Slack, Microsoft Teams Workflows, Google Chat, Discord), where keeping the origin in `endpoints`
+and putting the secret path in the template leaves the credential in a plain column that anyone who
+can read the rule table can see. No other kind takes a reference endpoint: it names its address in
+plain text and keeps its secrets in `vars`, so a reference there would only hide the address.
 
 * **The value is a full URL**: `http://host/…` or `https://host/…`. Userinfo
   (`https://user:pass@host/x`) is a load error — a credential belongs in the target's `vars`, and
@@ -209,7 +216,7 @@ in plain text and keeps its secrets in `vars`, so a reference there would only h
   or query, and a host or port that does not parse. A refusal names the reference and never the
   value it holds.
 * **Confined like any other secret reference**: the file must resolve (symlinks followed) inside
-  `LAZYWF_SECRET_DIRS` (default `/run/secrets:/var/run/secrets`) and `env:` may not name a
+  `LAZYWF_SECRET_DIRS` (default `/run/secrets:/var/run/secrets`) and `env://` may not name a
   `LAZYWF_*` variable ([Security](#security)).
 * **Resolved on every request**, so rewriting the file *is* the rotation: the next request uses
   the new URL, with no reload and no restart, and the value is not kept between requests (the
@@ -229,7 +236,7 @@ in plain text and keeps its secrets in `vars`, so a reference there would only h
   template wrote; `*` stays `*`. The endpoint's path is no prefix: a base URL's `/prefix` is put
   in front of every path, whereas here the path belongs to the request line.
 
-So the recommended form of an incoming webhook is `endpoints = 'file:/run/secrets/slack_webhook'`,
+So the recommended form of an incoming webhook is `endpoints = 'file:///run/secrets/slack_webhook'`,
 the file holding `https://hooks.example.test/services/T00000000/B00000000/PLACEHOLDER-TOKEN`, and
 `POST / HTTP/1.1` in the template ([the Slack recipe](recipes.md#slack-post-to-a-channel),
 [Teams](recipes-apps.md#microsoft-teams-post-to-a-channel) and
@@ -242,10 +249,11 @@ the file holding `https://hooks.example.test/services/T00000000/B00000000/PLACEH
 The kinds `http.s3`, `sqs`, `kinesis`, `lambda`, `eventbridge` and `sns` sign their requests
 SigV4 with one of two sources, chosen per target:
 
-* **References in the target's `vars`**: `vars.access_key_ref` and `vars.secret_key_ref`
-  (together; `vars.session_token_ref` optional). They must be references (`env:NAME` or
-  `file:/path`, the `file:` rule of `LAZYWF_SECRET_DIRS`), never literals, and they are read on
-  every use — a rotated mounted secret file applies at the next request, without a restart.
+* **References in the target's `vars`**: `vars.access_key_ref` and `vars.secret_key_ref` (together;
+  `vars.session_token_ref` optional). They must be references (`env://NAME` or
+  `file:///absolute/path`, the `file://` rule of `LAZYWF_SECRET_DIRS`), never literals, and they
+  are read on every use — a rotated mounted secret file applies at the next request, without a
+  restart.
 * **The default credentials chain**, when the target gives no references. It is tried in this
   order; the first source that yields credentials wins:
 
@@ -376,7 +384,7 @@ receiver reads (a stray-cleanup listing of these kinds is signed too):
 | `vars` | meaning |
 |---|---|
 | `vars.sign` | `standard` or `hmac`: the scheme, below. The setting that turns signing on; a signing setting without it is a load error naming the setting |
-| `vars.sign_secret_ref` | the signing secret: a reference only (`env:NAME` or `file:/path`), never a literal, resolved on every request like the other credentials |
+| `vars.sign_secret_ref` | the signing secret: a reference only (`env://NAME` or `file:///absolute/path`), never a literal, resolved on every request like the other credentials |
 | `vars.sign_header` | `hmac` only: the header that carries the signature, `X-Signature-256` by default |
 | `vars.sign_encoding` | `hmac` only: `hex` (the default) or `base64`, the form of the digest |
 | `vars.sign_prefix` | `hmac` only: the text before the digest, `sha256=` by default |
@@ -416,7 +424,7 @@ kind's credential header goes, and the signature is still written last, over the
 | `vars` | meaning |
 |---|---|
 | `vars.oauth` | `google`, `client_credentials` or `jwt_bearer`: the grant. The setting that turns tokens on; an oauth setting without it is a load error naming the setting, and an unknown grant names itself |
-| `vars.credentials_ref` | `google` only: the service-account key JSON: a reference only (`env:NAME` or `file:/path`), never a literal, read on every use; when the target names none, Application Default Credentials |
+| `vars.credentials_ref` | `google` only: the service-account key JSON: a reference only (`env://NAME` or `file:///absolute/path`), never a literal, read on every use; when the target names none, Application Default Credentials |
 | `vars.token_url` | `client_credentials` and `jwt_bearer`: the token endpoint: https, plain http only on loopback, no userinfo, and its host must pass the operator's allow-list |
 | `vars.client_id` | `client_credentials`: the client identifier (a literal or a reference, as `http.basic` takes its username); `jwt_bearer`: the assertion's `iss` |
 | `vars.client_secret_ref` | `client_credentials` only: the client secret: a reference only, never a literal |
@@ -536,8 +544,10 @@ is per item, not per action.
   without an id, which the queue refuses on its own (and drops after five refusals).
 * **Reset steps.** The kind only appends: a sent message cannot be recalled or deleted by key. A
   `for_each: stray` step does not load ("a stray cleanup needs a target that can delete keys; kind
-  sqs only appends"), and neither does a `once` step whose template purges the queue
-  (`PurgeQueue`; recognized by text, so a purge built from variables is not caught). Still
+  sqs only appends"). A `once` step whose template purges the queue (`PurgeQueue`) does load: one
+  WARN per such step names the rule, the step, the kind, the action and that "PurgeQueue
+  drops every record in the queue, not only this rule's" ([Reset steps](#reset-steps)); the action
+  is recognized in the step's text, so a purge assembled from variables is not named. Still
   allowed: `once` (an announcement message), `for_each: snapshot` (every key is sent again;
   consumers must tolerate that) and `reset_requested`.
 * **Contract.** The queue receives the latest state of each key, not a log of every change, and
@@ -570,10 +580,13 @@ the request, so the kind's answer is per item, not per action.
   bisected down to the key that fails alone, as with `http`.
 * **Reset steps.** The kind only appends: a put record cannot be recalled, so a stray cleanup has
   no effect on the stream. A `for_each: stray` step does not load ("a stray cleanup needs a target
-  that can delete keys; kind kinesis only appends"), and neither does a `once` step whose template
-  deletes the stream (`DeleteStream`; recognized by text, so a delete built from variables is not
-  caught). Still allowed: `once` (an announcement record), `for_each: snapshot` (every key is put
-  again as a new record; consumers must tolerate that) and `reset_requested`.
+  that can delete keys; kind kinesis only appends"). A `once` step whose template deletes the stream
+  (`DeleteStream`) does load: one WARN per such step names the rule, the step, the kind, the
+  action and that "DeleteStream deletes the stream and drops every record in it, not only this
+  rule's" ([Reset steps](#reset-steps)); the action is recognized in the step's text, so a delete
+  assembled from variables is not named. Still allowed: `once` (an announcement record), `for_each:
+  snapshot` (every key is put again as a new record; consumers must tolerate that) and
+  `reset_requested`.
 * **Contract.** The stream receives the latest state of each key, not a log of every change, and
   delivery is at-least-once: a record can arrive twice (a retry after a lost answer; a snapshot
   reset). With `PartitionKey` set to the key, one key's records land on one shard, in order;
@@ -656,11 +669,12 @@ the request, so the kind's answer is per item, not per action.
   as transient.
 * **Reset steps.** The kind only appends: an event that went out cannot be recalled. A
   `for_each: stray` step does not load ("a stray cleanup needs a target that can delete keys;
-  kind eventbridge only appends"), and neither does a `once` step whose template deletes the bus
-  (`DeleteEventBus`, which would take the bus and every rule on it; recognized by text, so a
-  delete built from variables is not caught). Still allowed: `once` (an announcement entry),
-  `for_each: snapshot` (every key is sent again; consumers must tolerate that) and
-  `reset_requested`.
+  kind eventbridge only appends"). A `once` step whose template deletes the bus (`DeleteEventBus`)
+  does load: one WARN per such step names the rule, the step, the kind, the action and that
+  "DeleteEventBus deletes the event bus and every rule on it" ([Reset steps](#reset-steps)); the
+  action is recognized in the step's text, so a delete assembled from variables is not named. Still
+  allowed: `once` (an announcement entry), `for_each: snapshot` (every key is sent again; consumers
+  must tolerate that) and `reset_requested`.
 * **Contract.** The bus receives the latest state of each key, not a log of every change, and
   delivery is at-least-once: an entry can arrive twice (a retry after a lost answer; a snapshot
   reset). Consumers apply an entry as the key's current state and drop what they applied already.
@@ -717,13 +731,14 @@ the one used and tested (the emulator the tests run against answers the JSON for
   queue: the topic's deduplication drops an entry whose id it has already seen, so a version
   shared by two keys drops one of them, and a NULL version leaves the entry without an id,
   which the topic refuses on its own (and drops after five refusals).
-* **Reset steps.** The kind only appends: a published message cannot be recalled. A
-  `for_each: stray` step does not load ("a stray cleanup needs a target that can delete keys;
-  kind sns only appends"), and neither does a `once` step whose template deletes the topic
-  (`DeleteTopic`, which would take the topic and every subscription on it; recognized by text,
-  so a delete built from variables is not caught). Still allowed: `once` (an announcement
-  message), `for_each: snapshot` (every key is sent again; subscribers must tolerate that) and
-  `reset_requested`.
+* **Reset steps.** The kind only appends: a published message cannot be recalled. A `for_each:
+  stray` step does not load ("a stray cleanup needs a target that can delete keys; kind sns only
+  appends"). A `once` step whose template deletes the topic (`DeleteTopic`) does load: one WARN per
+  such step names the rule, the step, the kind, the action and that "DeleteTopic deletes
+  the topic and every subscription on it" ([Reset steps](#reset-steps)); the action is recognized
+  in the step's text, so a delete assembled from variables is not named. Still allowed: `once` (an
+  announcement message), `for_each: snapshot` (every key is sent again; subscribers must tolerate
+  that) and `reset_requested`.
 * **Contract.** The topic receives the latest state of each key, not a log of every change,
   and delivery is at-least-once: an entry can arrive twice (a retry after a lost answer; a
   snapshot reset). Subscribers apply an entry as the key's current state and drop what they
@@ -840,13 +855,13 @@ own.
   different endpoints of the target run in parallel.
 * **Credentials.** The session authenticates with `vars.username` and `vars.password`, which go
   together or not at all and are resolved on every connect. `vars.username` is a literal or a
-  reference to where the value really lives — `env:NAME` for an environment variable, `file:/path`
-  for a file under `LAZYWF_SECRET_DIRS`; `vars.password` is the target's credential and so a
-  reference only (a literal is refused at load): the same two forms, no literal ([above](#targets)).
-  The auth itself is PLAIN, then LOGIN, whichever the server offers
-  first; without credentials the mail goes anonymously, when the server takes it. They never go
-  in the endpoint: a `user:password@` in the URL is a load error, as are a path, a query, a
-  fragment and an IPv6 literal.
+  reference to where the value really lives — `env://NAME` for an environment variable,
+  `file:///absolute/path` for a file under `LAZYWF_SECRET_DIRS`; `vars.password` is the target's
+  credential and so a reference only (a literal is refused at load): the same two forms, no literal
+  ([above](#targets)). The auth itself is PLAIN, then LOGIN, whichever the server offers first;
+  without credentials the mail goes anonymously, when the server takes it. They never go in the
+  endpoint: a `user:password@` in the URL is a load error, as are a path, a query, a fragment and
+  an IPv6 literal.
 * **TLS.** `smtp://` connects plain and upgrades with STARTTLS, which is mandatory unless `tls`
   says `disabled` (port 587 by default); `smtps://` is implicit TLS from the connection (465).
   Both default to `verify-full`: the chain against the Mozilla roots and the `tls.ca` files, and
@@ -874,13 +889,13 @@ not by key, so one publish is either met, refused or transient for all of its me
   service address — the emulator or a private endpoint. Credentials never go in the URL (a
   `@` is a load error); a `gc-pubsub://` endpoint is for `kind pubsub` only, and `pubsub` takes
   only `gc-pubsub://` endpoints.
-* **Credentials.** `vars.credentials_ref` (optional): a reference (`env:NAME` or `file:/path`)
-  to a service-account key (JSON), read on every use — never a literal key. Without it,
-  Application Default Credentials: `GOOGLE_APPLICATION_CREDENTIALS` (a service-account key or an
-  `external_account` file), then the gcloud ADC file, then the metadata server (GCE, GKE,
-  Workload Identity). With `?endpoint=` and no reference, no credentials are sent (the emulator
-  takes anonymous requests). The access token is reused until 300 s before its one-hour
-  lifetime ends; a 401 from the service drops it.
+* **Credentials.** `vars.credentials_ref` (optional): a reference (`env://NAME` or
+  `file:///absolute/path`) to a service-account key (JSON), read on every use — never a literal
+  key. Without it, Application Default Credentials: `GOOGLE_APPLICATION_CREDENTIALS` (a
+  service-account key or an `external_account` file), then the gcloud ADC file, then the metadata
+  server (GCE, GKE, Workload Identity). With `?endpoint=` and no reference, no credentials are sent
+  (the emulator takes anonymous requests). The access token is reused until 300 s before its
+  one-hour lifetime ends; a 401 from the service drops it.
 * **The rendered request.** The tool sends only `POST
   /v1/projects/<project>/topics/<topic>:publish` for the endpoint's own project and topic (any
   other rendered request is refused); the template gives the rest: `Content-Type:
@@ -1018,8 +1033,8 @@ one is for throughput and super streams.
   The endpoint context names the vhost and the stream (`endpoint.vhost`, `endpoint.stream`)
   next to `host`, `port` and `url`, and [LAZYWF_ALLOWED_HOSTS](#security) matches the host.
 * **Credentials.** The stream protocol always asks for a SASL PLAIN account: `vars.username`
-  (a reference or a literal, as `amqp` takes it) and `vars.password` (a reference, `env:` or
-  `file:`, never a literal; a secret of the kind), and both are required — without them the
+  (a reference or a literal, as `amqp` takes it) and `vars.password` (a reference, `env://` or
+  `file://`, never a literal; a secret of the kind), and both are required — without them the
   target does not load. They are resolved on every connect, so a rotated secret file applies
   at the next connection, and neither reaches a log at any level.
 * **The rendered action.** One action, one publish batch: the template renders `POST /` with a
@@ -1127,7 +1142,7 @@ grows no native AMQP dependency.
   `.`, `_`, `/` and `%`, and the `$` and subscription refusals are asked ahead of it there too, in
   their own words (`an address does not start with $`), so a typo cannot reach a system node.
 * **Credentials: a SAS rule.** `vars.key_name` (the authorization rule name) together with
-  `vars.key` (the key: a reference, `env:` or `file:`, never a literal; one without the other is
+  `vars.key` (the key: a reference, `env://` or `file://`, never a literal; one without the other is
   a load error). The token is put to the connection's `$cbs` node and refreshed before it
   expires, and the key is resolved on every put, so a rotated secret file applies at the next
   refresh. **Microsoft Entra ID is not supported** by this kind. For a broker that speaks
@@ -1236,7 +1251,7 @@ and verify modes as every other kind and the image grows no second libcrypto.
   column holds the modes as for `http`, and `disabled` on a `grpcs://` endpoint is refused.
   [LAZYWF_ALLOWED_HOSTS](#security) matches the host and `endpoint.url` holds the endpoint as it
   should be written.
-* **The schema.** `vars.descriptor_set` is a `file:` reference to a protobuf descriptor set and
+* **The schema.** `vars.descriptor_set` is a `file://` reference to a protobuf descriptor set and
   `vars.item_type` names the message a document becomes — both are required, and a
   `descriptor_set` written any other way is refused ("a schema is a file, never a value in the
   database"). The set must hold the endpoint's service and method — whose signature is
@@ -1257,10 +1272,10 @@ and verify modes as every other kind and the image grows no second libcrypto.
   must be `{"key": "<the key>", "doc": {…}}`, `doc` becomes the item message field by field, and
   an element count that is not the key count, a `key` that is not the one the engine gave, or a
   missing `doc` is refused (document *i* is the item of key *i*). A blank render sends nothing.
-* **Credentials.** `vars.token` is a bearer credential — a reference (`env:` or `file:`), never a
-  literal — resolved on every call, so a rotated file applies without a reload, and sent as
-  `authorization: Bearer …` marked sensitive, which keeps it out of the log, a `Debug` and a
-  panic. Without it the call carries no `authorization` metadata.
+* **Credentials.** `vars.token` is a bearer credential — a reference (`env://` or `file://`), never
+  a literal — resolved on every call, so a rotated file applies without a reload, and sent as
+  `authorization: Bearer …` marked sensitive, which keeps it out of the log, a `Debug` and a panic.
+  Without it the call carries no `authorization` metadata.
 * **Size and compression.** The largest message the server takes is `vars.max_message_bytes`
   (4 194 304 bytes by default, at least 64); with `fire_per = batch`, a `batch_max_bytes` above it
   does not load. Messages of at least `vars.compress_min_bytes` (1024 by default) are compressed:
@@ -1695,14 +1710,18 @@ operator who raised the flag during a run raises it again once the rule's `reset
 * An append-only kind (`sqs`, `kinesis`, `eventbridge`, `sns`, `amqp`, `smtp`, `pubsub`, `kafka`,
   `rabbitmq-stream`, `grpc`, `servicebus`)
   refuses a `for_each: stray` step at load (a sent message cannot be recalled), `lambda` refuses
-  one too (a function cannot list what it was invoked with), `sqs`, `kinesis`, `eventbridge` and
-  `sns` refuse a `once` step that purges what it has sent (a queue's `PurgeQueue`, a stream's
-  `DeleteStream`, an event bus's `DeleteEventBus`, a topic's `DeleteTopic`), and `pubsub` a step
-  that does anything but publish — [SQS targets](#sqs-targets), [Kinesis targets](#kinesis-targets),
+  one too (a function cannot list what it was invoked with), and `pubsub` a step that does anything
+  but publish. The four AWS kinds that can purge — `sqs`, `kinesis`, `eventbridge` and `sns` —
+  carry a purge out rather than refusing it (a queue's `PurgeQueue`, a stream's `DeleteStream`, an
+  event bus's `DeleteEventBus`, a topic's `DeleteTopic`): an operator may empty what the rule has
+  sent, and the load says what that costs in one WARN per such step, naming the rule, the step,
+  the kind, the action and what the action drops. It is said once for a rule and not on every
+  config poll: a new rule, an edit that moves its steps, and a rule that comes back after being
+  off all say it ([SQS targets](#sqs-targets), [Kinesis targets](#kinesis-targets),
   [Lambda targets](#lambda-targets), [EventBridge targets](#eventbridge-targets),
   [SNS targets](#sns-targets), [AMQP targets](#amqp-targets), [Pub/Sub targets](#pubsub-targets),
   [RabbitMQ stream targets](#rabbitmq-stream-targets), [gRPC targets](#grpc-targets),
-  [Service Bus targets](#service-bus-targets).
+  [Service Bus targets](#service-bus-targets)).
 
 | listing | `keys` | `next` |
 |---|---|---|
@@ -1881,17 +1900,17 @@ What the tool enforces on its own:
   connects in plaintext); `LAZYWF_TLS_CA` implies `verify-full`; an explicit `LAZYWF_TLS=disabled`
   to a non-loopback host still connects and logs one loud WARN per start.
 * **A target credential is never a literal** (0.3.0): the password-, token- and key-bearing
-  `vars` fields accept `env:` / `file:` references only and a literal is refused at load
+  `vars` fields accept `env://` / `file://` references only and a literal is refused at load
   ([Targets](#targets)).
 * **The health endpoints can be token-gated**: with `LAZYWF_HEALTH_TOKEN` set (or
   `LAZYWF_HEALTH_TOKEN_FILE`, the path of a file holding it) `/status` on the health listener and
   `/metrics` on the metrics one answer 401 with `WWW-Authenticate: Bearer` unless the request
   carries `Authorization: Bearer <token>` (compared in constant time); `/livez`, `/readyz`, the two
   index pages and `lazywf healthcheck` never ask for it, and unset or blank leaves both open as
-  before. The value is taken literally and the `_FILE` path is a plain path — no `env:` / `file:`
-  grammar — and both variables set, or an unreadable or empty token file, refuses startup naming
-  the variable and never the value
-  ([Status](#status), [Prometheus metrics](#prometheus-metrics)).
+  before. The value is taken literally and the `_FILE` path is a plain path — no `env://` /
+  `file://` grammar — and both variables set, or an unreadable or empty token file, refuses startup
+  naming the variable and never the value ([Status](#status), [Prometheus
+  metrics](#prometheus-metrics)).
 * **Keys are one line of text.** A key with a control character (from a key template, `keys_sql`,
   the snapshot or a stray listing) is ignored and reported in `last_error`; a key template is
   rendered line by line, so a newline in a value cannot mark extra keys.
@@ -1918,8 +1937,8 @@ What the tool enforces on its own:
   enforces it too — MySQL / MariaDB run the statement as a prepared statement, which refuses
   more than one, and PostgreSQL's extended protocol refuses batches. Optimizer hints
   (`/*+ … */`) stay allowed ([SQL targets](#sql-targets)).
-* **Secret references are confined**: `env:` cannot name lazywf's own settings (`LAZYWF_*`), and
-  `file:` must resolve (symlinks followed) inside `LAZYWF_SECRET_DIRS` (default
+* **Secret references are confined**: `env://` cannot name lazywf's own settings (`LAZYWF_*`), and
+  `file://` must resolve (symlinks followed) inside `LAZYWF_SECRET_DIRS` (default
   `/run/secrets:/var/run/secrets`). An `endpoints` entry of the four plain http kinds is confined
   the same way and held to the same rule: its value is a whole webhook URL, read on every request
   and shown only as its origin ([secret http endpoints](#secret-http-endpoints)).
@@ -1992,7 +2011,7 @@ retried; refusals are split down to the offending keys).
 
 ```sql
 INSERT INTO lazy_wire_fire_target (name, kind, endpoints, vars)
-VALUES ('cache', 'redis', 'redis:6379/1', '{"password": "env:REDIS_PASSWORD", "prefix": "cust:"}');
+VALUES ('cache', 'redis', 'redis:6379/1', '{"password": "env://REDIS_PASSWORD", "prefix": "cust:"}');
 INSERT INTO lazy_wire_fire_rule (name, target, fire_per, selects, template) VALUES ('customer_cache', 'cache', 'key',
  'SELECT id AS _key, name, email, IF(active, NULL, ''delete'') AS _op FROM customers WHERE id IN (:keys)',
  '{{#each docs}}{{#if (eq op "delete")}}DEL {{redis_quote target.vars.prefix key}}{{else}}SET {{redis_quote target.vars.prefix key}} {{redis_quote (json doc)}}{{/if}}{{/each}}');
@@ -2002,7 +2021,7 @@ INSERT INTO lazy_wire_fire_rule (name, target, fire_per, selects, template) VALU
 
 ```sql
 INSERT INTO lazy_wire_fire_target (name, kind, endpoints, vars)
-VALUES ('stream', 'redis', 'redis:6379/1', '{"password": "env:REDIS_PASSWORD"}');
+VALUES ('stream', 'redis', 'redis:6379/1', '{"password": "env://REDIS_PASSWORD"}');
 INSERT INTO lazy_wire_fire_rule (name, target, fire_per, selects, template, debounce_ms) VALUES ('orders_changes', 'stream', 'key',
  'SELECT id AS _key, status, total, NULL AS _op FROM orders WHERE id IN (:keys)',
  '{{#each docs}}XADD orders:changes * key {{redis_quote key}} op {{op}} doc {{redis_quote (json doc)}}{{/each}}', 100);
@@ -2023,7 +2042,7 @@ different keys in the same flush have no defined order.
 
 ```sql
 INSERT INTO lazy_wire_fire_target (name, kind, expect, vars) VALUES ('export', 'http.s3', 'status IN (200, 204)',
- '{"bucket": "exports", "region": "eu-west-1", "access_key_ref": "env:AWS_ACCESS_KEY_ID", "secret_key_ref": "env:AWS_SECRET_ACCESS_KEY"}');
+ '{"bucket": "exports", "region": "eu-west-1", "access_key_ref": "env://AWS_ACCESS_KEY_ID", "secret_key_ref": "env://AWS_SECRET_ACCESS_KEY"}');
 INSERT INTO lazy_wire_fire_rule (name, target, fire_per, selects, snapshot_keys_sql, template, reset_steps) VALUES
  ('customers_json', 'export', 'key',
   'SELECT id AS _key, name, email, NULL AS _op FROM customers WHERE id IN (:keys)',
@@ -2076,7 +2095,7 @@ latest state):
 INSERT INTO lazy_wire_fire_target (name, kind, endpoints, expect, vars) VALUES ('queue', 'sqs',
  'aws-sqs://eu-west-1/123456789012/orders',
  'JSON_EXTRACT(body, ''$.MessageId'') IS NOT NULL',
- '{"access_key_ref": "env:ORDERS_AK", "secret_key_ref": "env:ORDERS_SK"}');
+ '{"access_key_ref": "env://ORDERS_AK", "secret_key_ref": "env://ORDERS_SK"}');
 INSERT INTO lazy_wire_fire_rule (name, target, fire_per, batch_max_keys, selects, template) VALUES
  ('orders_queue', 'queue', 'batch', 10,
   'SELECT c.id AS _key, c.id, c.name FROM customers c WHERE c.id IN (:keys)',
@@ -2102,7 +2121,7 @@ state):
 INSERT INTO lazy_wire_fire_target (name, kind, endpoints, expect, vars) VALUES ('stream', 'kinesis',
  'aws-kinesis://eu-west-1/customer-changes',
  'JSON_EXTRACT(body, ''$.SequenceNumber'') IS NOT NULL',
- '{"access_key_ref": "env:AWS_ACCESS_KEY_ID", "secret_key_ref": "env:AWS_SECRET_ACCESS_KEY"}');
+ '{"access_key_ref": "env://AWS_ACCESS_KEY_ID", "secret_key_ref": "env://AWS_SECRET_ACCESS_KEY"}');
 INSERT INTO lazy_wire_fire_rule (name, target, fire_per, batch_max_keys, selects, template, debounce_ms)
  VALUES ('stream', 'stream', 'batch', 500,
   'SELECT c.id AS _key, c.id, c.name, IF(c.active, NULL, ''delete'') AS _op
@@ -2129,7 +2148,7 @@ key):
 
 ```sql
 INSERT INTO lazy_wire_fire_target (name, kind, endpoints, vars) VALUES ('bus', 'amqp',
- 'amqp://broker:5672/', '{"username": "lwf", "password": "env:BUS_PASSWORD"}');
+ 'amqp://broker:5672/', '{"username": "lwf", "password": "env://BUS_PASSWORD"}');
 INSERT INTO lazy_wire_fire_rule (name, target, fire_per, selects, template, debounce_ms)
  VALUES ('orders', 'bus', 'key',
   'SELECT id AS _key, sku, qty, NULL AS _op FROM orders WHERE id IN (:keys)',
@@ -2153,7 +2172,7 @@ key's latest state):
 ```sql
 INSERT INTO lazy_wire_fire_target (name, kind, endpoints, vars) VALUES
  ('order-sync', 'lambda', 'aws-lambda://eu-west-1/order-sync:live',
-  '{"access_key_ref": "env:AWS_ACCESS_KEY_ID", "secret_key_ref": "env:AWS_SECRET_ACCESS_KEY"}');
+  '{"access_key_ref": "env://AWS_ACCESS_KEY_ID", "secret_key_ref": "env://AWS_SECRET_ACCESS_KEY"}');
 INSERT INTO lazy_wire_fire_rule (name, target, fire_per, selects, template, debounce_ms) VALUES
  ('orders', 'order-sync', 'key',
   'SELECT c.id AS _key, c.id, c.name FROM customers c WHERE c.id IN (:keys)',
@@ -2199,7 +2218,7 @@ message per key):
 INSERT INTO lazy_wire_fire_target (name, kind, endpoints, expect, vars) VALUES
  ('orders-sb', 'servicebus', 'sb://lwf-test-ns.servicebus.windows.net/orders',
   'JSON_EXTRACT(body, ''$.entity'') IS NOT NULL',
-  '{"key_name": "send-rule", "key": "env:SB_SEND_KEY"}');
+  '{"key_name": "send-rule", "key": "env://SB_SEND_KEY"}');
 INSERT INTO lazy_wire_fire_rule (name, target, fire_per, batch_max_keys, batch_max_bytes, selects, template, debounce_ms)
  VALUES ('orders', 'orders-sb', 'batch', 500, 200000,
   'SELECT c.id AS _key, c.id, c.name, NULL AS _op FROM customers c WHERE c.id IN (:keys)',

@@ -1,10 +1,12 @@
 //! Test harness: a schema per test, the engine running in-process, a scriptable HTTP target, the
-//! in-process gRPC server of [`grpc_server`], and the in-process Kafka peer of [`kafka_broker`].
+//! in-process gRPC server of [`grpc_server`], the in-process Kafka peer of [`kafka_broker`], and
+//! the one queue-emulator gate of [`queues`].
 #![allow(dead_code)]
 
 pub mod fault;
 pub mod grpc_server;
 pub mod kafka_broker;
+pub mod queues;
 
 use std::collections::{BTreeSet, VecDeque};
 use std::net::SocketAddr;
@@ -363,10 +365,11 @@ struct Capture;
 impl<S: tracing::Subscriber> tracing_subscriber::layer::Layer<S> for Capture {
     fn on_event(&self, ev: &tracing::Event<'_>, _ctx: tracing_subscriber::layer::Context<'_, S>) {
         let meta = ev.metadata();
-        // `Level` orders from `ERROR` DOWN (`ERROR < WARN < INFO …`), so what is not the test's
-        // business is everything of a value ABOVE `WARN` — the severities below it in name are
-        // above it here, and an `ERROR` is the smallest of them, not the one to drop.
-        if *meta.level() > tracing::Level::WARN {
+        // The two levels are named, not compared: `tracing` orders `Level` with the severe end
+        // first, so `Level::ERROR < Level::WARN`, and "keep at least WARN" written as a comparison
+        // drops exactly the line a test most needs. `capture_keeps_both_levels` in `e2e.rs` holds
+        // that back.
+        if !matches!(*meta.level(), tracing::Level::WARN | tracing::Level::ERROR) {
             return;
         }
         let mut fields = Vec::new();

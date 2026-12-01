@@ -267,19 +267,23 @@ QUEUE_ENV := LAZYWF_TEST_SQS=http://127.0.0.1:34561 LAZYWF_TEST_KINESIS=http://1
 # positional of the bare form as its own subcommand and answers a name filter with "unrecognized
 # subcommand sqs_"; filtering is what the subcommand adds. Each kind goes on its own and every run is
 # `|| rc=1`: an emulator that flakes costs that kind's tests, not the other nine kinds' and not the
-# report.
+# report. `LAZYWF_TEST_REQUIRE_QUEUES=1` is what makes these runs a proof rather than a wall of
+# skips (the pass-by-skip of #256): `tests/common/queues.rs` turns a missing `LAZYWF_TEST_<KIND>`
+# into a failed test under that flag — a run whose emulator is not up stops with the kind named as
+# a failure — while a plain `make test-e2e`, which sets neither, keeps skipping the queue tests
+# quietly.
 QUEUE_RUNS = \
-  $(E2E_DB) LAZYWF_TEST_SQS=http://127.0.0.1:34561 $(1) --test e2e sqs_ || rc=1; \
-  $(E2E_DB) LAZYWF_TEST_KINESIS=http://127.0.0.1:34562 $(1) --test e2e kinesis_ || rc=1; \
-  $(E2E_DB) LAZYWF_TEST_AMQP=127.0.0.1:34560 $(1) --test e2e amqp_ || rc=1; \
-  $(E2E_DB) LAZYWF_TEST_SERVICEBUS=127.0.0.1:34610 $(1) --test e2e servicebus_ -- --test-threads=1 || rc=1; \
-  $(E2E_DB) LAZYWF_TEST_RABBITMQ_STREAM=127.0.0.1:34572 LAZYWF_TEST_AMQP=127.0.0.1:34560 $(1) --test e2e rabbitmq_stream_ || rc=1; \
-  $(E2E_DB) LAZYWF_TEST_PUBSUB=http://127.0.0.1:34563 $(1) --test e2e pubsub_ || rc=1; \
-  $(E2E_DB) LAZYWF_TEST_SMTP=127.0.0.1:34565 $(1) --test e2e smtp_ || rc=1; \
-  $(E2E_DB) LAZYWF_TEST_KAFKA=127.0.0.1:34564 $(1) --test e2e kafka_ -- --test-threads=1 || rc=1; \
-  $(E2E_DB) LAZYWF_TEST_EVENTBRIDGE=http://127.0.0.1:34569 $(1) --test e2e eventbridge_ || rc=1; \
-  $(E2E_DB) LAZYWF_TEST_SNS=http://127.0.0.1:34569 $(1) --test e2e sns_ || rc=1; \
-  $(E2E_DB) $(QUEUE_ENV) $(1) --test log_secrets -- --test-threads=$(E2E_THREADS) || rc=1;
+  $(E2E_DB) LAZYWF_TEST_REQUIRE_QUEUES=1 LAZYWF_TEST_SQS=http://127.0.0.1:34561 $(1) --test e2e sqs_ || rc=1; \
+  $(E2E_DB) LAZYWF_TEST_REQUIRE_QUEUES=1 LAZYWF_TEST_KINESIS=http://127.0.0.1:34562 $(1) --test e2e kinesis_ || rc=1; \
+  $(E2E_DB) LAZYWF_TEST_REQUIRE_QUEUES=1 LAZYWF_TEST_AMQP=127.0.0.1:34560 $(1) --test e2e amqp_ || rc=1; \
+  $(E2E_DB) LAZYWF_TEST_REQUIRE_QUEUES=1 LAZYWF_TEST_SERVICEBUS=127.0.0.1:34610 $(1) --test e2e servicebus_ -- --test-threads=1 || rc=1; \
+  $(E2E_DB) LAZYWF_TEST_REQUIRE_QUEUES=1 LAZYWF_TEST_RABBITMQ_STREAM=127.0.0.1:34572 LAZYWF_TEST_AMQP=127.0.0.1:34560 $(1) --test e2e rabbitmq_stream_ || rc=1; \
+  $(E2E_DB) LAZYWF_TEST_REQUIRE_QUEUES=1 LAZYWF_TEST_PUBSUB=http://127.0.0.1:34563 $(1) --test e2e pubsub_ || rc=1; \
+  $(E2E_DB) LAZYWF_TEST_REQUIRE_QUEUES=1 LAZYWF_TEST_SMTP=127.0.0.1:34565 $(1) --test e2e smtp_ || rc=1; \
+  $(E2E_DB) LAZYWF_TEST_REQUIRE_QUEUES=1 LAZYWF_TEST_KAFKA=127.0.0.1:34564 $(1) --test e2e kafka_ -- --test-threads=1 || rc=1; \
+  $(E2E_DB) LAZYWF_TEST_REQUIRE_QUEUES=1 LAZYWF_TEST_EVENTBRIDGE=http://127.0.0.1:34569 $(1) --test e2e eventbridge_ || rc=1; \
+  $(E2E_DB) LAZYWF_TEST_REQUIRE_QUEUES=1 LAZYWF_TEST_SNS=http://127.0.0.1:34569 $(1) --test e2e sns_ || rc=1; \
+  $(E2E_DB) LAZYWF_TEST_REQUIRE_QUEUES=1 $(QUEUE_ENV) $(1) --test log_secrets -- --test-threads=$(E2E_THREADS) || rc=1;
 test-e2e-queues:
 	@set -e; rc=0; \
 	$(SUITE_GUARD); \
@@ -325,11 +329,16 @@ test-matrix:
 	  LAZYWF_TEST_DSN=mysql://root:root@127.0.0.1:$$p $(CARGO) test --test e2e -- --test-threads=4 || { [ -n "$(KEEP_SERVERS)" ] || $(COMPOSE) --profile matrix --profile prerelease rm -sfv $$s; exit 1; }; \
 	  [ -n "$(KEEP_SERVERS)" ] || $(COMPOSE) --profile matrix --profile prerelease rm -sfv $$s; done
 
-# The advisory pre-releases (MariaDB RC and preview): the same, never required. It takes no lock of
-# its own: its body is only `make test-matrix`, which holds the suite lock for its whole run.
-PRERELEASE := mariadb131-rc:34131 mariadb132-pre:34132
+# The advisory pre-releases: none at the moment. MariaDB 13.1 (GA) and 13.2.1-rc are held until the
+# row-image probe in src/engine.rs measures the server instead of its version — those builds write
+# the full row images again — and docker-compose.test.yml keeps the pins and ports the follow-up
+# restores (`mariadb132-pre:34132`, profile `prerelease`). Never required; it takes no lock of its
+# own: its body is only `make test-matrix`, which holds the suite lock for its whole run.
+PRERELEASE :=
 test-prerelease:
-	@$(MAKE) --no-print-directory test-matrix MATRIX="$(PRERELEASE)"
+	@if [ -z "$(PRERELEASE)" ]; then \
+	  echo "test-prerelease: no advisory pre-release server at the moment (the MariaDB 13.x lines are held — see the note in docker-compose.test.yml)"; \
+	else $(MAKE) --no-print-directory test-matrix MATRIX="$(PRERELEASE)"; fi
 
 # Test coverage, informational (not a gate): the unit tests and, on the e2e side, every suite that
 # talks to a server — the e2e suite, the queue kinds against their emulators, grpc_stream, reserved
