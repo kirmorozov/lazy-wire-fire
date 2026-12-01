@@ -21,15 +21,15 @@ Three things are the same in every recipe here:
 
 * **`endpoints` is the origin** and the template's request line carries the path and the query —
   for every recipe here except the incoming webhooks (Teams, Google Chat, Zapier, Power Automate,
-  and n8n with its authentication left at None), where `endpoints` is a `file:` reference
+  and n8n with its authentication left at None), where `endpoints` is a `file://` reference
   whose value is the whole URL and the request line is `POST /`
   ([reference → secret http endpoints](reference.md#secret-http-endpoints)). A prefix in
   `endpoints` is put in front of every path, so a prefix plus `POST /` would gain a trailing
   slash; the services that give their address in plain text take their path in the template
   instead.
-* **The credential is a reference** (`env:NAME` or `file:/path`), resolved on every request, never
-  rendered by a template: in `vars` for the recipes that send a credential (and for the
-  automation hub that sends an API-key header), and in `endpoints` for the incoming webhooks
+* **The credential is a reference** (`env://NAME` or `file:///absolute/path`), resolved on every
+  request, never rendered by a template: in `vars` for the recipes that send a credential (and for
+  the automation hub that sends an API-key header), and in `endpoints` for the incoming webhooks
   whose secret is the URL below the origin (a reference endpoint is for the four
   plain http kinds, and only their `endpoints` column resolves one).
 * **`expect` is a target column**, evaluated as a SQL condition over the response row
@@ -105,7 +105,7 @@ drains a burst instead of losing it. Five strikes on the same key drops that key
 
 | | |
 |---|---|
-| **Endpoint** | the callback URL the Workflows app prints when the flow is saved, whole: `endpoints` holds a `file:` reference to it and the template's request line is `POST /` |
+| **Endpoint** | the callback URL the Workflows app prints when the flow is saved, whole: `endpoints` holds a `file://` reference to it and the template's request line is `POST /` |
 | **Auth** | **None — leave `vars` empty.** The URL is the credential, so it stays out of the configuration: the file the reference names holds it, no column does, and a reader of `lazy_wire_fire_target` sees the reference and nothing of the URL |
 | **Renders** | one of the two shapes the page shows: `{"text":"…"}`, or an Adaptive Card envelope `{"type":"message","attachments":[{"contentType":"application/vnd.microsoft.card.adaptive","contentUrl":null,"content":{…}}]}`, as `Content-Type: application/json` |
 | **`expect`** | NULL — every 2xx passes. The page documents the request and not the answer, so there is no status or body to assert |
@@ -122,7 +122,7 @@ is received`.
 -- https://workflow-host.example/<the rest of the callback URL>
 
 INSERT INTO lazy_wire_fire_target (name, kind, endpoints, timeout_ms) VALUES
- ('teams', 'http', 'file:/run/secrets/teams_webhook', 10000);
+ ('teams', 'http', 'file:///run/secrets/teams_webhook', 10000);
 
 INSERT INTO lazy_wire_fire_rule (name, target, fire_per, selects, template, debounce_ms, max_delay_ms) VALUES
  ('teams_order_updates', 'teams', 'key',
@@ -150,7 +150,7 @@ Content-Length: 221
 * **Copy the callback URL into the file; do not rebuild it.** Its host and path depend on the
   flow. One line, no trailing slash: `POST /` asks for the endpoint itself, so the URL is called
   exactly as given. The file must sit inside `LAZYWF_SECRET_DIRS` (default
-  `/run/secrets:/var/run/secrets`) and an `env:` reference may not name a `LAZYWF_*` variable;
+  `/run/secrets:/var/run/secrets`) and an `env://` reference may not name a `LAZYWF_*` variable;
   rewriting it **is** the rotation, applied on the next request with no reload and no restart.
   The log, `/status` and `last_error` name the request `POST https://workflow-host.example/…`, and
   a template's `endpoint.url` is that same origin ([reference → secret http endpoints](reference.md#secret-http-endpoints)).
@@ -174,7 +174,7 @@ Content-Length: 221
 
 | | |
 |---|---|
-| **Endpoint** | the space's webhook URL whole — `https://chat.googleapis.com/v1/spaces/<space>/messages?key=<key>&token=<token>`: `endpoints` holds a `file:` reference to it and the template's request line is `POST /` |
+| **Endpoint** | the space's webhook URL whole — `https://chat.googleapis.com/v1/spaces/<space>/messages?key=<key>&token=<token>`: `endpoints` holds a `file://` reference to it and the template's request line is `POST /` |
 | **Auth** | **None — leave `vars` empty.** The `token` in the query is the secret; `key` is a value shared by all webhooks. Both travel in the URL, so both live in the file the reference names and in no column |
 | **Renders** | `{"text":"…"}` as `Content-Type: application/json`; `threadKey` in the body replies into a thread instead of starting one |
 | **`expect`** | `json_extract(body, '$.name') IS NOT NULL` — deliberately without `status`, so the 2xx band stays and no success code is asserted |
@@ -187,7 +187,7 @@ Content-Length: 221
 -- https://chat.googleapis.com/v1/spaces/<space>/messages?key=<key>&token=<token>
 
 INSERT INTO lazy_wire_fire_target (name, kind, endpoints, expect, timeout_ms) VALUES
- ('gchat', 'http', 'file:/run/secrets/gchat_webhook',
+ ('gchat', 'http', 'file:///run/secrets/gchat_webhook',
   'json_extract(body, ''$.name'') IS NOT NULL', 10000);
 
 INSERT INTO lazy_wire_fire_rule (name, target, fire_per, selects, template, debounce_ms, max_delay_ms) VALUES
@@ -217,8 +217,8 @@ Content-Length: 33
   **query**, which makes it the clearest case for a reference endpoint: the file holds
   `?key=<key>&token=<token>` and the template's request line is simply `POST /`, the endpoint's own
   query being joined to it last, with `&` after any query the template wrote. `endpoints` holds the
-  `file:` reference; the file must sit inside `LAZYWF_SECRET_DIRS` (default
-  `/run/secrets:/var/run/secrets`) and an `env:` reference may not name a `LAZYWF_*` variable.
+  `file://` reference; the file must sit inside `LAZYWF_SECRET_DIRS` (default
+  `/run/secrets:/var/run/secrets`) and an `env://` reference may not name a `LAZYWF_*` variable.
   Rewriting the file **is** the rotation, applied on the next request with no reload and no
   restart, and the log, `/status`, `last_error` and a template's `endpoint.url` name only
   `https://chat.googleapis.com/…`
@@ -242,7 +242,7 @@ Content-Length: 33
 | | |
 |---|---|
 | **Endpoint** | `POST /v1/batch` on `https://api.segment.io` (EU workspaces: `https://events.eu1.segmentapis.com`) |
-| **Auth** | `kind = 'http.basic'`, `vars.username` → `env:SEGMENT_WRITE_KEY`, `vars.password` → `env:SEGMENT_EMPTY_PW` (a variable set to empty: since 0.3.0 the password accepts references only, see the second bullet). Basic is documented as the write key as username with an empty password; the alternative is the write key in the body (`"writeKey":"…"`) with `kind = 'http'` |
+| **Auth** | `kind = 'http.basic'`, `vars.username` → `env://SEGMENT_WRITE_KEY`, `vars.password` → `env://SEGMENT_EMPTY_PW` (a variable set to empty: since 0.3.0 the password accepts references only, see the second bullet). Basic is documented as the write key as username with an empty password; the alternative is the write key in the body (`"writeKey":"…"`) with `kind = 'http'` |
 | **Renders** | `{"batch":[{…},{…}]}` — one event object per changed row. `Content-Type: application/json` is required by the API, and lazywf sends it only because the template writes it |
 | **`expect`** | NULL — any 2xx. See the first bullet: a 200 is what Segment answers for almost everything, including events it then drops |
 | **Batch and rate limit** | 500 KB per request, 32 KB per event, at most 2500 events per batch; the API recommends staying under 1000 requests per second per workspace, and requests over the limit can come back 429 with `Retry-After` → `batch_max_keys = 200` and `batch_max_bytes` under half a megabyte |
@@ -251,7 +251,7 @@ Content-Length: 33
 ```sql
 INSERT INTO lazy_wire_fire_target (name, kind, endpoints, timeout_ms, vars) VALUES
  ('segment', 'http.basic', 'https://api.segment.io', 10000,
-  '{"username": "env:SEGMENT_WRITE_KEY", "password": "env:SEGMENT_EMPTY_PW"}');
+  '{"username": "env://SEGMENT_WRITE_KEY", "password": "env://SEGMENT_EMPTY_PW"}');
 
 INSERT INTO lazy_wire_fire_rule (name, target, fire_per, batch_max_keys, batch_max_bytes, selects, template) VALUES
  ('segment_order_events', 'segment', 'batch', 200, 400000,
@@ -305,7 +305,7 @@ Content-Length: 174
 | | |
 |---|---|
 | **Endpoint** | `POST /api/event-bulk-create-jobs` on `https://a.klaviyo.com` (one event at a time: `POST /api/events`) |
-| **Auth** | `kind = 'http.header'`, `vars.header` = `Authorization`, `vars.value` → `env:KLAVIYO_PRIVATE_KEY`. The header is **not** `Bearer …`: Klaviyo's private key goes out as `Klaviyo-API-Key <key>`, and `http.header` sends `vars.value` verbatim, so the environment variable holds the whole `Klaviyo-API-Key …` string |
+| **Auth** | `kind = 'http.header'`, `vars.header` = `Authorization`, `vars.value` → `env://KLAVIYO_PRIVATE_KEY`. The header is **not** `Bearer …`: Klaviyo's private key goes out as `Klaviyo-API-Key <key>`, and `http.header` sends `vars.value` verbatim, so the environment variable holds the whole `Klaviyo-API-Key …` string |
 | **Renders** | a JSON:API envelope, `{"data":{"type":"event-bulk-create-job","attributes":{"events-bulk-create":{"data":[…groups…]}}}}`, with `Content-Type: application/vnd.api+json`, `Accept: application/vnd.api+json` and the `revision:` header, which the reference lists as required for this endpoint and defaults to `2026-10-15` — all three written by the template |
 | **`expect`** | `status = 202` — the documented success code for this endpoint. Pinning a status replaces the 2xx band, so a 429 or a 500 becomes a failed action that is retried instead of a success |
 | **Batch and rate limit** | 1000 events per request, 5 MB payload, 100 KB per string value; this endpoint is limited to a burst of 10/s and a steady 150/m → `batch_max_keys = 200`, one lane |
@@ -314,7 +314,7 @@ Content-Length: 174
 ```sql
 INSERT INTO lazy_wire_fire_target (name, kind, endpoints, expect, timeout_ms, vars) VALUES
  ('klaviyo', 'http.header', 'https://a.klaviyo.com', 'status = 202', 15000,
-  '{"header": "Authorization", "value": "env:KLAVIYO_PRIVATE_KEY"}');
+  '{"header": "Authorization", "value": "env://KLAVIYO_PRIVATE_KEY"}');
 
 INSERT INTO lazy_wire_fire_rule (name, target, fire_per, batch_max_keys, batch_max_bytes, selects, template) VALUES
  ('klaviyo_order_events', 'klaviyo', 'batch', 200, 1000000,
@@ -339,7 +339,7 @@ Accept: application/vnd.api+json
 revision: 2026-10-15
 User-Agent: lazywf/<version>
 Host: a.klaviyo.com
-Authorization: Klaviyo-API-Key <the whole value env:KLAVIYO_PRIVATE_KEY resolves to>
+Authorization: Klaviyo-API-Key <the whole value env://KLAVIYO_PRIVATE_KEY resolves to>
 Content-Length: 440
 
 {"data": {"type": "event-bulk-create-job", "attributes": {"events-bulk-create": {"data": [{"type": "event-bulk-create", "attributes": {"profile": {"data": {"type": "profile", "attributes": {"email": "ada@example.com"}}}, "events": {"data": [{"type": "event", "attributes": {"properties": {"order_id": 4213, "total": 12.5}, "unique_id": "orders:4213", "metric": {"data": {"type": "metric", "attributes": {"name": "Order Synced"}}}}}]}}}]}}}}
@@ -370,7 +370,7 @@ Content-Length: 440
 | | |
 |---|---|
 | **Endpoint** | `POST /crm/v3/objects/contacts/batch/upsert` on `https://api.hubapi.com`; deletes are `POST /crm/v3/objects/contacts/batch/archive` on their own target |
-| **Auth** | `kind = 'http.bearer'`, `vars.token` → `env:HUBSPOT_ACCESS_TOKEN`. The batch endpoints document `Authorization: Bearer <token>`; the token of a **privately distributed app** — HubSpot's name for an app distributed only inside your own account — is the static-token option, and it is the kind the rate limits below are written for |
+| **Auth** | `kind = 'http.bearer'`, `vars.token` → `env://HUBSPOT_ACCESS_TOKEN`. The batch endpoints document `Authorization: Bearer <token>`; the token of a **privately distributed app** — HubSpot's name for an app distributed only inside your own account — is the static-token option, and it is the kind the rate limits below are written for |
 | **Renders** | `{"inputs":[{"id":"…","idProperty":"email","properties":{"email":"…","firstname":"…"}}]}` — `id` is the value of the property named by `idProperty` |
 | **`expect`** | `status = 200` for the upsert, `status = 204` for the archive. Pinning them keeps a 207 from counting as a whole-batch success |
 | **Batch and rate limit** | 100 inputs per request on the batch endpoints → `batch_max_keys = 100`. A privately distributed app is limited per 10 seconds (100 per app on Free and Starter, 190 on Professional and Enterprise) and per day per account (250,000 / 625,000 / 1,000,000 by tier) |
@@ -379,9 +379,9 @@ Content-Length: 440
 ```sql
 INSERT INTO lazy_wire_fire_target (name, kind, endpoints, expect, timeout_ms, vars) VALUES
  ('hubspot',       'http.bearer', 'https://api.hubapi.com', 'status = 200', 15000,
-  '{"token": "env:HUBSPOT_ACCESS_TOKEN"}'),
+  '{"token": "env://HUBSPOT_ACCESS_TOKEN"}'),
  ('hubspot_delete', 'http.bearer', 'https://api.hubapi.com', 'status = 204', 15000,
-  '{"token": "env:HUBSPOT_ACCESS_TOKEN"}');
+  '{"token": "env://HUBSPOT_ACCESS_TOKEN"}');
 
 INSERT INTO lazy_wire_fire_rule (name, target, fire_per, batch_max_keys, batch_max_bytes, selects, template) VALUES
  ('hubspot_upsert_contacts', 'hubspot', 'batch', 100, 200000,
@@ -407,7 +407,7 @@ POST /crm/v3/objects/contacts/batch/upsert HTTP/1.1
 Content-Type: application/json
 User-Agent: lazywf/<version>
 Host: api.hubapi.com
-Authorization: Bearer <the token env:HUBSPOT_ACCESS_TOKEN resolves to>
+Authorization: Bearer <the token env://HUBSPOT_ACCESS_TOKEN resolves to>
 Content-Length: 150
 
 {"inputs": [{"id": "ada@example.com", "idProperty": "email", "properties": {"email": "ada@example.com", "firstname": "Ada", "lastname": "Lovelace"}}]}
@@ -418,7 +418,7 @@ POST /crm/v3/objects/contacts/batch/archive HTTP/1.1
 Content-Type: application/json
 User-Agent: lazywf/<version>
 Host: api.hubapi.com
-Authorization: Bearer <the token env:HUBSPOT_ACCESS_TOKEN resolves to>
+Authorization: Bearer <the token env://HUBSPOT_ACCESS_TOKEN resolves to>
 Content-Length: 30
 
 {"inputs": [{"id": "430001"}]}
@@ -450,7 +450,7 @@ Content-Length: 30
 | | |
 |---|---|
 | **Endpoint** | `POST /v0/<baseId>/<tableId>` to create and `PATCH /v0/<baseId>/<tableId>` to update or upsert on `https://api.airtable.com`; deletes are `DELETE /v0/<baseId>/<tableId>?records[]=…` on their own target |
-| **Auth** | `kind = 'http.bearer'`, `vars.token` → `env:AIRTABLE_TOKEN`. A PAT — an access token minted in your own account — is the static option, and Bearer is the only scheme; the token needs `data.records:write`, which covers creating, editing and deleting records in the bases granted to it |
+| **Auth** | `kind = 'http.bearer'`, `vars.token` → `env://AIRTABLE_TOKEN`. A PAT — an access token minted in your own account — is the static option, and Bearer is the only scheme; the token needs `data.records:write`, which covers creating, editing and deleting records in the bases granted to it |
 | **Renders** | `{"records":[{"fields":{"…":…}}]}` for both create and update; upserts add `"performUpsert":{"fieldsToMergeOn":["…"]}` |
 | **`expect`** | `status = 200` for all three. The body is worth reading by hand, not by `expect`: a create can answer 200 with a per-record `details.message` of `partialSuccess` or `cellsRedactedDueToLimitedPermissions` |
 | **Batch and rate limit** | 5 requests per second per base and 50 per second per token owner, and a 429 asks for a 30 second pause → `batch_max_keys = 50` and one lane. The API reference prints no record count per write request, so the rate limits are what `batch_max_keys` is set against here |
@@ -459,9 +459,9 @@ Content-Length: 30
 ```sql
 INSERT INTO lazy_wire_fire_target (name, kind, endpoints, expect, timeout_ms, vars) VALUES
  ('airtable',        'http.bearer', 'https://api.airtable.com', 'status = 200', 15000,
-  '{"token": "env:AIRTABLE_TOKEN"}'),
+  '{"token": "env://AIRTABLE_TOKEN"}'),
  ('airtable_delete', 'http.bearer', 'https://api.airtable.com', 'status = 200', 15000,
-  '{"token": "env:AIRTABLE_TOKEN"}');
+  '{"token": "env://AIRTABLE_TOKEN"}');
 
 INSERT INTO lazy_wire_fire_rule (name, target, fire_per, batch_max_keys, batch_max_bytes, selects, template) VALUES
  ('airtable_items', 'airtable', 'batch', 50, 100000,
@@ -485,7 +485,7 @@ POST /v0/appXXXXXXXXXXXXXX/tblYYYYYYYYYYYYYY HTTP/1.1
 Content-Type: application/json
 User-Agent: lazywf/<version>
 Host: api.airtable.com
-Authorization: Bearer <the token env:AIRTABLE_TOKEN resolves to>
+Authorization: Bearer <the token env://AIRTABLE_TOKEN resolves to>
 Content-Length: 79
 
 {"records": [{"fields": {"Order": 4213, "Name": "Bowl", "Status": "shipped"}}]}
@@ -495,7 +495,7 @@ Content-Length: 79
 DELETE /v0/appXXXXXXXXXXXXXX/tblYYYYYYYYYYYYYY?records[]=rec560UJdUtocSouk HTTP/1.1
 User-Agent: lazywf/<version>
 Host: api.airtable.com
-Authorization: Bearer <the token env:AIRTABLE_TOKEN resolves to>
+Authorization: Bearer <the token env://AIRTABLE_TOKEN resolves to>
 ```
 
 * **Table ids beat table names.** The path takes either, and the vendor recommends the id so a
@@ -523,7 +523,7 @@ Authorization: Bearer <the token env:AIRTABLE_TOKEN resolves to>
 | | |
 |---|---|
 | **Endpoint** | `POST /v1/pages` on `https://api.notion.com`; archiving is `PATCH /v1/pages/<page_id>` on its own target |
-| **Auth** | `kind = 'http.bearer'`, `vars.token` → `env:NOTION_TOKEN` (an internal integration's secret). The required `Notion-Version` header is written by the template |
+| **Auth** | `kind = 'http.bearer'`, `vars.token` → `env://NOTION_TOKEN` (an internal integration's secret). The required `Notion-Version` header is written by the template |
 | **Renders** | `{"parent":{"database_id":"…"},"properties":{"Name":{"title":[{"text":{"content":"…"}}]}}}` as `Content-Type: application/json`; other property types follow the shapes on the same reference page |
 | **`expect`** | `status = 200 AND json_unquote(json_extract(body, '$.object')) = 'page'` for the create, `status = 200 AND json_contains(body, 'true', '$.in_trash')` for the archive. A create that carries `markdown` with `allow_async` answers 202 with an `async_task` object instead, which the first condition refuses |
 | **Batch and rate limit** | One page per request → `fire_per = 'key'`. Per connection: 180 requests per 60 second window (an average of 3 per second), 600 on Business and Enterprise plans; over the limit answers 429 with `Retry-After` |
@@ -533,10 +533,10 @@ Authorization: Bearer <the token env:AIRTABLE_TOKEN resolves to>
 INSERT INTO lazy_wire_fire_target (name, kind, endpoints, expect, timeout_ms, vars) VALUES
  ('notion',         'http.bearer', 'https://api.notion.com',
   'status = 200 AND json_unquote(json_extract(body, ''$.object'')) = ''page''', 15000,
-  '{"token": "env:NOTION_TOKEN"}'),
+  '{"token": "env://NOTION_TOKEN"}'),
  ('notion_archive', 'http.bearer', 'https://api.notion.com',
   'status = 200 AND json_contains(body, ''true'', ''$.in_trash'')', 15000,
-  '{"token": "env:NOTION_TOKEN"}');
+  '{"token": "env://NOTION_TOKEN"}');
 
 INSERT INTO lazy_wire_fire_rule (name, target, fire_per, selects, template, debounce_ms, max_delay_ms) VALUES
  ('notion_order_pages', 'notion', 'key',
@@ -567,7 +567,7 @@ Content-Type: application/json
 Notion-Version: 2026-03-11
 User-Agent: lazywf/<version>
 Host: api.notion.com
-Authorization: Bearer <the token env:NOTION_TOKEN resolves to>
+Authorization: Bearer <the token env://NOTION_TOKEN resolves to>
 Content-Length: 148
 
 {"parent": {"database_id": "0a1b2c3d4e5f4a5b8c9d0e1f2a3b4c5d"}, "properties": {"Name": {"title": [{"text": {"content": "Order 4213 is shipped"}}]}}}
@@ -593,8 +593,8 @@ Content-Length: 148
 
 | | |
 |---|---|
-| **Endpoint** | the hook URL the Zap's Test tab prints, whole — `https://hooks.zapier.com/hooks/catch/<user-id>/<hook>`: `endpoints` holds a `file:` reference to it and the template's request line is `POST /` |
-| **Auth** | **None — leave `vars` empty.** Zapier's article for the catch triggers documents no key and no signature: the URL is the only access control, and it embeds the owner's Zapier ID (a transferred Zap gets a new URL, and every sender has to be told). The `file:` keeps it out of the configuration file and out of `lazy_wire_fire_target` |
+| **Endpoint** | the hook URL the Zap's Test tab prints, whole — `https://hooks.zapier.com/hooks/catch/<user-id>/<hook>`: `endpoints` holds a `file://` reference to it and the template's request line is `POST /` |
+| **Auth** | **None — leave `vars` empty.** Zapier's article for the catch triggers documents no key and no signature: the URL is the only access control, and it embeds the owner's Zapier ID (a transferred Zap gets a new URL, and every sender has to be told). The `file://` keeps it out of the configuration file and out of `lazy_wire_fire_target` |
 | **Renders** | one JSON array of the rows' documents, `[{…},{…}]`: [Zapier documents](https://help.zapier.com/hc/en-us/articles/8496288690317-Trigger-Zap-workflows-from-webhooks) an array of JSON objects as triggering the Zap **once per object** — one request per batch, one Zap run per row |
 | **`expect`** | `status = 200` — a live Zap's hook answers 200 and a deleted or turned-off one answers 404; the delay between the two is the first bullet |
 | **Batch and rate limit** | 10 MB per request (2 MB for a Catch Raw Hook); 20,000 requests per 5 minutes per user and 1,000 per 5 minutes per Zap on legacy routes → `batch_max_keys = 50`, `batch_max_bytes = 65536`, one lane. Past the limit Zapier answers 429, which is transient |
@@ -610,7 +610,7 @@ the 2 MB limit.
 -- https://hooks.zapier.com/hooks/catch/123456/abcdef
 
 INSERT INTO lazy_wire_fire_target (name, kind, endpoints, expect, timeout_ms) VALUES
- ('zapier', 'http', 'file:/run/secrets/zapier_hook', 'status = 200', 10000);
+ ('zapier', 'http', 'file:///run/secrets/zapier_hook', 'status = 200', 10000);
 
 INSERT INTO lazy_wire_fire_rule (name, target, fire_per, batch_max_keys, batch_max_bytes, selects, template) VALUES
  ('zapier_order_events', 'zapier', 'batch', 50, 65536,
@@ -664,7 +664,7 @@ Content-Length: 130
 | | |
 |---|---|
 | **Endpoint** | `https://hook.eu2.make.com` (the region host your webhook uses) in `endpoints`, the [Custom webhook](https://apps.make.com/gateway)'s 32-character string in the request line — plain text, because `http.header` is not one of the four plain http kinds and takes no reference endpoint; the API key below is what stops the URL from being the only credential |
-| **Auth** | `kind = 'http.header'`, `vars.header` = `x-make-apikey`, `vars.value` → `file:/run/secrets/make_apikey`. Make documents an optional API key per webhook — "In requests, include API keys in the `x-make-apikey` header" — created in the webhook's settings, at most 512 ASCII characters, shown once |
+| **Auth** | `kind = 'http.header'`, `vars.header` = `x-make-apikey`, `vars.value` → `file:///run/secrets/make_apikey`. Make documents an optional API key per webhook — "In requests, include API keys in the `x-make-apikey` header" — created in the webhook's settings, at most 512 ASCII characters, shown once |
 | **Renders** | one JSON array of the rows' documents, `[{…},{…}]`. Declare the webhook's data structure (Make recommends it) as an array of objects matching the select: without one "Make accepts all incoming data without validation", with one a request that fails validation is "rejected with HTTP status code 400" |
 | **`expect`** | `status = 200 AND text = 'Accepted'` — Make's documented default answer while the call enters the scenario's queue; its other default answers are in the first bullet |
 | **Batch and rate limit** | 5 MB (5 242 880 bytes) per request "regardless of the subscription tier" → `batch_max_keys = 50`, `batch_max_bytes = 262144`, one lane. A full webhook queue answers 400 — a refusal, so a scenario that cannot drain strikes keys rather than waiting |
@@ -677,7 +677,7 @@ Content-Length: 130
 INSERT INTO lazy_wire_fire_target (name, kind, endpoints, expect, timeout_ms, vars) VALUES
  ('make', 'http.header', 'https://hook.eu2.make.com',
   'status = 200 AND text = ''Accepted''', 10000,
-  '{"header": "x-make-apikey", "value": "file:/run/secrets/make_apikey"}');
+  '{"header": "x-make-apikey", "value": "file:///run/secrets/make_apikey"}');
 
 INSERT INTO lazy_wire_fire_rule (name, target, fire_per, batch_max_keys, batch_max_bytes, selects, template) VALUES
  ('make_order_events', 'make', 'batch', 50, 262144,
@@ -696,7 +696,7 @@ POST /<the-32-character-webhook-string> HTTP/1.1
 Content-Type: application/json
 User-Agent: lazywf/<version>
 Host: hook.eu2.make.com
-x-make-apikey: <the key file:/run/secrets/make_apikey holds>
+x-make-apikey: <the key file:///run/secrets/make_apikey holds>
 Content-Length: 130
 
 [{"id":4213,"status":"shipped","updated_at":"2026-11-11 09:15:02"},{"id":4214,"status":"paid","updated_at":"2026-11-11 09:15:04"}]
@@ -726,8 +726,8 @@ Content-Length: 130
 
 | | |
 |---|---|
-| **Endpoint** | the node's **Production URL**, `https://<n8n-host>/webhook/<path>` (the path is randomly generated by default), in plain `endpoints` — with the node's Authentication left at None, take the Zapier shape instead: `kind = 'http'` with a `file:` reference holding the whole URL |
-| **Auth** | `kind = 'http.header'`, `vars.header` = `x-api-key` — any name, as long as it equals the **Name** of the [Header Auth credential](https://docs.n8n.io/integrations/builtin/credentials/webhook.html) — `vars.value` → `file:/run/secrets/n8n_webhook_key`. In the node set Authentication to **Header Auth** and create that credential with the same Name and Value |
+| **Endpoint** | the node's **Production URL**, `https://<n8n-host>/webhook/<path>` (the path is randomly generated by default), in plain `endpoints` — with the node's Authentication left at None, take the Zapier shape instead: `kind = 'http'` with a `file://` reference holding the whole URL |
+| **Auth** | `kind = 'http.header'`, `vars.header` = `x-api-key` — any name, as long as it equals the **Name** of the [Header Auth credential](https://docs.n8n.io/integrations/builtin/credentials/webhook.html) — `vars.value` → `file:///run/secrets/n8n_webhook_key`. In the node set Authentication to **Header Auth** and create that credential with the same Name and Value |
 | **Renders** | one JSON array of the rows' documents, `[{…},{…}]`; the workflow sees the request as `{ body, headers, params, query }`, so the array arrives at `$json.body` |
 | **`expect`** | `status = 200` — with **Respond: Immediately** the node answers its Response Code (200 by default) and the message `Workflow got started` the moment the execution begins; mirror any Response Code you change here |
 | **Batch and rate limit** | 16 MB per request (`N8N_PAYLOAD_SIZE_MAX`, self-hosted) → `batch_max_keys = 50`, `batch_max_bytes = 262144`. One webhook per path-and-method; on n8n Cloud an answer slower than 100 seconds becomes a Cloudflare 524, which Respond: Immediately avoids by construction |
@@ -738,7 +738,7 @@ Content-Length: 130
 
 INSERT INTO lazy_wire_fire_target (name, kind, endpoints, expect, timeout_ms, vars) VALUES
  ('n8n', 'http.header', 'https://automation.example', 'status = 200', 10000,
-  '{"header": "x-api-key", "value": "file:/run/secrets/n8n_webhook_key"}');
+  '{"header": "x-api-key", "value": "file:///run/secrets/n8n_webhook_key"}');
 
 INSERT INTO lazy_wire_fire_rule (name, target, fire_per, batch_max_keys, batch_max_bytes, selects, template) VALUES
  ('n8n_order_events', 'n8n', 'batch', 50, 262144,
@@ -757,7 +757,7 @@ POST /webhook/6f4d2a9c HTTP/1.1
 Content-Type: application/json
 User-Agent: lazywf/<version>
 Host: automation.example
-x-api-key: <the value file:/run/secrets/n8n_webhook_key holds>
+x-api-key: <the value file:///run/secrets/n8n_webhook_key holds>
 Content-Length: 130
 
 [{"id":4213,"status":"shipped","updated_at":"2026-11-11 09:15:02"},{"id":4214,"status":"paid","updated_at":"2026-11-11 09:15:04"}]
@@ -778,14 +778,14 @@ Content-Length: 130
 * **The auth options map unevenly.** Header Auth is the one this recipe uses; Basic Auth maps to
   `http.basic` (`vars.username`, `vars.password`); JWT auth and n8n User Auth (OAuth2) have no
   counterpart among the four plain http kinds. Left at **None**, the random path *is* the
-  credential — then use `kind = 'http'` with the whole URL in a `file:` reference
+  credential — then use `kind = 'http'` with the whole URL in a `file://` reference
   ([reference → secret http endpoints](reference.md#secret-http-endpoints)) instead of a header.
 
 ## Microsoft Power Automate: run an instant cloud flow
 
 | | |
 |---|---|
-| **Endpoint** | the **HTTP POST URL** the trigger prints once the flow is saved, whole: `endpoints` holds a `file:` reference to it and the template's request line is `POST /` |
+| **Endpoint** | the **HTTP POST URL** the trigger prints once the flow is saved, whole: `endpoints` holds a `file://` reference to it and the template's request line is `POST /` |
 | **Auth** | **None — leave `vars` empty.** The trigger has no shared secret: what Microsoft documents is *who can trigger the flow* — Anyone, Any user in my tenant, or Specific users in my tenant — and with **Anyone** (the form [Microsoft's lead-management instructions](https://learn.microsoft.com/en-us/partner-center/marketplace-offers/commercial-marketplace-lead-management-instructions-https) use) the URL is the credential, so it lives in a file and in no column. Check which setting your flow carries |
 | **Renders** | one JSON array of the rows' documents, `[{…},{…}]`; the trigger's **Request Body JSON Schema** is free text you write: declare `"type": "array"` whose `items` object lists the columns the select returns |
 | **`expect`** | `status = 200`, with a `Response` action at the end of the trigger branch answering 200. Without a Response action the same family of request trigger is answered as soon as the trigger fires — Microsoft's Logic Apps documentation of it says 202 Accepted: started, not finished |
@@ -798,7 +798,7 @@ Content-Length: 130
 -- https://flow-host.example/<the path and query the trigger generated>
 
 INSERT INTO lazy_wire_fire_target (name, kind, endpoints, expect, timeout_ms) VALUES
- ('powerautomate', 'http', 'file:/run/secrets/powerautomate_flow', 'status = 200', 10000);
+ ('powerautomate', 'http', 'file:///run/secrets/powerautomate_flow', 'status = 200', 10000);
 
 INSERT INTO lazy_wire_fire_rule (name, target, fire_per, batch_max_keys, batch_max_bytes, selects, template) VALUES
  ('powerautomate_order_events', 'powerautomate', 'batch', 50, 65536,
@@ -843,7 +843,7 @@ Content-Length: 130
 | | |
 |---|---|
 | **Endpoint** | `POST /v4/spreadsheets/<spreadsheet-id>/values/<a1-range>:append?valueInputOption=USER_ENTERED` on `https://sheets.googleapis.com` — [spreadsheets.values.append](https://developers.google.com/workspace/sheets/api/reference/rest/v4/spreadsheets.values/append) |
-| **Auth** | `kind = 'http'`, `vars.oauth = 'google'`: `vars.credentials_ref` → `file:/run/secrets/gsheets_key` (the service-account key JSON), or Application Default Credentials when the target names none; `vars.scope` = `https://www.googleapis.com/auth/spreadsheets`, one of the scopes the append page's *Authorization scopes* lists. The tool writes `Authorization: Bearer <token>` on every action; the template writes no auth header ([reference → OAuth access tokens](reference.md#oauth-access-tokens)) |
+| **Auth** | `kind = 'http'`, `vars.oauth = 'google'`: `vars.credentials_ref` → `file:///run/secrets/gsheets_key` (the service-account key JSON), or Application Default Credentials when the target names none; `vars.scope` = `https://www.googleapis.com/auth/spreadsheets`, one of the scopes the append page's *Authorization scopes* lists. The tool writes `Authorization: Bearer <token>` on every action; the template writes no auth header ([reference → OAuth access tokens](reference.md#oauth-access-tokens)) |
 | **Renders** | a `ValueRange` — `{"values":[[…],[…]]}` as `Content-Type: application/json`: the page's request body is one `ValueRange`, so one append request carries every row of the batch |
 | **`expect`** | NULL — any 2xx passes. The page documents the success body as `{spreadsheetId, tableRange, updates}`; `json_unquote(json_extract(body, '$.spreadsheetId')) IS NOT NULL` pins that the answer names the spreadsheet and keeps the 2xx band (it does not name `status`) |
 | **Batch and rate limit** | [Google's usage limits](https://developers.google.com/workspace/sheets/api/limits): write requests are capped at 300 per minute per project and 60 per minute per user per project (the limits page counts a service account as one user: its API calls are considered to be using a single account), over the quota answers 429 — transient here, retried with the engine's own backoff, which is what Google's page recommends — and the page suggests a 2 MB maximum payload → `fire_per = 'batch'`, one append per flush, one lane, a `debounce_ms` wide enough that a burst of order updates becomes one multi-row append |
@@ -856,7 +856,7 @@ Content-Length: 130
 
 INSERT INTO lazy_wire_fire_target (name, kind, endpoints, timeout_ms, vars) VALUES
  ('gsheets', 'http', 'https://sheets.googleapis.com', 15000,
-  '{"oauth": "google", "credentials_ref": "file:/run/secrets/gsheets_key",
+  '{"oauth": "google", "credentials_ref": "file:///run/secrets/gsheets_key",
     "spreadsheet": "<spreadsheet-id>",
     "scope": "https://www.googleapis.com/auth/spreadsheets"}');
 
@@ -883,13 +883,13 @@ Content-Length: 59
 {"values":[[4213, "shipped", 149.9], [4214, "paid", 89.0]]}
 ```
 
-* **The spreadsheet has to know the service account.** Create the service account and its JSON
-  key, and share the spreadsheet with the service account's email address — Google's
-  [create-credentials page](https://developers.google.com/workspace/guides/create-credentials)
-  is explicit that IAM roles in the console do not grant access to Workspace assets like Sheets
-  and that access to a specific file comes from sharing the file with the service account's own
-  email. The key file is the reference: `/status` and the logs show `file:/run/secrets/gsheets_key`
-  and nothing of its bytes, and rewriting the file is the rotation.
+* **The spreadsheet has to know the service account.** Create the service account and its JSON key,
+  and share the spreadsheet with the service account's email address — Google's [create-credentials
+  page](https://developers.google.com/workspace/guides/create-credentials) is explicit that IAM
+  roles in the console do not grant access to Workspace assets like Sheets and that access to a
+  specific file comes from sharing the file with the service account's own email. The key file is
+  the reference: `/status` and the logs show `file:///run/secrets/gsheets_key` and nothing of its
+  bytes, and rewriting the file is the rotation.
 * **ADC is the no-file form.** With no `credentials_ref` the token comes from Application Default
   Credentials, which read `GOOGLE_APPLICATION_CREDENTIALS`, then the file written by
   `gcloud auth application-default login`, then the attached service account
@@ -911,7 +911,7 @@ is goes through [the Power Automate recipe](#microsoft-power-automate-run-an-ins
 
 | | |
 |---|---|
-| **Endpoint** | the flow's **HTTP POST URL** whole, as in the hub recipe: `endpoints` holds a `file:` reference to it and the template's request line is `POST /` |
+| **Endpoint** | the flow's **HTTP POST URL** whole, as in the hub recipe: `endpoints` holds a `file://` reference to it and the template's request line is `POST /` |
 | **Auth** | **None on the lazywf side.** The trigger's access control is the flow's (Anyone / tenant / specific users, as the hub recipe says); what reaches Excel is the flow's own **Excel Online (Business)** connection — no Excel credential ever enters lazywf's `vars` |
 | **Renders** | one JSON array of the rows' documents, `[{…},{…}]`, as the hub recipe; the flow reads the array in an `Apply to each` and maps each item onto the connector's **Add a row into a table** action, whose [connector page](https://learn.microsoft.com/en-us/connectors/excelonlinebusiness/) lists Location, Document Library, File, Table and Row as required parameters |
 | **`expect`** | `status = 200`, with a `Response` action answering 200 at the end of the branch (hub recipe). Know what it does not prove: the connector's page states that changes committed by *Add a row*, *Update a row* and *Delete a row* "do not always take affect immediately after successful response" and that delays up to 30 seconds are expected |
@@ -937,7 +937,7 @@ permissions.
 -- https://flow-host.example/<the path and query the trigger generated>
 
 INSERT INTO lazy_wire_fire_target (name, kind, endpoints, expect, timeout_ms) VALUES
- ('excel_flow', 'http', 'file:/run/secrets/powerautomate_excel_flow', 'status = 200', 10000);
+ ('excel_flow', 'http', 'file:///run/secrets/powerautomate_excel_flow', 'status = 200', 10000);
 
 INSERT INTO lazy_wire_fire_rule (name, target, fire_per, batch_max_keys, batch_max_bytes, selects, template) VALUES
  ('excel_order_rows', 'excel_flow', 'batch', 50, 65536,
@@ -980,7 +980,7 @@ Content-Length: 87
 | | |
 |---|---|
 | **Endpoint** | `POST /services/data/v68.0/sobjects/<Object>` to create a record, `PATCH /services/data/v68.0/sobjects/<Object>/<external-id-field>/<external-id-value>` to create-or-update — on the org's **own** host: `endpoints` is `https://<my-domain>.my.salesforce.com` ([create](https://developer.salesforce.com/docs/platform/api-rest/guide/dome-sobject-create.html), [upsert](https://developer.salesforce.com/docs/platform/api-rest/guide/dome-upsert.html)) |
-| **Auth** | `kind = 'http'`, `vars.oauth = 'jwt_bearer'`: `vars.token_url` = the org's `/services/oauth2/token`, `vars.client_id` = the connected app's consumer key (the assertion's `iss`), `vars.subject` = the integration user's username (`sub`), `vars.audience` = `https://login.salesforce.com` (`aud`; `https://test.salesforce.com` for a sandbox, or the My Domain), `vars.signing_key_ref` → `file:/run/secrets/salesforce_key` (the RSA private key in PEM). No `vars.scope`: the flow takes none |
+| **Auth** | `kind = 'http'`, `vars.oauth = 'jwt_bearer'`: `vars.token_url` = the org's `/services/oauth2/token`, `vars.client_id` = the connected app's consumer key (the assertion's `iss`), `vars.subject` = the integration user's username (`sub`), `vars.audience` = `https://login.salesforce.com` (`aud`; `https://test.salesforce.com` for a sandbox, or the My Domain), `vars.signing_key_ref` → `file:///run/secrets/salesforce_key` (the RSA private key in PEM). No `vars.scope`: the flow takes none |
 | **Renders** | the record's field values as one flat JSON object (`{"status__c": …, "amount__c": …}`) as `Content-Type: application/json` — the body shape the two guide pages post |
 | **`expect`** | `json_contains(body, 'true', '$.success')` — both pages answer `{"id": …, "errors": [], "success": true, "created": true|false}`; a create answers 201, an update of an existing record 200 (API 46.0+). An external id matching several records answers 300: not a 2xx, so a refusal under the http rules — the fix is a unique external id, not an `expect` edit |
 | **Batch and rate limit** | one record per request → `fire_per = 'key'`, one lane. The REST guide documents a batched upsert ([sObject Collections](https://developer.salesforce.com/docs/platform/api-rest/guide/resources-composite-sobjects-collections-upsert.html), up to **200 records** per request, per-item `success` flags) if one request per flush matters more than one row per action. The org's own API request limits are not on the pages consulted — check them for your edition before production volume |
@@ -999,7 +999,7 @@ INSERT INTO lazy_wire_fire_target (name, kind, endpoints, expect, timeout_ms, va
     "client_id": "<consumer-key>",
     "subject": "<integration-user@example.test>",
     "audience": "https://login.salesforce.com",
-    "signing_key_ref": "file:/run/secrets/salesforce_key"}');
+    "signing_key_ref": "file:///run/secrets/salesforce_key"}');
 
 INSERT INTO lazy_wire_fire_rule (name, target, fire_per, selects, template, debounce_ms, max_delay_ms) VALUES
  ('salesforce_order_upserts', 'salesforce', 'key',

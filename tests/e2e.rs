@@ -727,16 +727,26 @@ async fn reset_steps_run_in_order() {
     })
     .await;
 
-    // On request, the steps run again and the flag is cleared.
+    // On request, the steps run again. The stamp is the operator's own — the engine reads the
+    // write that changed `reset_requested` and never writes the column, so it stands as it was
+    // written, which is also how the operator sees when they asked.
     mock.clear();
-    db.exec("UPDATE lazy_wire_fire_rule SET reset_requested = 1 WHERE name = 'items'")
-        .await;
+    db.exec(
+        "UPDATE lazy_wire_fire_rule SET reset_requested = '2026-01-02 03:04:05.000006' \
+         WHERE name = 'items'",
+    )
+    .await;
     wait_for(Duration::from_secs(15), "the requested reset", || async {
-        let cleared: Vec<u8> = db
-            .query("SELECT reset_requested FROM lazy_wire_fire_rule WHERE name = 'items'")
+        let asked: Vec<Option<String>> = db
+            .query(
+                "SELECT CAST(reset_requested AS CHAR) FROM lazy_wire_fire_rule \
+                 WHERE name = 'items'",
+            )
             .await;
         let reqs = mock.requests();
-        (cleared == vec![0] && reqs.iter().any(|r| r.path == "/items/_strays")).then_some(())
+        (asked == vec![Some("2026-01-02 03:04:05.000006".to_string())]
+            && reqs.iter().any(|r| r.path == "/items/_strays"))
+        .then_some(())
     })
     .await;
     inst.stop().await;
@@ -4814,7 +4824,7 @@ async fn pg_target_a_listing_that_renders_nothing_costs_a_retry() {
         (stray("SELECT what FROM covpg_blank").to_string(),),
     )
     .await;
-    db.exec("UPDATE lazy_wire_fire_rule SET reset_requested = 1 WHERE name = 'pgb'")
+    db.exec("UPDATE lazy_wire_fire_rule SET reset_requested = NOW(6) WHERE name = 'pgb'")
         .await;
     wait_for(
         Duration::from_secs(90),
@@ -4962,7 +4972,7 @@ async fn pg_target_a_refused_listing_names_its_sqlstate_in_last_error() {
         )
         .await
         .unwrap();
-    db.exec("UPDATE lazy_wire_fire_rule SET reset_requested = 1 WHERE name = 'pgg'")
+    db.exec("UPDATE lazy_wire_fire_rule SET reset_requested = NOW(6) WHERE name = 'pgg'")
         .await;
     async fn rows(admin: &tokio_postgres::Client) -> Vec<String> {
         admin
@@ -5011,19 +5021,14 @@ Content-Type: application/x-amz-json-1.0
 {"QueueUrl": {{json endpoint.url}}, "Entries": [{{#each docs}}{"Id": "{{@index}}", "MessageBody": {{json (json doc)}}, "MessageGroupId": {{json key}}{{#if doc.version}}, "MessageDeduplicationId": {{json doc.version}}{{/if}}}{{#unless @last}}, {{/unless}}{{/each}}]}"#;
 
 fn sqs_root() -> Option<String> {
-    std::env::var("LAZYWF_TEST_SQS")
-        .ok()
-        .filter(|v| !v.is_empty())
+    common::queues::queue_endpoint("the sqs tests", "LAZYWF_TEST_SQS")
 }
 
 macro_rules! need_sqs {
     () => {
         match sqs_root() {
             Some(u) => u,
-            None => {
-                eprintln!("LAZYWF_TEST_SQS not set: skipping (docker compose --profile sqs up -d elasticmq)");
-                return;
-            }
+            None => return,
         }
     };
 }
@@ -5347,7 +5352,13 @@ async fn sqs_reset_once_purge_queue_step_empties_the_queue() {
         sqs.call("SendMessage", json!({"QueueUrl": url, "MessageBody": body}))
             .await;
     }
-    assert_eq!(sqs.count(&url).await, 2, "the queue holds the two messages");
+    // `ApproximateNumberOfMessages` is the store's own lagging estimate: right after two sends it
+    // can still answer 1 (CI job 142502375487 read exactly that). The precondition is waited for,
+    // not asserted.
+    wait_for(Duration::from_secs(20), "the two sent messages", || async {
+        (sqs.count(&url).await == 2).then_some(())
+    })
+    .await;
     db.exec("CREATE TABLE customers (id INT PRIMARY KEY, name VARCHAR(50), rev INT NULL)")
         .await;
     tables(&db).await;
@@ -5387,11 +5398,12 @@ async fn sqs_reset_once_purge_queue_step_empties_the_queue() {
             .map(|_| ())
     })
     .await;
-    assert_eq!(
-        sqs.count(&url).await,
-        0,
-        "PurgeQueue dropped every message in the queue, not only the rule's"
-    );
+    // And the queue is really empty — on the store's own clock: the same estimate that lagged
+    // behind the two sends can lag behind the purge too, so the 0 is waited for as well.
+    wait_for(Duration::from_secs(20), "the queue emptied", || async {
+        (sqs.count(&url).await == 0).then_some(())
+    })
+    .await;
     inst.stop().await;
     sqs.delete(&url).await;
 }
@@ -5685,19 +5697,14 @@ Content-Type: application/x-amz-json-1.1
 {"StreamName": {{json endpoint.stream}}, "Records": [{{#each docs}}{"Data": "{{#if (eq op "delete")}}{{base64 '{"op":"delete"}'}}{{else}}{{base64 (json doc)}}{{/if}}", "PartitionKey": {{json key}}}{{#unless @last}}, {{/unless}}{{/each}}]}"#;
 
 fn kinesis_root() -> Option<String> {
-    std::env::var("LAZYWF_TEST_KINESIS")
-        .ok()
-        .filter(|v| !v.is_empty())
+    common::queues::queue_endpoint("the kinesis tests", "LAZYWF_TEST_KINESIS")
 }
 
 macro_rules! need_kinesis {
     () => {
         match kinesis_root() {
             Some(u) => u,
-            None => {
-                eprintln!("LAZYWF_TEST_KINESIS not set: skipping (docker compose --profile kinesis up -d kinesis-mock)");
-                return;
-            }
+            None => return,
         }
     };
 }
@@ -6731,7 +6738,7 @@ async fn removed_and_added_back_mid_flush_loses_no_key() {
 
 /// The broker's `host:port`, when the suite has one.
 fn amqp_broker() -> Option<String> {
-    std::env::var("LAZYWF_TEST_AMQP").ok()
+    common::queues::queue_endpoint("the amqp tests", "LAZYWF_TEST_AMQP")
 }
 
 /// One message as the test consumer reads it.
@@ -6872,7 +6879,7 @@ fn amqp_vars() -> String {
 async fn amqp_target() {
     let root = need_db!();
     let Some(broker) = amqp_broker() else {
-        return eprintln!("LAZYWF_TEST_AMQP not set: skipping");
+        return;
     };
     let db = Db::fresh(&root, "amqp_target").await;
     db.exec("CREATE TABLE orders (id INT PRIMARY KEY, sku VARCHAR(20), qty INT)")
@@ -6942,7 +6949,7 @@ async fn amqp_target() {
 async fn amqp_refusal() {
     let root = need_db!();
     let Some(broker) = amqp_broker() else {
-        return eprintln!("LAZYWF_TEST_AMQP not set: skipping");
+        return;
     };
     let db = Db::fresh(&root, "amqp_refusal").await;
     db.exec("CREATE TABLE orders (id INT PRIMARY KEY, sku VARCHAR(20), qty INT)")
@@ -7006,7 +7013,7 @@ async fn amqp_refusal() {
 async fn amqp_restart() {
     let root = need_db!();
     let Some(broker) = amqp_broker() else {
-        return eprintln!("LAZYWF_TEST_AMQP not set: skipping");
+        return;
     };
     let db = Db::fresh(&root, "amqp_restart").await;
     db.exec("CREATE TABLE orders (id INT PRIMARY KEY, sku VARCHAR(20), qty INT)")
@@ -7210,7 +7217,7 @@ impl Drop for StreamQueue {
 async fn amqp_stream_queue_target() {
     let root = need_db!();
     let Some(broker) = amqp_broker() else {
-        return eprintln!("LAZYWF_TEST_AMQP not set: skipping");
+        return;
     };
     let db = Db::fresh(&root, "amqp_stream_queue_target").await;
     db.exec("CREATE TABLE orders (id INT PRIMARY KEY, sku VARCHAR(20), qty INT)")
@@ -7282,7 +7289,7 @@ async fn amqp_stream_queue_target() {
 async fn amqp_stream_queue_restart() {
     let root = need_db!();
     let Some(broker) = amqp_broker() else {
-        return eprintln!("LAZYWF_TEST_AMQP not set: skipping");
+        return;
     };
     let db = Db::fresh(&root, "amqp_stream_queue_restart").await;
     db.exec("CREATE TABLE orders (id INT PRIMARY KEY, sku VARCHAR(20), qty INT)")
@@ -7363,7 +7370,7 @@ async fn amqp_stream_queue_restart() {
 
 /// The server's `host:port`, when the suite has one.
 fn smtp_endpoint() -> Option<(String, u16)> {
-    let s = std::env::var("LAZYWF_TEST_SMTP").ok()?;
+    let s = common::queues::queue_endpoint("the smtp tests", "LAZYWF_TEST_SMTP")?;
     let (host, port) = s.rsplit_once(':')?;
     Some((host.to_string(), port.parse().ok()?))
 }
@@ -7468,7 +7475,7 @@ Content-Type: text/plain; charset=utf-8
 async fn smtp_target() {
     let root = need_db!();
     let Some((host, port)) = smtp_endpoint() else {
-        return eprintln!("LAZYWF_TEST_SMTP not set: skipping");
+        return;
     };
     let mp = Mailpit::new(&host, port);
     let suffix = format!("-tg{}", common::run_suffix());
@@ -7556,7 +7563,7 @@ fn full_body(m: &Value) -> Option<String> {
 async fn smtp_refusal() {
     let root = need_db!();
     let Some((host, port)) = smtp_endpoint() else {
-        return eprintln!("LAZYWF_TEST_SMTP not set: skipping");
+        return;
     };
     let mp = Mailpit::new(&host, port);
     let suffix = format!("-rf{}", common::run_suffix());
@@ -7605,12 +7612,20 @@ async fn smtp_refusal() {
         "{err}"
     );
 
-    let got = mp
-        .messages()
-        .await
-        .into_iter()
-        .filter(|m| own(&suffix, m))
-        .collect::<Vec<_>>();
+    // The good key's mail is waited for before the count: a list read taken the moment the
+    // refused key gave up can miss a mail whose session is still finishing at the server.
+    // That it is exactly one — the refused key's never arrives, nothing arrives twice — stays
+    // the assert.
+    let got = wait_for(Duration::from_secs(30), "the good key's mail", || async {
+        let m = mp
+            .messages()
+            .await
+            .into_iter()
+            .filter(|m| own(&suffix, m))
+            .collect::<Vec<_>>();
+        (!m.is_empty()).then_some(m)
+    })
+    .await;
     assert_eq!(got.len(), 1, "only the good key's mail arrives: {got:?}");
     assert_eq!(
         got[0]["To"][0]["Address"],
@@ -7639,19 +7654,14 @@ const KAFKA_EXPECT: &str = "JSON_EXTRACT(body, '$.offset') IS NOT NULL";
 
 /// The broker's `host:port`, when the suite has one.
 fn kafka_broker() -> Option<String> {
-    std::env::var("LAZYWF_TEST_KAFKA").ok()
+    common::queues::queue_endpoint("the kafka tests", "LAZYWF_TEST_KAFKA")
 }
 
 macro_rules! need_kafka {
     () => {
         match kafka_broker() {
             Some(b) => b,
-            None => {
-                eprintln!(
-                    "LAZYWF_TEST_KAFKA not set: skipping (make servers with the kafka profile)"
-                );
-                return;
-            }
+            None => return,
         }
     };
 }
@@ -8325,14 +8335,15 @@ async fn kafka_refusal() {
         "{err}"
     );
 
-    // The batch was split until record 2 stood alone: its neighbours arrived, it did not.
-    let recs = k.records(&topic).await;
-    let keys: Vec<&str> = recs.iter().filter_map(|r| r.key.as_deref()).collect();
-    assert_eq!(
-        keys,
-        ["1", "3"],
-        "only the two small records arrive: {recs:?}"
-    );
+    // The batch was split until record 2 stood alone: its neighbours arrived, it did not. The
+    // neighbours' visibility in the log is waited for (a fetch can lag the confirmed produce);
+    // that the log holds exactly those two — and key 2's absence — stays the waited-for shape.
+    let recs = wait_for(Duration::from_secs(30), "the two small records", || async {
+        let recs = k.records(&topic).await;
+        let keys: Vec<&str> = recs.iter().filter_map(|r| r.key.as_deref()).collect();
+        (keys == ["1", "3"]).then_some(recs)
+    })
+    .await;
     assert_eq!(recs[0].value, json!({"payload": "small"}));
     assert_eq!(recs[1].value, json!({"payload": "also small"}));
     inst.stop().await;
@@ -9277,19 +9288,14 @@ const SB_EXPECT: &str = "JSON_EXTRACT(body, '$.entity') IS NOT NULL";
 
 /// The broker's `host:port`, when the suite has one.
 fn servicebus_broker() -> Option<String> {
-    std::env::var("LAZYWF_TEST_SERVICEBUS").ok()
+    common::queues::queue_endpoint("the servicebus tests", "LAZYWF_TEST_SERVICEBUS")
 }
 
 macro_rules! need_servicebus {
     () => {
         match servicebus_broker() {
             Some(b) => b,
-            None => {
-                eprintln!(
-                    "LAZYWF_TEST_SERVICEBUS not set: skipping (make servers with the amqp profile)"
-                );
-                return;
-            }
+            None => return,
         }
     };
 }
@@ -10710,7 +10716,7 @@ async fn a_failing_reset_step_retries_with_backoff() {
 
 /// The snapshot step's own key read failing: the keys come from a SQL statement the configuration
 /// defines, and when the server cannot run it the step does not report an empty snapshot — an empty
-/// snapshot would let the reset finish and clear the flag with nothing fired. The engine notes the
+/// snapshot would let the reset finish with nothing fired. The engine notes the
 /// read failed, keeps the step, and runs it again after the backoff; here the statement reads a
 /// view whose base table has gone, and the reset finishes once the table is back.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -11032,9 +11038,7 @@ const RMQS_EXPECT: &str = "JSON_EXTRACT(body, '$.publishing_id') IS NOT NULL";
 
 /// The broker's stream endpoint `host:port`, when the suite has one.
 fn rabbitmq_stream_broker() -> Option<String> {
-    std::env::var("LAZYWF_TEST_RABBITMQ_STREAM")
-        .ok()
-        .filter(|v| !v.is_empty())
+    common::queues::queue_endpoint("the rabbitmq-stream tests", "LAZYWF_TEST_RABBITMQ_STREAM")
 }
 
 /// The stream account of the compose broker (same user as the amqp tests).
@@ -11244,7 +11248,7 @@ impl Drop for StreamRead {
 async fn rabbitmq_stream_target() {
     let root = need_db!();
     let Some(broker) = rabbitmq_stream_broker() else {
-        return eprintln!("LAZYWF_TEST_RABBITMQ_STREAM not set: skipping");
+        return;
     };
     let db = Db::fresh(&root, "rabbitmq_stream_target").await;
     db.exec("CREATE TABLE orders (id INT PRIMARY KEY, sku VARCHAR(20), qty INT)")
@@ -11311,7 +11315,7 @@ async fn rabbitmq_stream_target() {
 async fn rabbitmq_stream_unknown_stream() {
     let root = need_db!();
     let Some(broker) = rabbitmq_stream_broker() else {
-        return eprintln!("LAZYWF_TEST_RABBITMQ_STREAM not set: skipping");
+        return;
     };
     let db = Db::fresh(&root, "rabbitmq_stream_unknown_stream").await;
     db.exec("CREATE TABLE orders (id INT PRIMARY KEY, sku VARCHAR(20), qty INT)")
@@ -11369,7 +11373,7 @@ async fn rabbitmq_stream_unknown_stream() {
 async fn rabbitmq_stream_restart() {
     let root = need_db!();
     let Some(broker) = rabbitmq_stream_broker() else {
-        return eprintln!("LAZYWF_TEST_RABBITMQ_STREAM not set: skipping");
+        return;
     };
     let db = Db::fresh(&root, "rabbitmq_stream_restart").await;
     db.exec("CREATE TABLE orders (id INT PRIMARY KEY, sku VARCHAR(20), qty INT)")
@@ -11448,7 +11452,7 @@ async fn rabbitmq_stream_restart() {
 async fn rabbitmq_stream_super_stream() {
     let root = need_db!();
     let Some(broker) = rabbitmq_stream_broker() else {
-        return eprintln!("LAZYWF_TEST_RABBITMQ_STREAM not set: skipping");
+        return;
     };
     let db = Db::fresh(&root, "rabbitmq_stream_super_stream").await;
     db.exec("CREATE TABLE orders (id INT PRIMARY KEY, sku VARCHAR(20), qty INT)")
@@ -11533,7 +11537,7 @@ Content-Type: application/json
 async fn rabbitmq_stream_refused_alone() {
     let root = need_db!();
     let Some(broker) = rabbitmq_stream_broker() else {
-        return eprintln!("LAZYWF_TEST_RABBITMQ_STREAM not set: skipping");
+        return;
     };
     let db = Db::fresh(&root, "rabbitmq_stream_refused_alone").await;
     db.exec("CREATE TABLE orders (id INT PRIMARY KEY, sku VARCHAR(20), qty INT)")
@@ -11611,7 +11615,7 @@ Content-Type: application/json
 async fn rabbitmq_stream_expect_refuses_only_the_record_it_names() {
     let root = need_db!();
     let Some(broker) = rabbitmq_stream_broker() else {
-        return eprintln!("LAZYWF_TEST_RABBITMQ_STREAM not set: skipping");
+        return;
     };
     let db = Db::fresh(&root, "rabbitmq_stream_expect_verdict").await;
     db.exec("CREATE TABLE orders (id INT PRIMARY KEY, sku VARCHAR(20), qty INT)")
@@ -11715,7 +11719,7 @@ async fn rabbitmq_stream_expect_refuses_only_the_record_it_names() {
 async fn rabbitmq_stream_a_confirm_that_never_arrives_waits_and_is_sent_again() {
     let root = need_db!();
     let Some(broker) = rabbitmq_stream_broker() else {
-        return eprintln!("LAZYWF_TEST_RABBITMQ_STREAM not set: skipping");
+        return;
     };
     let db = Db::fresh(&root, "rabbitmq_stream_confirm_lost").await;
     db.exec("CREATE TABLE orders (id INT PRIMARY KEY, sku VARCHAR(20), qty INT)")
@@ -11820,19 +11824,14 @@ Content-Type: application/json
 {"messages": [{{#each docs}}{"data": {{json (base64 (json doc))}}, "attributes": {"key": {{json key}}, "op": {{json op}}}{{#if @root.target.vars.ordering}}, "orderingKey": {{json key}}{{/if}}}{{#unless @last}}, {{/unless}}{{/each}}]}"#;
 
 fn pubsub_root() -> Option<String> {
-    std::env::var("LAZYWF_TEST_PUBSUB")
-        .ok()
-        .filter(|v| !v.is_empty())
+    common::queues::queue_endpoint("the pubsub tests", "LAZYWF_TEST_PUBSUB")
 }
 
 macro_rules! need_pubsub {
     () => {
         match pubsub_root() {
             Some(u) => u,
-            None => {
-                eprintln!("LAZYWF_TEST_PUBSUB not set: skipping (docker compose --profile pubsub up -d --wait pubsub-emulator)");
-                return;
-            }
+            None => return,
         }
     };
 }
@@ -12637,19 +12636,14 @@ Content-Type: application/x-amz-json-1.1
 {"Entries": [{{#each docs}}{"Source": "lazywf", "DetailType": {{json key}}, "Detail": {{#if doc.rev}}{{json (json doc)}}{{else}}{{json "not-json"}}{{/if}}, "EventBusName": {{json endpoint.bus}}}{{#unless @last}}, {{/unless}}{{/each}}]}"#;
 
 fn eventbridge_root() -> Option<String> {
-    std::env::var("LAZYWF_TEST_EVENTBRIDGE")
-        .ok()
-        .filter(|v| !v.is_empty())
+    common::queues::queue_endpoint("the eventbridge tests", "LAZYWF_TEST_EVENTBRIDGE")
 }
 
 macro_rules! need_eventbridge {
     () => {
         match eventbridge_root() {
             Some(u) => u,
-            None => {
-                eprintln!("LAZYWF_TEST_EVENTBRIDGE not set: skipping (docker compose --profile eventbridge up -d moto)");
-                return;
-            }
+            None => return,
         }
     };
 }
@@ -12965,21 +12959,14 @@ Content-Type: application/x-www-form-urlencoded
 Action=PublishBatch&Version=2010-03-31&TopicArn={{url_encode endpoint.topic_arn}}{{#each docs}}&PublishBatchRequestEntries.member.{{add @index 1}}.Id={{@index}}&PublishBatchRequestEntries.member.{{add @index 1}}.Message={{url_encode (json doc)}}&PublishBatchRequestEntries.member.{{add @index 1}}.MessageDeduplicationId={{url_encode doc.version}}{{/each}}"#;
 
 fn sns_root() -> Option<String> {
-    std::env::var("LAZYWF_TEST_SNS")
-        .ok()
-        .filter(|v| !v.is_empty())
+    common::queues::queue_endpoint("the sns tests", "LAZYWF_TEST_SNS")
 }
 
 macro_rules! need_sns {
     () => {
         match sns_root() {
             Some(u) => u,
-            None => {
-                eprintln!(
-                    "LAZYWF_TEST_SNS not set: skipping (docker compose --profile sns up -d moto)"
-                );
-                return;
-            }
+            None => return,
         }
     };
 }
@@ -13890,8 +13877,7 @@ async fn statement_format_dml_is_counted_and_warned() {
 // The failure paths of the control plane: `flush_job`'s fence and `keys_sql` failure arms, the
 // control-connection heal (`Engine::heal_control`, `lock::reacquire`, the reconnect arm of the
 // standby loop in `lock::acquire`), and the config-reload paths (`reload_config`'s error joins,
-// the frozen rule, and the two retry timers: the 1 s reload retry and the 5 s `reset_requested`
-// clear retry). Each test breaks something on purpose and asserts the failure happened FOR the
+// the frozen rule, and the 1 s reload retry timer). Each test breaks something on purpose and asserts the failure happened FOR the
 // stated reason (the error text, the captured WARN, what the mock did and did not receive) and
 // that the recovery is real (the position moves, the keys arrive), never merely "no error".
 
@@ -14001,8 +13987,8 @@ async fn engine_user(db: &Db, user: &str, pw: &str, root: &str) -> String {
 ///
 /// It is therefore only used where the line provably carries the schema. Of the lines this section
 /// reads, the server's 1146 does (both servers): `Table 'lwf_ksql.items' doesn't exist` inside the
-/// `keys_sql` WARN, `Table 'lwf_clr5s.lazy_wire_fire_rule' doesn't exist` inside the
-/// `clearing reset_requested` one. These do NOT, so their tests attribute by `rule=` (or by the
+/// `keys_sql` WARN, and the same wording inside the `reset step N failed` WARN of a step whose
+/// snapshot query names a table of the test's schema. These do NOT, so their tests attribute by `rule=` (or by the
 /// account they created) instead: the 1045 behind `fence connection` names a user, the 1142 of the
 /// reload WARN names `for table 'lazy_wire_fire_rule'`, and a rule that cannot compile names only
 /// its trigger.
@@ -14067,6 +14053,35 @@ fn warn_grew(needles: &[&str], reasons: &[&str], base: &[usize]) -> Option<Strin
             .then(|| matched.last().cloned())
             .flatten()
     })
+}
+
+/// Every WARN claim above reads the capture, so a capture that quietly holds the wrong levels makes
+/// a test red for a reason that is not the engine's. It once held `WARN` and dropped `ERROR` — the
+/// guard read `tracing`'s ordering backwards, and `Level::ERROR < Level::WARN` there — and an
+/// `ERROR` a test waited for stayed invisible while the same line printed on the test's own output.
+/// Two log lines are a cheap thing to spend against that.
+#[tokio::test]
+async fn the_capture_keeps_both_of_the_levels_a_test_reads() {
+    logs();
+    let mine = "lwf_capture_levels";
+    tracing::error!("{mine}: an error is kept");
+    tracing::warn!("{mine}: a warning is kept");
+    tracing::info!("{mine}: an info line is not");
+    let kept = warn_lines(&[mine]);
+    assert!(
+        kept.iter()
+            .any(|l| l.starts_with("ERROR") && l.contains("an error is kept")),
+        "an ERROR never reached the capture: {kept:?}"
+    );
+    assert!(
+        kept.iter()
+            .any(|l| l.starts_with("WARN") && l.contains("a warning is kept")),
+        "a WARN never reached the capture: {kept:?}"
+    );
+    assert!(
+        !kept.iter().any(|l| l.contains("an info line is not")),
+        "the capture holds a line below WARN: {kept:?}"
+    );
 }
 
 /// Records the path of every request the mock ANSWERS, in order, and answers 2xx. The record is
@@ -15112,12 +15127,12 @@ async fn a_rule_change_restarts_the_reset_in_flight() {
     // The restarted run runs the NEW rule's steps from step 1, so a second path tells the two
     // runs apart for good: an answer on `/rcache2` can only have come from the restarted one.
     let steps2 = json!([{"once": true, "template": "DELETE /rcache2 HTTP/1.1\n\n"}]).to_string();
-    // `reset_requested = 1` in the INSERT would not survive the start: both the flag and the
-    // first start ask for a reset at load and the first start overwrites the other. So the
-    // requested reset below is raised on a live engine, once the first-start one is over.
+    // A stamp in this INSERT would ask for nothing: the request is the UPDATE row event that
+    // changes the column, and a row arriving by INSERT is not one. So the requested reset below
+    // is raised on a live engine, once the first-start one is over.
     db.exec_params(
-        "INSERT INTO lazy_wire_fire_rule (name, target, template, reset_steps, reset_requested, debounce_ms) \
-         VALUES ('rrul', 'hook', 'POST /mr HTTP/1.1\n\n{{join keys \",\"}}', ?, 0, 100)",
+        "INSERT INTO lazy_wire_fire_rule (name, target, template, reset_steps, debounce_ms) \
+         VALUES ('rrul', 'hook', 'POST /mr HTTP/1.1\n\n{{join keys \",\"}}', ?, 100)",
         (steps.clone(),),
     )
     .await;
@@ -15133,11 +15148,16 @@ async fn a_rule_change_restarts_the_reset_in_flight() {
     )
     .await;
 
-    // Now raise the flag with nothing able to answer: the requested reset reaches its step 1 and
-    // stands there unanswered, which is the only place a restart can be seen to restart.
+    // Now raise the request with nothing able to answer: the requested reset reaches its step 1
+    // and stands there unanswered, which is the only place a restart can be seen to restart. The
+    // stamp is a literal the test knows, so the end of the test can tell whether the engine ever
+    // wrote the column itself.
     mock.hold_after(0);
-    db.exec("UPDATE lazy_wire_fire_rule SET reset_requested = 1 WHERE name = 'rrul'")
-        .await;
+    db.exec(
+        "UPDATE lazy_wire_fire_rule SET reset_requested = '2026-02-03 04:05:06.789012' \
+         WHERE name = 'rrul'",
+    )
+    .await;
     wait_for(
         Duration::from_secs(20),
         "the requested reset to reach step 1",
@@ -15218,38 +15238,34 @@ async fn a_rule_change_restarts_the_reset_in_flight() {
         "the old template fired after the change: {:?}",
         mock.requests()
     );
-    // The finished reset clears the flag it was asked with (`reset_requested`).
-    wait_for(
-        Duration::from_secs(20),
-        "reset_requested cleared",
-        || async {
-            let mut c = db.conn().await;
-            let r: Option<i8> = c
-                .exec_first(
-                    "SELECT reset_requested FROM lazy_wire_fire_rule WHERE name = 'rrul'",
-                    (),
-                )
-                .await
-                .unwrap();
-            quit(c).await;
-            (r == Some(0)).then_some(())
-        },
-    )
-    .await;
+    // The column is the operator's: the finished reset left the stamp exactly as it was written.
+    // (The `UPDATE` of the template and steps above changed other columns of the same row, and
+    // changed no request: it is the stamp's own change that asks.)
+    let asked: Vec<Option<String>> = db
+        .query(
+            "SELECT CAST(reset_requested AS CHAR) FROM lazy_wire_fire_rule \
+             WHERE name = 'rrul'",
+        )
+        .await;
+    assert_eq!(
+        asked,
+        vec![Some("2026-02-03 04:05:06.789012".to_string())],
+        "lazywf wrote the operator's request stamp"
+    );
     inst.stop().await;
 }
 
-/// `reset_requested = 1` raised while one of the rule's reset steps is in flight. The run that is
-/// already going started on its own, so its remainder is not the reset that was asked for: the rule
-/// starts it over from step 1 with the rule as it now stands — the same `start_reset` a changed
-/// rule makes (see [`a_rule_change_restarts_the_reset_in_flight`]) — and only the finished run
-/// clears the flag. The target is what tells the runs apart: step 1 arrives and is ANSWERED again
-/// after the request, where the run that was going had already left that step behind. A run that
-/// already serves the flag is not restarted again by a later reload (the flag stays 1 until the
-/// steps succeed, so restarting on every reload would be a reset that never finishes), which the
-/// second rule loaded mid-run proves.
+/// `reset_requested` written while one of the rule's reset steps is in flight. The run that is
+/// already going belongs to the target already — every step of it that finished had all of its
+/// chunks answered — so the request does not restart it under the operator's feet: that run walks
+/// out its remaining steps, and the rule runs the steps ONE MORE TIME for the request once it is
+/// gone (`serve_request`'s queued walk, started by `schedule`). The target tells the two walks
+/// apart: the first and the last step are answered twice, once per walk. A reload of the whole
+/// configuration mid-run, which the second rule inserted below forces, restarts neither and asks
+/// for nothing: an edit of the rule table that changes no stamp and no fingerprint is neither a
+/// request nor a def change.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_reset_requested_while_a_step_is_in_flight_starts_the_reset_over() {
+async fn a_reset_requested_while_a_step_is_in_flight_runs_the_steps_once_more() {
     let root = need_db!();
     let db = Db::fresh(&root, "wedge").await;
     db.exec("CREATE TABLE items (id INT PRIMARY KEY, title VARCHAR(50))")
@@ -15285,7 +15301,7 @@ async fn a_reset_requested_while_a_step_is_in_flight_starts_the_reset_over() {
     .await;
     db.trigger("wedge", "items", Some("{{new.id}}"), None).await;
     // The first-start reset answers step 1 and stops there: its step 2 (the snapshot's send) is
-    // in flight, unanswered, when the flag is raised below.
+    // in flight, unanswered, when the request is written below.
     mock.hold_after(1);
     let inst = Instance::ready(config(&db, &[])).await;
     wait_for(
@@ -15298,7 +15314,7 @@ async fn a_reset_requested_while_a_step_is_in_flight_starts_the_reset_over() {
     )
     .await;
     // THE premise, proven rather than assumed: the row says step 2 is running and the mock has
-    // answered this rule's step-2 send never — it is in flight when the flag goes in.
+    // answered this rule's step-2 send never — it is in flight when the request goes in.
     assert_eq!(
         answered(&ans, "/wd/bulk"),
         0,
@@ -15306,48 +15322,31 @@ async fn a_reset_requested_while_a_step_is_in_flight_starts_the_reset_over() {
         traffic(&mock, &ans)
     );
 
-    db.exec("UPDATE lazy_wire_fire_rule SET reset_requested = 1 WHERE name = 'wedge'")
-        .await;
-    // The requested reset runs the rule from step 1, so its step 1 arrives while the abandoned
-    // step 2 send is still outstanding: two arrivals on /wd/cache, one answer. Polled, because
-    // the restart owes the abandoned step its lane first; the message names the symptom this test
-    // exists for: the row keeps reporting the run that predates the request and step 1 is never
-    // sent again.
-    let mut arrived = 0;
-    let mut mid = db.status("wedge").await.expect("the status row");
-    for _ in 0..40 {
-        arrived = mock
-            .requests()
-            .iter()
-            .filter(|r| r.path == "/wd/cache")
-            .count();
-        mid = db.status("wedge").await.expect("the status row");
-        if arrived >= 2 {
-            break;
-        }
-        sleep_ms(500).await;
-    }
-    assert!(
-        arrived >= 2,
-        "`reset_requested = 1` raised while step 2 was in flight started no reset: the row still \
-         reports the run that predates the request, and step 1 was sent once in the rule's life. \
-         reset_state {:?}, last_error {:?}, arrived-and-answered {}",
-        mid.2,
-        mid.3,
-        traffic(&mock, &ans)
-    );
-    // The flag is not honoured by re-running the steps the old run had already left behind: the
-    // row says so while the request is outstanding.
+    db.exec(
+        "UPDATE lazy_wire_fire_rule SET reset_requested = '2026-03-04 05:06:07.123456' \
+         WHERE name = 'wedge'",
+    )
+    .await;
+    // The request waits instead of interrupting: the step in flight belongs to the run that
+    // started before it, and that send is still outstanding. Two seconds of waiting, and nothing
+    // has been sent again — the row still reports the same run at the same step.
+    sleep_ms(2_000).await;
     let mid = db.status("wedge").await.expect("the status row");
     assert!(
-        mid.2.starts_with("pending:") || mid.2.starts_with("running:"),
-        "the reset of a rule the flag was raised under is still going: {mid:?}"
+        mid.2.contains("running: step 2/3"),
+        "the request restarted the run that was already in flight: {mid:?}"
+    );
+    assert_eq!(
+        answered(&ans, "/wd/cache"),
+        1,
+        "a step was sent again while the request waited, or the run in flight was restarted ({})",
+        traffic(&mock, &ans)
     );
 
     // A second rule loaded now forces a reload of the whole configuration, and with it an
-    // `update_rule` for this rule while the REQUESTED run is in flight. It must not restart that
-    // one: its own first-start reset being answered proves the reload happened.
-    mock.hold_after(0);
+    // `update_rule` for this rule while its run is in flight and the request waits. It is an edit
+    // of nothing this rule cares about — no stamp, no fingerprint — so it neither starts a reset
+    // nor restarts the one going, and the request still waits.
     db.exec_params(
         "INSERT INTO lazy_wire_fire_rule (name, target, template, reset_steps, debounce_ms) \
          VALUES ('wedgeb', 'idx', 'POST /wd/bulk2 HTTP/1.1\n\n{{join keys \",\"}}', ?, 100)",
@@ -15363,26 +15362,22 @@ async fn a_reset_requested_while_a_step_is_in_flight_starts_the_reset_over() {
         || async { (answered(&ans, "/wd/b-only") >= 1).then_some(()) },
     )
     .await;
+    // The run the request found mid-step finished its own remainder, and the queued walk ran the
+    // whole rule again: both are behind, and the row says so.
     wait_for(
         Duration::from_secs(30),
-        "the requested reset to finish",
+        "both walks of the rule to finish",
         || async {
             let (_, _, rs, _) = db.status("wedge").await?;
-            (rs.starts_with("done:") && answered(&ans, "/wd/tail") >= 1).then_some(())
+            (rs.starts_with("done:")
+                && answered(&ans, "/wd/cache") == 2
+                && answered(&ans, "/wd/tail") == 2)
+                .then_some(())
         },
     )
     .await;
-    let cleared: Vec<u8> = db
-        .query("SELECT reset_requested FROM lazy_wire_fire_rule WHERE name = 'wedge'")
-        .await;
-    assert_eq!(
-        cleared,
-        vec![0],
-        "the finished reset clears the flag it was asked with"
-    );
-    // The requested reset ran the whole rule, and the reload that came in the middle of it did
-    // not start it over again: step 1 answered exactly twice in the rule's life — the first
-    // start's run and the requested one — and the tail step belongs to the requested run alone.
+    // One request, one extra walk: the rule's whole life is its first start's walk and the
+    // requested one, and nothing left the steps walked a third time.
     assert_eq!(
         answered(&ans, "/wd/cache"),
         2,
@@ -15391,14 +15386,14 @@ async fn a_reset_requested_while_a_step_is_in_flight_starts_the_reset_over() {
     );
     assert_eq!(
         answered(&ans, "/wd/tail"),
-        1,
-        "the requested run ran the steps after the one it was interrupted in, once ({})",
+        2,
+        "the last step ran once per walk ({})",
         traffic(&mock, &ans)
     );
-    // The keys of the step that was in flight when the restart came are not lost and are not
-    // counted as delivered by the run that abandoned them: the mock froze that send (it is in
-    // `requests()` and answers nothing), and the restarted run re-read the snapshot and sent the
-    // same keys again — one answered `/wd/bulk` carrying both of them, and only that one.
+    // The keys of the step that was in flight when the request came are not lost and are not
+    // counted as delivered by the send nobody answered: the mock froze that send (it is in
+    // `requests()` and answers nothing until `heal()`), so each walk delivered the pair exactly
+    // once — one answered `/wd/bulk` per walk, carrying both keys.
     let delivered = bulk
         .lock()
         .unwrap()
@@ -15407,9 +15402,23 @@ async fn a_reset_requested_while_a_step_is_in_flight_starts_the_reset_over() {
         .count();
     assert_eq!(
         delivered,
-        1,
-        "the snapshot keys of the abandoned step were sent again, once, by the requested run ({})",
+        2,
+        "each walk was to deliver the snapshot keys once, and the frozen send answered nothing \
+         until it went out again ({})",
         traffic(&mock, &ans)
+    );
+    // The column is the operator's own: lazywf wrote no row of the config tables, so the stamp
+    // stands exactly as it was written.
+    let asked: Vec<Option<String>> = db
+        .query(
+            "SELECT CAST(reset_requested AS CHAR) FROM lazy_wire_fire_rule \
+             WHERE name = 'wedge'",
+        )
+        .await;
+    assert_eq!(
+        asked,
+        vec![Some("2026-03-04 05:06:07.123456".to_string())],
+        "lazywf wrote the operator's request stamp"
     );
     // And the rule works: a key after the reset is delivered.
     db.exec("INSERT INTO items VALUES (3,'c')").await;
@@ -15432,9 +15441,10 @@ async fn a_reset_requested_while_a_step_is_in_flight_starts_the_reset_over() {
 }
 
 /// The same request landing while a read-only prep step (a stray listing, `st.prep`) is in
-/// flight: the run the flag supersedes still holds the rule's `prep` until that job answers, and
-/// the restarted run must not be left standing on it. The step's own result is that abandoned
-/// run's and counts for nothing; the new run lists the strays again and the reset finishes.
+/// flight: the run in flight still holds the rule's `prep` until that job answers, so the request
+/// cannot start anything of its own meanwhile — no second job is spawned onto the rule while the
+/// listing is out. The listing's answer belongs to the run that asked for it; that run finishes
+/// its steps, and the request's own walk lists the strays again after it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_reset_requested_while_a_prep_step_is_in_flight_finishes() {
     let root = need_db!();
@@ -15493,236 +15503,621 @@ async fn a_reset_requested_while_a_prep_step_is_in_flight_finishes() {
         traffic(&mock, &ans)
     );
 
-    db.exec("UPDATE lazy_wire_fire_rule SET reset_requested = 1 WHERE name = 'wedgyp'")
-        .await;
-    sleep_ms(2_000).await;
-    mock.heal();
-    wait_for(
-        Duration::from_secs(30),
-        "the requested reset to finish",
-        || async {
-            let (_, _, rs, _) = db.status("wedgyp").await?;
-            (rs.starts_with("done:") && answered(&ans, "/wyp/cache") >= 1).then_some(())
-        },
+    db.exec(
+        "UPDATE lazy_wire_fire_rule SET reset_requested = '2026-04-05 06:07:08.123456' \
+         WHERE name = 'wedgyp'",
     )
     .await;
-    let cleared: Vec<u8> = db
-        .query("SELECT reset_requested FROM lazy_wire_fire_rule WHERE name = 'wedgyp'")
+    // Two seconds of it, held: the listing in flight is the run's own, so the request starts
+    // nothing of its own — no second listing goes out while the first is still out.
+    sleep_ms(2_000).await;
+    let mid = db.status("wedgyp").await.expect("the status row");
+    assert!(
+        mid.2.contains("running: step 1/2"),
+        "the request restarted the run whose prep step was in flight: {mid:?}"
+    );
+    assert_eq!(
+        mock.requests()
+            .iter()
+            .filter(|r| r.path == "/wyp/ids")
+            .count(),
+        1,
+        "a second listing went out while the first was still in flight: {:?}",
+        mock.requests()
+    );
+    mock.heal();
+    // The listing answers, the run it belonged to finishes its steps, and the request's own walk
+    // runs after it: the strays are listed and deleted once per walk.
+    wait_for(Duration::from_secs(30), "both walks to finish", || async {
+        let (_, _, rs, _) = db.status("wedgyp").await?;
+        (rs.starts_with("done:")
+            && answered(&ans, "/wyp/ids") == 2
+            && answered(&ans, "/wyp/cache") == 2)
+            .then_some(())
+    })
+    .await;
+    let asked: Vec<Option<String>> = db
+        .query(
+            "SELECT CAST(reset_requested AS CHAR) FROM lazy_wire_fire_rule \
+             WHERE name = 'wedgyp'",
+        )
         .await;
     assert_eq!(
-        cleared,
-        vec![0],
-        "the finished reset clears the flag it was asked with"
+        asked,
+        vec![Some("2026-04-05 06:07:08.123456".to_string())],
+        "lazywf wrote the operator's request stamp"
     );
     let reqs = mock.requests();
     assert!(
         reqs.iter()
-            .any(|r| r.path == "/wyp/strays" && r.body.contains("7")),
-        "the strays of the listing that answered were deleted: {reqs:?}"
+            .filter(|r| r.path == "/wyp/strays" && r.body.contains("7"))
+            .count()
+            >= 1,
+        "the strays of the listing that answered were never deleted: {reqs:?}"
     );
     inst.stop().await;
 }
 
-/// `reset_requested = 1` raised while the FINISHED run still waits for its clear: the run that
-/// consumed the operator's first request is over, `pending_clear` holds the `UPDATE … = 0` for
-/// the next housekeeping round, and a reload in that window must not answer the operator's NEW
-/// request with `request = reset_requested && !pending_clear` → false and then erase it. The
-/// window is widened to the clear's own retry: a trigger of the test's own schema refuses the
-/// engine's clear (the statement that drops the flag to 0 without touching any other column)
-/// while a gate row stands, so the finished run provably waits — the WARN names the refusal and
-/// the 5 s hold. In that window the flag goes down and up again (`vars` moving beside it, which
-/// is what tells the operator's writes apart from the engine's clear), and the raised-again
-/// request must run the steps once more before anything is cleared: the mock answers the step
-/// three times in the rule's life — first start, the requested run, and the request raised in
-/// the clear window — the row names the third run for what it is, and only it clears the flag.
+/// The stamp is the operator's ask, and it is its CHANGE that asks: writing the same literal
+/// back is a write that changes nothing and makes no row event, so it is not a second request.
+/// The test walks the three shapes: a first literal asks (the step is answered a second time,
+/// beside the first start's walk), the identical literal again asks for nothing (no third
+/// answer within the wait), and a NEW literal asks like the first (a third answer). Nothing in
+/// between is the engine's doing: it never writes the column, so the row still reads what was
+/// written. Reads red on main, which treated the column as a flag it cleared itself and asked
+/// nothing of a row it had already served.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_reset_requested_during_the_clear_window_runs_the_steps_again() {
+async fn writing_the_same_stamp_again_asks_for_nothing() {
     let root = need_db!();
-    let db = Db::fresh(&root, "swalwin").await;
+    let db = Db::fresh(&root, "sameshp").await;
+    db.exec("CREATE TABLE items (id INT PRIMARY KEY, title VARCHAR(50))")
+        .await;
+    db.exec("INSERT INTO items VALUES (1,'a')").await;
+    tables(&db).await;
+    let mock = Mock::start().await;
+    let ans = answer_log(&mock);
+    db.target("idx", "http", &mock.url(), None, "{}").await;
+    let steps = json!([{"once": true, "template": "DELETE /shp/cache HTTP/1.1\n\n"}]).to_string();
+    db.exec_params(
+        "INSERT INTO lazy_wire_fire_rule (name, target, template, reset_steps, debounce_ms) \
+         VALUES ('shp', 'idx', 'POST /shp/bulk HTTP/1.1\n\n{{join keys \",\"}}', ?, 100)",
+        (steps,),
+    )
+    .await;
+    db.trigger("shp", "items", Some("{{new.id}}"), None).await;
+    let inst = Instance::ready(config(&db, &[])).await;
+    wait_for(
+        Duration::from_secs(20),
+        "the first start's reset",
+        || async {
+            (answered(&ans, "/shp/cache") == 1
+                && db
+                    .status("shp")
+                    .await
+                    .is_some_and(|s| s.2.starts_with("done:")))
+            .then_some(())
+        },
+    )
+    .await;
+
+    let stamp = "2026-05-06 07:08:09.101112";
+    db.exec(&format!(
+        "UPDATE lazy_wire_fire_rule SET reset_requested = '{stamp}' WHERE name = 'shp'"
+    ))
+    .await;
+    wait_for(Duration::from_secs(20), "the requested reset", || async {
+        (answered(&ans, "/shp/cache") == 2).then_some(())
+    })
+    .await;
+    let asked: Vec<Option<String>> = db
+        .query(
+            "SELECT CAST(reset_requested AS CHAR) FROM lazy_wire_fire_rule \
+             WHERE name = 'shp'",
+        )
+        .await;
+    assert_eq!(
+        asked,
+        vec![Some(stamp.to_string())],
+        "the operator's stamp did not stand as written"
+    );
+
+    // The same literal again: ROW format makes no event for a row that did not change, and a
+    // value nobody changed asks for nothing.
+    db.exec(&format!(
+        "UPDATE lazy_wire_fire_rule SET reset_requested = '{stamp}' WHERE name = 'shp'"
+    ))
+    .await;
+    sleep_ms(2_000).await;
+    assert_eq!(
+        answered(&ans, "/shp/cache"),
+        2,
+        "a write of the same stamp ran the steps again ({})",
+        traffic(&mock, &ans)
+    );
+
+    // A new stamp is a new request: it is the change, not the value, that asks.
+    db.exec(
+        "UPDATE lazy_wire_fire_rule SET reset_requested = '2026-05-06 07:08:09.101113' \
+         WHERE name = 'shp'",
+    )
+    .await;
+    wait_for(
+        Duration::from_secs(20),
+        "the second requested reset",
+        || async { (answered(&ans, "/shp/cache") == 3).then_some(()) },
+    )
+    .await;
+    inst.stop().await;
+}
+
+/// An edit of the rule row that touches no stamp and no fingerprint member asks for nothing —
+/// the same no-event rule as any other row, read here for the column beside the stamp: writing
+/// `debounce_ms` (and nothing else) of a rule whose requested reset has just finished starts
+/// neither a walk nor a restart. An edit of the stamp itself asks; this is the negative half,
+/// which the old flag design could not state (any reload re-read the value and could act on
+/// it). Reads red on main for the same reason as the test above: main never ran the requested
+/// walk this test uses as its standing premise.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_edit_of_another_column_of_the_rule_row_asks_for_nothing() {
+    let root = need_db!();
+    let db = Db::fresh(&root, "edcol").await;
+    db.exec("CREATE TABLE items (id INT PRIMARY KEY, title VARCHAR(50))")
+        .await;
+    db.exec("INSERT INTO items VALUES (1,'a')").await;
+    tables(&db).await;
+    let mock = Mock::start().await;
+    let ans = answer_log(&mock);
+    db.target("idx", "http", &mock.url(), None, "{}").await;
+    let steps = json!([{"once": true, "template": "DELETE /eco/cache HTTP/1.1\n\n"}]).to_string();
+    db.exec_params(
+        "INSERT INTO lazy_wire_fire_rule (name, target, template, reset_steps, debounce_ms) \
+         VALUES ('eco', 'idx', 'POST /eco/bulk HTTP/1.1\n\n{{join keys \",\"}}', ?, 100)",
+        (steps,),
+    )
+    .await;
+    db.trigger("eco", "items", Some("{{new.id}}"), None).await;
+    let inst = Instance::ready(config(&db, &[])).await;
+    wait_for(
+        Duration::from_secs(20),
+        "the first start's reset",
+        || async { (answered(&ans, "/eco/cache") == 1).then_some(()) },
+    )
+    .await;
+    db.exec(
+        "UPDATE lazy_wire_fire_rule SET reset_requested = '2026-06-07 08:09:10.111213' \
+         WHERE name = 'eco'",
+    )
+    .await;
+    wait_for(Duration::from_secs(20), "the requested reset", || async {
+        (answered(&ans, "/eco/cache") == 2
+            && db
+                .status("eco")
+                .await
+                .is_some_and(|s| s.2.starts_with("done:")))
+        .then_some(())
+    })
+    .await;
+
+    // The edit that asks nothing: another column of the same row. Two seconds of it, and the
+    // step went out for the two walks and no more.
+    db.exec("UPDATE lazy_wire_fire_rule SET debounce_ms = 1500 WHERE name = 'eco'")
+        .await;
+    sleep_ms(2_000).await;
+    assert_eq!(
+        answered(&ans, "/eco/cache"),
+        2,
+        "an edit of the rule's other column started a reset ({})",
+        traffic(&mock, &ans)
+    );
+    let (_, _, rs, _) = db.status("eco").await.expect("the status row");
+    assert!(
+        rs.starts_with("done:"),
+        "the edit of another column restarted or re-raised the reset: {rs:?}"
+    );
+    let asked: Vec<Option<String>> = db
+        .query(
+            "SELECT CAST(reset_requested AS CHAR) FROM lazy_wire_fire_rule \
+             WHERE name = 'eco'",
+        )
+        .await;
+    assert_eq!(
+        asked,
+        vec![Some("2026-06-07 08:09:10.111213".to_string())],
+        "the stamp moved under an edit that did not touch it"
+    );
+    inst.stop().await;
+}
+
+/// The request rides the binlog, so an ask written while the engine is down is not lost: the
+/// next start replays the row event and serves it like one made live — one walk, from step 1
+/// (the row still says `done:` from the first start; a done row carries no run and no boot
+/// acts on the stamp's value, so it is the replayed event that starts this walk and nothing
+/// else). A SECOND restart after it starts nothing new: the first start's position had passed
+/// the request event while the run was walking, so the replay window does not reach it, and a
+/// column the engine never wrote says only when the operator asked. The third child proves it
+/// is alive and not asleep: a key written after its start reaches the target. Reads red on
+/// main, whose boot read the flag's value and could start a reset from the row alone.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_stamp_written_while_stopped_is_served_at_start_and_not_again() {
+    let root = need_db!();
+    let db = Db::fresh(&root, "stamps").await;
+    db.exec("CREATE TABLE items (id INT PRIMARY KEY, title VARCHAR(50))")
+        .await;
+    db.exec("INSERT INTO items VALUES (1,'a')").await;
+    tables(&db).await;
+    let mock = Mock::start().await;
+    let ans = answer_log(&mock);
+    db.target("idx", "http", &mock.url(), None, "{}").await;
+    let steps = json!([{"once": true, "template": "DELETE /stp/cache HTTP/1.1\n\n"}]).to_string();
+    db.exec_params(
+        "INSERT INTO lazy_wire_fire_rule (name, target, template, reset_steps, debounce_ms) \
+         VALUES ('stp', 'idx', 'POST /stp/bulk HTTP/1.1\n\n{{join keys \",\"}}', ?, 100)",
+        (steps,),
+    )
+    .await;
+    db.trigger("stp", "items", Some("{{new.id}}"), None).await;
+    let inst = Instance::ready(config(&db, &[])).await;
+    wait_for(
+        Duration::from_secs(20),
+        "the first start's reset",
+        || async {
+            (answered(&ans, "/stp/cache") == 1
+                && db
+                    .status("stp")
+                    .await
+                    .is_some_and(|s| s.2.starts_with("done:")))
+            .then_some(())
+        },
+    )
+    .await;
+    inst.quiet().await;
+    inst.stop().await;
+
+    // The ask goes in with nobody reading it.
+    db.exec(
+        "UPDATE lazy_wire_fire_rule SET reset_requested = '2026-07-08 09:10:11.121314' \
+         WHERE name = 'stp'",
+    )
+    .await;
+
+    let inst = Instance::ready(config(&db, &[])).await;
+    wait_for(Duration::from_secs(25), "the replayed request", || async {
+        (answered(&ans, "/stp/cache") == 2
+            && db
+                .status("stp")
+                .await
+                .is_some_and(|s| s.2.starts_with("done:")))
+        .then_some(())
+    })
+    .await;
+    inst.quiet().await;
+    inst.stop().await;
+
+    let inst = Instance::ready(config(&db, &[])).await;
+    // Alive: a key after this start is delivered.
+    db.exec("INSERT INTO items VALUES (2,'b')").await;
+    db.tick().await;
+    wait_for(
+        Duration::from_secs(20),
+        "the live key after the third start",
+        || async {
+            (fired(&mock.requests(), "/stp/bulk").contains(&"2".to_string())).then_some(())
+        },
+    )
+    .await;
+    // And not a third walk: the request event sits below the position the second child
+    // saved, so this boot never reads it, and the boot does not read the column.
+    sleep_ms(2_000).await;
+    assert_eq!(
+        answered(&ans, "/stp/cache"),
+        2,
+        "a restart replayed (or re-acted on) a request its position had already passed ({})",
+        traffic(&mock, &ans)
+    );
+    let (_, _, rs, _) = db.status("stp").await.expect("the status row");
+    assert!(
+        rs.starts_with("done:"),
+        "the third boot took up a reset: {rs:?}"
+    );
+    let asked: Vec<Option<String>> = db
+        .query(
+            "SELECT CAST(reset_requested AS CHAR) FROM lazy_wire_fire_rule \
+             WHERE name = 'stp'",
+        )
+        .await;
+    assert_eq!(
+        asked,
+        vec![Some("2026-07-08 09:10:11.121314".to_string())],
+        "lazywf wrote the operator's request stamp"
+    );
+    inst.stop().await;
+}
+
+/// The engine reads its config tables and never writes them: an account granted SELECT alone on
+/// `lazy_wire_fire_rule`, `lazy_wire_fire_target` and `lazy_wire_fire_trigger` (and what the
+/// rest of its job needs — the status and fence rows, the watched tables, replication) runs a
+/// requested reset end to end. Under the old design this account could not finish one: the
+/// housekeeping clear was an `UPDATE` of the rule table, and its refusal was the WARN this test
+/// asserts never comes. The requested walk answers its step, the rule keeps firing, the row
+/// reads `done:`, and the stamp stands as the root account wrote it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_select_only_grant_on_the_config_tables_runs_a_reset() {
+    let root = need_db!();
+    let db = Db::fresh(&root, "solo").await;
     shop(&db).await;
     let mock = Mock::start().await;
     let ans = answer_log(&mock);
     db.target("hook", "http", &mock.url(), None, "{}").await;
-    let steps = json!([{"once": true, "template": "DELETE /scache HTTP/1.1\n\n"}]).to_string();
+    let steps = json!([{"once": true, "template": "DELETE /solo/cache HTTP/1.1\n\n"}]).to_string();
     db.exec_params(
         "INSERT INTO lazy_wire_fire_rule (name, target, template, reset_steps, debounce_ms) \
-         VALUES ('swal', 'hook', 'POST /sw HTTP/1.1\n\n{{join keys \",\"}}', ?, 100)",
+         VALUES ('solo', 'hook', 'POST /solo/bulk HTTP/1.1\n\n{{join keys \",\"}}', ?, 100)",
         (steps,),
     )
     .await;
-    db.trigger("swal", "orders", Some("{{new.id}}"), None).await;
+    db.trigger("solo", "orders", Some("{{new.id}}"), None).await;
+
+    // The engine account, granted table by table (a database-level grant cannot be carved out
+    // by a table REVOKE): SELECT alone on the three config tables, everything else it owes its
+    // job on the rest.
+    let user = "lwf_solo";
+    let mariadb = {
+        let mut c = db.conn().await;
+        let v: String = c.query_first("SELECT VERSION()").await.unwrap().unwrap();
+        quit(c).await;
+        v.contains("MariaDB")
+    };
+    db.exec(&format!("DROP USER IF EXISTS '{user}'@'%'")).await;
+    db.exec(&format!(
+        "CREATE USER '{user}'@'%' IDENTIFIED BY 'solo-pw-1'"
+    ))
+    .await;
+    db.exec(&format!(
+        "GRANT REPLICATION SLAVE, REPLICATION CLIENT{} ON *.* TO '{user}'@'%'",
+        if mariadb { ", BINLOG MONITOR" } else { "" }
+    ))
+    .await;
+    db.exec(&format!(
+        "GRANT CREATE ON `{}`.* TO '{user}'@'%'",
+        db.schema
+    ))
+    .await;
+    db.exec("CREATE TABLE IF NOT EXISTS `lazy_wire_fire_fence` (`id` VARCHAR(64) NOT NULL PRIMARY KEY, `n` BIGINT UNSIGNED NOT NULL) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4")
+        .await;
+    for t in [
+        "lazy_wire_fire_status",
+        "lazy_wire_fire_fence",
+        "customers",
+        "orders",
+        "order_tags",
+    ] {
+        db.exec(&format!(
+            "GRANT SELECT, INSERT, UPDATE, DELETE ON `{}`.`{t}` TO '{user}'@'%'",
+            db.schema
+        ))
+        .await;
+    }
+    for t in [
+        "lazy_wire_fire_target",
+        "lazy_wire_fire_rule",
+        "lazy_wire_fire_trigger",
+    ] {
+        db.exec(&format!(
+            "GRANT SELECT ON `{}`.`{t}` TO '{user}'@'%'",
+            db.schema
+        ))
+        .await;
+    }
+    let (scheme, rest) = root.split_once("://").unwrap();
+    let host = rest.rsplit_once('@').map_or(rest, |(_, h)| h);
+    let edb = Db {
+        schema: db.schema.clone(),
+        dsn: format!(
+            "{scheme}://{user}:solo-pw-1@{host}/{}?prefer_socket=false",
+            db.schema
+        ),
+    };
+
+    let inst = Instance::ready(config(&edb, &[])).await;
+    wait_for(
+        Duration::from_secs(25),
+        "the first start's reset",
+        || async {
+            (answered(&ans, "/solo/cache") == 1
+                && db
+                    .status("solo")
+                    .await
+                    .is_some_and(|s| s.2.starts_with("done:")))
+            .then_some(())
+        },
+    )
+    .await;
+
+    // The operator (the root account) asks, and the SELECT-only engine serves it.
+    db.exec(
+        "UPDATE lazy_wire_fire_rule SET reset_requested = '2026-08-09 10:11:12.131415' \
+         WHERE name = 'solo'",
+    )
+    .await;
+    wait_for(Duration::from_secs(25), "the requested reset", || async {
+        (answered(&ans, "/solo/cache") == 2
+            && db
+                .status("solo")
+                .await
+                .is_some_and(|s| s.2.starts_with("done:")))
+        .then_some(())
+    })
+    .await;
+    // The rule keeps firing under the same grants.
+    db.exec("INSERT INTO customers VALUES (1, 'ann')").await;
+    db.exec("INSERT INTO orders VALUES (7, 1, 'new', 7)").await;
+    db.tick().await;
+    wait_for(Duration::from_secs(20), "a key after the reset", || async {
+        (fired(&mock.requests(), "/solo/bulk").contains(&"7".to_string())).then_some(())
+    })
+    .await;
+    // No statement of the engine's ever touched the config tables: nothing was refused, for
+    // nothing needed asking. Attributed by the account — the only one this test created.
+    let denied = warn_lines(&[user, "denied"]);
+    assert!(
+        denied.is_empty(),
+        "the engine asked a config-table write its grants refuse: {denied:?}"
+    );
+    let asked: Vec<Option<String>> = db
+        .query(
+            "SELECT CAST(reset_requested AS CHAR) FROM lazy_wire_fire_rule \
+             WHERE name = 'solo'",
+        )
+        .await;
+    assert_eq!(
+        asked,
+        vec![Some("2026-08-09 10:11:12.131415".to_string())],
+        "lazywf wrote the operator's request stamp"
+    );
+    inst.stop().await;
+    db.exec(&format!("DROP USER IF EXISTS '{user}'@'%'")).await;
+}
+
+/// An install older than 0.4.0: the rule table was created when `reset_requested` was the
+/// engine's own `TINYINT` flag, and `CREATE TABLE IF NOT EXISTS` never changes an existing
+/// column. The boot names the `ALTER` that migrates it — one ERROR, once per process, whatever
+/// the number of starts — and refuses nothing: the engine runs, and a `0`→`1` flip is a change
+/// of the column like any other, so the un-migrated install still requests its reset. The
+/// engine still never writes the column: the `1` stands after the finished walk (which is
+/// itself the half that reads red on main — main cleared the flag to 0 and logged no ERROR).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_legacy_tinyint_column_is_named_once_and_still_requests() {
+    let root = need_db!();
+    let db = Db::fresh(&root, "legacy").await;
+    db.exec("CREATE TABLE customers (id INT PRIMARY KEY, name VARCHAR(50))")
+        .await;
+    db.exec("CREATE TABLE orders (id INT PRIMARY KEY, customer_id INT, status VARCHAR(20), total DECIMAL(10,2))").await;
+    db.exec("CREATE TABLE order_tags (order_id INT, tag VARCHAR(20), PRIMARY KEY (order_id, tag))")
+        .await;
+    // The pre-0.4.0 rule table, verbatim, before the engine (or `tables`) ever sees the schema:
+    // `ensure` finds the table standing and creates nothing over it.
+    db.exec(
+        "CREATE TABLE `lazy_wire_fire_rule` (
+  `name` VARCHAR(191) NOT NULL,
+  `enabled` TINYINT(1) NOT NULL DEFAULT 1,
+  `target` VARCHAR(191) NOT NULL,
+  `selects` MEDIUMTEXT NULL,
+  `snapshot_keys_sql` MEDIUMTEXT NULL,
+  `template` MEDIUMTEXT NOT NULL,
+  `fire_per` VARCHAR(8) NOT NULL DEFAULT 'batch',
+  `batch_max_keys` INT UNSIGNED NULL,
+  `batch_max_bytes` INT UNSIGNED NULL,
+  `debounce_ms` INT UNSIGNED NOT NULL DEFAULT 1000,
+  `max_delay_ms` INT UNSIGNED NOT NULL DEFAULT 5000,
+  `reset_steps` MEDIUMTEXT NULL,
+  `reset_requested` TINYINT(1) NOT NULL DEFAULT 0,
+  `vars` TEXT NULL,
+  PRIMARY KEY (`name`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin",
+    )
+    .await;
+    tables(&db).await;
+    let mock = Mock::start().await;
+    let ans = answer_log(&mock);
+    db.target("hook", "http", &mock.url(), None, "{}").await;
+    let steps = json!([{"once": true, "template": "DELETE /leg/cache HTTP/1.1\n\n"}]).to_string();
+    db.exec_params(
+        "INSERT INTO lazy_wire_fire_rule (name, target, template, reset_steps, debounce_ms) \
+         VALUES ('leg', 'hook', 'POST /leg/bulk HTTP/1.1\n\n{{join keys \",\"}}', ?, 100)",
+        (steps,),
+    )
+    .await;
+    db.trigger("leg", "orders", Some("{{new.id}}"), None).await;
+    let base = warn_lines(&["still the old TINYINT flag"]).len();
+    assert_eq!(
+        base, 0,
+        "a line of the legacy check was in the log before this test started"
+    );
+
     let inst = Instance::ready(config(&db, &[])).await;
     wait_for(
         Duration::from_secs(20),
-        "the first-start reset to finish",
+        "the first start's reset",
         || async {
-            let (_, _, rs, _) = db.status("swal").await?;
-            (rs.starts_with("done:") && answered(&ans, "/scache") == 1).then_some(())
+            (answered(&ans, "/leg/cache") == 1
+                && db
+                    .status("leg")
+                    .await
+                    .is_some_and(|s| s.2.starts_with("done:")))
+            .then_some(())
         },
     )
     .await;
-    // The clear holds: while a row stands in `lwf_clear_gate`, an UPDATE that drops
-    // `reset_requested` to 0 without touching `vars` — the engine's clear and nothing else in
-    // this schema writes like that — is refused. The operator's writes below move `vars` beside
-    // the flag, so the gate lets the request through and holds back only the erase.
-    db.exec("CREATE TABLE lwf_clear_gate (n INT)").await;
-    db.exec(
-        "CREATE TRIGGER lwf_gate_clear BEFORE UPDATE ON lazy_wire_fire_rule FOR EACH ROW \
-         BEGIN IF NEW.reset_requested = 0 AND OLD.vars <=> NEW.vars \
-                   AND EXISTS (SELECT 1 FROM lwf_clear_gate) THEN \
-                SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'lwf-test: the clear is held'; \
-            END IF; END",
-    )
-    .await;
-    // The requested run: raised on a live engine, and its only step then frozen unanswered —
-    // the gate above already stands armed, so the clear cannot slip through before it is tried.
-    mock.hold_after(0);
-    db.exec("UPDATE lazy_wire_fire_rule SET reset_requested = 1 WHERE name = 'swal'")
-        .await;
-    wait_for(
+    // One ERROR naming the statement the migration is, and the promise that the old shape
+    // still works until it is run.
+    let line = wait_for(
         Duration::from_secs(20),
-        "the requested reset to stand at its step",
+        "the ERROR naming the ALTER",
         || async {
-            let (_, _, rs, _) = db.status("swal").await?;
-            (rs.contains("running: step 1/1") && rs.contains(": reset_requested")).then_some(())
+            let l = warn_lines(&["still the old TINYINT flag"]);
+            (l.len() == base + 1).then(|| l[0].clone())
         },
     )
     .await;
-    // THE premise, proven: the step is in flight, not answered — the run below finishes only
-    // when the mock lets that send through again.
-    assert_eq!(
-        answered(&ans, "/scache"),
-        1,
-        "the requested run's step had been answered: it was not in flight ({})",
-        traffic(&mock, &ans)
-    );
-    db.exec("INSERT INTO lwf_clear_gate VALUES (1)").await;
-    let base = warn_lines(&["swal", "clearing reset_requested", "retrying in 5 s"]).len();
-    // The step goes out again and is answered: the run finishes, `pending_clear` stands, and
-    // the housekeeping clear hits the gate.
-    mock.heal();
-    wait_for(
-        Duration::from_secs(20),
-        "the finished run's clear to be refused (and held for its 5 s retry)",
-        || async {
-            (warn_lines(&["swal", "clearing reset_requested", "retrying in 5 s"]).len() > base)
-                .then_some(())
-        },
-    )
-    .await;
-    // THE other half of the premise: the run the clear serves is finished and the flag it was
-    // asked with still stands — the operator's new request now lands in that window. (The row
-    // says done on the next persist, which is what this waits for; the clear's 5 s hold gives
-    // the raise room to land inside the window.)
-    let (f0, p0, _, _) = db.status("swal").await.expect("the status row");
-    wait_for(
-        Duration::from_secs(10),
-        "the finished run to be reported done",
-        || async {
-            let (_, _, rs, _) = db.status("swal").await?;
-            (rs.starts_with("done:")).then_some(())
-        },
-    )
-    .await;
-    let held: Vec<u8> = db
-        .query("SELECT reset_requested FROM lazy_wire_fire_rule WHERE name = 'swal'")
-        .await;
-    assert_eq!(
-        held,
-        vec![1],
-        "the flag was cleared even though the clear is refused"
-    );
-    db.exec("UPDATE lazy_wire_fire_rule SET reset_requested = 0, vars = '{\"rearm\":1}' WHERE name = 'swal'")
-        .await;
-    db.exec("UPDATE lazy_wire_fire_rule SET reset_requested = 1, vars = '{\"rearm\":2}' WHERE name = 'swal'")
-        .await;
-    db.exec("DELETE FROM lwf_clear_gate").await;
-    // The raised-again request must run the steps once more: its run freezes on its step (it
-    // is held by the mock below), and the row must name it for what it is — a request raised
-    // while the finished run was still waiting to clear. Polled with the evidence in hand
-    // because THIS is the assertion the bug fails: the flag ends 0, the steps ran once in the
-    // rule's life, and no second reset ever came.
-    mock.hold_after(0);
-    let mut seen = String::new();
-    let mut second = false;
-    for _ in 0..60 {
-        let row = db.status("swal").await;
-        seen = row.map(|r| r.2).unwrap_or_default();
-        if (seen.starts_with("pending:") || seen.starts_with("running:"))
-            && seen.contains("raised again")
-        {
-            second = true;
-            break;
-        }
-        sleep_ms(500).await;
-    }
     assert!(
-        second,
-        "the `reset_requested = 1` raised while the finished run waited to clear was swallowed: \
-         the clear erased it and no second reset ran. reset_state {seen:?}, position \
-         {f0}:{p0}, answered so far {}",
-        traffic(&mock, &ans)
+        line.contains("ALTER TABLE") && line.contains("DATETIME(6) NULL"),
+        "the ERROR did not name the migration statement: {line}"
     );
-    assert_eq!(
-        answered(&ans, "/scache"),
-        2,
-        "the step was answered beyond the first start and the requested run while the second \
-         reset still stands frozen ({})",
-        traffic(&mock, &ans)
-    );
-    // Let it through: the second reset finishes, and only now may the flag go.
-    mock.heal();
+
+    // Un-migrated, it still works: the `0`→`1` flip changes the column's value and is read as
+    // the request it now is.
+    db.exec("UPDATE lazy_wire_fire_rule SET reset_requested = 1 WHERE name = 'leg'")
+        .await;
     wait_for(
-        Duration::from_secs(30),
-        "the raised-again reset to finish and clear the flag",
-        || async {
-            let (_, _, rs, _) = db.status("swal").await?;
-            if !rs.starts_with("done:") || answered(&ans, "/scache") != 3 {
-                return None;
-            }
-            let mut c = db.conn().await;
-            let r: Option<i8> = c
-                .exec_first(
-                    "SELECT reset_requested FROM lazy_wire_fire_rule WHERE name = 'swal'",
-                    (),
-                )
-                .await
-                .unwrap();
-            quit(c).await;
-            (r == Some(0)).then_some(())
-        },
+        Duration::from_secs(20),
+        "the legacy flip to request its reset",
+        || async { (answered(&ans, "/leg/cache") == 2).then_some(()) },
     )
     .await;
+    let flags: Vec<u8> = db
+        .query("SELECT reset_requested FROM lazy_wire_fire_rule WHERE name = 'leg'")
+        .await;
     assert_eq!(
-        answered(&ans, "/scache"),
-        3,
-        "the step ran once for the first start, once for the requested run and once for the \
-         request raised in the clear window ({})",
-        traffic(&mock, &ans)
+        flags,
+        vec![1],
+        "the engine wrote the operator's flag as it did under the old design"
     );
-    // And the rule still works.
-    db.exec("INSERT INTO customers VALUES (1, 'Ann')").await;
-    db.exec("INSERT INTO orders VALUES (4, 1, 'new', 4)").await;
-    let after = binlog_end(&db).await;
+
+    // The naming is once per process, not once per start: a second boot of the same legacy
+    // install adds no line.
+    inst.quiet().await;
+    inst.stop().await;
+    let inst = Instance::ready(config(&db, &[])).await;
+    wait_for(
+        Duration::from_secs(20),
+        "the second boot to be ready",
+        || async { inst.health.is_ready().then_some(()) },
+    )
+    .await;
+    db.exec("INSERT INTO customers VALUES (1, 'ann')").await;
+    db.exec("INSERT INTO orders VALUES (7, 1, 'new', 7)").await;
     db.tick().await;
     wait_for(
         Duration::from_secs(20),
-        "the rule firing after the second reset",
+        "the second boot to be live",
         || async {
-            let (f, p, _, _) = db.status("swal").await?;
-            (fired(&mock.requests(), "/sw").contains(&"4".to_string()) && (f, p) >= after)
-                .then_some(())
+            (fired(&mock.requests(), "/leg/bulk").contains(&"7".to_string())).then_some(())
         },
     )
     .await;
+    assert_eq!(
+        warn_lines(&["still the old TINYINT flag"]).len(),
+        base + 1,
+        "the legacy check named its ALTER again on the second start"
+    );
     inst.stop().await;
 }
 
 /// A rule disabled while one of its reset steps is in flight and enabled again: the removal
-/// drops the `RuleState` — the run with it — and `add_rule` starts nothing for a row that does
-/// not carry `reset_requested`, so the reset the engine was half-way through dies until a
-/// process restart (which resumes exactly this from the saved `reset_state`). The re-add must
-/// resume it the way the restart does: step 1 arrives and is ANSWERED a second time (the
+/// drops the `RuleState` — the run with it — so the reset the engine was half-way through dies
+/// unless the re-add takes it back up. `add_rule`'s carry-over arm reads the saved
+/// `reset_state` (`unfinished_reset`), exactly like `choose_start` does after a process
+/// restart, and must resume the run here too: step 1 arrives and is ANSWERED a second time (the
 /// first-start run had left it behind and died on step 2, whose send the mock never answered),
 /// the row names the resumed run as such, and the reset ends done. That the reload really
 /// processed the disable — the premise that the re-add is a fresh `add_rule` and not a rule
@@ -15860,215 +16255,6 @@ async fn a_re_enabled_rule_resumes_the_reset_it_died_on() {
         },
     )
     .await;
-    inst.stop().await;
-}
-
-/// The same window with two rules in it. `ncswa` and `ncswb` both finish a requested reset and
-/// both wait on a held clear; the operator then asks AGAIN of one of them alone (`ncswb`, 0 → 1
-/// with `vars` moving beside it, which is what tells an operator's write apart from the engine's
-/// clear). What the clear must not erase is the request the RULE's OWN row still carries: `ncswb`
-/// runs its steps once more and clears its flag, while `ncswa` — whose row said nothing — is
-/// cleared untouched, its step answered exactly the twice it was before (first start and the
-/// requested run) and its row `done`, never "raised again". A mark that followed every write of
-/// the rule table would re-send `ncswa`'s whole snapshot for a request it was never asked for.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_clear_window_marks_only_the_rule_whose_row_asked() {
-    let root = need_db!();
-    let db = Db::fresh(&root, "nocros").await;
-    shop(&db).await;
-    let mock = Mock::start().await;
-    let ans = answer_log(&mock);
-    db.target("hook", "http", &mock.url(), None, "{}").await;
-    let stepa = json!([{"once": true, "template": "DELETE /reset-a HTTP/1.1\n\n"}]).to_string();
-    let stepb = json!([{"once": true, "template": "DELETE /reset-b HTTP/1.1\n\n"}]).to_string();
-    db.exec_params(
-        "INSERT INTO lazy_wire_fire_rule (name, target, template, reset_steps, debounce_ms) \
-         VALUES ('ncswa', 'hook', 'POST /fire-a HTTP/1.1\n\n{{join keys \",\"}}', ?, 100)",
-        (stepa,),
-    )
-    .await;
-    db.exec_params(
-        "INSERT INTO lazy_wire_fire_rule (name, target, template, reset_steps, debounce_ms) \
-         VALUES ('ncswb', 'hook', 'POST /fire-b HTTP/1.1\n\n{{join keys \",\"}}', ?, 100)",
-        (stepb,),
-    )
-    .await;
-    db.trigger("ncswa", "orders", Some("{{new.id}}"), None)
-        .await;
-    db.trigger("ncswb", "orders", Some("{{new.id}}"), None)
-        .await;
-    let inst = Instance::ready(config(&db, &[])).await;
-    wait_for(
-        Duration::from_secs(20),
-        "both first-start resets to finish",
-        || async {
-            let (_, _, ra, _) = db.status("ncswa").await?;
-            let (_, _, rb, _) = db.status("ncswb").await?;
-            (ra.starts_with("done:")
-                && rb.starts_with("done:")
-                && answered(&ans, "/reset-a") == 1
-                && answered(&ans, "/reset-b") == 1)
-                .then_some(())
-        },
-    )
-    .await;
-    // The clear holds for both rules: dropping the flag to 0 without touching `vars` is what the
-    // engine's clear does and nothing else in this schema writes like that.
-    db.exec("CREATE TABLE lwf_clear_gate (n INT)").await;
-    db.exec(
-        "CREATE TRIGGER lwf_gate_clear BEFORE UPDATE ON lazy_wire_fire_rule FOR EACH ROW \
-         BEGIN IF NEW.reset_requested = 0 AND OLD.vars <=> NEW.vars \
-                   AND EXISTS (SELECT 1 FROM lwf_clear_gate) THEN \
-                SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'lwf-test: the clear is held'; \
-            END IF; END",
-    )
-    .await;
-    // One requested run each, both frozen on their step; then the gate stands and both steps go
-    // out together, so both runs finish into a held clear.
-    mock.hold_after(0);
-    db.exec("UPDATE lazy_wire_fire_rule SET reset_requested = 1 WHERE name IN ('ncswa', 'ncswb')")
-        .await;
-    wait_for(
-        Duration::from_secs(20),
-        "both requested resets to stand at their step",
-        || async {
-            let (_, _, ra, _) = db.status("ncswa").await?;
-            let (_, _, rb, _) = db.status("ncswb").await?;
-            (ra.contains("running: step 1/1") && rb.contains("running: step 1/1")).then_some(())
-        },
-    )
-    .await;
-    assert_eq!(
-        answered(&ans, "/reset-a"),
-        1,
-        "ncswa's step had been answered: it was not in flight ({})",
-        traffic(&mock, &ans)
-    );
-    assert_eq!(
-        answered(&ans, "/reset-b"),
-        1,
-        "ncswb's step had been answered: it was not in flight ({})",
-        traffic(&mock, &ans)
-    );
-    db.exec("INSERT INTO lwf_clear_gate VALUES (1)").await;
-    let base_a = warn_lines(&["ncswa", "clearing reset_requested", "retrying in 5 s"]).len();
-    let base_b = warn_lines(&["ncswb", "clearing reset_requested", "retrying in 5 s"]).len();
-    mock.heal();
-    wait_for(
-        Duration::from_secs(20),
-        "both finished runs' clears to be refused (and held for their 5 s retry)",
-        || async {
-            (warn_lines(&["ncswa", "clearing reset_requested", "retrying in 5 s"]).len() > base_a
-                && warn_lines(&["ncswb", "clearing reset_requested", "retrying in 5 s"]).len()
-                    > base_b)
-                .then_some(())
-        },
-    )
-    .await;
-    // THE premise: both runs are finished and the flags they were asked with still stand, so the
-    // operator's new request lands in the window — and it names one of the two rules.
-    wait_for(
-        Duration::from_secs(10),
-        "both finished runs to be reported done",
-        || async {
-            let (_, _, ra, _) = db.status("ncswa").await?;
-            let (_, _, rb, _) = db.status("ncswb").await?;
-            (ra.starts_with("done:") && rb.starts_with("done:")).then_some(())
-        },
-    )
-    .await;
-    for n in ["ncswa", "ncswb"] {
-        let held: Vec<u8> = db
-            .query(&format!(
-                "SELECT reset_requested FROM lazy_wire_fire_rule WHERE name = '{n}'"
-            ))
-            .await;
-        assert_eq!(
-            held,
-            vec![1],
-            "the flag of {n} was cleared though its clear is refused"
-        );
-    }
-    // The ask names `ncswb` alone; the gate goes, so both clears are tried again. `ncswb`'s
-    // second run is frozen on its step, which is what makes it provable a second run at all.
-    db.exec("UPDATE lazy_wire_fire_rule SET reset_requested = 0, vars = '{\"rearm\":1}' WHERE name = 'ncswb'")
-        .await;
-    db.exec("UPDATE lazy_wire_fire_rule SET reset_requested = 1, vars = '{\"rearm\":2}' WHERE name = 'ncswb'")
-        .await;
-    mock.hold_after(0);
-    db.exec("DELETE FROM lwf_clear_gate").await;
-    let mut seen_b = String::new();
-    let mut again = false;
-    for _ in 0..60 {
-        seen_b = db.status("ncswb").await.map(|r| r.2).unwrap_or_default();
-        if (seen_b.starts_with("pending:") || seen_b.starts_with("running:"))
-            && seen_b.contains("raised again")
-        {
-            again = true;
-            break;
-        }
-        sleep_ms(500).await;
-    }
-    assert!(
-        again,
-        "the `reset_requested = 1` raised of ncswb while its finished run waited to clear was \
-         swallowed: reset_state {seen_b:?}, answered so far {}",
-        traffic(&mock, &ans)
-    );
-    // THE claim the over-broad mark fails: the rule whose row said nothing runs nothing again.
-    // Its step holds the two answers it had (first start and the requested run), and its own row
-    // is a finished one, not a run that was started for another rule's ask.
-    assert_eq!(
-        answered(&ans, "/reset-a"),
-        2,
-        "ncswa re-sent its reset for a request its row never made ({})",
-        traffic(&mock, &ans)
-    );
-    let (_, _, state_a, _) = db.status("ncswa").await.expect("the status row");
-    assert!(
-        !state_a.contains("raised again"),
-        "ncswa was reset for another rule's request: {state_a:?}"
-    );
-    // Both finish and both flags go: `ncswb`'s second run clears its own, `ncswa` is cleared once.
-    mock.heal();
-    wait_for(
-        Duration::from_secs(30),
-        "both resets done and both flags cleared",
-        || async {
-            let (_, _, ra, _) = db.status("ncswa").await?;
-            let (_, _, rb, _) = db.status("ncswb").await?;
-            if !ra.starts_with("done:")
-                || !rb.starts_with("done:")
-                || answered(&ans, "/reset-b") != 3
-            {
-                return None;
-            }
-            let mut c = db.conn().await;
-            let left: Option<i64> = c
-                .exec_first(
-                    "SELECT COUNT(*) FROM lazy_wire_fire_rule WHERE reset_requested <> 0",
-                    (),
-                )
-                .await
-                .unwrap();
-            quit(c).await;
-            (left == Some(0)).then_some(())
-        },
-    )
-    .await;
-    assert_eq!(
-        answered(&ans, "/reset-a"),
-        2,
-        "ncswa's step ran at its first start and its one requested run, and no further ({})",
-        traffic(&mock, &ans)
-    );
-    assert_eq!(
-        answered(&ans, "/reset-b"),
-        3,
-        "ncswb's step ran at its first start, its requested run and the request raised in the \
-         clear window ({})",
-        traffic(&mock, &ans)
-    );
     inst.stop().await;
 }
 
@@ -16241,146 +16427,6 @@ async fn a_failed_config_reload_retries_in_one_second() {
     db.exec(&format!("DROP USER IF EXISTS '{user}'@'%'")).await;
 }
 
-/// The `reset_requested = 0` of a finished reset, refused by the server: the WARN names the
-/// statement and the 5 s wait, the flag stays 1 through the wait (the retry is 5 s, not the 1 s
-/// the reload uses), and it clears on the next attempt once the table is back — with the reset
-/// itself already done and the engine otherwise healthy.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_failed_reset_requested_clear_waits_five_seconds() {
-    let root = need_db!();
-    let db = Db::fresh(&root, "clr5s").await;
-    shop(&db).await;
-    let mock = Mock::start().await;
-    mock.respond(|_| (200, "{}".into()));
-    db.target("hook", "http", &mock.url(), None, "{}").await;
-    let steps = json!([{"once": true, "template": "PURGE /ccache HTTP/1.1\n\n"}]).to_string();
-    db.exec_params(
-        "INSERT INTO lazy_wire_fire_rule (name, target, template, reset_steps, reset_requested, debounce_ms) \
-         VALUES ('crul', 'hook', 'POST /cr HTTP/1.1\n\n{{join keys \",\"}}', ?, 1, 100)",
-        (steps,),
-    )
-    .await;
-    db.trigger("crul", "orders", Some("{{new.id}}"), None).await;
-    // The reset's step is unanswered: the reset cannot finish, so the clear cannot be attempted
-    // before the table is taken away.
-    mock.hold_after(0);
-    let inst = Instance::ready(config(&db, &[])).await;
-    wait_for(Duration::from_secs(20), "the held reset step", || async {
-        (mock.requests().iter().any(|r| r.path == "/ccache")).then_some(())
-    })
-    .await;
-    db.exec("RENAME TABLE lazy_wire_fire_rule TO lazy_wire_fire_rule_off")
-        .await;
-    // The server refuses the clear with 1146, and that text names the table with this schema in
-    // front of it (`Table 'lwf_clr5s.lazy_wire_fire_rule' doesn't exist`): the schema is a needle
-    // the line really carries, so a matching line can only be this test's.
-    let w0 = warn_lines_in(&db, &["crul", "clearing reset_requested"]).len();
-    // Before this instant the clear cannot be attempted at all: the held step is answered only
-    // from here, the reset finishes on that answer, and the clear of the flag follows it. The
-    // engine arms its 5 s retry when the attempt is refused (`src/engine.rs:3483`) and honours it
-    // from there, so no attempt precedes this instant by 5 s — which makes it the one point the
-    // floor at the end of the test can be measured from.
-    let armed = std::time::Instant::now();
-    mock.heal();
-
-    // The reset finishes and the clear of the flag fails FOR the missing table.
-    wait_for(
-        Duration::from_secs(20),
-        "the clear failure named",
-        || async {
-            (!warn_lines_in(
-                &db,
-                &["crul", "clearing reset_requested", "retrying in 5 s"],
-            )
-            .is_empty())
-            .then_some(())
-        },
-    )
-    .await;
-    let warned = warn_lines_in(&db, &["crul", "clearing reset_requested"]);
-    assert!(
-        warned.iter().any(|l| l.contains("lazy_wire_fire_rule")),
-        "the clear failure does not name the statement's table: {warned:?}"
-    );
-    // Through the wait it is not retried (the flag is still 1, still only one WARN), and the
-    // reset that asked for it is finished.
-    sleep_ms(2000).await;
-    let now = warn_lines_in(&db, &["crul", "clearing reset_requested"]);
-    assert_eq!(
-        now.len(),
-        w0 + 1,
-        "the clear retried inside the 5 s wait: {now:?}"
-    );
-    let mut c = db.conn().await;
-    let held: Option<i8> = c
-        .exec_first(
-            "SELECT reset_requested FROM lazy_wire_fire_rule_off WHERE name = 'crul'",
-            (),
-        )
-        .await
-        .unwrap();
-    quit(c).await;
-    assert_eq!(
-        held,
-        Some(1),
-        "the flag was cleared while the table was gone"
-    );
-    let (_, _, rs, _) = db.status("crul").await.unwrap();
-    assert!(
-        rs.starts_with("done:") || rs.contains("running"),
-        "the reset that asked for the clear is not where it should be: {rs}"
-    );
-
-    // The table is back: the attempt that the 5 s timer holds does the clear the server refused.
-    db.exec("RENAME TABLE lazy_wire_fire_rule_off TO lazy_wire_fire_rule")
-        .await;
-    let restored = std::time::Instant::now();
-    wait_for(
-        Duration::from_secs(30),
-        "the flag cleared by the retry",
-        || async {
-            let mut c = db.conn().await;
-            let r: Option<i8> = c
-                .exec_first(
-                    "SELECT reset_requested FROM lazy_wire_fire_rule WHERE name = 'crul'",
-                    (),
-                )
-                .await
-                .unwrap();
-            quit(c).await;
-            (r == Some(0)).then_some(())
-        },
-    )
-    .await;
-    // The floor runs from `armed`, where the wait begins for the engine, and not from the rename
-    // above. That rename is DDL behind the retries the engine is making of the same schema, and a
-    // floor read from it measures the test's way back as much as the timer: it asks the queries and
-    // the lock to fit inside whatever of the 5 s they leave. On a loaded full-suite run they left
-    // 214 ms and the test failed a retry that had run exactly on its timer. Measured here, the gap
-    // from the refused attempt to the clear is 5.0-5.15 s and from `armed` 5.56-5.83 s (12 runs,
-    // an idle box), so this floor, 1.5 s under the shortest of them, still refuses a clear that
-    // came on the 1 s reload cadence instead of the 5 s one the WARN names.
-    let waited = armed.elapsed();
-    assert!(
-        waited >= Duration::from_secs(4),
-        "the clear did not wait for its timer: the flag was 0 {waited:?} after the reset could \
-         first have asked for it, and {:?} after the table came back, when the retry is 5 s",
-        restored.elapsed()
-    );
-    assert!(inst.health.is_ready(), "the engine died on the clear");
-    // The rule itself still works after all of that.
-    db.exec("INSERT INTO customers VALUES (1, 'Ann')").await;
-    db.exec("INSERT INTO orders VALUES (4, 1, 'new', 4)").await;
-    let after = binlog_end(&db).await;
-    db.tick().await;
-    wait_for(Duration::from_secs(20), "a key after the clear", || async {
-        let (af, ap, _, _) = db.status("crul").await?;
-        (fired(&mock.requests(), "/cr").contains(&"4".to_string()) && (af, ap) >= after)
-            .then_some(())
-    })
-    .await;
-    inst.stop().await;
-}
 // --------------------------------------------------------------------------- binlog continuity at restart
 //
 // The regions here are the ones the engine runs when the binlog it stored a position in is not
@@ -16410,7 +16456,10 @@ fn via(root: &str, proxy: std::net::SocketAddr, schema: &str) -> String {
     format!("{scheme}://{creds}@{proxy}/{schema}?prefer_socket=false")
 }
 
-/// One column of the instance (`*`) status row, as the engine wrote it.
+/// One column of the instance (`*`) status row, as the engine wrote it; empty for NULL. The nested
+/// `Option` is the shape `query_first` has: the outer one is "no such row", the inner one is the
+/// column's own NULL, and asking for `String` straight would panic on it — as it did on a server
+/// with GTIDs off, where the cursor column is legitimately empty.
 async fn star_column(db: &Db, column: &str) -> String {
     assert!(
         column
@@ -16419,14 +16468,33 @@ async fn star_column(db: &Db, column: &str) -> String {
         "not a column name: {column}"
     );
     let mut c = db.conn().await;
-    let v: Option<String> = c
+    let v: Option<Option<String>> = c
         .query_first(format!(
             "SELECT {column} FROM lazy_wire_fire_status WHERE rule = '*'"
         ))
         .await
         .unwrap();
     quit(c).await;
-    v.unwrap_or_default()
+    v.flatten().unwrap_or_default()
+}
+
+/// Whether the status table has the column, as the server itself answers (`information_schema`, the
+/// same question `model::ensure` asks before it considers the `ALTER`). A test that claims the tool
+/// never named a column it does not have proves it by that column still being absent afterwards:
+/// a statement that had named it would have failed the flush it was in, and a startup `ALTER` that
+/// had run would have made it exist.
+async fn cursor_column_exists(db: &Db) -> bool {
+    let mut c = db.conn().await;
+    let found: Option<String> = c
+        .query_first(
+            "SELECT COLUMN_NAME FROM information_schema.COLUMNS \
+             WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'lazy_wire_fire_status' \
+               AND COLUMN_NAME = 'binlog_cursor'",
+        )
+        .await
+        .unwrap();
+    quit(c).await;
+    found.is_some()
 }
 
 /// The server's own identity, the way the engine reads it (`SELECT CAST(@@server_uuid AS CHAR)`,
@@ -16660,8 +16728,13 @@ async fn a_saved_server_identity_that_is_not_this_server_starts_from_now() {
     db.exec("INSERT INTO orders VALUES (9, 1, 'new', 9)").await;
     db.exec("INSERT INTO customers VALUES (9, 'dan')").await;
     let other = "00000000-0000-0000-0000-00000000dead";
+    // The consumed set is cleared beside the identity: this test is the case where the new server
+    // has NOTHING to be verified against, which is the case that must go on starting from now
+    // exactly as it did before the set existed. The covered case — the same server under a new
+    // identity, set and all — is `a_covered_new_identity_resumes_by_gtid_and_no_rule_rebuilds`.
     db.exec(&format!(
-        "UPDATE lazy_wire_fire_status SET server_identity = '{other}' WHERE rule = '*'"
+        "UPDATE lazy_wire_fire_status SET server_identity = '{other}', binlog_cursor = NULL \
+         WHERE rule = '*'"
     ))
     .await;
     let base = warn_baselines(&["rule=idetc"], &["the server changed"]);
@@ -16742,6 +16815,726 @@ async fn a_saved_server_identity_that_is_not_this_server_starts_from_now() {
         );
     }
     inst.stop().await;
+}
+
+/// Whether this server can take part in a resume by GTID at all. MySQL/Percona need
+/// `gtid_mode=ON`: the `mysql80` CI variant runs with GTIDs off, every transaction in its binlog is
+/// anonymous, and there is no set for any server to cover — so a resume asked of it has nothing to
+/// decide. MariaDB carries GTIDs in the binlog by construction. A test whose subject is that resume
+/// `return`s here, the way the commit fence's test skips the servers it cannot run on; the reason is
+/// printed by this function, once, so the callers cannot word it four ways.
+async fn gtid_resume_available(db: &Db) -> bool {
+    let mut c = db.conn().await;
+    let version: String = c
+        .query_first("SELECT VERSION()")
+        .await
+        .unwrap()
+        .unwrap_or_default();
+    let mode: Option<String> = if version.contains("MariaDB") {
+        Some("ON".to_string())
+    } else {
+        c.query_first("SELECT @@GLOBAL.gtid_mode").await.unwrap()
+    };
+    quit(c).await;
+    let on = mode.as_deref() == Some("ON");
+    if !on {
+        eprintln!(
+            "skipping the GTID resume: this server runs with gtid_mode = {:?}, so its binlog \
+             carries no GTIDs for a new server's set to cover",
+            mode
+        );
+    }
+    on
+}
+
+/// The GTID set of a flavor this server has never heard of, in that flavor's own grammar, with the
+/// source id a refusal has to name: the not-covered half of the resume tests. A cursor the server
+/// cannot parse at all would also be refused, and for a different reason — what is being asked here
+/// is that the server's OWN answer says it never executed these transactions.
+async fn foreign_set(db: &Db) -> (String, String) {
+    let mut c = db.conn().await;
+    let version: String = c
+        .query_first("SELECT VERSION()")
+        .await
+        .unwrap()
+        .unwrap_or_default();
+    quit(c).await;
+    if version.contains("MariaDB") {
+        ("9-999999-1-5".to_string(), "9-999999".to_string())
+    } else {
+        (
+            "00000000-0000-0000-0000-00000000ffff:1-5".to_string(),
+            "00000000-0000-0000-0000-00000000ffff".to_string(),
+        )
+    }
+}
+
+/// The set a cursor text carries, out of its bracket: the `[g=…]` half of `file:pos[g=…]`.
+fn cursor_set(cursor: &str) -> String {
+    cursor
+        .split_once("[g=")
+        .map(|(_, rest)| rest.trim_end_matches(']').to_string())
+        .unwrap_or_default()
+}
+
+/// The source ids a set text names: what a transaction number belongs to, `uuid` on MySQL/Percona
+/// (`uuid:1-5`) and `domain-server` on MariaDB (`7-3-15`). Deliberately ignorant of the numbers,
+/// which is what makes it safe to ask of two texts read moments apart.
+fn set_sources(text: &str) -> std::collections::BTreeSet<String> {
+    text.split(',')
+        .map(|item| item.trim())
+        .filter(|item| !item.is_empty())
+        .map(|item| match item.split_once(':') {
+            // MariaDB's list has no colon: the domain and the server id are its first two fields.
+            Some((src, _)) => src.to_string(),
+            None => item.split('-').take(2).collect::<Vec<_>>().join("-"),
+        })
+        .collect()
+}
+
+/// The resume this plan exists for: the instance's saved position was written by another server —
+/// a promoted replica, a restored backup, a container that came back with a new uuid — and this
+/// server's own words say it holds every transaction the instance consumed. Then the rules keep
+/// their continuity: no reset steps, no `missing:` row, and the transactions the instance missed
+/// while it was down are read, not skipped.
+///
+/// The forged identity is the engine's own column, read back first (`real_identity`), so the
+/// comparison is between two values something actually set; everything else about the run is what
+/// the tool does by itself.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_covered_new_identity_resumes_by_gtid_and_no_rule_rebuilds() {
+    let root = need_db!();
+    let db = Db::fresh(&root, "gtidkeep").await;
+    if !gtid_resume_available(&db).await {
+        return; // printed by the helper: nothing to cover without GTIDs
+    }
+    shop(&db).await;
+    let mock = Mock::start().await;
+    pair_of_rules(&db, &mock, "gto", "gtc").await;
+    let log = answer_log(&mock);
+    // Everything the two rules' rows say before the forged restart, for the assertions afterwards
+    // to compare against: a resume must leave these as they were.
+    let t_first = server_now(&db).await;
+
+    let inst = Instance::ready(config(&db, &[])).await;
+    db.exec("INSERT INTO customers VALUES (1, 'ann')").await;
+    db.exec("INSERT INTO orders VALUES (1, 1, 'new', 1)").await;
+    wait_for(
+        Duration::from_secs(20),
+        "both rules before the restart",
+        || async {
+            (answered(&log, "/reset-gto") >= 1
+                && fired(&mock.requests(), "/gto") == ["1"]
+                && fired(&mock.requests(), "/gtc") == ["1"])
+            .then_some(())
+        },
+    )
+    .await;
+    inst.quiet().await;
+    // What the rule with no `reset_steps` says it lost BEFORE anything here forges an identity: the
+    // first start's own record, which the resume below has no reason to rewrite.
+    let lost_before = wait_for(
+        Duration::from_secs(25),
+        "gtc's row from the first start",
+        || async { status_row(&db, "gtc", &t_first).await.map(|r| r.2) },
+    )
+    .await;
+    // The instance row's cursor is the whole resume: the position AND the set of what was consumed
+    // at it, and `/status` shows an operator the same set. Both are read here, and what is asserted
+    // is what holds while the instance is LIVE: each names a set of this server's transactions, for
+    // the same source ids. Exact text equality is NOT asserted, and cannot be: the row carries the
+    // pair the last save believed together and the status shows the set as it stands NOW, and the
+    // set grows without the instance doing anything visible — the engine's own writes to
+    // `lazy_wire_fire_status` are transactions on this server, so an idle instance still consumes
+    // GTIDs. That the two come from ONE rendering (`Consumed::text`, the row through the cursor
+    // text and `/status` through the same string) is `saved_status_carries_the_same_text`'s claim,
+    // made where a server cannot move underneath it.
+    let (saved, shown) = wait_for(
+        Duration::from_secs(25),
+        "the instance row to carry a consumed set and /status to show one of the same sources",
+        || async {
+            let t = star_column(&db, "binlog_cursor").await;
+            let set = cursor_set(&t);
+            if set.is_empty() {
+                return None;
+            }
+            let s = inst.health.status();
+            let live = s["gtid"].as_str().unwrap_or_default().to_string();
+            (!live.is_empty() && set_sources(&live) == set_sources(&set)).then_some((t, s))
+        },
+    )
+    .await;
+    assert!(
+        saved.contains("[g=") && !cursor_set(&saved).is_empty(),
+        "the cursor carries no consumed set: {saved}"
+    );
+    assert_ne!(
+        shown["position"],
+        serde_json::Value::Null,
+        "an ordinary start on its own server names the position its set stands at: {shown}"
+    );
+    let real = real_identity(&db).await;
+    let reset_base = answered(&log, "/reset-gto");
+    inst.stop().await;
+
+    // Rows written while the engine is down. A resume by GTID READS them — the dump starts after
+    // the set, and a key the instance never read is a key the rules must still be told about. This
+    // is the opposite of the `starts_from_now` tests, and the difference is the set.
+    db.exec("INSERT INTO orders VALUES (9, 1, 'new', 9)").await;
+    db.exec("INSERT INTO customers VALUES (9, 'dan')").await;
+    let other = "00000000-0000-0000-0000-00000000dead";
+    db.exec(&format!(
+        "UPDATE lazy_wire_fire_status SET server_identity = '{other}' WHERE rule = '*'"
+    ))
+    .await;
+    let after = server_now(&db).await;
+    let base = warn_baselines(&[], &["the server changed", "cannot resume by GTID"]);
+
+    let inst = Instance::ready(config(&db, &[])).await;
+    for path in ["/gto", "/gtc"] {
+        let until = std::time::Instant::now() + deadline(Duration::from_secs(30));
+        loop {
+            if fired(&mock.requests(), path).contains(&"9".to_string()) {
+                break;
+            }
+            if std::time::Instant::now() > until {
+                panic!(
+                    "no key 9 on {path} after 30s: a resume on the consumed set reads what the \
+                     binlog held while the engine was down. The mock saw {seen}; the engine is \
+                     ready={ready} and reports {report}; {rows}",
+                    seen = traffic(&mock, &log),
+                    ready = inst.health.is_ready(),
+                    report = inst.health.status(),
+                    rows = status_dump(&db).await,
+                );
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+    // Nothing was lost, so nothing is rebuilt: the rule with `reset_steps` never ran them, and the
+    // rule without them never recorded a loss.
+    assert_eq!(
+        answered(&log, "/reset-gto"),
+        reset_base,
+        "a rule ran its reset steps after a resume the set covered: {}",
+        traffic(&mock, &log)
+    );
+    assert!(
+        warn_grew(&[], &["the server changed", "cannot resume by GTID"], &base).is_none(),
+        "the engine said it lost something it did not lose: {}",
+        status_dump(&db).await
+    );
+    let row = wait_for(
+        Duration::from_secs(30),
+        "gtc's row to be written after the restart",
+        || async { status_row(&db, "gtc", &after).await },
+    )
+    .await;
+    // The rule's `missing:` text is the FIRST start's own record, and the resume leaves history
+    // alone. What it must not do is record a loss of its own: a rule whose continuity the set
+    // preserved would otherwise say "the server changed" and be rebuilt at the next restart for a
+    // gap that never happened.
+    assert!(
+        !row.2.contains("the server changed"),
+        "the rule recorded a loss the resume did not cause: {row:?} (it carried {lost_before:?} \
+         before the forged restart)"
+    );
+    assert_eq!(
+        row.2, lost_before,
+        "the resume changed what the rule says it lost"
+    );
+    // The new identity is adopted, with the set that proved it: the next restart compares against
+    // this server, not the one that is gone.
+    let adopted = wait_for(
+        Duration::from_secs(25),
+        "the instance row to carry this server's identity",
+        || async {
+            let s = star_column(&db, "server_identity").await;
+            (s == real).then_some(s)
+        },
+    )
+    .await;
+    assert_eq!(adopted, real);
+    assert!(
+        !star_column(&db, "binlog_cursor").await.is_empty(),
+        "the resume lost the set the next resume needs"
+    );
+    // And it is still a live stream: a key written now reaches both rules.
+    db.exec("INSERT INTO orders VALUES (10, 1, 'new', 10)")
+        .await;
+    db.exec("INSERT INTO customers VALUES (10, 'kim')").await;
+    wait_for(
+        Duration::from_secs(25),
+        "both rules after the resume",
+        || async {
+            let r = mock.requests();
+            (fired(&r, "/gto").contains(&"10".to_string())
+                && fired(&r, "/gtc").contains(&"10".to_string()))
+            .then_some(())
+        },
+    )
+    .await;
+    inst.stop().await;
+}
+
+/// The same forged identity, with a set this server has never executed: the answer is exactly what
+/// these builds did before the set existed — every rule loses continuity, the rule with reset steps
+/// re-reads its table, the rule without them says so, and what the binlog held while the engine was
+/// down is not replayed. The refusal is the product, and it is the reason the covered case above
+/// can be trusted.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_new_identity_that_does_not_cover_the_set_rebuilds_every_rule() {
+    let root = need_db!();
+    let db = Db::fresh(&root, "gtidmiss").await;
+    if !gtid_resume_available(&db).await {
+        return; // printed by the helper: nothing to cover without GTIDs
+    }
+    shop(&db).await;
+    let mock = Mock::start().await;
+    pair_of_rules(&db, &mock, "mto", "mtc").await;
+    let log = answer_log(&mock);
+
+    let inst = Instance::ready(config(&db, &[])).await;
+    db.exec("INSERT INTO customers VALUES (1, 'ann')").await;
+    db.exec("INSERT INTO orders VALUES (1, 1, 'new', 1)").await;
+    wait_for(
+        Duration::from_secs(20),
+        "both rules before the restart",
+        || async {
+            (answered(&log, "/reset-mto") >= 1
+                && fired(&mock.requests(), "/mto") == ["1"]
+                && fired(&mock.requests(), "/mtc") == ["1"])
+            .then_some(())
+        },
+    )
+    .await;
+    inst.quiet().await;
+    let saved = wait_for(
+        Duration::from_secs(25),
+        "the instance row to carry a consumed GTID set",
+        || async {
+            let t = star_column(&db, "binlog_cursor").await;
+            (!t.is_empty()).then_some(t)
+        },
+    )
+    .await;
+    let real = real_identity(&db).await;
+    let reset_base = answered(&log, "/reset-mto");
+    inst.stop().await;
+
+    db.exec("INSERT INTO orders VALUES (9, 1, 'new', 9)").await;
+    db.exec("INSERT INTO customers VALUES (9, 'dan')").await;
+    let other = "00000000-0000-0000-0000-00000000dead";
+    let (set, id) = foreign_set(&db).await;
+    assert!(
+        saved.contains("[g=") && !cursor_set(&saved).is_empty() && !saved.contains(&id),
+        "the row carried no set of its own to be replaced by the foreign one: {saved}"
+    );
+    db.exec(&format!(
+        "UPDATE lazy_wire_fire_status SET server_identity = '{other}', \
+         binlog_cursor = 'binlog.000001:4[g={set}]' WHERE rule = '*'"
+    ))
+    .await;
+    let after = server_now(&db).await;
+    let base = warn_baselines(&[], &["cannot resume by GTID"]);
+
+    let inst = Instance::ready(config(&db, &[])).await;
+    let refused = wait_for(
+        Duration::from_secs(30),
+        "the refusal to resume by GTID",
+        || async { warn_grew(&[], &["cannot resume by GTID"], &base) },
+    )
+    .await;
+    assert!(
+        refused.contains(&id),
+        "the refusal does not name the set this server never executed ({set}): {refused}"
+    );
+    // Today's behavior, in both its arms.
+    wait_for(
+        Duration::from_secs(30),
+        "the reset of mto after the restart",
+        || async { (answered(&log, "/reset-mto") > reset_base).then_some(()) },
+    )
+    .await;
+    let recorded = wait_for(
+        Duration::from_secs(60),
+        "mtc's status row to record the loss",
+        || async {
+            status_row(&db, "mtc", &after)
+                .await
+                .map(|(_, _, s, _)| s)
+                .filter(|s| s.starts_with("missing: the server changed"))
+        },
+    )
+    .await;
+    assert!(
+        recorded.contains(other) && recorded.contains(&real),
+        "the row does not name both identities (saved {other}, this server {real}): {recorded}"
+    );
+    // From the current position: what the engine missed while it was down is not replayed.
+    db.exec("INSERT INTO orders VALUES (10, 1, 'new', 10)")
+        .await;
+    db.exec("INSERT INTO customers VALUES (10, 'kim')").await;
+    for path in ["/mto", "/mtc"] {
+        wait_for(
+            Duration::from_secs(25),
+            "the row written after the restart",
+            || async {
+                fired(&mock.requests(), path)
+                    .contains(&"10".to_string())
+                    .then_some(())
+            },
+        )
+        .await;
+    }
+    let r = mock.requests();
+    for path in ["/mto", "/mtc"] {
+        assert!(
+            !fired(&r, path).contains(&"9".to_string()),
+            "{path} replayed what the binlog held from before the engine started: {r:?}"
+        );
+    }
+    inst.stop().await;
+}
+
+/// Covered is not enough: the set is the set of the instance position only if every rule was AT
+/// that position when it was saved. One rule dragged below it (a reset still running, a rule that
+/// never caught up) makes the set a claim about work the rules have not done, so the resume is
+/// refused and every rule rebuilds as it did before.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_rule_behind_the_instance_position_is_not_resumed_by_gtid() {
+    let root = need_db!();
+    let db = Db::fresh(&root, "gtidbehind").await;
+    if !gtid_resume_available(&db).await {
+        return; // printed by the helper: nothing to cover without GTIDs
+    }
+    shop(&db).await;
+    let mock = Mock::start().await;
+    pair_of_rules(&db, &mock, "bto", "btc").await;
+    let log = answer_log(&mock);
+
+    let inst = Instance::ready(config(&db, &[])).await;
+    db.exec("INSERT INTO customers VALUES (1, 'ann')").await;
+    db.exec("INSERT INTO orders VALUES (1, 1, 'new', 1)").await;
+    wait_for(
+        Duration::from_secs(20),
+        "both rules before the restart",
+        || async {
+            (answered(&log, "/reset-bto") >= 1
+                && fired(&mock.requests(), "/bto") == ["1"]
+                && fired(&mock.requests(), "/btc") == ["1"])
+            .then_some(())
+        },
+    )
+    .await;
+    inst.quiet().await;
+    let saved = wait_for(
+        Duration::from_secs(25),
+        "the instance row to carry a consumed GTID set",
+        || async {
+            let t = star_column(&db, "binlog_cursor").await;
+            (!t.is_empty()).then_some(t)
+        },
+    )
+    .await;
+    let reset_base = answered(&log, "/reset-bto");
+    inst.stop().await;
+
+    let other = "00000000-0000-0000-0000-00000000dead";
+    db.exec(&format!(
+        "UPDATE lazy_wire_fire_status SET server_identity = '{other}' WHERE rule = '*'"
+    ))
+    .await;
+    // The set is the covered one this server saved; only the rule's own position disagrees with it.
+    assert!(
+        !cursor_set(&saved).is_empty(),
+        "no set to be covered: {saved}"
+    );
+    db.exec("UPDATE lazy_wire_fire_status SET binlog_pos = 1 WHERE rule = 'btc'")
+        .await;
+    let base = warn_baselines(&[], &["cannot resume by GTID"]);
+
+    let inst = Instance::ready(config(&db, &[])).await;
+    let refused = wait_for(
+        Duration::from_secs(30),
+        "the refusal to resume with a rule behind",
+        || async { warn_grew(&[], &["cannot resume by GTID"], &base) },
+    )
+    .await;
+    assert!(
+        refused.contains("behind") && refused.contains("btc"),
+        "the refusal does not name the rule that was behind: {refused}"
+    );
+    wait_for(
+        Duration::from_secs(30),
+        "the reset of bto after the refused resume",
+        || async { (answered(&log, "/reset-bto") > reset_base).then_some(()) },
+    )
+    .await;
+    inst.stop().await;
+}
+
+/// An install whose status table predates `binlog_cursor`, run by the account the documentation
+/// grants (`SELECT, INSERT, UPDATE, DELETE, CREATE` on its own schema, the replication grants, and
+/// NO `ALTER`): the tool starts, streams, fires and resumes by file and position, and says ONCE per
+/// start which statement it could not run and what grant it needs. Then the operator runs that
+/// statement, and the next start stores the set and resumes a moved source by it — without the
+/// account gaining anything.
+///
+/// This is the migration's whole contract. `docs/server-setup.md` grants no `ALTER`, so a fatal one
+/// would stop every correctly granted install at the upgrade; the degraded run below is what such
+/// an install does instead, and the two halves of what it must NOT do are checked where the server
+/// can see them: the column is still absent afterwards (no `ALTER` ran, and a flush that had named
+/// the column would have failed), and `/status` carries no set (nothing was saved to be resumed on).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_missing_cursor_column_degrades_the_resume_and_says_so_once() {
+    let root = need_db!();
+    let db = Db::fresh(&root, "gtidnoalt").await;
+    if !gtid_resume_available(&db).await {
+        return; // printed by the helper: nothing to cover without GTIDs
+    }
+    shop(&db).await;
+    let mock = Mock::start().await;
+    pair_of_rules(&db, &mock, "nto", "ntc").await;
+    let log = answer_log(&mock);
+    assert!(
+        cursor_column_exists(&db).await,
+        "`shop` creates the tool's tables from the DDL, which has the column: the state below \
+         would not be an install missing one"
+    );
+
+    // The account exactly as `docs/server-setup.md` documents it (the same set
+    // `least_privilege_account` builds, which is where the absence of `ALTER` comes from).
+    let user = "'lwf_noalter'@'%'";
+    db.exec(&format!("DROP USER IF EXISTS {user}")).await;
+    db.exec(&format!("CREATE USER {user} IDENTIFIED BY 'noalt-pw'"))
+        .await;
+    let mariadb = {
+        let mut c = db.conn().await;
+        let v: Option<String> = c.query_first("SELECT VERSION()").await.unwrap();
+        quit(c).await;
+        v.unwrap_or_default().contains("MariaDB")
+    };
+    db.exec(&format!(
+        "GRANT REPLICATION SLAVE, REPLICATION CLIENT{} ON *.* TO {user}",
+        if mariadb { ", BINLOG MONITOR" } else { "" }
+    ))
+    .await;
+    db.exec(&format!(
+        "GRANT SELECT, INSERT, UPDATE, DELETE, CREATE ON `{}`.* TO {user}",
+        db.schema
+    ))
+    .await;
+    let (scheme, rest) = root.split_once("://").unwrap();
+    let host = rest.rsplit_once('@').map_or(rest, |(_, h)| h);
+    let weak = Db {
+        schema: db.schema.clone(),
+        dsn: format!(
+            "{scheme}://lwf_noalter:noalt-pw@{host}/{}?prefer_socket=false",
+            db.schema
+        ),
+    };
+
+    // The install as the upgrade finds it: a status table without the column. Root drops it, which
+    // is both how the state is made and how it is confirmed — and from here no statement this run
+    // issues may name it.
+    db.exec("ALTER TABLE lazy_wire_fire_status DROP COLUMN binlog_cursor")
+        .await;
+    assert!(
+        !cursor_column_exists(&db).await,
+        "the column is still there: the run below would prove nothing"
+    );
+
+    // What the engine says about it: ONE line, naming the statement and the grant. Counted from a
+    // baseline taken now — the ring is process-wide, so this test counts its own lines only, and no
+    // other test creates this schema.
+    let said_before = warn_lines(&[&db.schema, "binlog_cursor", "GRANT ALTER"]).len();
+    let base = warn_baselines(&[&db.schema, "binlog_cursor"], &["GRANT ALTER"]);
+    let inst = Instance::ready(config(&weak, &[])).await;
+    let said = warn_grew(&[&db.schema, "binlog_cursor"], &["GRANT ALTER"], &base)
+        .expect("the degraded start logged nothing about the column it could not add");
+    assert!(
+        said.contains("ALTER TABLE `lazy_wire_fire_status` ADD COLUMN `binlog_cursor`"),
+        "the ERROR does not name the statement to run: {said}"
+    );
+    assert!(
+        said.contains(&format!("GRANT ALTER ON `{}`.*", db.schema)),
+        "the ERROR does not name the grant the statement needs: {said}"
+    );
+    assert_eq!(
+        warn_lines(&[&db.schema, "binlog_cursor", "GRANT ALTER"]).len(),
+        said_before + 1,
+        "the degraded start did not say it exactly once: {said}"
+    );
+
+    // It works: rules fire, on the account that cannot ALTER.
+    db.exec("INSERT INTO customers VALUES (1, 'ann')").await;
+    db.exec("INSERT INTO orders VALUES (1, 1, 'new', 1)").await;
+    wait_for(
+        Duration::from_secs(20),
+        "both rules under the account with no ALTER",
+        || async {
+            (answered(&log, "/reset-nto") >= 1
+                && fired(&mock.requests(), "/nto") == ["1"]
+                && fired(&mock.requests(), "/ntc") == ["1"])
+            .then_some(())
+        },
+    )
+    .await;
+    // Nothing was saved to resume on: `/status` shows no set, and the column is STILL absent — the
+    // proof that no statement named it (a flush that had would have failed, a startup `ALTER` that
+    // had run would have added it).
+    assert_eq!(
+        inst.health.status()["gtid"],
+        serde_json::Value::Null,
+        "an install with nowhere to store the set showed one: {}",
+        inst.health.status()
+    );
+    assert!(
+        !cursor_column_exists(&db).await,
+        "something added the column back while the instance ran on the account that cannot ALTER"
+    );
+    // The position it does keep is a real one, which is what the next start resumes from.
+    let (file, pos) = wait_for(
+        Duration::from_secs(20),
+        "the instance row to hold a file and position",
+        || async {
+            let (f, p, _, _) = db.status("*").await?;
+            (!f.is_empty() && p > 4).then_some((f, p))
+        },
+    )
+    .await;
+    inst.stop().await;
+
+    // The resume that remains — and it is the ordinary one, not a start from now: what was written
+    // while the instance was down is READ, from that file and position. `binlog_end` before the
+    // restart is the point the row has to reach: an instance that started at the head would fire
+    // neither key and never move that far.
+    db.exec("INSERT INTO orders VALUES (9, 1, 'new', 9)").await;
+    db.exec("INSERT INTO customers VALUES (9, 'dan')").await;
+    let end = binlog_end(&db).await;
+    let said2 = warn_lines(&[&db.schema, "binlog_cursor", "GRANT ALTER"]).len();
+    let lost2 = warn_baselines(&[], &["the server changed", "cannot resume by GTID"]);
+    let inst = Instance::ready(config(&weak, &[])).await;
+    for path in ["/nto", "/ntc"] {
+        wait_for(
+            deadline(Duration::from_secs(30)),
+            &format!(
+                "key 9 on {path} after the position resume (the row stood at {file}:{pos} when \
+                 the instance stopped)"
+            ),
+            || async {
+                fired(&mock.requests(), path)
+                    .contains(&"9".to_string())
+                    .then_some(())
+            },
+        )
+        .await;
+    }
+    let reached = wait_for(
+        Duration::from_secs(20),
+        &format!("the instance row to reach {end:?}, read from {file}:{pos}"),
+        || async {
+            let (f, p, _, _) = db.status("*").await?;
+            ((f.as_str(), p) >= (end.0.as_str(), end.1)).then_some((f, p))
+        },
+    )
+    .await;
+    assert!(
+        reached.0 >= file,
+        "the row went backwards over a position resume: {file}:{pos} then {reached:?}"
+    );
+    // One line per start: the second degraded start says it again, exactly once, and it claims no
+    // loss — nothing was lost, and a run that said otherwise would be the silent wrong story the
+    // resume bar forbids.
+    assert_eq!(
+        warn_lines(&[&db.schema, "binlog_cursor", "GRANT ALTER"]).len(),
+        said2 + 1,
+        "the second degraded start did not say it exactly once"
+    );
+    assert!(
+        warn_grew(
+            &[],
+            &["the server changed", "cannot resume by GTID"],
+            &lost2
+        )
+        .is_none(),
+        "the degraded start claimed a loss it did not have: {}",
+        status_dump(&db).await
+    );
+    inst.stop().await;
+
+    // The operator runs the statement the ERROR named. Nothing else changes — same account, same
+    // rows — and the next start needs no complaint and keeps a set from the first flush.
+    db.exec(lazy_wire_fire::model::ADD_CURSOR_COLUMN).await;
+    assert!(
+        cursor_column_exists(&db).await,
+        "root could not add the column the ERROR named"
+    );
+    let base3 = warn_baselines(&[&db.schema, "binlog_cursor"], &["GRANT ALTER"]);
+    let inst = Instance::ready(config(&weak, &[])).await;
+    let saved = wait_for(
+        Duration::from_secs(25),
+        "the instance row to carry a cursor once the column exists",
+        || async {
+            let t = star_column(&db, "binlog_cursor").await;
+            (!t.is_empty() && t.contains("[g=") && !cursor_set(&t).is_empty()).then_some(t)
+        },
+    )
+    .await;
+    assert!(
+        saved.contains("[g=") && !cursor_set(&saved).is_empty(),
+        "the cursor the run now stores carries no consumed set: {saved}"
+    );
+    assert!(
+        warn_grew(&[&db.schema, "binlog_cursor"], &["GRANT ALTER"], &base3).is_none(),
+        "the start that FOUND the column still complained about it: {}",
+        warn_grew(&[&db.schema, "binlog_cursor"], &["GRANT ALTER"], &base3).unwrap()
+    );
+    // And the resume the column exists for, on this same install: another server's identity, this
+    // server's set covers what was consumed, so no rule is rebuilt and what was missed is read.
+    let reset_base = answered(&log, "/reset-nto");
+    inst.stop().await;
+    db.exec("INSERT INTO orders VALUES (12, 1, 'new', 12)")
+        .await;
+    db.exec("INSERT INTO customers VALUES (12, 'eve')").await;
+    db.exec(
+        "UPDATE lazy_wire_fire_status SET server_identity = \
+         '00000000-0000-0000-0000-00000000dead' WHERE rule = '*'",
+    )
+    .await;
+    let base4 = warn_baselines(&[], &["the server changed", "cannot resume by GTID"]);
+    let inst = Instance::ready(config(&weak, &[])).await;
+    for path in ["/nto", "/ntc"] {
+        wait_for(
+            deadline(Duration::from_secs(30)),
+            &format!("key 12 on {path} after the resume by GTID"),
+            || async {
+                fired(&mock.requests(), path)
+                    .contains(&"12".to_string())
+                    .then_some(())
+            },
+        )
+        .await;
+    }
+    assert_eq!(
+        answered(&log, "/reset-nto"),
+        reset_base,
+        "a rule ran its reset steps after a resume the set covered: {}",
+        traffic(&mock, &log)
+    );
+    assert!(
+        warn_grew(
+            &[],
+            &["the server changed", "cannot resume by GTID"],
+            &base4
+        )
+        .is_none(),
+        "the engine said it lost something it did not lose: {}",
+        status_dump(&db).await
+    );
+    inst.stop().await;
+    db.exec(&format!("DROP USER {user}")).await;
 }
 
 /// A reset a previous run never finished is finished at start, and only for the rule whose status

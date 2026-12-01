@@ -12,6 +12,7 @@ use anyhow::{anyhow, bail, Context, Result};
 use mysql_async::prelude::*;
 use mysql_async::{Conn, Row};
 use serde_json::{Map, Value};
+use tracing::error;
 
 use crate::sql;
 use crate::tls::TlsSpec;
@@ -52,7 +53,7 @@ pub const DDL: [&str; 4] = [
   `debounce_ms` INT UNSIGNED NOT NULL DEFAULT 1000,
   `max_delay_ms` INT UNSIGNED NOT NULL DEFAULT 5000,
   `reset_steps` MEDIUMTEXT NULL,
-  `reset_requested` TINYINT(1) NOT NULL DEFAULT 0,
+  `reset_requested` DATETIME(6) NULL,
   `vars` TEXT NULL,
   PRIMARY KEY (`name`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin",
@@ -73,6 +74,7 @@ pub const DDL: [&str; 4] = [
   `rule` VARCHAR(191) NOT NULL,
   `binlog_file` VARCHAR(255) NOT NULL DEFAULT '',
   `binlog_pos` BIGINT UNSIGNED NOT NULL DEFAULT 0,
+  `binlog_cursor` MEDIUMTEXT NULL,
   `lag_ms` BIGINT UNSIGNED NULL,
   `reset_state` VARCHAR(255) NOT NULL DEFAULT '',
   `last_error` TEXT NULL,
@@ -85,9 +87,10 @@ pub const DDL: [&str; 4] = [
 
 /// `lazy_wire_fire_rule`'s columns in the order [`DDL`] creates them. The table is the engine's
 /// own, so a row image of it is exactly these columns and in this order: that is how the engine
-/// finds a `reset_requested` write in one on a server without `binlog_row_metadata=FULL`, where
-/// the table map names nothing (see the clear in [`crate::engine`]'s `housekeeping`). A row image
-/// whose column count is not this one is not read at all.
+/// finds a write that changed `reset_requested` — the operator's request stamp — in one on a
+/// server without `binlog_row_metadata=FULL`, where the table map names nothing (see
+/// [`crate::engine`]'s `requested_rules`). A row image whose column count is not this one is
+/// not read at all.
 pub const RULE_COLS: [&str; 14] = [
     "name",
     "enabled",
@@ -105,9 +108,9 @@ pub const RULE_COLS: [&str; 14] = [
     "vars",
 ];
 
-/// Creates the tables that are missing. Without the CREATE privilege, tables created by
-/// someone else are fine.
-pub async fn ensure(conn: &mut Conn) -> Result<()> {
+/// Creates the tables that are missing, and reports which of the optional columns the result has.
+/// Without the CREATE privilege, tables created by someone else are fine.
+pub async fn ensure(conn: &mut Conn) -> Result<Schema> {
     for ddl in DDL {
         let name = ddl.split('`').nth(1).unwrap_or_default();
         if let Err(e) = conn.query_drop(ddl).await {
@@ -119,6 +122,122 @@ pub async fn ensure(conn: &mut Conn) -> Result<()> {
                 return Err(anyhow::Error::new(e).context(format!("creating {name}")));
             }
         }
+    }
+    Ok(Schema {
+        cursor: ensure_cursor_column(conn).await?,
+    })
+}
+
+/// The resume-by-GTID feature's one new column, on the `ensure` path every earlier column change
+/// used: a table [`DDL`] creates already holds it, an install that predates it gets the same shape
+/// from here. `MEDIUMTEXT` because the cursor text can carry a whole GTID set (`file:pos[g=…]`) and
+/// a truncated one is the silent wrong resume the resume bar forbids (lazyview's #347); NULL-able
+/// because a TEXT column takes no DEFAULT and its absence reads "no set yet" — exactly the pre-GTID
+/// case.
+///
+/// `pub` because the e2e test that proves the degraded start says *what to run* then runs exactly
+/// this text: a message naming a statement that does not work would be worse than no message.
+pub const ADD_CURSOR_COLUMN: &str = "ALTER TABLE `lazy_wire_fire_status` \
+     ADD COLUMN `binlog_cursor` MEDIUMTEXT NULL AFTER `binlog_pos`";
+
+/// What [`ensure`] found: which optional columns the status table actually has.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Schema {
+    /// `lazy_wire_fire_status.binlog_cursor` exists, so the instance can store the GTID set it has
+    /// consumed and resume a source whose identity moved by that set. `false` is not a broken
+    /// install: it is the tool running in the shape it had before the resume existed, by file and
+    /// position, with `binlog_cursor` named in no statement (see [`crate::status::Columns`]).
+    pub cursor: bool,
+}
+
+/// Whether the status table has the cursor column, as the server itself answers. `information_schema`
+/// needs no grant, which is what lets this ask before it tries the statement.
+async fn has_cursor_column(conn: &mut Conn) -> Result<bool> {
+    let found: Option<String> = conn
+        .exec_first(
+            "SELECT COLUMN_NAME FROM information_schema.COLUMNS \
+             WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'lazy_wire_fire_status' \
+               AND COLUMN_NAME = 'binlog_cursor'",
+            (),
+        )
+        .await
+        .context("looking for lazy_wire_fire_status.binlog_cursor")?;
+    Ok(found.is_some())
+}
+
+/// Adds the status table's cursor column when the install predates it, and reports whether it is
+/// there.
+///
+/// A refusal is **not** fatal, and that is the whole point of this function. The account
+/// `docs/server-setup.md` documents is granted `SELECT, INSERT, UPDATE, DELETE, CREATE` and no
+/// `ALTER`, so an install built from the documentation could not run the statement — and an upgrade
+/// must not stop an instance that was streaming and firing fine the moment before it. What such an
+/// install loses is the resume across a source whose identity moved (nothing else can produce that
+/// continuity, and nothing else needs the column); what it keeps is everything it did yesterday,
+/// including the position it had already saved. The operator gets one ERROR line naming the exact
+/// statement and the grant it needs, and the next start after they run it resumes by GTID.
+async fn ensure_cursor_column(conn: &mut Conn) -> Result<bool> {
+    if has_cursor_column(conn).await? {
+        return Ok(true);
+    }
+    match conn.query_drop(ADD_CURSOR_COLUMN).await {
+        Ok(()) => Ok(true),
+        Err(e) => {
+            // A second instance starting beside this one may have added the column in the gap, in
+            // which case there is nothing to complain about.
+            if has_cursor_column(conn).await? {
+                return Ok(true);
+            }
+            // Where to grant it, from the server's own answer: the line then names the schema the
+            // table is really in rather than a guess at the DSN.
+            let schema: Option<String> = conn
+                .exec_first("SELECT DATABASE()", ())
+                .await
+                .unwrap_or(None);
+            let grant_on = schema.unwrap_or_else(|| "<the tool's schema>".to_string());
+            error!(
+                "`{ADD_CURSOR_COLUMN}` failed ({e:#}). The instance starts and runs exactly as it \
+                 did before this column existed — it saves its position by file and offset, and it \
+                 cannot resume a source whose identity moved. The usual reason is that the account \
+                 it connects as has no ALTER privilege (what `docs/server-setup.md` grants is \
+                 SELECT, INSERT, UPDATE, DELETE, CREATE). To turn the resume on, run that \
+                 statement once, or grant what it needs: `GRANT ALTER ON `{grant_on}`.*` TO the \
+                 tool's account. The next start finds the column on its own.",
+            );
+            Ok(false)
+        }
+    }
+}
+
+/// The one `ALTER` an install that predates 0.4.0 has to run by hand: `reset_requested` was a
+/// `TINYINT` flag the engine cleared itself, and it is now the operator's request stamp — a
+/// value the operator writes and the engine never touches. The migration policy runs no
+/// `ALTER`, so [`check_reset_column`] only names this statement when it finds the old type.
+pub const RESET_COLUMN_ALTER: &str =
+    "ALTER TABLE `lazy_wire_fire_rule` MODIFY `reset_requested` DATETIME(6) NULL";
+
+/// One `ERROR` naming [`RESET_COLUMN_ALTER`] when the rule table still holds the pre-0.4.0
+/// `TINYINT` flag: `CREATE TABLE IF NOT EXISTS` never changes an existing column, so the
+/// statement is the operator's to run. The engine starts anyway (the maximum-flexibility rule)
+/// and still counts a change of the column's binlog events as a request — a `0`→`1` flip is a
+/// change like any other — so an un-migrated install keeps working until the operator runs it.
+pub async fn check_reset_column(conn: &mut Conn) -> Result<()> {
+    static NAMED: std::sync::Once = std::sync::Once::new();
+    let dtype: Option<String> = conn
+        .exec_first(
+            "SELECT DATA_TYPE FROM information_schema.COLUMNS \
+             WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = ? AND COLUMN_NAME = ?",
+            (RULE, "reset_requested"),
+        )
+        .await?;
+    if dtype.as_deref() == Some("tinyint") {
+        NAMED.call_once(|| {
+            tracing::error!(
+                "`reset_requested` of `{RULE}` is still the old TINYINT flag: run `{}`; \
+                 lazywf treats a change of the column as a reset request until you do",
+                RESET_COLUMN_ALTER
+            );
+        });
     }
     Ok(())
 }
@@ -740,7 +859,6 @@ pub struct RuleDef {
     pub debounce: Duration,
     pub max_delay: Duration,
     pub reset_steps: Vec<ResetStep>,
-    pub reset_requested: bool,
     pub vars: Map<String, Value>,
 }
 
@@ -867,7 +985,6 @@ impl RuleDef {
             debounce: Duration::from_millis(r.debounce_ms.unwrap_or(1000)),
             max_delay: Duration::from_millis(r.max_delay_ms.unwrap_or(5000).max(1)),
             reset_steps: parse_reset_steps(r.reset_steps.as_deref())?,
-            reset_requested: r.reset_requested,
             vars: json_object("vars", r.vars.as_deref())?,
         };
         if rule.target.is_empty() {
@@ -897,7 +1014,6 @@ impl RuleDef {
             debounce: Duration::from_millis(r.debounce_ms.unwrap_or(1000)),
             max_delay: Duration::from_millis(r.max_delay_ms.unwrap_or(5000).max(1)),
             reset_steps: Vec::new(),
-            reset_requested: false,
             vars: Map::new(),
         }
     }
@@ -1051,7 +1167,6 @@ pub struct RawRule {
     pub debounce_ms: Option<u64>,
     pub max_delay_ms: Option<u64>,
     pub reset_steps: Option<String>,
-    pub reset_requested: bool,
     pub vars: Option<String>,
 }
 
@@ -1098,7 +1213,7 @@ pub async fn load(conn: &mut Conn) -> Result<RawConfig> {
         .query(
             "SELECT CAST(`name` AS CHAR), `enabled` <> 0, CAST(`target` AS CHAR), CAST(`selects` AS CHAR), \
              CAST(`snapshot_keys_sql` AS CHAR), CAST(`template` AS CHAR), CAST(`fire_per` AS CHAR), `batch_max_keys`, \
-             `batch_max_bytes`, `debounce_ms`, `max_delay_ms`, CAST(`reset_steps` AS CHAR), `reset_requested` <> 0, \
+             `batch_max_bytes`, `debounce_ms`, `max_delay_ms`, CAST(`reset_steps` AS CHAR), \
              CAST(`vars` AS CHAR) FROM `lazy_wire_fire_rule` ORDER BY `name`",
         )
         .await
@@ -1139,8 +1254,7 @@ pub async fn load(conn: &mut Conn) -> Result<RawConfig> {
                 debounce_ms: n(r, 9),
                 max_delay_ms: n(r, 10),
                 reset_steps: s(r, 11),
-                reset_requested: n(r, 12) == Some(1),
-                vars: s(r, 13),
+                vars: s(r, 12),
             })
             .collect(),
         triggers: triggers
