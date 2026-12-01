@@ -1,7 +1,7 @@
 # Files copied byte for byte from lazyview (https://github.com/kirmorozov/lazyview, MIT,
 # Copyright (c) 2026 Kirill Morozov). Written by scripts/sync-lazyview.sh: never edit the files
 # it lists, change lazyview and sync instead.
-commit 9d6086a82e66f53561c4a433026c77d5d97c46e8
+commit ef10af834f0dc22efa70003d86476ef9aca3bcdd
 glob src/access.rs
 glob src/access/**
 glob src/analyze.rs
@@ -22,11 +22,12 @@ glob src/pgoutput/**
 glob src/source/**
 file src/access.rs 0641b8d05703ae8b8bf616893a6eea8b8a79663e9173ce22bf2baf7be0e85e39
 file src/access/tests.rs 1bb3b9537ff85db33482be0cc6712098e6b484894acd0d2c4e006914c65e5101
-file src/analyze.rs 98c2dc3d0306abeb6210418f268fa2b2fc3aa4203cd4d430c24ed35b42d5b93f
+file src/analyze.rs d95df69a7d315575a29caf59e38d88184a753424498a01a0f3035b96d3fcaf34
 file src/analyze/build.rs a303465f474746930beaddb6c684207a4c84f00cc65240eaf1ce266714b152d4
 file src/analyze/columns.rs 4606f8fad131f75f28fdfc686cc5ba612dda14d34c641ca3595f2dcafdab21c6
+file src/analyze/decls.rs 6c0bba97810fbab51b4574f940ac2c3ece106a3585c9a7f037190f56c643d546
 file src/analyze/expr.rs a7f497303cb0a39a57f7827131e2d047eddaabc39348e3fb7a86aa8f452629df
-file src/analyze/parse.rs d5f30009eb52fab1959b5d2cb3184dc5f6c1277561a9162231d6c5d3018761af
+file src/analyze/parse.rs 40a9642d12094054c20603e335740a7ebebff7676df51cdb60cceb6c1f1ce098
 file src/analyze/plan.rs 37c10a4cdeca3626e7d2c2ea3af2ed5a4f38d19a656f3302821594b9e7af3c5a
 file src/analyze/routes.rs 55cc6ce553a1dbd089da0c0be387302aa5b90e8f85528eee01a6d878bfbe83d5
 file src/analyze/tests.rs ac530ec446114a548be14481fee6f094ca3f2703fe8214012fee6785cd37bcd7
@@ -36,7 +37,7 @@ file src/analyzer/build.rs f084d9d6b9f87c661b06bd1fb06a4aef096366a397e5df2119c45
 file src/analyzer/internal.rs 9b226a82771b875808fbee30c7ef3738ffa90965316182db23781d18c0401bfd
 file src/analyzer/ir.rs b4d061dc8ebddace1c51cf80c7b9588fbe694240b1d05d86ef87b9fc2aff7933
 file src/analyzer/joins.rs 65a7ac21ac6a2a6ae729dc6fe4e1e0f6460f14fcc4d76ac1d951a0b56238f0dd
-file src/analyzer/lower.rs 1d0f683cbaaa2242ef04905206c80997b223939f5fec8fd90b4d4e53f6a539f7
+file src/analyzer/lower.rs 3360b30c6e439fff51a98aba3c0f2f75e18952dbc345a32e1d4d6324f8e5ecaf
 file src/analyzer/mod.rs c2fe50a69186825227e6d9a72230d535dff64d97eb10ceb966b476b1a8afcce0
 file src/analyzer/names.rs d7c7bac39d1291be1c0f91bb4d0fad620c96e0a18b170dc307d3e8d25da1ee8a
 file src/analyzer/normalize.rs 1c7cd9bfa2f277842120857a9277b5685d62f4510caacdd5b0f5aa932d8d874b
@@ -44,7 +45,7 @@ file src/analyzer/rename.rs 25288dbf4658026068a4e91ff5d398cad5b5fe608ad2a9864371
 file src/analyzer/scope.rs db352447ec714bcd598c3537130ff3da9d9c95ba0639a3cc5f3a0dea106607ff
 file src/analyzer/source.rs ec40bc4d74cbbd8a80aefd9ec272e0be6024d3dfc83e7bcaaf428dfd1220734f
 file src/analyzer/tests.rs 03b70fd1b002586c6ad359f5a93df5c048048e92aac8f579e18b88f178420233
-file src/analyzer/tests/catalog_formulations.rs f29138a6f753ced0b8196eb93c5ea3ac479d06ad7c897be2bc71203fcfb46ccb
+file src/analyzer/tests/catalog_formulations.rs 439710afce9938625df9ba235819a07ed20bcd01accf4d257606759ac15cfbab
 file src/analyzer/tests/cte_inlining.rs d1249b443eda063cc3c48378df10cc1e86b9ab00c78f63f7c01f6bf4031da482
 file src/analyzer/tests/differential.rs ab03511ca2f89abec2dc2ef0d26b74fd4c7361787d61c84ad082cc5aa13a5b9c
 file src/analyzer/tests/expr_keys.rs 8c2f6e71aa8ea8aa2dd1d30088790755d8a1aef3b6f2adf24de7ae9abd2453f9
@@ -65,7 +66,7 @@ file src/cascade.rs b79537910934f291bce2cf454a482729b1d24a2d71fb78df1f0d0d70ca6d
 file src/catalog.rs 5edd1278eeebe1d41a08244435ac9fdbd5007b127d287c30f5f78c3bee79e0e1
 file src/catalog/tests.rs c86912eb300a779f3b1a55b4ed335f1db0eb9befaeee4aaf3edb158229646626
 file src/datum.rs c6088b9dc4b92e0bc7b76105c207b179debb28cdd54301e081d014cd56771def
-file src/dedup/acceptance.rs ba2a74b4c338e7dc741d6a0aa2e37704ad81a85ddd86c8a92e418b65de18e2c4
+file src/dedup/acceptance.rs 4a919e41ef08e0ecbb1df794ac21ccc1538005a0eadc311eb3ddd76e085b3bad
 file src/dedup/buffer.rs 1f5cb9870de17d15274547950e3a2d3e35f1a1b88fe1948983b78191114e1bd9
 file src/dedup/consumer.rs 0c0dd1c8fa0b2023871bac36a2f8b884c5dc51a7dcdb82ca946195786274dfd5
 file src/dedup/consumer/tests.rs c32b5462f5dc78da8ff2b1bf1f031a2ced9ae26b20794f901874a5f1b3ef1638
