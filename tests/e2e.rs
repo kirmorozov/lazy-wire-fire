@@ -4913,19 +4913,14 @@ Content-Type: application/x-amz-json-1.0
 {"QueueUrl": {{json endpoint.url}}, "Entries": [{{#each docs}}{"Id": "{{@index}}", "MessageBody": {{json (json doc)}}, "MessageGroupId": {{json key}}{{#if doc.version}}, "MessageDeduplicationId": {{json doc.version}}{{/if}}}{{#unless @last}}, {{/unless}}{{/each}}]}"#;
 
 fn sqs_root() -> Option<String> {
-    std::env::var("LAZYWF_TEST_SQS")
-        .ok()
-        .filter(|v| !v.is_empty())
+    common::queues::queue_endpoint("the sqs tests", "LAZYWF_TEST_SQS")
 }
 
 macro_rules! need_sqs {
     () => {
         match sqs_root() {
             Some(u) => u,
-            None => {
-                eprintln!("LAZYWF_TEST_SQS not set: skipping (docker compose --profile sqs up -d elasticmq)");
-                return;
-            }
+            None => return,
         }
     };
 }
@@ -5249,7 +5244,13 @@ async fn sqs_reset_once_purge_queue_step_empties_the_queue() {
         sqs.call("SendMessage", json!({"QueueUrl": url, "MessageBody": body}))
             .await;
     }
-    assert_eq!(sqs.count(&url).await, 2, "the queue holds the two messages");
+    // `ApproximateNumberOfMessages` is the store's own lagging estimate: right after two sends it
+    // can still answer 1 (CI job 142502375487 read exactly that). The precondition is waited for,
+    // not asserted.
+    wait_for(Duration::from_secs(20), "the two sent messages", || async {
+        (sqs.count(&url).await == 2).then_some(())
+    })
+    .await;
     db.exec("CREATE TABLE customers (id INT PRIMARY KEY, name VARCHAR(50), rev INT NULL)")
         .await;
     tables(&db).await;
@@ -5289,11 +5290,12 @@ async fn sqs_reset_once_purge_queue_step_empties_the_queue() {
             .map(|_| ())
     })
     .await;
-    assert_eq!(
-        sqs.count(&url).await,
-        0,
-        "PurgeQueue dropped every message in the queue, not only the rule's"
-    );
+    // And the queue is really empty — on the store's own clock: the same estimate that lagged
+    // behind the two sends can lag behind the purge too, so the 0 is waited for as well.
+    wait_for(Duration::from_secs(20), "the queue emptied", || async {
+        (sqs.count(&url).await == 0).then_some(())
+    })
+    .await;
     inst.stop().await;
     sqs.delete(&url).await;
 }
@@ -5587,19 +5589,14 @@ Content-Type: application/x-amz-json-1.1
 {"StreamName": {{json endpoint.stream}}, "Records": [{{#each docs}}{"Data": "{{#if (eq op "delete")}}{{base64 '{"op":"delete"}'}}{{else}}{{base64 (json doc)}}{{/if}}", "PartitionKey": {{json key}}}{{#unless @last}}, {{/unless}}{{/each}}]}"#;
 
 fn kinesis_root() -> Option<String> {
-    std::env::var("LAZYWF_TEST_KINESIS")
-        .ok()
-        .filter(|v| !v.is_empty())
+    common::queues::queue_endpoint("the kinesis tests", "LAZYWF_TEST_KINESIS")
 }
 
 macro_rules! need_kinesis {
     () => {
         match kinesis_root() {
             Some(u) => u,
-            None => {
-                eprintln!("LAZYWF_TEST_KINESIS not set: skipping (docker compose --profile kinesis up -d kinesis-mock)");
-                return;
-            }
+            None => return,
         }
     };
 }
@@ -6633,7 +6630,7 @@ async fn removed_and_added_back_mid_flush_loses_no_key() {
 
 /// The broker's `host:port`, when the suite has one.
 fn amqp_broker() -> Option<String> {
-    std::env::var("LAZYWF_TEST_AMQP").ok()
+    common::queues::queue_endpoint("the amqp tests", "LAZYWF_TEST_AMQP")
 }
 
 /// One message as the test consumer reads it.
@@ -6774,7 +6771,7 @@ fn amqp_vars() -> String {
 async fn amqp_target() {
     let root = need_db!();
     let Some(broker) = amqp_broker() else {
-        return eprintln!("LAZYWF_TEST_AMQP not set: skipping");
+        return;
     };
     let db = Db::fresh(&root, "amqp_target").await;
     db.exec("CREATE TABLE orders (id INT PRIMARY KEY, sku VARCHAR(20), qty INT)")
@@ -6844,7 +6841,7 @@ async fn amqp_target() {
 async fn amqp_refusal() {
     let root = need_db!();
     let Some(broker) = amqp_broker() else {
-        return eprintln!("LAZYWF_TEST_AMQP not set: skipping");
+        return;
     };
     let db = Db::fresh(&root, "amqp_refusal").await;
     db.exec("CREATE TABLE orders (id INT PRIMARY KEY, sku VARCHAR(20), qty INT)")
@@ -6908,7 +6905,7 @@ async fn amqp_refusal() {
 async fn amqp_restart() {
     let root = need_db!();
     let Some(broker) = amqp_broker() else {
-        return eprintln!("LAZYWF_TEST_AMQP not set: skipping");
+        return;
     };
     let db = Db::fresh(&root, "amqp_restart").await;
     db.exec("CREATE TABLE orders (id INT PRIMARY KEY, sku VARCHAR(20), qty INT)")
@@ -7112,7 +7109,7 @@ impl Drop for StreamQueue {
 async fn amqp_stream_queue_target() {
     let root = need_db!();
     let Some(broker) = amqp_broker() else {
-        return eprintln!("LAZYWF_TEST_AMQP not set: skipping");
+        return;
     };
     let db = Db::fresh(&root, "amqp_stream_queue_target").await;
     db.exec("CREATE TABLE orders (id INT PRIMARY KEY, sku VARCHAR(20), qty INT)")
@@ -7184,7 +7181,7 @@ async fn amqp_stream_queue_target() {
 async fn amqp_stream_queue_restart() {
     let root = need_db!();
     let Some(broker) = amqp_broker() else {
-        return eprintln!("LAZYWF_TEST_AMQP not set: skipping");
+        return;
     };
     let db = Db::fresh(&root, "amqp_stream_queue_restart").await;
     db.exec("CREATE TABLE orders (id INT PRIMARY KEY, sku VARCHAR(20), qty INT)")
@@ -7265,7 +7262,7 @@ async fn amqp_stream_queue_restart() {
 
 /// The server's `host:port`, when the suite has one.
 fn smtp_endpoint() -> Option<(String, u16)> {
-    let s = std::env::var("LAZYWF_TEST_SMTP").ok()?;
+    let s = common::queues::queue_endpoint("the smtp tests", "LAZYWF_TEST_SMTP")?;
     let (host, port) = s.rsplit_once(':')?;
     Some((host.to_string(), port.parse().ok()?))
 }
@@ -7370,7 +7367,7 @@ Content-Type: text/plain; charset=utf-8
 async fn smtp_target() {
     let root = need_db!();
     let Some((host, port)) = smtp_endpoint() else {
-        return eprintln!("LAZYWF_TEST_SMTP not set: skipping");
+        return;
     };
     let mp = Mailpit::new(&host, port);
     let suffix = format!("-tg{}", common::run_suffix());
@@ -7458,7 +7455,7 @@ fn full_body(m: &Value) -> Option<String> {
 async fn smtp_refusal() {
     let root = need_db!();
     let Some((host, port)) = smtp_endpoint() else {
-        return eprintln!("LAZYWF_TEST_SMTP not set: skipping");
+        return;
     };
     let mp = Mailpit::new(&host, port);
     let suffix = format!("-rf{}", common::run_suffix());
@@ -7507,12 +7504,20 @@ async fn smtp_refusal() {
         "{err}"
     );
 
-    let got = mp
-        .messages()
-        .await
-        .into_iter()
-        .filter(|m| own(&suffix, m))
-        .collect::<Vec<_>>();
+    // The good key's mail is waited for before the count: a list read taken the moment the
+    // refused key gave up can miss a mail whose session is still finishing at the server.
+    // That it is exactly one — the refused key's never arrives, nothing arrives twice — stays
+    // the assert.
+    let got = wait_for(Duration::from_secs(30), "the good key's mail", || async {
+        let m = mp
+            .messages()
+            .await
+            .into_iter()
+            .filter(|m| own(&suffix, m))
+            .collect::<Vec<_>>();
+        (!m.is_empty()).then_some(m)
+    })
+    .await;
     assert_eq!(got.len(), 1, "only the good key's mail arrives: {got:?}");
     assert_eq!(
         got[0]["To"][0]["Address"],
@@ -7541,19 +7546,14 @@ const KAFKA_EXPECT: &str = "JSON_EXTRACT(body, '$.offset') IS NOT NULL";
 
 /// The broker's `host:port`, when the suite has one.
 fn kafka_broker() -> Option<String> {
-    std::env::var("LAZYWF_TEST_KAFKA").ok()
+    common::queues::queue_endpoint("the kafka tests", "LAZYWF_TEST_KAFKA")
 }
 
 macro_rules! need_kafka {
     () => {
         match kafka_broker() {
             Some(b) => b,
-            None => {
-                eprintln!(
-                    "LAZYWF_TEST_KAFKA not set: skipping (make servers with the kafka profile)"
-                );
-                return;
-            }
+            None => return,
         }
     };
 }
@@ -8227,14 +8227,15 @@ async fn kafka_refusal() {
         "{err}"
     );
 
-    // The batch was split until record 2 stood alone: its neighbours arrived, it did not.
-    let recs = k.records(&topic).await;
-    let keys: Vec<&str> = recs.iter().filter_map(|r| r.key.as_deref()).collect();
-    assert_eq!(
-        keys,
-        ["1", "3"],
-        "only the two small records arrive: {recs:?}"
-    );
+    // The batch was split until record 2 stood alone: its neighbours arrived, it did not. The
+    // neighbours' visibility in the log is waited for (a fetch can lag the confirmed produce);
+    // that the log holds exactly those two — and key 2's absence — stays the waited-for shape.
+    let recs = wait_for(Duration::from_secs(30), "the two small records", || async {
+        let recs = k.records(&topic).await;
+        let keys: Vec<&str> = recs.iter().filter_map(|r| r.key.as_deref()).collect();
+        (keys == ["1", "3"]).then_some(recs)
+    })
+    .await;
     assert_eq!(recs[0].value, json!({"payload": "small"}));
     assert_eq!(recs[1].value, json!({"payload": "also small"}));
     inst.stop().await;
@@ -9179,19 +9180,14 @@ const SB_EXPECT: &str = "JSON_EXTRACT(body, '$.entity') IS NOT NULL";
 
 /// The broker's `host:port`, when the suite has one.
 fn servicebus_broker() -> Option<String> {
-    std::env::var("LAZYWF_TEST_SERVICEBUS").ok()
+    common::queues::queue_endpoint("the servicebus tests", "LAZYWF_TEST_SERVICEBUS")
 }
 
 macro_rules! need_servicebus {
     () => {
         match servicebus_broker() {
             Some(b) => b,
-            None => {
-                eprintln!(
-                    "LAZYWF_TEST_SERVICEBUS not set: skipping (make servers with the amqp profile)"
-                );
-                return;
-            }
+            None => return,
         }
     };
 }
@@ -10934,9 +10930,7 @@ const RMQS_EXPECT: &str = "JSON_EXTRACT(body, '$.publishing_id') IS NOT NULL";
 
 /// The broker's stream endpoint `host:port`, when the suite has one.
 fn rabbitmq_stream_broker() -> Option<String> {
-    std::env::var("LAZYWF_TEST_RABBITMQ_STREAM")
-        .ok()
-        .filter(|v| !v.is_empty())
+    common::queues::queue_endpoint("the rabbitmq-stream tests", "LAZYWF_TEST_RABBITMQ_STREAM")
 }
 
 /// The stream account of the compose broker (same user as the amqp tests).
@@ -11146,7 +11140,7 @@ impl Drop for StreamRead {
 async fn rabbitmq_stream_target() {
     let root = need_db!();
     let Some(broker) = rabbitmq_stream_broker() else {
-        return eprintln!("LAZYWF_TEST_RABBITMQ_STREAM not set: skipping");
+        return;
     };
     let db = Db::fresh(&root, "rabbitmq_stream_target").await;
     db.exec("CREATE TABLE orders (id INT PRIMARY KEY, sku VARCHAR(20), qty INT)")
@@ -11213,7 +11207,7 @@ async fn rabbitmq_stream_target() {
 async fn rabbitmq_stream_unknown_stream() {
     let root = need_db!();
     let Some(broker) = rabbitmq_stream_broker() else {
-        return eprintln!("LAZYWF_TEST_RABBITMQ_STREAM not set: skipping");
+        return;
     };
     let db = Db::fresh(&root, "rabbitmq_stream_unknown_stream").await;
     db.exec("CREATE TABLE orders (id INT PRIMARY KEY, sku VARCHAR(20), qty INT)")
@@ -11271,7 +11265,7 @@ async fn rabbitmq_stream_unknown_stream() {
 async fn rabbitmq_stream_restart() {
     let root = need_db!();
     let Some(broker) = rabbitmq_stream_broker() else {
-        return eprintln!("LAZYWF_TEST_RABBITMQ_STREAM not set: skipping");
+        return;
     };
     let db = Db::fresh(&root, "rabbitmq_stream_restart").await;
     db.exec("CREATE TABLE orders (id INT PRIMARY KEY, sku VARCHAR(20), qty INT)")
@@ -11350,7 +11344,7 @@ async fn rabbitmq_stream_restart() {
 async fn rabbitmq_stream_super_stream() {
     let root = need_db!();
     let Some(broker) = rabbitmq_stream_broker() else {
-        return eprintln!("LAZYWF_TEST_RABBITMQ_STREAM not set: skipping");
+        return;
     };
     let db = Db::fresh(&root, "rabbitmq_stream_super_stream").await;
     db.exec("CREATE TABLE orders (id INT PRIMARY KEY, sku VARCHAR(20), qty INT)")
@@ -11435,7 +11429,7 @@ Content-Type: application/json
 async fn rabbitmq_stream_refused_alone() {
     let root = need_db!();
     let Some(broker) = rabbitmq_stream_broker() else {
-        return eprintln!("LAZYWF_TEST_RABBITMQ_STREAM not set: skipping");
+        return;
     };
     let db = Db::fresh(&root, "rabbitmq_stream_refused_alone").await;
     db.exec("CREATE TABLE orders (id INT PRIMARY KEY, sku VARCHAR(20), qty INT)")
@@ -11513,7 +11507,7 @@ Content-Type: application/json
 async fn rabbitmq_stream_expect_refuses_only_the_record_it_names() {
     let root = need_db!();
     let Some(broker) = rabbitmq_stream_broker() else {
-        return eprintln!("LAZYWF_TEST_RABBITMQ_STREAM not set: skipping");
+        return;
     };
     let db = Db::fresh(&root, "rabbitmq_stream_expect_verdict").await;
     db.exec("CREATE TABLE orders (id INT PRIMARY KEY, sku VARCHAR(20), qty INT)")
@@ -11617,7 +11611,7 @@ async fn rabbitmq_stream_expect_refuses_only_the_record_it_names() {
 async fn rabbitmq_stream_a_confirm_that_never_arrives_waits_and_is_sent_again() {
     let root = need_db!();
     let Some(broker) = rabbitmq_stream_broker() else {
-        return eprintln!("LAZYWF_TEST_RABBITMQ_STREAM not set: skipping");
+        return;
     };
     let db = Db::fresh(&root, "rabbitmq_stream_confirm_lost").await;
     db.exec("CREATE TABLE orders (id INT PRIMARY KEY, sku VARCHAR(20), qty INT)")
@@ -11722,19 +11716,14 @@ Content-Type: application/json
 {"messages": [{{#each docs}}{"data": {{json (base64 (json doc))}}, "attributes": {"key": {{json key}}, "op": {{json op}}}{{#if @root.target.vars.ordering}}, "orderingKey": {{json key}}{{/if}}}{{#unless @last}}, {{/unless}}{{/each}}]}"#;
 
 fn pubsub_root() -> Option<String> {
-    std::env::var("LAZYWF_TEST_PUBSUB")
-        .ok()
-        .filter(|v| !v.is_empty())
+    common::queues::queue_endpoint("the pubsub tests", "LAZYWF_TEST_PUBSUB")
 }
 
 macro_rules! need_pubsub {
     () => {
         match pubsub_root() {
             Some(u) => u,
-            None => {
-                eprintln!("LAZYWF_TEST_PUBSUB not set: skipping (docker compose --profile pubsub up -d --wait pubsub-emulator)");
-                return;
-            }
+            None => return,
         }
     };
 }
@@ -12539,19 +12528,14 @@ Content-Type: application/x-amz-json-1.1
 {"Entries": [{{#each docs}}{"Source": "lazywf", "DetailType": {{json key}}, "Detail": {{#if doc.rev}}{{json (json doc)}}{{else}}{{json "not-json"}}{{/if}}, "EventBusName": {{json endpoint.bus}}}{{#unless @last}}, {{/unless}}{{/each}}]}"#;
 
 fn eventbridge_root() -> Option<String> {
-    std::env::var("LAZYWF_TEST_EVENTBRIDGE")
-        .ok()
-        .filter(|v| !v.is_empty())
+    common::queues::queue_endpoint("the eventbridge tests", "LAZYWF_TEST_EVENTBRIDGE")
 }
 
 macro_rules! need_eventbridge {
     () => {
         match eventbridge_root() {
             Some(u) => u,
-            None => {
-                eprintln!("LAZYWF_TEST_EVENTBRIDGE not set: skipping (docker compose --profile eventbridge up -d moto)");
-                return;
-            }
+            None => return,
         }
     };
 }
@@ -12867,21 +12851,14 @@ Content-Type: application/x-www-form-urlencoded
 Action=PublishBatch&Version=2010-03-31&TopicArn={{url_encode endpoint.topic_arn}}{{#each docs}}&PublishBatchRequestEntries.member.{{add @index 1}}.Id={{@index}}&PublishBatchRequestEntries.member.{{add @index 1}}.Message={{url_encode (json doc)}}&PublishBatchRequestEntries.member.{{add @index 1}}.MessageDeduplicationId={{url_encode doc.version}}{{/each}}"#;
 
 fn sns_root() -> Option<String> {
-    std::env::var("LAZYWF_TEST_SNS")
-        .ok()
-        .filter(|v| !v.is_empty())
+    common::queues::queue_endpoint("the sns tests", "LAZYWF_TEST_SNS")
 }
 
 macro_rules! need_sns {
     () => {
         match sns_root() {
             Some(u) => u,
-            None => {
-                eprintln!(
-                    "LAZYWF_TEST_SNS not set: skipping (docker compose --profile sns up -d moto)"
-                );
-                return;
-            }
+            None => return,
         }
     };
 }
