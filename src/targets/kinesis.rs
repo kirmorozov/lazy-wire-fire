@@ -8,10 +8,10 @@
 //! checks ([`rule_errors`]), the endpoint and the signer of a loaded target ([`build`]), how one
 //! `PutRecords` answer becomes the items of a batch ([`records_items`], [`kinesis_verdict`]) and
 //! the URL its endpoint is written in ([`KinesisUrl`]). The purge-like `once` step is the one
-//! rule check that is not: it is refused for the four AWS kinds that can purge (a queue, a
-//! stream, an event bus, a topic) by the one segment in [`crate::rule::kind_errors`] that names
-//! them all, as the guards naming several kinds stay in [`crate::model`] — `sqs`, `eventbridge`
-//! and `sns` share it and keep it there.
+//! rule check that is not: it loads, and the four AWS kinds that can purge (a queue, a stream,
+//! an event bus, a topic) share the one check, [`crate::rule::purge_warnings`], whose WARN the
+//! engine logs once per step at load — as the guards naming several kinds stay in
+//! [`crate::model`], `sqs`, `eventbridge` and `sns` share it and keep it there.
 //!
 //! The rest of the send path is not here either, and that is deliberate. A rendered action is
 //! one `PutRecords` request: it goes out through the shared http-batch front of
@@ -58,9 +58,10 @@ pub fn check(endpoints: &[String], vars: &Map<String, Value>, kind: Kind) -> Res
 }
 
 /// The `kinesis` checks of a rule (from `kind_errors`): a batch is one `PutRecords` (500 records,
-/// 5 MiB). The purge-like `once` step of these kinds is checked in [`crate::rule::kind_errors`],
-/// shared by the four AWS kinds that can purge (the tuple naming `DeleteStream` lives there, as
-/// the shared guards that name several kinds live in [`crate::model`]).
+/// 5 MiB). The purge-like `once` step of these kinds is recognized in
+/// [`crate::rule::purge_warnings`], shared by the four AWS kinds that can purge (the tuple naming
+/// `DeleteStream` lives there, as the shared guards that name several kinds live in
+/// [`crate::model`]); the step loads and the WARN names it.
 pub fn rule_errors(def: &RuleDef) -> Vec<String> {
     let mut out = Vec::new();
     if def.fire_per == FirePer::Batch {

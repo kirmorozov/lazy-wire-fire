@@ -5233,6 +5233,71 @@ async fn sqs_batch_with_one_bad_entry_retries_only_that_key() {
     sqs.delete(&url).await;
 }
 
+/// The `once` reset step that purges the queue (`PurgeQueue`) loads and runs (the owner's
+/// ruling of 2026-11-29; the WARN at load says what it costs): the messages the queue held
+/// before the engine ever started — not only this rule's — are gone once the reset is done.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn sqs_reset_once_purge_queue_step_empties_the_queue() {
+    let root = need_db!();
+    let sqs = Sqs::new(&need_sqs!());
+    let db = Db::fresh(&root, "sqs_purge").await;
+    let url = sqs
+        .create(&format!("lwf_purge_{}", common::run_suffix()), false)
+        .await;
+    // Two messages that are nobody's rule's: the purge has to drop them too.
+    for body in ["before-1", "before-2"] {
+        sqs.call("SendMessage", json!({"QueueUrl": url, "MessageBody": body}))
+            .await;
+    }
+    assert_eq!(sqs.count(&url).await, 2, "the queue holds the two messages");
+    db.exec("CREATE TABLE customers (id INT PRIMARY KEY, name VARCHAR(50), rev INT NULL)")
+        .await;
+    tables(&db).await;
+    // `status = 200`: the answer check of the target, kept to the status because `PurgeQueue`
+    // answers with an empty JSON object — a check on the body could match no message id.
+    db.target(
+        "purge",
+        "sqs",
+        &sqs.target(&url),
+        Some("status = 200"),
+        &sqs_creds(),
+    )
+    .await;
+    let step_tpl = format!(
+        "POST / HTTP/1.1\nX-Amz-Target: AmazonSQS.PurgeQueue\nContent-Type: application/x-amz-json-1.0\n\n{}",
+        json!({"QueueUrl": url})
+    );
+    let steps = json!([{"once": true, "template": step_tpl}]).to_string();
+    db.exec_params(
+        "INSERT INTO lazy_wire_fire_rule (name, target, fire_per, batch_max_keys, selects, template, reset_steps, debounce_ms) \
+         VALUES ('purge', 'purge', 'batch', 10, ?, ?, ?, 100)",
+        (
+            "SELECT c.id AS _key, c.id, c.name FROM customers c WHERE c.id IN (:keys)",
+            SQS_STANDARD,
+            steps,
+        ),
+    )
+    .await;
+    db.trigger("purge", "customers", Some("{{new.id}}"), None)
+        .await;
+    let inst = Instance::ready(config(&db, &[])).await;
+    // The first-start reset runs the step: once the reset is done, the purge has happened.
+    wait_for(Duration::from_secs(20), "the purge step", || async {
+        db.status("purge")
+            .await
+            .filter(|s| s.2.starts_with("done"))
+            .map(|_| ())
+    })
+    .await;
+    assert_eq!(
+        sqs.count(&url).await,
+        0,
+        "PurgeQueue dropped every message in the queue, not only the rule's"
+    );
+    inst.stop().await;
+    sqs.delete(&url).await;
+}
+
 // ---------------------------------------------------------------------------------------------
 // `lambda` targets, against an in-process Invoke stand-in (`Mock` in tests/common). The stand-in
 // answers the Invoke path with the status, `X-Amz-Function-Error` and body each test scripts, and
@@ -5649,6 +5714,46 @@ impl Kinesis {
         );
     }
 
+    /// True once the store no longer knows the stream: `DescribeStreamSummary` answers
+    /// `ResourceNotFoundException` once a delete settled (kinesis-mock follows AWS here).
+    /// `call` cannot ask: its 200 assert would panic on the not-found answer.
+    async fn stream_gone(&self, name: &str) -> bool {
+        let mut req = lazy_wire_fire::http::RawRequest {
+            method: "POST".into(),
+            target: "/".into(),
+            headers: Vec::new(),
+            body: json!({"StreamName": name}).to_string().into_bytes(),
+        };
+        req.set_header("Host", self.root.trim_start_matches("http://").to_string());
+        req.set_header("Content-Type", "application/x-amz-json-1.1".into());
+        req.set_header(
+            "X-Amz-Target",
+            "Kinesis_20131202.DescribeStreamSummary".into(),
+        );
+        req.set_header("X-Amz-Date", "20260101T000000Z".into());
+        req.set_header(
+            "Authorization",
+            "AWS4-HMAC-SHA256 Credential=lazywf/20260101/us-east-1/kinesis/aws4_request, SignedHeaders=host;x-amz-date, Signature=00".into(),
+        );
+        let resp = self
+            .client
+            .send(&req, Duration::from_secs(5))
+            .await
+            .unwrap();
+        if resp.status == 200 {
+            // kinesis-mock may linger in `DELETING` before the store forgets the stream; that
+            // state is itself proof the delete ran — nothing else deletes a stream here.
+            return resp.body_snippet().contains("\"DELETING\"");
+        }
+        assert!(
+            resp.status == 400 && resp.body_snippet().contains("ResourceNotFoundException"),
+            "DescribeStreamSummary({name}): {} {}",
+            resp.status,
+            resp.body_snippet()
+        );
+        true
+    }
+
     /// Every record of the stream, shard by shard, in the order they were put: the partition
     /// key and the decoded `Data`.
     async fn records(&self, stream: &str) -> Vec<(String, Vec<u8>)> {
@@ -5829,6 +5934,66 @@ async fn kinesis_delete_arrives_as_op_delete() {
     assert!(upserts.iter().all(|(k, _)| k == "1" || k == "2"));
     inst.stop().await;
     kin.delete_stream(&stream).await;
+}
+
+/// The `once` reset step that deletes the stream (`DeleteStream`) loads and runs (the owner's
+/// ruling of 2026-11-29; the WARN at load says what it costs): on kinesis-mock the stream is
+/// gone once the reset is done. The run-suffixed name is what keeps a failed run's leftover
+/// from breaking the next one, as for every store resource here.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn kinesis_reset_once_delete_stream_step_removes_the_stream() {
+    let root = need_db!();
+    let endpoint = need_kinesis!();
+    let kin = Kinesis::new(&endpoint);
+    let stream = format!("lwf_kin_purge_{}", common::run_suffix());
+    kin.create_stream(&stream).await;
+    let db = Db::fresh(&root, "kin_purge").await;
+    db.exec("CREATE TABLE customers (id INT PRIMARY KEY, name VARCHAR(50), active TINYINT NOT NULL DEFAULT 1)")
+        .await;
+    tables(&db).await;
+    // `status IN (200, 202)`: AWS answers `DeleteStream` with a 202 and no body (kinesis-mock
+    // follows it), so the target's answer check is kept to the status alone.
+    db.target(
+        "purge",
+        "kinesis",
+        &format!("aws-kinesis://us-east-1/{stream}?endpoint={endpoint}"),
+        Some("status IN (200, 202)"),
+        &kinesis_creds(),
+    )
+    .await;
+    let step_tpl = format!(
+        "POST / HTTP/1.1\nX-Amz-Target: Kinesis_20131202.DeleteStream\nContent-Type: application/x-amz-json-1.1\n\n{}",
+        json!({"StreamName": stream})
+    );
+    let steps = json!([{"once": true, "template": step_tpl}]).to_string();
+    db.exec_params(
+        "INSERT INTO lazy_wire_fire_rule (name, target, fire_per, batch_max_keys, selects, template, reset_steps, debounce_ms) \
+         VALUES ('purge', 'purge', 'batch', 500, ?, ?, ?, 100)",
+        (
+            "SELECT c.id AS _key, c.id, c.name FROM customers c WHERE c.id IN (:keys)",
+            KINESIS_PUT,
+            steps,
+        ),
+    )
+    .await;
+    db.trigger("purge", "customers", Some("{{new.id}}"), None)
+        .await;
+    let inst = Instance::ready(config(&db, &[])).await;
+    // The first-start reset runs the step.
+    wait_for(Duration::from_secs(20), "the delete step", || async {
+        db.status("purge")
+            .await
+            .filter(|s| s.2.starts_with("done"))
+            .map(|_| ())
+    })
+    .await;
+    // And it really ran: the store no longer knows the stream. There is nothing to clean up
+    // after the test — the step deleted the stream itself.
+    wait_for(Duration::from_secs(30), "the stream gone", || async {
+        kin.stream_gone(&stream).await.then_some(())
+    })
+    .await;
+    inst.stop().await;
 }
 
 // ——— the verdict of one record of a `PutRecords` answer ————————————————————————————

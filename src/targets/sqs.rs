@@ -3,11 +3,11 @@
 //!
 //! What the kind decides is here: the endpoint and `vars` checks at load ([`check`]), the rule
 //! checks ([`rule_errors`]), the endpoint and the signer of a loaded target ([`build`]), and the
-//! URL its endpoint is written in ([`SqsUrl`]). The purge-like `once` step is the one rule check
-//! that is not: it is refused for the four AWS kinds that can purge (a queue, a stream, an event
-//! bus, a topic) by the one segment in [`crate::rule::kind_errors`] that names them all, as the
-//! guards naming several kinds stay in [`crate::model`] — `kinesis`, `eventbridge` and `sns`
-//! share it and keep it there.
+//! URL its endpoint is written in ([`SqsUrl`]). The purge-like `once` step is the one rule
+//! check that is not: it loads, and the four AWS kinds that can purge (a queue, a stream, an
+//! event bus, a topic) share the one check, [`crate::rule::purge_warnings`], whose WARN the
+//! engine logs once per step at load — as the guards naming several kinds stay in
+//! [`crate::model`], `kinesis`, `eventbridge` and `sns` share it and keep it there.
 //!
 //! The send path is not here either, and that is deliberate. A rendered action is one
 //! `SendMessageBatch` request: it goes out through the shared http-batch front of
@@ -57,9 +57,9 @@ pub fn check(endpoints: &[String], vars: &Map<String, Value>, kind: Kind) -> Res
 
 /// The `sqs` checks of a rule (from `kind_errors`): a batch is one `SendMessageBatch` (10 entries,
 /// 256 KiB), and a FIFO queue needs a `version` column to deduplicate by. The purge-like `once`
-/// step of these kinds is checked in [`crate::rule::kind_errors`], shared by the four AWS kinds
-/// that can purge (the tuple naming `PurgeQueue` lives there, as the shared guards that name
-/// several kinds live in [`crate::model`]).
+/// step of these kinds is recognized in [`crate::rule::purge_warnings`], shared by the four AWS
+/// kinds that can purge (the tuple naming `PurgeQueue` lives there, as the shared guards that name
+/// several kinds live in [`crate::model`]); the step loads and the WARN names it.
 pub fn rule_errors(def: &RuleDef, fields: &[docs::Field], endpoints: &[String]) -> Vec<String> {
     let mut out = Vec::new();
     if def.fire_per == FirePer::Batch {
