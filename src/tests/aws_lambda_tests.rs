@@ -203,7 +203,6 @@ fn the_rule_check_of_lambda_says_nothing_it_cannot_read() {
         debounce: std::time::Duration::ZERO,
         max_delay: std::time::Duration::from_secs(1),
         reset_steps: Vec::new(),
-        reset_requested: false,
         vars: serde_json::Map::new(),
     };
     // An endpoint the kind cannot parse: no payload limit is known, so none is refused.

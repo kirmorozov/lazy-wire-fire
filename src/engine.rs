@@ -491,6 +491,10 @@ struct Marks {
     /// then the mark says nothing and the buffer keeps the answer it already had. Applied to the
     /// rule's buffer, whose `:keys` the flush binds through `UNHEX(?)` when it is `true`.
     keys_hex: Option<bool>,
+    /// A write of this rule's own row that changed `reset_requested` — the operator asking for
+    /// a reset (see [`Engine::requested_rules`]). Applied at the transaction's commit through
+    /// the same gate as the keys, so one request is served once per binlog position.
+    request: bool,
 }
 
 /// Marked keys waiting for their flush: the dedup core's buffer of ids per key space (a key
@@ -695,7 +699,6 @@ enum Phase {
 struct ResetRun {
     id: u64,
     reason: String,
-    requested: bool,
     fingerprint: String,
     step: usize,
     phase: Phase,
@@ -728,13 +731,12 @@ struct RuleState {
     reset_state: String,
     last_error: Option<(String, u64)>,
     backoff: Backoff,
-    /// `reset_requested` must be cleared in the rule table.
-    pending_clear: bool,
-    /// A write of this rule's own row that still asked for a reset arrived while
-    /// `pending_clear` stood: a request raised after the run that the clear serves finished,
-    /// which that clear must not erase (see [`Engine::housekeeping`]). In memory only — the row
-    /// and the status table hold no version to compare, and adding one is barred.
-    reset_request_seen: bool,
+    /// A request arrived while this rule's reset was running: the steps run once more as soon
+    /// as the run in flight finishes (a request is served exactly once, and one that lands
+    /// mid-run must not be lost — [`Engine::serve_request`], [`Engine::schedule`]). In memory
+    /// only: the binlog position already holds the request, so a crash replays it and nothing
+    /// persistent has to remember it here.
+    reset_again: bool,
     counters: Counters,
     /// Everything this rule has applied, on the **source's** clock (a header ts), stamped while
     /// the rule is [`rule_settled`] (see [`SourceClock::lag`]); 0: nothing since this process
@@ -818,8 +820,8 @@ struct Done {
 enum Route {
     Ignore,
     /// A table of the tool's own config; `rules` says it is `lazy_wire_fire_rule` itself,
-    /// whose row writes the engine reads as a possible new `reset_requested` (see
-    /// [`Engine::housekeeping`]'s clear).
+    /// whose row writes the engine reads as the operator's request for a reset (see
+    /// [`Engine::requested_rules`]).
     Config {
         rules: bool,
     },
@@ -1111,7 +1113,6 @@ pub struct Engine {
     lossy_refusals: HashSet<(String, u64)>,
     tx: mpsc::UnboundedSender<Done>,
     last_persist: Instant,
-    clear_retry: Option<Instant>,
     star_written: Option<(Position, Instant)>,
     render_warnings: u64,
     invalid_keys: u64,
@@ -1590,6 +1591,24 @@ pub async fn run(
         model::ensure(&mut control),
     )
     .await?;
+    // The one change to the tool's tables an install older than 0.4.0 has to run by hand: a
+    // `reset_requested` of the old `TINYINT` kind. `ensure` creates what is missing and alters
+    // nothing that exists, so the statement is named in the log, once, and the engine starts
+    // anyway: an un-migrated install keeps working, because a `0`→`1` flip is a change of the
+    // column's value like any other and still asks for a reset (see
+    // [`Engine::requested_rules`]).
+    // Reported, never fatal: the check reads one row of information_schema, and an install
+    // that cannot answer that question is not one a reset request should be withheld from.
+    if let Err(e) = ctl(
+        &gate.control_stalled,
+        "checking reset_requested",
+        CONTROL_STATEMENT_TIMEOUT,
+        model::check_reset_column(&mut control),
+    )
+    .await
+    {
+        debug!("checking the type of reset_requested: {e:#}");
+    }
     let lock_name = lock::name(&cfg.schema, &cfg.instance);
     if !lock::acquire(&mut control, &opts, &lock_name, &health, &mut shutdown).await? {
         return Ok(());
@@ -1785,7 +1804,6 @@ pub async fn run(
         lossy_refusals: HashSet::new(),
         tx,
         last_persist: Instant::now(),
-        clear_retry: None,
         star_written: None,
         render_warnings: 0,
         invalid_keys: 0,
@@ -1997,8 +2015,10 @@ impl Engine {
                 // the interrupted one are target-confirmed, and everything the target has
                 // not seen sits above the position this boot replays from at or below
                 // (`rule_pos` is floored at the core's oldest unflushed mark), so the stream
-                // here re-marks it. The requested run's own arms are `add_rule`'s (#200,
-                // #203, #209); this is the boot's carry-over arm.
+                // here re-marks it. This is the boot's carry-over arm for any unfinished run,
+                // one serving the operator's request included: the request itself is served
+                // only by its row event (`serve_request`), which joins such a run at its
+                // recorded step instead of buying a second walk (#200, #203, #209).
                 let resume = self.rules.get(&n).and_then(|s| {
                     carried_reset_resume(
                         !lost_now.contains(&n),
@@ -2007,7 +2027,7 @@ impl Engine {
                         &s.rule.fingerprint,
                     )
                 });
-                self.start_reset(&n, format!("{reason} (resumed after restart)"), false);
+                self.start_reset(&n, format!("{reason} (resumed after restart)"));
                 if let Some(step) = resume {
                     if let Some(run) = self.rules.get_mut(&n).and_then(|s| s.reset.as_mut()) {
                         run.step = step;
@@ -2035,11 +2055,11 @@ impl Engine {
             st.reset_state = format!("missing: {reason}");
             st.dirty = true;
         } else {
-            self.start_reset(name, reason, false);
+            self.start_reset(name, reason);
         }
     }
 
-    fn start_reset(&mut self, name: &str, reason: String, requested: bool) {
+    fn start_reset(&mut self, name: &str, reason: String) {
         // A reset re-reads the table the rule watches: every route built beforehand — its
         // layout identity, its trigger list, its flags — is dropped with the rest of what it
         // assumed. Before the early returns: a reset of a rule that is gone is a signal too.
@@ -2049,21 +2069,13 @@ impl Engine {
         let Some(st) = self.rules.get_mut(name) else {
             return;
         };
-        // A new run consumes any request the clear was holding back: from here the reload's
-        // own arms serve it, and a fresh one has to announce itself again.
-        st.reset_request_seen = false;
         if st.rule.def.reset_steps.is_empty() {
-            if requested && st.reset.is_none() && st.rule.error.is_none() {
-                st.pending_clear = true;
-            }
             return;
         }
-        let requested = requested || st.reset.as_ref().is_some_and(|r| r.requested);
         info!(rule = %name, "reset steps start: {reason}");
         st.reset = Some(ResetRun {
             id,
             reason: reason.clone(),
-            requested,
             fingerprint: st.rule.fingerprint.clone(),
             step: 0,
             phase: Phase::Start,
@@ -2076,6 +2088,95 @@ impl Engine {
         // meanwhile, see [`SourceClock::applied`]).
         st.applied_ts = 0;
         st.dirty = true;
+    }
+
+    /// Serves the request the stream just named: a committed transaction wrote this rule's own
+    /// row and changed its `reset_requested` (see [`Engine::requested_rules`], and `apply`,
+    /// which holds it until the transaction's gate lets it through). The write IS the request,
+    /// so this is the only place one is served: the engine never reads the column's value to
+    /// decide, and never writes it — the value is the operator's, and what it says tells the
+    /// operator when they asked, not what lazywf still owes.
+    ///
+    /// Three shapes, one walk each:
+    ///
+    /// * nothing running: the steps start over from step 1, as a fresh request asks;
+    /// * a run started for some other reason is in flight: its steps are the ones the rule was
+    ///   already running, so they are not the reset that was asked for — the request waits
+    ///   (in memory only) and one more walk runs as soon as that run is gone
+    ///   ([`Engine::schedule`]);
+    /// * the run in flight is the carry-over of the run that died serving THIS request: the
+    ///   event is the replay of the write that started it, so it joins that run at its recorded
+    ///   step rather than buying a second walk (see [`Engine::adopt_carried_run`]).
+    fn serve_request(&mut self, name: &str) {
+        let Some(st) = self.rules.get(name) else {
+            return; // gone from the config: a request for no rule is no request
+        };
+        if st.rule.error.is_some() {
+            warn!(rule = %name, "reset requested; the rule cannot build its actions: {}", st.rule.error.clone().unwrap_or_default());
+            return;
+        }
+        if st.rule.def.reset_steps.is_empty() {
+            warn!(rule = %name, "reset requested; the rule has no reset_steps, so the request asks for nothing");
+            return;
+        }
+        let carried = st
+            .reset
+            .as_ref()
+            .is_some_and(|r| carried_requested_run(&r.reason));
+        let running = st.reset.is_some();
+        if carried {
+            self.adopt_carried_run(name);
+            return;
+        }
+        if running {
+            if let Some(st) = self.rules.get_mut(name) {
+                st.reset_again = true;
+            }
+            info!(rule = %name, "reset requested while a reset is running: the steps run once more when it finishes");
+            return;
+        }
+        self.start_reset(name, REQUESTED_RESET.to_string());
+    }
+
+    /// Joins the boot's (or a re-add's) carry-over run to the request the stream has now
+    /// replayed: `choose_start`/`add_rule` took the unfinished walk back up from the status
+    /// row before the stream reached the write that started it, and this event IS that write.
+    /// The run then gets the step its saved line vouches for — the same proof every resume
+    /// demands ([`saved_reset_run`]: the def's digest token and the step name still match the
+    /// rule as loaded) — instead of queueing a second walk over steps it has already walked.
+    ///
+    /// Skipping the finished steps is safe the way every resume is: a step advances only after
+    /// every chunk of it came back answered, so their keys each had a send the target confirmed.
+    fn adopt_carried_run(&mut self, name: &str) {
+        let Engine { rules, saved, .. } = self;
+        let Some(st) = rules.get_mut(name) else {
+            return;
+        };
+        let Some(held) = st.reset.as_ref() else {
+            return;
+        };
+        if !carried_requested_run(&held.reason) {
+            return; // the run was taken up for some other reason: no join
+        }
+        let Some(step) = saved.get(name).and_then(|s| {
+            resume_requested_reset(
+                &s.reset_state,
+                &st.rule.def.reset_steps,
+                &st.rule.fingerprint,
+            )
+        }) else {
+            return; // nothing to trust: the carry-over walks from its own beginning
+        };
+        // Nothing runs between the check above and here: the carry-over run this join was
+        // decided for is still the one standing, and it gets the recorded step.
+        if let Some(run) = st.reset.as_mut() {
+            run.step = step;
+            info!(
+                rule = %name,
+                "reset steps resume at step {}: this request's run is the one the crash interrupted",
+                step + 1
+            );
+        }
     }
 
     /// Positions in purged binlogs mean nothing any more: everything restarts at `p`.
@@ -2530,8 +2631,7 @@ impl Engine {
                 .unwrap_or_default(),
             last_error: error.map(|e| (e, crate::time::unix_now_ms())),
             backoff: Backoff::default(),
-            pending_clear: false,
-            reset_request_seen: false,
+            reset_again: false,
             counters: Counters::default(),
             applied_ts: 0,
             strikes: HashMap::new(),
@@ -2553,8 +2653,10 @@ impl Engine {
             // A reset the removal interrupted — the rule was disabled while a step was in
             // flight — survives the re-add the way it survives a restart: `choose_start`
             // resumes exactly this saved state when the process comes back, and nothing about
-            // an enable/disable says the operator asked for the reset to die. A row that also
-            // carries `reset_requested` upgrades this run to the requested one below.
+            // an enable/disable says the operator asked for the reset to die. A request the
+            // row carries is not acted on here: it is the row event that changes
+            // `reset_requested`, and this re-add's own rewind replays it (see
+            // [`Engine::serve_request`]).
             if let Some(reason) = self
                 .saved
                 .get(name)
@@ -2563,42 +2665,7 @@ impl Engine {
                 self.start_reset(
                     name,
                     format!("{reason} (resumed after the rule was added again)"),
-                    false,
                 );
-            }
-        }
-        if rule.def.reset_requested {
-            // A boot into a request that still stands: when the saved row is a reset that was
-            // itself running on this request and its recorded step still belongs to these
-            // steps, the new process continues that run at the step it died in — the steps
-            // before it finished and their keys were confirmed by the target, and the
-            // interrupted step re-runs from its own beginning (at-least-once). Every other
-            // shape starts over from step 1, as a fresh request asks: the row carries no
-            // version, so only what the saved line itself can vouch for serves as "this run
-            // is the one that request started" (see [`resume_requested_reset`]). `initial`
-            // only: a re-add or a reload has its own arms, and they keep restarting (#200,
-            // #203).
-            let resume = initial
-                .then(|| {
-                    self.saved.get(name).and_then(|s| {
-                        resume_requested_reset(
-                            &s.reset_state,
-                            &rule.def.reset_steps,
-                            &rule.fingerprint,
-                        )
-                    })
-                })
-                .flatten();
-            self.start_reset(name, "reset_requested".into(), true);
-            if let Some(step) = resume {
-                if let Some(run) = self.rules.get_mut(name).and_then(|st| st.reset.as_mut()) {
-                    run.step = step;
-                    info!(
-                        rule = %name,
-                        "reset steps resume at step {}: the saved run was serving this request",
-                        step + 1
-                    );
-                }
             }
         }
     }
@@ -2640,38 +2707,20 @@ impl Engine {
             }
             _ => {}
         }
-        let request = rule.def.reset_requested && !st.pending_clear;
-        // The run in flight, seen before this request folds into it: a run that started on its own
-        // (`requested` false) and is still going does not become the requested reset by having the
-        // flag raised under it — its remainder runs the steps the rule was already running, and
-        // the flag would then be cleared as if the reset that was asked for had run. Such a run
-        // starts over from step 1, the way a changed rule restarts it below. A run that already
-        // serves the request is left alone: the flag stays 1 until the steps succeed, so restarting
-        // on every reload would be a reset that never finishes.
-        let superseded = request
-            && st
-                .reset
-                .as_ref()
-                .is_some_and(|r| r.fingerprint == rule.fingerprint && !r.requested);
+        // A run of a different def cannot continue: its actions were built from the rule as it
+        // was, so it starts over under the new one, keeping the reason that started it. A run of
+        // THIS def is left alone — an edit of the rule is no more a request for a reset than an
+        // edit of any other column is, and the request the operator makes is the write of
+        // `reset_requested` itself, which reaches the engine as a row event (#200, #203).
         let restart = st
             .reset
             .as_ref()
             .filter(|r| r.fingerprint != rule.fingerprint)
-            .map(|r| (r.reason.clone(), r.requested || request));
-        let running = st.reset.is_some();
-        if let (Some(run), true) = (st.reset.as_mut(), request) {
-            run.requested = true;
-        }
+            .map(|r| r.reason.clone());
         if let Some(reason) = lost {
             self.lose_continuity(name, reason);
-        } else if let Some((reason, requested)) = restart {
-            self.start_reset(
-                name,
-                format!("{reason}; restarted after the rule changed"),
-                requested,
-            );
-        } else if request && (!running || superseded) {
-            self.start_reset(name, "reset_requested".into(), true);
+        } else if let Some(reason) = restart {
+            self.start_reset(name, format!("{reason}; restarted after the rule changed"));
         }
     }
 
@@ -3039,19 +3088,14 @@ impl Engine {
                     Some(Route::Config { rules }) => {
                         self.config_dirty.get_or_insert_with(Instant::now);
                         if rules {
-                            // A run that has just finished and waits to clear its flag consumed
-                            // the request that stood when it started. A write that names that
-                            // same rule and still asks for a reset is the operator asking again,
-                            // and the clear must not erase what no run served: mark it, and
-                            // `housekeeping` will not erase what it has not consumed. Only the
-                            // rule the row names is marked — an unrelated rule's edit starts
-                            // nothing here.
+                            // A write that changed a rule row's `reset_requested` is that
+                            // operator asking for a reset. It rides the transaction's marks
+                            // like a marked key does, so it is served at the commit, through
+                            // the same gate: a rolled back write asks for nothing, and a
+                            // request made while this process was down is read again from the
+                            // binlog at its own position (see [`Engine::serve_request`]).
                             for n in Self::requested_rules(reader, table_id, kind, &event) {
-                                if let Some(st) = self.rules.get_mut(&n) {
-                                    if st.pending_clear {
-                                        st.reset_request_seen = true;
-                                    }
-                                }
+                                self.txn_marks.entry(n).or_default().request = true;
                             }
                         }
                     }
@@ -3745,13 +3789,18 @@ impl Engine {
         Ok(())
     }
 
-    /// The rules a write of `lazy_wire_fire_rule` names when their after-image still asks for a
-    /// reset: the `name` of each inserted or updated row whose `reset_requested` is 1. A delete
-    /// has no after-image, and a write that changes nothing makes no row event at all, so a
-    /// leftover 1 nobody touched names nothing here — which is right: an ask the table itself
-    /// cannot show is not an ask. The two columns sit at their [`model::RULE_COLS`] positions
-    /// (the engine created this table), and only an image with exactly that many columns is read;
-    /// a table map that names its own columns must agree with those positions.
+    /// The rules a write of `lazy_wire_fire_rule` names as asking for a reset: the `name` of
+    /// each updated row whose `reset_requested` stands different in the after-image than in the
+    /// before. Only an `UPDATE` row event can be a request — an insert brings a rule in (whose
+    /// first walk its own start does), a delete takes one away, and a write that changed nothing
+    /// makes no row event at all in ROW format. The column is the operator's stamp (`DATETIME(6)`,
+    /// "asked at"), so it is its CHANGE that asks, not its value: a leftover stamp nobody touched
+    /// names nothing here, and one the operator wrote again is a new request like the first.
+    ///
+    /// Both columns sit at their [`model::RULE_COLS`] positions (the engine created this table),
+    /// and only an image with exactly that many columns is read; a table map that names its own
+    /// columns (`binlog_row_metadata=FULL`) must agree with those positions, since a table the
+    /// operator built by hand could order its columns otherwise.
     fn requested_rules(
         reader: &BinlogReader,
         table_id: u64,
@@ -3759,7 +3808,7 @@ impl Engine {
         event: &Event,
     ) -> Vec<String> {
         let mut out = Vec::new();
-        if matches!(kind, RowsKind::Delete) {
+        if !matches!(kind, RowsKind::Update) {
             return out;
         }
         let Some(name_i) = model::RULE_COLS.iter().position(|c| *c == "name") else {
@@ -3781,15 +3830,18 @@ impl Engine {
         let Ok(rows) = reader.rows(table_id, event) else {
             return out;
         };
-        for (_, after) in rows {
-            let Some(row) = after else { continue };
-            if row.len() != model::RULE_COLS.len() {
+        for (before, after) in rows {
+            // An update event carries both images; one missing says nothing about a change.
+            let (Some(before), Some(after)) = (before, after) else {
+                continue;
+            };
+            if before.len() != model::RULE_COLS.len() || after.len() != model::RULE_COLS.len() {
                 return out;
             }
-            if !matches!(row.as_ref(flag_i), Some(BinlogValue::Value(My::Int(1)))) {
+            if before.as_ref(flag_i) == after.as_ref(flag_i) {
                 continue;
             }
-            if let Some(BinlogValue::Value(My::Bytes(b))) = row.as_ref(name_i) {
+            if let Some(BinlogValue::Value(My::Bytes(b))) = after.as_ref(name_i) {
                 out.push(String::from_utf8_lossy(b).into_owned());
             }
         }
@@ -4065,12 +4117,20 @@ impl Engine {
     fn apply(&mut self, marks: HashMap<String, Marks>, end: &Position, since: &Position) {
         let now = Instant::now();
         let ts = self.last_event_ts;
+        let mut requested: Vec<String> = Vec::new();
         for (name, m) in marks {
             let Some(st) = self.rules.get_mut(&name) else {
                 continue;
             };
             if st.skip_until.as_ref().is_some_and(|s| end <= s) {
                 continue;
+            }
+            // The rule's own row changed `reset_requested` in this transaction. The same gate
+            // that keeps a replay from marking a key twice keeps a request from being served
+            // twice, so it is collected here and served below — a request whose keys the gate
+            // skipped is skipped too, which is the point.
+            if m.request {
+                requested.push(name.clone());
             }
             st.counters.events += m.rows;
             if m.ids.is_empty() && m.queries.is_empty() {
@@ -4115,6 +4175,11 @@ impl Engine {
             st.buffer.hold_ts(ts);
             st.buffer.first.get_or_insert(now);
             st.buffer.last = Some(now);
+        }
+        // Outside the loop: serving one rule's request can start its run, which wants the
+        // engine, not one borrowed rule state.
+        for name in requested {
+            self.serve_request(&name);
         }
     }
 
@@ -4262,7 +4327,18 @@ impl Engine {
             ..
         } = self;
         let mut due: Vec<String> = Vec::new();
+        let again: Vec<String> = rules
+            .iter()
+            .filter(|(_, st)| st.reset_again && st.reset.is_none())
+            .map(|(n, _)| n.clone())
+            .collect();
         for (name, st) in rules.iter_mut() {
+            if st.reset_again && st.reset.is_none() {
+                // The one run this request buys (see `serve_request`): taken here, so the walk
+                // the request asks for starts on the tick after the run before it finished —
+                // and starts once, whatever else this tick has to do.
+                st.reset_again = false;
+            }
             let target_blocked = target_backoff
                 .get(&st.rule.def.target)
                 .and_then(|b| b.blocked(now))
@@ -4279,6 +4355,9 @@ impl Engine {
             } else {
                 Self::drive_reset(st, env, tx, name, now, lane_free);
             }
+        }
+        for name in again {
+            self.start_reset(&name, REQUESTED_RESET_AGAIN.to_string());
         }
         // No rule driven above can have taken the lane of one of these: a reset touches its own
         // rule only, so each of these is still free and due, as checked just now.
@@ -4404,14 +4483,11 @@ impl Engine {
         let steps = rule.def.reset_steps.len();
         // The line a running step writes carries a digest of the rule it was walked under,
         // so only that same def lets a restart skip the finished steps (see
-        // [`resume_requested_reset`]).
+        // [`saved_reset_run`]).
         let fp = format!("fp{}", fingerprint_digest(&rule.fingerprint));
         loop {
             if run.step >= steps {
                 info!(rule = %name, "reset steps done ({})", run.reason);
-                if run.requested {
-                    st.pending_clear = true;
-                }
                 st.reset = None;
                 st.reset_state = format!("done: {}", crate::time::iso(crate::time::unix_now()));
                 st.dirty = true;
@@ -4882,69 +4958,9 @@ impl Engine {
             }
             return Ok(());
         }
-        let clears: Vec<String> = if self.clear_retry.is_some_and(|t| now < t) {
-            Vec::new()
-        } else {
-            self.rules
-                .iter()
-                .filter(|(_, s)| s.pending_clear)
-                .map(|(n, _)| n.clone())
-                .collect()
-        };
-        for n in clears {
-            // The finished run must not have its clear erase a request raised after it: a write
-            // of this rule's row arrived while `pending_clear` stood (see `on_item`) and no run
-            // ever served it. That request is consumed by running the reset again — the flag
-            // stays 1 and the new run clears it when its own steps succeed.
-            //
-            // What this cannot see is a write whose row event has not arrived by the time this
-            // UPDATE goes out: the row reads 1, no marker stands, and the clear erases an ask a
-            // millisecond old. Telling that apart needs a per-row version the table does not
-            // carry (neither the rule row nor the status table holds one), so an operator who
-            // raises the flag while a reset is running raises it again once the row says `done`.
-            if self.rules.get(&n).is_some_and(|s| s.reset_request_seen) {
-                info!(rule = %n, "reset_requested was raised again while the finished reset waited to clear: running it again");
-                if let Some(st) = self.rules.get_mut(&n) {
-                    st.pending_clear = false;
-                }
-                self.start_reset(
-                    &n,
-                    "reset_requested raised again while the finished reset was being cleared"
-                        .to_string(),
-                    true,
-                );
-                continue;
-            }
-            match ctl_my(
-                &self.gate.control_stalled,
-                "clearing reset_requested",
-                CONTROL_STATEMENT_TIMEOUT,
-                self.control.exec_drop(
-                    "UPDATE `lazy_wire_fire_rule` SET `reset_requested` = 0 WHERE `name` = ?",
-                    (&n,),
-                ),
-            )
-            .await
-            {
-                Ok(()) => {
-                    if let Some(st) = self.rules.get_mut(&n) {
-                        st.pending_clear = false;
-                    }
-                }
-                Err(e) => {
-                    if !control_stalled_err(&e) {
-                        warn!(rule = %n, "clearing reset_requested: {e}; retrying in 5 s");
-                    }
-                    self.clear_retry = Some(now + Duration::from_secs(5));
-                    self.heal_control().await?;
-                    if self.gate.parked() {
-                        // No further statements on a connection already known bad, and none while
-                        // the lock is owed: the rest of the tick would end in `persist`.
-                        return Ok(());
-                    }
-                }
-            }
-        }
+        // No statement of the tick writes the config tables: `reset_requested` is the operator's
+        // column and a request is served by the row event that changed it (`serve_request`), so
+        // a finished reset leaves nothing to clean up behind it.
         let dirty = self.config_dirty.is_some_and(|t| now >= t);
         if dirty || now >= self.next_poll {
             if dirty {
@@ -5388,15 +5404,49 @@ fn unfinished_reset(state: &str) -> Option<String> {
     }
 }
 
-/// The reasons a run that serves the operator's request writes — the two texts the requested
-/// arms put into `reset_state`. An unrequested run writes other texts ("new rule", a lost
-/// position, …), and both resume arms append "(resumed after restart)" / "(resumed after the
-/// rule was added again)" to whatever they carry, so an exact match here never mistakes a run
-/// that started on its own for one serving the request in the row.
-const REQUESTED_RESET_REASONS: [&str; 2] = [
-    "reset_requested",
-    "reset_requested raised again while the finished reset was being cleared",
+/// The reason [`Engine::serve_request`] gives the run that serves the operator's request.
+const REQUESTED_RESET: &str = "reset_requested";
+/// The reason of the run a request queues when one was already in flight: the walk the request
+/// asks for runs once the one in flight finished, and its line says so.
+const REQUESTED_RESET_AGAIN: &str = "reset_requested arrived while the previous reset was running";
+
+/// The reasons a run that serves the operator's request writes — the two texts the request's
+/// own arms put into `reset_state`: the fresh one [`Engine::serve_request`] starts, and the
+/// one a request that landed mid-run queues behind the run in flight. An unrequested run
+/// writes other texts ("new rule", a lost position, …), and both resume arms append
+/// "(resumed after restart)" / "(resumed after the rule was added again)" to whatever they
+/// carry, so an exact match here never mistakes a run that started on its own for one serving
+/// the request the stream carried.
+const REQUESTED_RESET_REASONS: [&str; 2] = [REQUESTED_RESET, REQUESTED_RESET_AGAIN];
+
+/// Whether the tail of a `reset_state` line names one of [`REQUESTED_RESET_REASONS`]: the
+/// reason stands at the end of the line, bare on a `pending:` line and after the key counter
+/// on a `running:` one (`{done}/{total} keys: {reason}`, see `drive_reset`).
+fn serves_request_reason(tail: &str) -> bool {
+    REQUESTED_RESET_REASONS
+        .iter()
+        .any(|r| tail == *r || tail.ends_with(&format!(": {r}")))
+}
+
+/// The wordings the two resume arms append to a reason they carry over: `choose_start`'s after
+/// a restart, and `add_rule`'s after the rule was enabled again.
+const RESUMED_SUFFIXES: [&str; 2] = [
+    " (resumed after restart)",
+    " (resumed after the rule was added again)",
 ];
+
+/// Whether the run in flight is the carry-over of the run that was serving the operator's
+/// request — a [`REQUESTED_RESET_REASONS`] reason with one of [`RESUMED_SUFFIXES`] on the end,
+/// the shape the two resume arms write. Such a run is the request's own: the process died
+/// under it and the boot took the unfinished walk back up, and the event that started it is
+/// what the stream is now replaying. [`Engine::serve_request`] adopts it instead of queueing a
+/// second walk, so one request is one walk even across a crash.
+fn carried_requested_run(reason: &str) -> bool {
+    RESUMED_SUFFIXES
+        .iter()
+        .find_map(|s| reason.strip_suffix(*s))
+        .is_some_and(serves_request_reason)
+}
 
 /// The token a `running:` line carries beside the step counter: a short digest of the rule
 /// fingerprint — `Rule::fingerprint`, everything the actions are built from (the step bodies
@@ -5472,11 +5522,7 @@ fn resume_requested_reset(
     fingerprint: &str,
 ) -> Option<usize> {
     let (step, tail) = saved_reset_run(state, steps, fingerprint)?;
-    // Both accepted reasons end the line.
-    REQUESTED_RESET_REASONS
-        .into_iter()
-        .find(|r| tail == *r || tail.ends_with(&format!(": {r}")))
-        .map(|_| step)
+    serves_request_reason(tail).then_some(step)
 }
 
 /// The step a restart continues a run that started on its own from — the unrequested one
@@ -5529,6 +5575,7 @@ fn merge_marks(into: &mut Marks, m: Marks) {
     into.ids.extend(m.ids);
     into.queries.extend(m.queries);
     into.rows += m.rows;
+    into.request |= m.request;
 }
 
 /// The key as text: the core's form round-trips what `Key::from_text` made.

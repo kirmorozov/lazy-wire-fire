@@ -721,13 +721,13 @@ fn a_saved_requested_run_resumes_only_from_what_the_line_vouches_for() {
     assert_eq!(
         resume_requested_reset(
             &format!(
-                "running: step 2/3 {tok} snapA: reset_requested raised again while the finished reset was being cleared"
+                "running: step 2/3 {tok} snapA: reset_requested arrived while the previous reset was running"
             ),
             &steps(),
             FP
         ),
         Some(1),
-        "the re-run raised again in the clear window is a requested run too"
+        "the walk a request queued behind the run before it is a requested run too"
     );
     // The same step names under a different fingerprint — the step bodies, their listing SQL,
     // a template or the target moved while the process was down — start the walk over: the
@@ -791,11 +791,13 @@ fn a_saved_requested_run_resumes_only_from_what_the_line_vouches_for() {
 /// The recognizer `choose_start`'s carry-over arm reads through for a run that started on
 /// its own: the same `running:` line and the same def proofs as the requested arm (#209),
 /// but the reason test inverted — the two requested reasons are the request's own and keep
-/// starting over (a leftover one under a cleared flag is `add_rule`'s to judge, and #209
-/// refuses it there), while every continuity reason, restart and re-add wording resumes at
-/// the step it died in. Whether the rule kept its position is the boot's to know
-/// (`choose_start`'s lost set), not the line's; a rule that lost it gets a fresh step-0 run
-/// and never reaches this test.
+/// starting over. They belong to [`Engine::adopt_carried_run`], which resumes such a run at
+/// its step only when the stream replays the write that asked for it: a boot that never read
+/// that write has no proof the walk it is taking up is the asked-for one, so it starts over
+/// from step 1. Every continuity reason, restart and re-add wording resumes at the step it
+/// died in. Whether the rule kept its position is the boot's to know (`choose_start`'s lost
+/// set), not the line's; a rule that lost it gets a fresh step-0 run and never reaches this
+/// test.
 #[test]
 fn an_unrequested_run_resumes_from_its_line_except_the_request_s_own() {
     let steps = || {
@@ -858,9 +860,9 @@ fn an_unrequested_run_resumes_from_its_line_except_the_request_s_own() {
             format!("running: step 2/3 {tok} snapA: new rule; restarted after the rule changed"),
             1,
         ),
-        // A requested line whose flag was cleared under the dead process became, when the
-        // boot took it up, an unrequested run like any other — the carry-over arms started
-        // it with `requested` false, so its own interruption resumes at its step.
+        // A requested run whose line already carries a carry-over wording is the boot's own:
+        // the boot took it up once and finished steps are target-confirmed, so a second
+        // crash takes it up at its step again, as it would any run that started on its own.
         (
             format!("running: step 2/3 {tok} snapA: reset_requested (resumed after restart)"),
             1,
@@ -872,11 +874,11 @@ fn an_unrequested_run_resumes_from_its_line_except_the_request_s_own() {
             "{state:?} is a saved unrequested run a restart continues at its step"
         );
     }
-    // The two texts a run serving the request writes are the request's own and never this
-    // arm's (with them, #209's `add_rule` arm is the judge: while the flag stands it
-    // resumes its own, and a leftover under a cleared flag starts over). Everything the
-    // line cannot vouch for — no step reached, no token, another def's token, a moved step
-    // name, a wrong count, a finished state — starts over too.
+    // The two texts a run serving the request writes are the request's own and never
+    // this arm's: they are [`Engine::adopt_carried_run`]'s, which resumes one at its step
+    // only when the stream replays the write that asked. Everything the line cannot vouch
+    // for — no step reached, no token, another def's token, a moved step name, a wrong
+    // count, a finished state — starts over too.
     for state in [
         "pending: new rule",
         "done: 2026-11-24T00:00:00Z",
@@ -893,8 +895,8 @@ fn an_unrequested_run_resumes_from_its_line_except_the_request_s_own() {
         &format!("running: step 4/3 {tok} snapB: new rule"),
         &format!("running: step 2/3 {tok} snapA: reset_requested"),
         &format!("running: step 2/3 {tok} snapA: 100/1000 keys: reset_requested"),
-        &format!("running: step 2/3 {tok} snapA: reset_requested raised again while the finished reset was being cleared"),
-        &format!("running: step 2/3 {tok} snapA: 1/3 keys: reset_requested raised again while the finished reset was being cleared"),
+        &format!("running: step 2/3 {tok} snapA: reset_requested arrived while the previous reset was running"),
+        &format!("running: step 2/3 {tok} snapA: 1/3 keys: reset_requested arrived while the previous reset was running"),
     ] {
         assert_eq!(
             resume_unrequested_reset(state, &steps(), FP),
@@ -913,6 +915,45 @@ fn an_unrequested_run_resumes_from_its_line_except_the_request_s_own() {
         None,
         "same step names, edited def: the finished steps are not this def's"
     );
+}
+
+/// The join [`Engine::serve_request`] makes when the stream replays the write that asked for a
+/// reset while the boot (or a re-add) already took that very walk back up: which in-flight run
+/// IS the request's own. Only a reason one of the two request texts, under one of the two
+/// carry-over wordings, joins; a run that started for a continuity reason, or restarted under a
+/// request a boot carried twice (the wording stacks, and a run that has been carried over twice
+/// is not the one this event started for a second time), buys the queued walk instead.
+#[test]
+fn only_the_request_s_own_carry_over_run_joins_the_replayed_event() {
+    for reason in [
+        "reset_requested (resumed after restart)",
+        "reset_requested (resumed after the rule was added again)",
+        "reset_requested arrived while the previous reset was running (resumed after restart)",
+        "step 2/3 fp12345678 snapA: 100/1000 keys: reset_requested (resumed after restart)",
+    ] {
+        assert!(
+            carried_requested_run(reason),
+            "{reason:?} is the run this request started"
+        );
+    }
+    for reason in [
+        "",
+        "reset_requested",
+        "new rule",
+        "new rule (resumed after restart)",
+        "binlog position mysql-bin.000003:4 is no longer available",
+        "reset_requested; restarted after the rule changed",
+        // A wording that stacked: the boot carried this run twice, so the event the stream
+        // replays is not what started it — the queued walk is.
+        "reset_requested (resumed after restart) (resumed after restart)",
+        // The word in the middle of a reason is not the reason.
+        "the operator wrote reset_requested by hand (resumed after restart)",
+    ] {
+        assert!(
+            !carried_requested_run(reason),
+            "{reason:?} is a run the request did not start"
+        );
+    }
 }
 
 /// The other half of the carry-over arm's decision, the part the line cannot carry: whether
@@ -1050,6 +1091,7 @@ impl XaEngine {
             queries: IndexMap::new(),
             rows: keys.len() as u64,
             keys_hex: Some(false),
+            request: false,
         };
         self.e.txn_marks.insert(XA_RULE.to_string(), m);
     }
@@ -1195,8 +1237,7 @@ async fn xa_engine(fence_flavor: Option<crate::source::Flavor>) -> Option<XaEngi
         reset_state: String::new(),
         last_error: None,
         backoff: Backoff::default(),
-        pending_clear: false,
-        reset_request_seen: false,
+        reset_again: false,
         counters: Counters::default(),
         applied_ts: 0,
         strikes: HashMap::new(),
@@ -1265,7 +1306,6 @@ async fn xa_engine(fence_flavor: Option<crate::source::Flavor>) -> Option<XaEngi
         lossy_refusals: HashSet::new(),
         tx,
         last_persist: now,
-        clear_retry: None,
         star_written: None,
         render_warnings: 0,
         invalid_keys: 0,

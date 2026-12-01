@@ -469,8 +469,7 @@ fn rule() -> RuleState {
         reset_state: String::new(),
         last_error: None,
         backoff: Backoff::default(),
-        pending_clear: false,
-        reset_request_seen: false,
+        reset_again: false,
         counters: Counters::default(),
         applied_ts: 0,
         strikes: HashMap::new(),
@@ -524,7 +523,6 @@ fn rule_settled_table() {
     st.reset = Some(ResetRun {
         id: 1,
         reason: "w".into(),
-        requested: false,
         fingerprint: String::new(),
         step: 0,
         phase: Phase::Start,

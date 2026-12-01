@@ -718,7 +718,6 @@ fn the_rule_template_refusals_name_the_template_and_the_grant() {
         debounce: Duration::ZERO,
         max_delay: Duration::ZERO,
         reset_steps: vec![],
-        reset_requested: false,
         vars: Map::new(),
     };
     let e = rule_errors(&def("POST /x HTTP/1.1\nAuthorization: Bearer abc\n\nbody"));
