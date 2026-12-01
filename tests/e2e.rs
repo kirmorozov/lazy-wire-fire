@@ -16754,6 +16754,44 @@ fn set_sources(text: &str) -> std::collections::BTreeSet<String> {
         .collect()
 }
 
+/// The instance (`*`) row's cursor carrying a consumed set: the saved position a restart on a
+/// changed server can be checked against. What is waited for is the bracket and a non-empty set
+/// inside it, not mere non-emptiness: the engine writes the cursor only as `file:pos[g=…]` with
+/// the set it has PROVEN behind it (`Consumed::text` withholds an empty, unproven or seed-unmet
+/// set, and a save that cannot vouch for its own position keeps the previous text rather than
+/// write a bare `file:pos`), so "the cursor carries a `[g=` set" is exactly the gate the next
+/// start's resume-by-GTID asks, not an approximation of it.
+async fn wait_for_saved_set(db: &Db, what: &str) -> String {
+    wait_for(Duration::from_secs(25), what, || async {
+        let t = star_column(db, "binlog_cursor").await;
+        (t.contains("[g=") && !cursor_set(&t).is_empty()).then_some(t)
+    })
+    .await
+}
+
+/// After the stop of the run that was to persist the consumed set, the row must still carry it:
+/// that is the precondition the next start's resume by GTID reads, the instance is down (no one
+/// writes this schema's rows now), and the forced save at shutdown had the last chance to leave
+/// it there. Failing here names the product defect rather than working around it: the shutdown
+/// save carries a set only at a settled boundary (`resume == settled && !in_txn`), the shutdown
+/// check breaks the stream loop WITHOUT clearing a half-read transaction, and a save off that
+/// boundary rewrites the cursor with what the run STARTED with — the kept cursor in `self.saved`
+/// only ever saw the run's startup read, because a successful save records the position but never
+/// the cursor it wrote. A run that learned the set during its own run (a first run, or the run
+/// right after the column's arrival) therefore leaves nothing, and the next start cannot resume
+/// by GTID at all: it rebuilds every rule, the avoidable reset the owner forbids.
+async fn ensure_persisted_set(db: &Db) {
+    let t = star_column(db, "binlog_cursor").await;
+    assert!(
+        t.contains("[g=") && !cursor_set(&t).is_empty(),
+        "the stopped instance left no consumed set on its row (cursor reads {t:?}) although the \
+         run saved one while it was up: the forced shutdown save ran off the settled boundary \
+         (the shutdown check breaks the stream loop without clearing `in_txn`), and an inexact \
+         save rewrites the cursor from the run's START value, which a successful save never \
+         updates — the kept cursor is not kept alongside the kept position"
+    );
+}
+
 /// The resume this plan exists for: the instance's saved position was written by another server —
 /// a promoted replica, a restored backup, a container that came back with a new uuid — and this
 /// server's own words say it holds every transaction the instance consumed. Then the rules keep
@@ -16838,6 +16876,10 @@ async fn a_covered_new_identity_resumes_by_gtid_and_no_rule_rebuilds() {
     let real = real_identity(&db).await;
     let reset_base = answered(&log, "/reset-gto");
     inst.stop().await;
+    // The resume below reads the set off the row, and this run started without one: its forced
+    // shutdown save is the last thing that can leave the set there — check it did, and name the
+    // wipe if it did not (see [`ensure_persisted_set`]).
+    ensure_persisted_set(&db).await;
 
     // Rows written while the engine is down. A resume by GTID READS them — the dump starts after
     // the set, and a key the instance never read is a key the rules must still be told about. This
@@ -16971,15 +17013,10 @@ async fn a_new_identity_that_does_not_cover_the_set_rebuilds_every_rule() {
     )
     .await;
     inst.quiet().await;
-    let saved = wait_for(
-        Duration::from_secs(25),
-        "the instance row to carry a consumed GTID set",
-        || async {
-            let t = star_column(&db, "binlog_cursor").await;
-            (!t.is_empty()).then_some(t)
-        },
-    )
-    .await;
+    // Non-emptiness of this column already means a proven set (only that is ever written), but
+    // the wait asks for the bracket outright: this is the precondition the forged start below is
+    // refused against, and it must be waited for, not assumed, before the stop that persists it.
+    let saved = wait_for_saved_set(&db, "the instance row to carry a consumed GTID set").await;
     let real = real_identity(&db).await;
     let reset_base = answered(&log, "/reset-mto");
     inst.stop().await;
@@ -17090,17 +17127,16 @@ async fn a_rule_behind_the_instance_position_is_not_resumed_by_gtid() {
     )
     .await;
     inst.quiet().await;
-    let saved = wait_for(
-        Duration::from_secs(25),
-        "the instance row to carry a consumed GTID set",
-        || async {
-            let t = star_column(&db, "binlog_cursor").await;
-            (!t.is_empty()).then_some(t)
-        },
-    )
-    .await;
+    // The set is what the refused resume is refused AGAINST: with an empty cursor the refusal
+    // comes from the no-set branch and never asks whether a rule is behind, so this exact text
+    // needs the bracket waited for, not the column merely non-empty.
+    let saved = wait_for_saved_set(&db, "the instance row to carry a consumed GTID set").await;
     let reset_base = answered(&log, "/reset-bto");
     inst.stop().await;
+    // And the stop must LEAVE it on the row: this run started without a set to keep, so a
+    // shutdown save that missed its settled boundary would erase it and the refusal below would
+    // name nothing (see [`ensure_persisted_set`]).
+    ensure_persisted_set(&db).await;
 
     let other = "00000000-0000-0000-0000-00000000dead";
     db.exec(&format!(
@@ -17335,13 +17371,11 @@ async fn a_missing_cursor_column_degrades_the_resume_and_says_so_once() {
     );
     let base3 = warn_baselines(&[&db.schema, "binlog_cursor"], &["GRANT ALTER"]);
     let inst = Instance::ready(config(&weak, &[])).await;
-    let saved = wait_for(
-        Duration::from_secs(25),
+    // The bracket, asked for outright: the column exists now, and the resume below works only
+    // if this run saved a proven set — the precondition, waited for before any stop.
+    let saved = wait_for_saved_set(
+        &weak,
         "the instance row to carry a cursor once the column exists",
-        || async {
-            let t = star_column(&db, "binlog_cursor").await;
-            (!t.is_empty() && t.contains("[g=") && !cursor_set(&t).is_empty()).then_some(t)
-        },
     )
     .await;
     assert!(
@@ -17357,6 +17391,11 @@ async fn a_missing_cursor_column_degrades_the_resume_and_says_so_once() {
     // server's set covers what was consumed, so no rule is rebuilt and what was missed is read.
     let reset_base = answered(&log, "/reset-nto");
     inst.stop().await;
+    // The start below resumes by GTID off the row, and this is the run that first kept a set —
+    // it started with none to keep, so a shutdown save that missed its settled boundary leaves
+    // the row with no set and the forged start would resume by file and position (CI job
+    // 142725018456: key 12 never re-sent). The row must carry the set after the stop.
+    ensure_persisted_set(&weak).await;
     db.exec("INSERT INTO orders VALUES (12, 1, 'new', 12)")
         .await;
     db.exec("INSERT INTO customers VALUES (12, 'eve')").await;
