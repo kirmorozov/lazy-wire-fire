@@ -16892,7 +16892,10 @@ async fn a_covered_new_identity_resumes_by_gtid_and_no_rule_rebuilds() {
     ))
     .await;
     let after = server_now(&db).await;
-    let base = warn_baselines(&[], &["the server changed", "cannot resume by GTID"]);
+    let base = warn_baselines(
+        &[&db.schema],
+        &["the server changed", "cannot resume by GTID"],
+    );
 
     let inst = Instance::ready(config(&db, &[])).await;
     for path in ["/gto", "/gtc"] {
@@ -16924,7 +16927,12 @@ async fn a_covered_new_identity_resumes_by_gtid_and_no_rule_rebuilds() {
         traffic(&mock, &log)
     );
     assert!(
-        warn_grew(&[], &["the server changed", "cannot resume by GTID"], &base).is_none(),
+        warn_grew(
+            &[&db.schema],
+            &["the server changed", "cannot resume by GTID"],
+            &base
+        )
+        .is_none(),
         "the engine said it lost something it did not lose: {}",
         status_dump(&db).await
     );
@@ -17035,13 +17043,13 @@ async fn a_new_identity_that_does_not_cover_the_set_rebuilds_every_rule() {
     ))
     .await;
     let after = server_now(&db).await;
-    let base = warn_baselines(&[], &["cannot resume by GTID"]);
+    let base = warn_baselines(&[&db.schema], &["cannot resume by GTID"]);
 
     let inst = Instance::ready(config(&db, &[])).await;
     let refused = wait_for(
         Duration::from_secs(30),
         "the refusal to resume by GTID",
-        || async { warn_grew(&[], &["cannot resume by GTID"], &base) },
+        || async { warn_grew(&[&db.schema], &["cannot resume by GTID"], &base) },
     )
     .await;
     assert!(
@@ -17150,13 +17158,13 @@ async fn a_rule_behind_the_instance_position_is_not_resumed_by_gtid() {
     );
     db.exec("UPDATE lazy_wire_fire_status SET binlog_pos = 1 WHERE rule = 'btc'")
         .await;
-    let base = warn_baselines(&[], &["cannot resume by GTID"]);
+    let base = warn_baselines(&[&db.schema], &["cannot resume by GTID"]);
 
     let inst = Instance::ready(config(&db, &[])).await;
     let refused = wait_for(
         Duration::from_secs(30),
         "the refusal to resume with a rule behind",
-        || async { warn_grew(&[], &["cannot resume by GTID"], &base) },
+        || async { warn_grew(&[&db.schema], &["cannot resume by GTID"], &base) },
     )
     .await;
     assert!(
@@ -17526,7 +17534,10 @@ async fn a_missing_cursor_column_degrades_the_resume_and_says_so_once() {
     db.exec("INSERT INTO customers VALUES (9, 'dan')").await;
     let end = binlog_end(&db).await;
     let said2 = warn_lines(&[&db.schema, "binlog_cursor", "GRANT ALTER"]).len();
-    let lost2 = warn_baselines(&[], &["the server changed", "cannot resume by GTID"]);
+    let lost2 = warn_baselines(
+        &[&db.schema],
+        &["the server changed", "cannot resume by GTID"],
+    );
     let inst = Instance::ready(config(&weak, &[])).await;
     for path in ["/nto", "/ntc"] {
         wait_for(
@@ -17566,7 +17577,7 @@ async fn a_missing_cursor_column_degrades_the_resume_and_says_so_once() {
     );
     assert!(
         warn_grew(
-            &[],
+            &[&db.schema],
             &["the server changed", "cannot resume by GTID"],
             &lost2
         )
@@ -17618,7 +17629,10 @@ async fn a_missing_cursor_column_degrades_the_resume_and_says_so_once() {
          '00000000-0000-0000-0000-00000000dead' WHERE rule = '*'",
     )
     .await;
-    let base4 = warn_baselines(&[], &["the server changed", "cannot resume by GTID"]);
+    let base4 = warn_baselines(
+        &[&db.schema],
+        &["the server changed", "cannot resume by GTID"],
+    );
     let inst = Instance::ready(config(&weak, &[])).await;
     for path in ["/nto", "/ntc"] {
         wait_for(
@@ -17640,7 +17654,7 @@ async fn a_missing_cursor_column_degrades_the_resume_and_says_so_once() {
     );
     assert!(
         warn_grew(
-            &[],
+            &[&db.schema],
             &["the server changed", "cannot resume by GTID"],
             &base4
         )

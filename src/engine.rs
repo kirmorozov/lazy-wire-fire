@@ -2375,7 +2375,11 @@ impl Engine {
                         );
                         gtid_set = Some(set);
                     }
+                    // `schema` names whose instance said it: several instances live in one
+                    // process (the tests run them side by side), and a line that cannot be
+                    // attributed to its schema cannot be counted by the test it belongs to.
                     Adopt::Rebuild(why) => warn!(
+                        schema = %self.cfg.schema,
                         "cannot resume by GTID after the server changed ({why}); every rule loses \
                          continuity and runs its reset steps, as before"
                     ),
@@ -2515,7 +2519,7 @@ impl Engine {
             return;
         };
         if st.rule.def.reset_steps.is_empty() {
-            warn!(rule = %name, "continuity lost ({reason}); the rule has no reset_steps, changes in between are not covered");
+            warn!(rule = %name, schema = %self.cfg.schema, "continuity lost ({reason}); the rule has no reset_steps, changes in between are not covered");
             st.reset_state = format!("missing: {reason}");
             st.dirty = true;
         } else {
