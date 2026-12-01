@@ -992,6 +992,11 @@ struct XaTxn {
     start: Position,
     marks: HashMap<String, Marks>,
     prepared_at: Instant,
+    /// The GTID of the prepared body, held here (not in the consumed set) until the transaction
+    /// is resolved: an XA COMMIT **or** an XA ROLLBACK releases it (lazyview a0823f3). Left to
+    /// drop with a rollback, a GTID dump would re-send that body without the event that resolved
+    /// it, and the re-read prepare would hold every later save back as an open XA transaction.
+    gtid: Option<String>,
 }
 
 /// Where the stream was before a replay for re-enabled rules moved it back.
@@ -999,6 +1004,222 @@ struct Rewound {
     boundary: Position,
     settled: Position,
     rules: Vec<String>,
+}
+
+/// What [`Engine::resume_by_gtid`] decided about a saved position written by another server.
+///
+/// The bar is lazyview's ("a silent wrong resume is the one outcome the resume bar forbids"):
+/// either this server's own words prove it holds everything the instance consumed and will still
+/// be asked for, or the start is exactly what it was before the consumed set existed — every rule
+/// loses continuity and runs its reset steps.
+enum Adopt {
+    /// Open the dump on the saved set and keep every rule's continuity.
+    Resume(String),
+    /// Rebuild as today; the string says why, in the log.
+    Rebuild(String),
+}
+
+/// The instance's ONE consumed GTID set: every transaction the stream has **committed** through,
+/// as sorted disjoint intervals (the shared [`crate::source::mysql::GtidSet`] shape).
+///
+/// This is lazyview's design, ported (owner ruling 2026-11-29, Q-14 "follow lazyview"): one set
+/// for the instance, merged once per transaction at its commit and rendered only when a merge
+/// changed it (lazyview's ruling 6 — nothing added to the event path), persisted with the
+/// instance's `*` position as the cursor text `file:pos[g=…]`, and used to answer one question:
+/// may a start on a *different server* resume where this instance left off. The set is what
+/// makes that answer honest — `saved ⊆ server.gtid_executed` is the proof the new server holds
+/// everything already consumed, and a set that over-claims is what would skip transactions no
+/// rule ever applied. So the two states below hold the set back from every save and every GTID
+/// dump until they are settled, and never guess: a silent wrong resume is the one outcome the
+/// resume bar forbids.
+///
+/// The XA rule is lazyview's a0823f3: the prepared body's number joins the set when the
+/// transaction is **resolved** — by `XA COMMIT` *or* by `XA ROLLBACK` (the commit's own number
+/// joins like any commit's, at its end) — because a dump that re-sent a resolved body without
+/// the event that resolved it would leave the engine holding every later save back against a
+/// prepare that can never complete.
+struct Consumed {
+    flavor: Flavor,
+    set: source::mysql::GtidSet,
+    /// The cached render of `set` (the flavor's own set grammar), rebuilt only after a merge.
+    text: Option<String>,
+    dirty: bool,
+    /// A set seeded from the server's own state is held back until the saved position reaches
+    /// this mark: the seed claims everything the server had executed when it was read, and only
+    /// at or below the position read with it is that claim proven by the stream.
+    seed_hiw: Option<Position>,
+    /// The seed claims transactions above the position this run starts from — a start this
+    /// server never wrote. Such a set is unusable for the whole run: no save carries it and no
+    /// dump anchors on it, and the file/pos and identity rules answer alone.
+    seed_unproven: bool,
+    /// An XA COMMIT whose prepared body this run never read: the set cannot name that body, and
+    /// a dump anchored on an under-claiming set would re-send the body on every connect. No save
+    /// carries the set for the rest of the run (the position rows still move, so a later restart
+    /// resumes by file and position exactly as before this plan).
+    xa_gap: bool,
+    /// Whether this run has been given a starting set at all (by a saved cursor or by the
+    /// server's own state). A run that was never seeded — the source would not answer, or the
+    /// boot died before it asked — carries nothing, which is the behavior these builds had
+    /// before the consumed set existed.
+    seeded: bool,
+    /// Whether the status table has the column that would hold the set. Without it (an account
+    /// that cannot `ALTER`, which is what `docs/server-setup.md` documents) there is nowhere to
+    /// put a set, and a set that cannot be stored is not a resume — it is a claim that dies with
+    /// the process. So the whole feature is off: nothing is merged, nothing is saved, `/status`
+    /// shows no set, and a start whose identity moved says so and resumes by file and position.
+    /// `model::ensure` decides this once, at startup, and says why in one ERROR line.
+    enabled: bool,
+}
+
+impl Consumed {
+    fn new(flavor: Flavor) -> Self {
+        Consumed {
+            flavor,
+            set: source::mysql::GtidSet::new(),
+            text: None,
+            dirty: false,
+            seed_hiw: None,
+            seed_unproven: false,
+            xa_gap: false,
+            seeded: false,
+            enabled: true,
+        }
+    }
+
+    /// Turns the tracking off for a run whose status table has no `binlog_cursor` column (see
+    /// [`Consumed::enabled`]). The builder form so the `Engine` literal states, in the field
+    /// itself, which shape of the tool is running.
+    fn with_column(mut self, present: bool) -> Self {
+        self.enabled = present;
+        self
+    }
+
+    /// Which statements [`crate::status`] may use: the same fact as [`Consumed::enabled`], in the
+    /// form the SQL is chosen by, so a flush can never name a column this install does not have.
+    fn columns(&self) -> crate::status::Columns {
+        crate::status::Columns::from(self.enabled)
+    }
+
+    /// One committed transaction's number joins the set (the in-place fast path of
+    /// `mysql::merge_interval`; an allocation only for a first-time source id).
+    fn merge(&mut self, g: &str) {
+        if !self.enabled {
+            return;
+        }
+        if source::merge_gtid(self.flavor, &mut self.set, g) {
+            self.dirty = true;
+        }
+    }
+
+    /// The end of an ordinary transaction: its number (had it carried one) joins the set.
+    fn commit_txn(&mut self, gtid: &Option<String>) {
+        if let Some(g) = gtid {
+            self.merge(g);
+        }
+    }
+
+    /// The end of an XA transaction's **prepared body**: its number waits in the `XaTxn` until
+    /// the transaction is resolved, so it joins neither set nor stream here.
+    fn prepare_body(&mut self, gtid: Option<String>, held: &mut Option<String>) {
+        if held.is_none() {
+            *held = gtid;
+        }
+    }
+
+    /// A prepared body resolved, by `XA COMMIT` or by `XA ROLLBACK` (a0823f3): its number joins
+    /// the set either way, together with the resolving statement's own number, which arrived as
+    /// an ordinary transaction of its own.
+    fn resolve_body(&mut self, held: Option<String>) {
+        if let Some(g) = held {
+            self.merge(&g);
+        }
+    }
+
+    /// The seed of a run: `Some` = the set a saved cursor brought (already proven, no mark),
+    /// `None` = nothing was saved, so seed from the server's own executed state and hold it back
+    /// until the saved position reaches `hiw`. An empty state (GTIDs off, pre-GTID source) seeds
+    /// nothing: the file/pos and identity rules answer alone.
+    fn seed(
+        &mut self,
+        from_cursor: Option<String>,
+        server_state: Option<String>,
+        hiw: Position,
+        start: &Position,
+    ) {
+        if !self.enabled {
+            // Nothing to seed into and nothing to store afterwards: the start that asks is the
+            // one the missing column already ruled out of the GTID path.
+            return;
+        }
+        self.set = source::mysql::GtidSet::new();
+        self.text = None;
+        self.dirty = true;
+        self.seed_hiw = None;
+        self.seed_unproven = false;
+        self.xa_gap = false;
+        self.seeded = true;
+        if let Some(g) = from_cursor {
+            self.set = source::parse_set(self.flavor, &g);
+            return;
+        }
+        let Some(state) = server_state.filter(|s| !s.trim().is_empty()) else {
+            return;
+        };
+        let seed = source::parse_set(self.flavor, &state);
+        // The high-water read came last, so every transaction the seed claims was committed by
+        // then — hence logged at or before `hiw`. A start ahead of it is a position this server
+        // never wrote, and the gate below could never be consumed: refuse the seed for the run.
+        if *start > hiw {
+            self.set = source::mysql::GtidSet::new();
+            self.seed_unproven = true;
+            return;
+        }
+        self.set = seed;
+        self.seed_hiw = Some(hiw);
+    }
+
+    /// A save of `pos` reached the seed's mark: the stream has consumed through everything the
+    /// seed claims, so the set is proven from here on.
+    fn note_saved(&mut self, pos: &Position) {
+        if self.seed_hiw.as_ref().is_some_and(|h| pos >= h) {
+            self.seed_hiw = None;
+        }
+    }
+
+    /// The set as the flavor's canonical text — what a cursor carries and `/status` shows. `None`
+    /// while it is empty, unproven, or standing behind the seed's mark.
+    fn text(&mut self) -> Option<String> {
+        if !self.enabled {
+            return None;
+        }
+        if self.seed_hiw.is_some() || self.seed_unproven || self.xa_gap {
+            return None;
+        }
+        if self.dirty {
+            // Not "is empty": a set of source ids with no transactions behind them (`uuid:`, the
+            // number 0 a `SET @@GTID_NEXT` assigns) is no set either, and a cursor carrying one
+            // would be refused at the dump anyway.
+            self.text = if names_a_transaction(&self.set) {
+                Some(source::render_set(self.flavor, &self.set))
+            } else {
+                None
+            };
+            self.dirty = false;
+        }
+        self.text.clone()
+    }
+
+    /// The set a save may carry with `pos`, or `None` for "no set": empty, unproven, held back
+    /// by the seed's mark, broken by an unread XA COMMIT, or not the set of *this* position —
+    /// which is what `exact` says (the caller has floored `pos` at every rule and every open XA,
+    /// so equality is the statement that nothing is behind it).
+    fn text_for_save(&mut self, pos: &Position, exact: bool) -> Option<String> {
+        self.note_saved(pos);
+        if !exact {
+            return None;
+        }
+        self.text()
+    }
 }
 
 pub struct Engine {
@@ -1043,6 +1264,16 @@ pub struct Engine {
     /// another way).
     last_gtid: Option<String>,
     txn_gtid: Option<String>,
+    /// The stream read an `XA START` but not yet the end of that transaction's body: the body's
+    /// GTID belongs to its [`XaTxn`], not to the ordinary end-of-transaction merge.
+    in_xa_txn: bool,
+    /// The instance's ONE consumed GTID set (the resume-by-GTID plan; owner ruling 2026-11-29:
+    /// one set per instance, never per rule or per target).
+    consumed: Consumed,
+    /// The set the next binlog dump is asked to start from: `Some` while a resume by GTID has
+    /// not yet seen its first real position, so a connect retry re-sends the GTID request
+    /// rather than a file and position this server never wrote (see [`Engine::stream`]).
+    stream_gtid: Option<String>,
     last_event_ts: u32,
     caught_up: bool,
     table_ids: HashMap<u64, Route>,
@@ -1583,7 +1814,7 @@ pub async fn run(
     // The fire gate is built before the startup statements so a timed-out one marks it stalled
     // (the flag carries into the Engine: the connection is replaced on the first heal).
     let gate = Arc::new(FireGate::default());
-    ctl(
+    let tables = ctl(
         &gate.control_stalled,
         "CREATE TABLE if-needed",
         CONTROL_STATEMENT_TIMEOUT,
@@ -1687,7 +1918,11 @@ pub async fn run(
         &gate.control_stalled,
         "reading lazy_wire_fire_status",
         CONTROL_STATEMENT_TIMEOUT,
-        status::load(&mut control, &cfg.instance),
+        status::load(
+            &mut control,
+            &cfg.instance,
+            status::Columns::from(tables.cursor),
+        ),
     )
     .await?;
     let query_user = if cfg.query_account {
@@ -1751,6 +1986,9 @@ pub async fn run(
         txn_foreign: false,
         last_gtid: None,
         txn_gtid: None,
+        in_xa_txn: false,
+        consumed: Consumed::new(info.flavor).with_column(tables.cursor),
+        stream_gtid: None,
         last_event_ts: 0,
         caught_up: false,
         table_ids: HashMap::new(),
@@ -1805,6 +2043,9 @@ pub async fn run(
     };
     e.reload_config(true).await?;
     let start = e.choose_start().await?;
+    // The consumed set's seed, unless the start above already came with one (a resume on the
+    // saved set). Asked of the server, never assumed.
+    e.seed_consumed(&start).await;
     let r = e.stream(start, rx, &mut shutdown).await;
     pool.disconnect().await.ok();
     if query_account {
@@ -1914,6 +2155,189 @@ impl Engine {
 
     // ---- start ----------------------------------------------------------------------------
 
+    /// The instance's consumed set as [`/status`](crate::health) shows it: the set text whole
+    /// when it is small enough to read in one line, and its size — bytes, source ids, intervals —
+    /// when it is not (a long-lived writer can fragment `gtid_executed` into thousands of
+    /// intervals, and the whole text belongs in the status table's cursor column, not here).
+    fn consumed_status(set: &source::mysql::GtidSet, text: &str) -> Value {
+        const SHOWN_MAX: usize = 2048;
+        if text.is_empty() {
+            // Nothing consumed yet (or nothing provable): null, so a dashboard's query reads the
+            // same shape before the first transaction as after the thousandth.
+            return Value::Null;
+        }
+        if text.len() <= SHOWN_MAX {
+            return json!(text);
+        }
+        let intervals: usize = set.values().map(|v| v.len()).sum();
+        json!({
+            "bytes": text.len(),
+            "sources": set.len(),
+            "intervals": intervals,
+        })
+    }
+
+    /// The one question a start on a **different server** asks: may this instance's consumed
+    /// position be trusted here at all? Same-server starts never come here (file and position
+    /// resume unchanged, as they always did).
+    ///
+    /// Four things must hold, and every one of them is this server's own answer, never a guess:
+    /// the saved cursor carries a set; this server's executed state (MySQL/Percona
+    /// `@@GLOBAL.gtid_executed`, MariaDB `@@GLOBAL.gtid_binlog_state`) is a superset of it, so
+    /// nothing the instance read is missing; nothing the server has purged is something the
+    /// instance never consumed (the clean stop before the server's own dump error); and on the
+    /// MySQL family `gtid_mode` is `ON`, which is what makes the first answer mean anything. The
+    /// flavor table is lazyview's: MySQL, Percona and MariaDB all resume by GTID when their state
+    /// proves it; a `gtid_mode` that is not `ON`, a source with no GTIDs at all, and a MariaDB
+    /// whose state carries a `domain-server` pair the set never named (which would anchor the
+    /// dump on file and position after all — see [`source::dump_state_covers`]) all fall back.
+    /// Then the rules: every one of them caught up to the instance position at the save, or the
+    /// set is not the set of that position and the resume is refused.
+    async fn resume_by_gtid(&mut self, star: &Saved) -> Adopt {
+        if !self.consumed.enabled {
+            // The one case the gates below cannot see: there is no column to have saved a set in,
+            // so the answer is decided before the source is asked anything. The startup ERROR
+            // already told the operator which statement to run.
+            return Adopt::Rebuild(
+                "the status table has no `binlog_cursor` column, so this instance keeps no \
+                 consumed set to verify another server against (the one ERROR at startup names \
+                 the ALTER statement and the ALTER grant it needs)"
+                    .to_string(),
+            );
+        }
+        let Some(text) = star.cursor.as_deref().filter(|t| !t.trim().is_empty()) else {
+            return Adopt::Rebuild(
+                "the saved position carries no GTID set, so no other server can be verified \
+                 against it (GTIDs off at the source, or a position saved before lazywf tracked \
+                 what it consumed)"
+                    .to_string(),
+            );
+        };
+        let Some(cursor) = self.flavor.parse_cursor(text) else {
+            return Adopt::Rebuild(format!(
+                "the saved position {text:?} is no cursor this source speaks"
+            ));
+        };
+        let Some(set) = cursor.gtid().map(str::to_string) else {
+            return Adopt::Rebuild(
+                "the saved cursor carries no GTID set, so no other server can be verified \
+                 against it"
+                    .to_string(),
+            );
+        };
+        let st = match ctl(
+            &self.gate.control_stalled,
+            "SELECT @@GLOBAL gtid state for the resume",
+            CONTROL_STATEMENT_TIMEOUT,
+            binlog::gtid_state(&mut self.control),
+        )
+        .await
+        {
+            Ok(st) => st,
+            Err(e) => {
+                return Adopt::Rebuild(format!(
+                    "this server could not answer what it has executed ({e:#})"
+                ));
+            }
+        };
+        match adopt_decision(self.flavor, &set, &st) {
+            Adopt::Rebuild(why) => return Adopt::Rebuild(why),
+            Adopt::Resume(_) => {}
+        }
+        // The rules' side: the set the cursor carries is the set of the position it names only
+        // if nothing was behind that position when it was saved — no rule below it, no rule with
+        // a reset still running, no new rule. `resume_pos` floored the position at all of those,
+        // so a save that was not caught up wrote no set; this says the same thing from the rows.
+        let behind: Vec<String> = match star.pos.as_ref() {
+            None => self.rules.keys().cloned().collect(),
+            Some(sp) => {
+                self.rules
+                    .iter()
+                    .filter(|(n, _)| {
+                        let Some(saved) = self.saved.get(*n) else {
+                            return true;
+                        };
+                        let at_instance = saved.pos.as_ref().is_some_and(|p| {
+                            p >= sp && unfinished_reset(&saved.reset_state).is_none()
+                        });
+                        !at_instance
+                    })
+                    .map(|(n, _)| n.clone())
+                    .collect()
+            }
+        };
+        if !behind.is_empty() {
+            return Adopt::Rebuild(format!(
+                "the rules {} are behind the instance position, so the set is not the set of that \
+                 position",
+                behind.join(", ")
+            ));
+        }
+        Adopt::Resume(set)
+    }
+
+    /// The consumed set's starting point for a run that did NOT begin on a saved set: the
+    /// server's own state (MySQL/Percona `@@GLOBAL.gtid_executed`, MariaDB
+    /// `@@GLOBAL.gtid_binlog_state`), read **before** the position read with it — so every
+    /// transaction the set claims was committed by then, and the stream has to prove it read each
+    /// one before the set may be saved (see [`Consumed::seed_hiw`]).
+    ///
+    /// Two statements per boot, both on the control connection, and neither may fail the boot: a
+    /// source that will not answer has no consumed set, and the run is then exactly what it was
+    /// before this existed — file, position and identity answer alone.
+    async fn seed_consumed(&mut self, start: &Position) {
+        if !self.consumed.enabled {
+            // No column to put a set in: the two statements would ask the source for something
+            // this run cannot keep, and an instance that cannot keep one has no GTID resume to
+            // reach (see [`Consumed::enabled`] and the ERROR `model::ensure` logs for it).
+            return;
+        }
+        if self.consumed.seeded {
+            // A resume on the saved set brought its own, already proven by the run that wrote it.
+            return;
+        }
+        let st = match ctl(
+            &self.gate.control_stalled,
+            "SELECT @@GLOBAL gtid state for the consumed set",
+            CONTROL_STATEMENT_TIMEOUT,
+            binlog::gtid_state(&mut self.control),
+        )
+        .await
+        {
+            Ok(st) => st,
+            Err(e) => {
+                debug!(
+                    "asking this server what it has executed: {e:#}; this run carries no \
+                     consumed set"
+                );
+                return;
+            }
+        };
+        let hiw = match ctl(
+            &self.gate.control_stalled,
+            "SELECT the binlog position for the consumed set",
+            CONTROL_STATEMENT_TIMEOUT,
+            binlog::current_position(&mut self.control),
+        )
+        .await
+        {
+            Ok(p) => p,
+            Err(e) => {
+                debug!(
+                    "asking this server where its binlog stands: {e:#}; this run carries no \
+                     consumed set"
+                );
+                return;
+            }
+        };
+        let state = if self.flavor.is_mysql_family() {
+            st.executed
+        } else {
+            st.binlog_state
+        };
+        self.consumed.seed(None, state, hiw, start);
+    }
+
     /// The position to stream from, and which rules lost continuity.
     async fn choose_start(&mut self) -> Result<Position> {
         let (current, files) = self.binlog_files().await?;
@@ -1935,6 +2359,66 @@ impl Engine {
             }
             _ => None,
         };
+        // The one place a resume by GTID can begin: the identity changed, so file and position
+        // mean nothing here. Everything else — the same server, a first start, a position that
+        // is gone — takes exactly the path it took before the consumed set existed.
+        let mut gtid_set: Option<String> = None;
+        if let (Some(reason), Some(star)) = (&lost_all, star.as_ref()) {
+            if reason.starts_with("the server changed") {
+                match self.resume_by_gtid(star).await {
+                    Adopt::Resume(set) => {
+                        info!(
+                            saved = %star.server_identity.as_deref().unwrap_or(""),
+                            this = %self.identity,
+                            "resuming by GTID: this server holds every transaction the instance \
+                             consumed, and no rule is behind the saved position"
+                        );
+                        gtid_set = Some(set);
+                    }
+                    Adopt::Rebuild(why) => warn!(
+                        "cannot resume by GTID after the server changed ({why}); every rule loses \
+                         continuity and runs its reset steps, as before"
+                    ),
+                }
+            }
+        }
+        if let Some(set) = gtid_set.clone() {
+            self.stream_gtid = Some(set.clone());
+            // The set came from a cursor an earlier run proved, so it needs no seed mark of its
+            // own: the gate that held a fresh seed back exists to learn what the server had
+            // already committed, and this run's start is defined by the set itself.
+            self.consumed
+                .seed(Some(set.clone()), None, current.clone(), &current);
+            // The stream's positions arrive with the events: nothing this server wrote is named
+            // by the saved files, so no position is saved until the first transaction is read
+            // (see `persist`'s guard). The rules keep their continuity, so nothing is `lost`.
+            let empty = Position {
+                file: String::new(),
+                pos: 4,
+            };
+            self.boundary = empty.clone();
+            self.settled = empty.clone();
+            // A rule whose triggers broke stays frozen — but re-anchored here, the way every other
+            // boot re-anchors it: the position it froze at belongs to a server whose file names
+            // this one does not share, and `rule_pos` would floor the rule at a coordinate that
+            // means nothing here.
+            for st in self.rules.values_mut() {
+                if st.frozen_at.is_some() {
+                    st.frozen_at = Some(empty.clone());
+                }
+            }
+            // `skip_until` is deliberately left unset. It is a POSITION, and the positions this
+            // dump reports belong to this server, not to the one that wrote the saved rows: a rule
+            // told to skip "up to binlog.000007:4000" here would be skipping by a coordinate the
+            // new server never wrote, which can skip work it never did. Without it a rule ahead of
+            // the set re-marks what it has already applied — a duplicate delivery, which is what a
+            // restart between the send and the save has always cost. Skipping work would not be.
+            //
+            // The unfinished resets the ordinary path picks up are not missed: a rule with one
+            // never got past `resume_by_gtid`'s gate, so there are none to carry over here.
+            info!(position = %set, "starting from the consumed GTID set");
+            return Ok(empty);
+        }
         let mut candidates = Vec::new();
         let mut rule_pos: HashMap<String, Position> = HashMap::new();
         let mut lost: Vec<(String, String)> = Vec::new();
@@ -2748,11 +3232,17 @@ impl Engine {
             }
             let connected = tokio::time::timeout(
                 BINLOG_CONNECT_TIMEOUT,
-                BinlogReader::connect(
+                // The GTID start rides only the first request of a resume on another server:
+                // `stream_gtid` carries the consumed set until the stream has reported a real
+                // position (see [`Engine::end_txn`]), and an empty file name with it, so the
+                // server picks the point. After that — and on every ordinary start — this is the
+                // file/pos dump it always was.
+                BinlogReader::connect_gtid(
                     self.binlog_opts.clone(),
                     self.cfg.server_id,
                     self.flavor,
                     &pos,
+                    self.stream_gtid.as_deref(),
                     self.cfg.heartbeat,
                 ),
             )
@@ -3018,6 +3508,24 @@ impl Engine {
         self.in_txn = false;
         self.table_ids.clear();
         self.last_gtid = self.txn_gtid.take();
+        // The consumed set (the resume-by-GTID plan): the commit proves the whole transaction
+        // was read, so its number joins here — once per transaction, never on the event path
+        // (lazyview's ruling 6). An XA body's number waits in its `XaTxn` for the resolution.
+        if self.in_xa_txn {
+            if let Some((_, xa)) = self.xa_current.as_mut() {
+                let g = self.last_gtid.clone();
+                self.consumed.prepare_body(g, &mut xa.gtid);
+            }
+        } else {
+            self.consumed.commit_txn(&self.last_gtid);
+        }
+        // The stream has named a real position: the dump that opened on the consumed set has
+        // delivered its first transaction, so from here every request is the file/pos dump it
+        // always was, and `persist` may write positions again.
+        if self.stream_gtid.is_some() && !pos.file.is_empty() {
+            self.stream_gtid = None;
+        }
+        self.in_xa_txn = false;
         if std::mem::take(&mut self.txn_foreign) {
             self.settled = pos.clone();
         }
@@ -3113,6 +3621,7 @@ impl Engine {
             }
             Item::XaStart { xid } => {
                 self.in_txn = true;
+                self.in_xa_txn = true;
                 let marks = std::mem::take(&mut self.txn_marks);
                 self.xa_current = Some((
                     xid,
@@ -3120,11 +3629,14 @@ impl Engine {
                         start: self.boundary.clone(),
                         marks,
                         prepared_at: Instant::now(),
+                        gtid: None,
                     },
                 ));
             }
             Item::XaPrepare { xid, pos } => {
-                // Prepared rows are not visible until XA COMMIT: their marks wait.
+                // Prepared rows are not visible until XA COMMIT: their marks wait. The body's
+                // GTID waits with them (`end_txn` parked it in the `XaTxn`), and joins the
+                // consumed set only when the transaction is resolved (a0823f3).
                 let marks = std::mem::take(&mut self.txn_marks);
                 let start = self.boundary.clone();
                 self.end_txn(pos);
@@ -3134,6 +3646,7 @@ impl Engine {
                         start,
                         marks: HashMap::new(),
                         prepared_at: Instant::now(),
+                        gtid: None,
                     },
                 };
                 for (r, m) in marks {
@@ -3144,12 +3657,26 @@ impl Engine {
             }
             Item::XaEnd { xid, commit, pos } => {
                 self.txn_foreign = true;
+                // The COMMIT / ROLLBACK is a transaction of its own: `end_txn` merges its number
+                // like any commit's, and the body's joins beside it (a0823f3).
                 let before = self.end_txn(pos.clone());
                 match self.xa_pending.remove(&xid) {
-                    Some(xa) if commit => self.apply(xa.marks, &pos, &xa.start),
-                    Some(_) => {}
+                    Some(xa) => {
+                        // Resolved either way, so the body's number joins the set on a rollback
+                        // too: left out, a GTID dump re-sends that body without the event that
+                        // resolved it, and the re-read prepare holds every later save back.
+                        self.consumed.resolve_body(xa.gtid);
+                        if commit {
+                            self.apply(xa.marks, &pos, &xa.start);
+                        }
+                    }
                     None if commit => {
                         warn!(%xid, "XA COMMIT of a transaction prepared before the start position: its changes are unknown");
+                        // Its prepared body is one the consumed set cannot name, and a dump
+                        // anchored on an under-claiming set would re-send it on every connect:
+                        // no save carries the set for the rest of the run (lazyview's
+                        // `xa_gap_no_gtid_dump`), so every later resume is the file/pos one.
+                        self.consumed.xa_gap = true;
                         // Rules that read this commit before (they skip it) lost nothing.
                         let names: Vec<String> = self
                             .rules
@@ -3171,8 +3698,13 @@ impl Engine {
             }
             Item::Commit { pos } => {
                 let marks = std::mem::take(&mut self.txn_marks);
-                self.xa_current = None;
                 let start = self.end_txn(pos.clone());
+                // A one-phase XA commits like a normal transaction; its number moved into the
+                // `XaTxn` at XA START, so it joins the consumed set here (a0823f3: dropped with
+                // the `XaTxn`, nothing ever claimed it).
+                if let Some((_, xa)) = self.xa_current.take() {
+                    self.consumed.resolve_body(xa.gtid);
+                }
                 self.apply(marks, &pos, &start);
             }
             Item::Statement { schema, query, pos } => {
@@ -5241,6 +5773,12 @@ impl Engine {
         // the dump is configured with (the value handed to `BinlogReader::connect`), the interval
         // within which an idle dump would have heartbeated; the floor keeps a degenerate 0 from
         // turning the proof into an equality against the second.
+        // A resume on another server opens the dump on the consumed set, so until the stream has
+        // reported its first real position the engine holds no position at all: while this stands,
+        // no row of the status table is given a position (see the rows below) and the instance
+        // row's cursor is the saved one.
+        let resume = self.resume_pos();
+        let unreal = resume.file.is_empty();
         let head = self.clock.at_head
             || read_proves_head(
                 u64::from(self.last_event_ts),
@@ -5248,7 +5786,22 @@ impl Engine {
                 self.cfg.heartbeat.max(Duration::from_secs(1)),
             );
         for (name, st) in &self.rules {
-            let pos = self.rule_pos(st);
+            // While the stream has named no real position — the start of a resume on another
+            // server, where the consumed set decides the point and no file of this server's
+            // names it — there is no position worth writing, and writing the placeholder would
+            // be worse than writing nothing: a later boot that could NOT use the set would read
+            // `:4` as a real position and replay the whole binlog instead of starting from now.
+            // So the rows keep the last positions the engine actually believed, which describe
+            // the same boundary the set does.
+            let pos = match self
+                .saved
+                .get(name)
+                .filter(|_| unreal)
+                .and_then(|s| s.pos.clone())
+            {
+                Some(p) => p,
+                None => self.rule_pos(st),
+            };
             let lag = self.rule_lag_ms(st);
             // The honest per-rule lag on the source's clock (see [`SourceClock`]): the reader's
             // distance from the source's own timestamps, per rule. It is not `lag_ms`, which
@@ -5302,24 +5855,81 @@ impl Engine {
                     last_error: st.last_error.as_ref().map(|(e, _)| e.clone()),
                     last_error_at: st.last_error.as_ref().map(|(_, at)| *at),
                     server_identity: None,
+                    // The consumed set is the INSTANCE's: a rule's continuity is its own business
+                    // (a rule that lost its target rebuilds alone), and one set per rule would let
+                    // one rule's position speak for what the whole instance has consumed.
+                    cursor: None,
                 });
             }
         }
-        let resume = self.resume_pos();
+        // The position this write carries: the one the stream reported, or — while the stream has
+        // reported none — the last one the engine believed, which the row already holds.
+        let written_pos = match self
+            .saved
+            .get(INSTANCE_ROW)
+            .filter(|_| unreal)
+            .and_then(|s| s.pos.clone())
+        {
+            Some(p) => p,
+            None => resume.clone(),
+        };
+        // The instance's GTID set rides the instance row's cursor, and only while it is EXACTLY
+        // the position the row records: the set grows as transactions are consumed, so it is the
+        // set of the settled position, and mid-transaction or mid-XA it is a set for a position
+        // further along than the row's. A cursor for the wrong position is a silent wrong resume,
+        // which is the one thing a resume must never be.
+        //
+        // So a save that cannot say "this set, at this position" leaves the field as it was — the
+        // last pair the engine believed together — rather than writing NULL. Wiping it would be a
+        // quiet downgrade: on a busy instance the save after the exact one is milliseconds away,
+        // so the column would stand empty almost always, and an identity change that arrived in
+        // that window would rebuild every rule for want of a set. The kept cursor says which
+        // position its own set is the set of (the text carries `file:pos` beside the set), and the
+        // position columns say where the row stands: the row is honest about the difference, and a
+        // resume on the older pair reads transactions again rather than skipping any.
+        let kept = self.saved.get(INSTANCE_ROW).and_then(|s| s.cursor.clone());
+        let exact = !unreal && resume == self.settled && !self.in_txn;
+        let cursor = match self.consumed.text_for_save(&resume, exact) {
+            Some(set) if exact => Some(
+                source::Cursor::from_parts(self.flavor, written_pos.file.clone(), written_pos.pos)
+                    .with_gtid(Some(set))
+                    .to_string(),
+            ),
+            _ => kept,
+        };
+        let shown = self
+            .consumed
+            .text()
+            .map(|t| Self::consumed_status(&self.consumed.set, &t))
+            .unwrap_or(Value::Null);
         if force
             || self
                 .star_written
                 .as_ref()
-                .is_none_or(|(p, at)| *p != resume || at.elapsed() >= STATUS_HEARTBEAT)
+                .is_none_or(|(p, at)| *p != written_pos || at.elapsed() >= STATUS_HEARTBEAT)
         {
             rows.push(status::Write {
                 rule: INSTANCE_ROW.into(),
-                pos: resume.clone(),
+                pos: written_pos.clone(),
                 lag_ms: Some(self.stream_lag_ms()),
                 reset_state: String::new(),
                 last_error: None,
                 last_error_at: None,
-                server_identity: Some(self.identity.clone()),
+                // The identity the row carries: this server's, except while a resume by GTID has
+                // yet to report a position of its own. Adopting the new identity EARLY would be the
+                // one unforgivable act here: the row would say "this server wrote this position"
+                // about a position inherited from the server that is gone, and a restore that came
+                // back with the same binlog file names — a different `@@server_uuid`, the same
+                // `binlog.000001` — would then resume from a position that means something else
+                // entirely. The identity moves with the first position this server actually read.
+                server_identity: if unreal {
+                    self.saved
+                        .get(INSTANCE_ROW)
+                        .and_then(|s| s.server_identity.clone())
+                } else {
+                    Some(self.identity.clone())
+                },
+                cursor,
             });
         }
         // The instance-wide binlog lag: the same `stream_lag_ms` the status table's instance row
@@ -5336,6 +5946,7 @@ impl Engine {
             self.undecodable.seen,
             summary,
             self.binlog_filtered.iter().cloned().collect(),
+            shown,
         ));
         if rows.is_empty() {
             return Ok(());
@@ -5345,11 +5956,14 @@ impl Engine {
         // the same idempotent UPSERTs — a timed-out write never advances a position. The
         // connection is dropped by the heal path; the server rolls its orphan transaction
         // back when the socket closes.
+        // Chosen from the same fact that decides whether a cursor is ever offered (`Consumed`), so
+        // the statement and the row cannot disagree about the column existing.
+        let columns = self.consumed.columns();
         ctl(
             &self.gate.control_stalled,
             "the lazy_wire_fire_status write",
             CONTROL_STATEMENT_TIMEOUT,
-            status::write(&mut self.control, &self.cfg.instance, &rows),
+            status::write(&mut self.control, &self.cfg.instance, &rows, columns),
         )
         .await?;
         for w in rows {
@@ -5723,6 +6337,106 @@ fn error_undecodable_rows(e: &anyhow::Error) {
     }
 }
 
+/// The verdict on a position saved by **another server**, as a function of what this server says
+/// about itself and the set the saved cursor carries. Pure, so the whole table is tested without
+/// a server to ask.
+///
+/// MySQL/Percona: `gtid_mode` must be `ON` (any other value means `@@GLOBAL.gtid_executed` is not
+/// what it claims to be), the server's executed set must contain everything the instance consumed,
+/// and nothing the server has purged may be a transaction the instance never consumed — the last
+/// is the clean stop before the server's own dump error for a purged set.
+///
+/// MariaDB: the comparison is `@@GLOBAL.gtid_binlog_state` (what a `FROM` sequence point is
+/// checked against, and a superset of `gtid_binlog_pos`), and the state must carry a
+/// `domain-server` pair for every domain the set names — a domain missing from it would anchor the
+/// dump on a file and position after all, silently (see [`source::dump_state_covers`]).
+///
+/// Any other flavor, or a source that runs no GTIDs at all (`gtid_mode` off, or an empty state):
+/// the caller's fallback, which is what these builds did before the consumed set existed.
+/// Whether a parsed set names at least one real transaction. A source id with no transactions
+/// (`uuid:`, the number 0 a `SET @@GTID_NEXT` assigns) names none, and such a set anchors nothing:
+/// [`crate::source::mysql::dump_sids`] refuses to put it on the wire, because a GTID dump that
+/// asks for nothing means "from the start of my oldest binlog" to the server.
+fn names_a_transaction(set: &source::mysql::GtidSet) -> bool {
+    set.values().flatten().any(|&(lo, _)| lo > 0)
+}
+
+fn adopt_decision(flavor: Flavor, set: &str, st: &source::GtidState) -> Adopt {
+    let consumed = source::parse_set(flavor, set);
+    if !names_a_transaction(&consumed) {
+        return Adopt::Rebuild(format!("the saved GTID set {set:?} names no transaction"));
+    }
+    if flavor.is_mysql_family() {
+        // `gtid_mode` is what makes the executed answer mean anything: `OFF`, `OFF_PERMISSIVE` or
+        // a transitioning `ON_PERMISSIVE` server reports an empty or partial `gtid_executed`, and
+        // an empty set covers anything — which is exactly the silent wrong resume the bar names.
+        if !st
+            .mode
+            .as_deref()
+            .is_some_and(|m| m.eq_ignore_ascii_case("ON"))
+        {
+            return Adopt::Rebuild(format!(
+                "gtid_mode is {:?}, so what this server says it has executed means nothing",
+                st.mode.as_deref().unwrap_or("unreadable")
+            ));
+        }
+        let Some(executed) = st.executed.as_deref().filter(|e| !e.trim().is_empty()) else {
+            return Adopt::Rebuild(
+                "this server reports no executed GTIDs at all: nothing here was ever written under \
+                 a number the consumed set could name"
+                    .to_string(),
+            );
+        };
+        let missing = source::mysql::gtid_missing(&consumed, &source::parse_set(flavor, executed));
+        if !missing.is_empty() {
+            return Adopt::Rebuild(format!(
+                "this server has not executed {}, a transaction the instance consumed",
+                source::render_set(flavor, &missing)
+            ));
+        }
+        // The server may hold everything consumed and have thrown away something *older* than it
+        // (a purged history): the dump would then die mid-stream, so the start is refused here,
+        // where the answer is a rebuild with a WARN rather than a reconnect loop.
+        if let Some(purged) = st.purged.as_deref().filter(|p| !p.trim().is_empty()) {
+            let behind = source::mysql::gtid_missing(&source::parse_set(flavor, purged), &consumed);
+            if !behind.is_empty() {
+                return Adopt::Rebuild(format!(
+                    "this server has purged {}, which the instance never consumed: its binlog \
+                     begins after the consumed set",
+                    source::render_set(flavor, &behind)
+                ));
+            }
+        }
+    } else {
+        let Some(state) = st.binlog_state.as_deref().filter(|s| !s.trim().is_empty()) else {
+            return Adopt::Rebuild(
+                "this server reports no GTID binlog state (gtid_binlog_state empty or \
+                 unreadable), so a dump here could not be anchored on a set"
+                    .to_string(),
+            );
+        };
+        let stated = source::parse_set(flavor, state);
+        let missing = source::mysql::gtid_missing(&consumed, &stated);
+        if !missing.is_empty() {
+            return Adopt::Rebuild(format!(
+                "this server's gtid_binlog_state does not include {}",
+                source::render_set(flavor, &missing)
+            ));
+        }
+        // The other direction is the one MariaDB punishes silently: a `domain-server` pair the
+        // node has written that the set never names makes the server look for a binlog that
+        // begins that domain, and its failure is a dump error, not a refusal.
+        if let Some(pair) = source::dump_state_unnamed(state, set) {
+            return Adopt::Rebuild(format!(
+                "this server's gtid_binlog_state names the source id {pair}, which the consumed \
+                 set never named: the dump would anchor on a file and position this server never \
+                 wrote"
+            ));
+        }
+    }
+    Adopt::Resume(set.to_string())
+}
+
 /// The `/livez` status JSON: the instance's stream state and the per-rule summary. The three stream
 /// keys are what an operator reads when the reader stands at one position and nothing moves — the
 /// dump error it is kept through, the DML the stream could not carry, and the events this build
@@ -5737,10 +6451,16 @@ fn status_json(
     undecodable: u64,
     rules: Map<String, Value>,
     binlog_filtered: Vec<String>,
+    gtid: Value,
 ) -> Value {
     json!({
         "instance": instance,
-        "position": resume.to_string(),
+        // An empty file name is not a position: it is the start of a resume on another server,
+        // where the set decides the point and this server's files say nothing about it. `null`
+        // rather than the placeholder `:4`, which an operator would read as a broken reader; the
+        // `gtid` key beside it is what says where the dump actually opened.
+        "position": if resume.file.is_empty() { Value::Null } else { json!(resume.to_string()) },
+        "gtid": gtid,
         "stream_lag_ms": stream_lag_ms,
         "stream_error": stream_error,
         "statement_events_ignored": statement_events_ignored,
@@ -5950,3 +6670,7 @@ mod control_stall_tests;
 #[cfg(test)]
 #[path = "tests/engine_fire_gate_tests.rs"]
 mod fire_gate_tests;
+
+#[cfg(test)]
+#[path = "tests/engine_gtid_set_tests.rs"]
+mod gtid_set_tests;
