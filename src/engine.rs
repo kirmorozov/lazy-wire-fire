@@ -2016,9 +2016,14 @@ impl Engine {
                 // not seen sits above the position this boot replays from at or below
                 // (`rule_pos` is floored at the core's oldest unflushed mark), so the stream
                 // here re-marks it. This is the boot's carry-over arm for any unfinished run,
-                // one serving the operator's request included: the request itself is served
-                // only by its row event (`serve_request`), which joins such a run at its
-                // recorded step instead of buying a second walk (#200, #203, #209).
+                // one serving the operator's request included: the `running:` line is what
+                // says a reset is in flight, asked for or not, so each resumes at the step
+                // its line vouches for — no boot re-walks a target over steps the last
+                // process already had confirmed (#200, #203, #209). The request's own row
+                // event riding up behind the resume joins this run at its step
+                // (`serve_request`, [`Engine::adopt_carried_run`]) instead of buying a
+                // second walk, and one the saved position has already passed is not replayed
+                // at all: the run carries on either way.
                 let resume = self.rules.get(&n).and_then(|s| {
                     carried_reset_resume(
                         !lost_now.contains(&n),
@@ -2140,10 +2145,14 @@ impl Engine {
 
     /// Joins the boot's (or a re-add's) carry-over run to the request the stream has now
     /// replayed: `choose_start`/`add_rule` took the unfinished walk back up from the status
-    /// row before the stream reached the write that started it, and this event IS that write.
-    /// The run then gets the step its saved line vouches for — the same proof every resume
-    /// demands ([`saved_reset_run`]: the def's digest token and the step name still match the
-    /// rule as loaded) — instead of queueing a second walk over steps it has already walked.
+    /// row — at the step its line vouches for ([`carried_reset_resume`]) — before the stream
+    /// reached the write that started it, and this event IS that write. The join is what
+    /// keeps one request one walk: the run is not rewound and no second one is queued, the
+    /// steps before the interrupted one were target-confirmed by the process that died. The
+    /// step it records is read through the same proof every resume demands
+    /// ([`saved_reset_run`]: the def's digest token and the step name still match the rule
+    /// as loaded); the reason the run carries has already been proved the request's own by
+    /// [`carried_requested_run`].
     ///
     /// Skipping the finished steps is safe the way every resume is: a step advances only after
     /// every chunk of it came back answered, so their keys each had a send the target confirmed.
@@ -2159,11 +2168,12 @@ impl Engine {
             return; // the run was taken up for some other reason: no join
         }
         let Some(step) = saved.get(name).and_then(|s| {
-            resume_requested_reset(
+            saved_reset_run(
                 &s.reset_state,
                 &st.rule.def.reset_steps,
                 &st.rule.fingerprint,
             )
+            .map(|(step, _)| step)
         }) else {
             return; // nothing to trust: the carry-over walks from its own beginning
         };
@@ -5494,10 +5504,10 @@ fn fingerprint_digest(fingerprint: &str) -> String {
 /// while the process was down restarts its own walk, the way [`Engine::update_rule`] restarts
 /// a changed live run), and the recorded step count and step name still match `steps`.
 /// Everything else is `None`: `pending:` (no step was reached yet), a line without the token
-/// or with another def's, or a shape this parser does not recognise. The two resume arms read
-/// the same line through this and apply their own reason test: [`resume_requested_reset`]
-/// for the run serving the operator's request, [`resume_unrequested_reset`] for one that
-/// started on its own.
+/// or with another def's, or a shape this parser does not recognise. Both carry-over arms
+/// read the same line through this — [`carried_reset_resume`] for the boot's, and
+/// [`Engine::adopt_carried_run`]'s join, which first demands [`carried_requested_run`] on
+/// the in-flight reason.
 ///
 /// Skipping the finished steps is safe to do at-least-once: a step advances only after every
 /// chunk of it came back answered (`drive_reset` and `on_done`'s reset arms), so their keys
@@ -5535,64 +5545,31 @@ fn saved_reset_run<'a>(
     Some((i - 1, tail))
 }
 
-/// The step a restart continues a requested reset from: the line of the run that was serving
-/// the operator's request ([`saved_reset_run`] for the shape and the def proofs), and only a
-/// reason [`REQUESTED_RESET_REASONS`] carries — with the reasons' exact texts, so a carry-over
-/// wording that appended itself to one is not the request's own; a run that restarted under
-/// one starts over from step 1, exactly as a fresh request asks (#200, #203).
-fn resume_requested_reset(
-    state: &str,
-    steps: &[model::ResetStep],
-    fingerprint: &str,
-) -> Option<usize> {
-    let (step, tail) = saved_reset_run(state, steps, fingerprint)?;
-    serves_request_reason(tail).then_some(step)
-}
-
-/// The step a restart continues a run that started on its own from — the unrequested one
-/// (`choose_start`'s and `add_rule`'s carry-over arms keep its reason's shape): the same line
-/// read through [`saved_reset_run`], with the reason test inverted. The two
-/// [`REQUESTED_RESET_REASONS`] are the request's own and belong to `add_rule`'s arm — a
-/// leftover one under a flag that was cleared meanwhile keeps starting over, as #209 left it.
-/// Everything else the engine writes for such a run resumes, the carry-over wordings of a run
-/// that already took up a restart once included: each of its finished steps was target-
-/// confirmed, and the interrupted one re-runs whole.
+/// The step `choose_start`'s carry-over arm continues a saved run from — the one that
+/// started on its own and the one that was serving the operator's request alike: the status
+/// row is what says a reset is in flight, so the line vouches for its step through
+/// [`saved_reset_run`] alone (no reason test: the finished steps are target-confirmed
+/// whoever asked, and a boot that re-walked them would repeat target-wide work the owner
+/// forbids). The join [`Engine::adopt_carried_run`] adds its own reason test before
+/// trusting the same line.
 ///
 /// The one proof the line cannot carry is that this boot replays from at or below the rule's
 /// confirmed point — `choose_start` holds that and enforces it: it resumes only a rule that
-/// did NOT lose continuity on this boot. A rule that did takes no candidate from its saved
-/// position and gets no `skip_until`, so the rows a skipped snapshot read would have covered
-/// sit in nobody's replay window, and its walk starts over from step 1. With the position
-/// kept, nothing is skipped over: the rule's persisted watermark never runs ahead of the
-/// core's oldest unflushed mark (`rule_pos` takes it as a floor), so every change the target
-/// has not yet seen sits above it and this boot's own replay re-marks it; a finished stray
-/// step's keys were delete-confirmed, and the steps from the interrupted one list afresh when
-/// their turn comes.
-fn resume_unrequested_reset(
-    state: &str,
-    steps: &[model::ResetStep],
-    fingerprint: &str,
-) -> Option<usize> {
-    let (step, tail) = saved_reset_run(state, steps, fingerprint)?;
-    let requested = REQUESTED_RESET_REASONS
-        .iter()
-        .any(|r| tail == *r || tail.ends_with(&format!(": {r}")));
-    (!requested).then_some(step)
-}
-
-/// The step `choose_start`'s carry-over arm continues a saved unrequested run from, given
-/// what this boot knows about the rule beyond the line: `kept_position` says the rule is
-/// not among this boot's `lost` — its saved position stood, so this boot replays from at
-/// or below it and the skipped finished steps are covered. A rule that lost continuity on
-/// this boot resumes NOTHING: `lose_continuity` has just given it a fresh step-0 run, and
-/// with no usable position no boot bounds what a skipped step's read saw.
+/// did NOT lose continuity on this boot (`kept_position`). A rule that did takes no
+/// candidate from its saved position and gets no `skip_until`, so the rows a skipped
+/// snapshot read would have covered sit in nobody's replay window, and its walk starts over
+/// from step 1. With the position kept, nothing is skipped over: the rule's persisted
+/// watermark never runs ahead of the core's oldest unflushed mark (`rule_pos` takes it as a
+/// floor), so every change the target has not yet seen sits above it and this boot's own
+/// replay re-marks it; a finished stray step's keys were delete-confirmed, and the steps
+/// from the interrupted one list afresh when their turn comes.
 fn carried_reset_resume(
     kept_position: bool,
     state: &str,
     steps: &[model::ResetStep],
     fingerprint: &str,
 ) -> Option<usize> {
-    kept_position.then(|| resume_unrequested_reset(state, steps, fingerprint))?
+    kept_position.then(|| saved_reset_run(state, steps, fingerprint).map(|(step, _)| step))?
 }
 
 fn merge_marks(into: &mut Marks, m: Marks) {

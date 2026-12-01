@@ -363,8 +363,10 @@ struct Capture;
 impl<S: tracing::Subscriber> tracing_subscriber::layer::Layer<S> for Capture {
     fn on_event(&self, ev: &tracing::Event<'_>, _ctx: tracing_subscriber::layer::Context<'_, S>) {
         let meta = ev.metadata();
-        // `Level` orders from `ERROR` down, so everything below `WARN` is not the test's business.
-        if *meta.level() < tracing::Level::WARN {
+        // `Level` orders from `ERROR` DOWN (`ERROR < WARN < INFO …`), so what is not the test's
+        // business is everything of a value ABOVE `WARN` — the severities below it in name are
+        // above it here, and an `ERROR` is the smallest of them, not the one to drop.
+        if *meta.level() > tracing::Level::WARN {
             return;
         }
         let mut fields = Vec::new();

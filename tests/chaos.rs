@@ -3891,16 +3891,19 @@ async fn p2_sigkill_during_reset() {
 /// its own path. The kill is gated on the PERSISTED row standing on `running: step 3/4
 /// fp<digest> snapB: …` with that step's own calls advancing: a step advances only on
 /// answered chunks (`on_done`), and a persisted line never runs ahead of the walk, so at that
-/// gate the announcement and `snapA` were answered to their last batch. That persisted row is
-/// written with the rule's own position — and the write that asked for this reset sits BELOW
-/// it, replayed and gone: a request is the row event, never the value in the column, so the
-/// boot reads no request from the row. The restarted child therefore takes the unfinished
-/// walk back up from the status row and walks it from step 1: the finished announcement and
-/// `snapA` go out again (the two counters a step-skipping resume would leave frozen), the
-/// interrupted `snapB` and the trailing `snapC` re-walk whole, the row finishes `done:`, the
-/// engine never wrote the operator's stamp, and every `items` key is delivered at least once.
+/// gate the announcement and `snapA` were answered to their last batch. That status row is
+/// what says a reset is in flight, asked for or not, so the restarted child continues the
+/// run at its recorded step — no further `/reset-announce` and no further `/snapA` call from
+/// it (the two counters a walk-from-step-1 recovery moves: this is the assertion that reads
+/// red on main), the interrupted `snapB` re-walked whole because its key set died with the
+/// process (at-least-once), `snapC` run, the row finishing `done:`, the engine never wrote
+/// the operator's stamp, and every `items` key is delivered at least once. Whether the
+/// request's own row event replays on this boot changes nothing either way: this rule's
+/// saved position has passed it (P2d pins that shape down explicitly), and a replayed one
+/// only joins this very run (`serve_request`, `adopt_carried_run`) instead of buying a
+/// second walk (#200, #203, #209, #212).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn p2b_sigkill_during_requested_reset_rewalks_the_run() {
+async fn p2b_sigkill_during_requested_reset_resumes_the_saved_step() {
     let root = need_db!();
     let db = Db::fresh(&root, "chaos_p2b").await;
     chaos_shop(&db).await;
@@ -3914,10 +3917,9 @@ async fn p2b_sigkill_during_requested_reset_rewalks_the_run() {
     let qp = FaultProxy::start(&host, "query", Some(log.clone())).await;
     db.target("hook", "http", &mock.url(), None, "{}").await;
 
-    // Four steps, three of them chunked. The carried walk the boot takes up runs from step 1,
-    // so every chunked step owes its 10 batches again (the `/snapA` counter is the one the
-    // step-skipping shape would leave frozen), and the counters across the kill are what say
-    // the interrupted step re-ran whole rather than half.
+    // Four steps, three of them chunked: the two chunk counts the resumed child must not
+    // repeat are the finished step's own (10 `/snapA` calls per walk), and the count it must
+    // owe in full is the interrupted step's (10 more `/snapB` calls).
     let total = 1_000;
     let batch = 100u32;
     let chunks = (total / batch) as usize;
@@ -4061,10 +4063,10 @@ async fn p2b_sigkill_during_requested_reset_rewalks_the_run() {
     ));
     lazy.kill();
 
-    // The boot finds the row still on the interrupted step and takes that walk back up — from
-    // its beginning: the write that asked for it sits below the rule's saved position and is
-    // not replayed (see the test doc), so nothing on this boot says "the steps before step 3
-    // are this request's finished ones" the way the replaying event does.
+    // The restart finds the operator's stamp still standing on the rule row and the status
+    // row still on the interrupted step: the run that was serving that request continues at
+    // its recorded step — the line is the proof, and no boot re-walks the target over steps
+    // the dead process had already had confirmed.
     let mut lazy2 = Lazy::start(
         "p2b_sigkill_during_requested_reset",
         &db,
@@ -4087,8 +4089,8 @@ async fn p2b_sigkill_during_requested_reset_rewalks_the_run() {
         lazy2.log_path
     );
     wait_for(
-        Duration::from_secs(300),
-        "the carried reset to finish (status row `done:`)",
+        Duration::from_secs(180),
+        "the resumed reset to finish (status row `done:`)",
         || async {
             let r = db.status("snapr").await.unwrap_or_default();
             r.2.starts_with("done:").then_some(())
@@ -4108,23 +4110,22 @@ async fn p2b_sigkill_during_requested_reset_rewalks_the_run() {
         "lazywf wrote the operator's request stamp"
     );
 
-    // THE proof, both read on counters the gate froze: the boot took the unfinished walk up
-    // and walked it from step 1 — the finished announcement and `snapA` went out again — and
-    // the interrupted step re-ran whole. A resume at the recorded step would leave both of
-    // these counters where the kill found them (that shape needs the request event inside the
-    // replay, and this row's saved position has passed it).
+    // THE proof, both read on counters the gate froze: the finished steps were not re-walked
+    // (a walk-from-step-1 recovery moves both of these), and the interrupted step re-ran
+    // whole. The chunk counts across the kill drop to the remaining steps, not the full one.
     let snapa_after = mock_path_hits(&mock, "/snapA");
-    assert!(
-        snapa_after >= snapa_frozen + chunks,
-        "the restarted child did not re-walk the finished snapA step: {snapa_frozen} `/snapA` \
-         calls stood answered at the kill, {snapa_after} after the reset finished — the walk \
-         this boot carried starts at step 1, so every chunked step owes its batches again"
+    assert_eq!(
+        snapa_after, snapa_frozen,
+        "the restarted child re-sent the finished snapA step: {snapa_frozen} `/snapA` calls \
+         stood answered at the kill, {snapa_after} after the reset finished — the status row \
+         still carried the `running:` line of the run that served the request, so its steps \
+         before the interrupted one had been target-confirmed and owe no second send"
     );
     let ann_after = mock_path_hits(&mock, "/reset-announce");
-    assert!(
-        ann_after > ann_frozen,
-        "the restarted child did not re-send the finished announcement step: {ann_frozen} \
-         calls at the kill, {ann_after} after"
+    assert_eq!(
+        ann_after, ann_frozen,
+        "the restarted child re-sent the finished announcement step: {ann_frozen} calls at \
+         the kill, {ann_after} after"
     );
     let snapb_after = mock_path_hits(&mock, "/snapB");
     assert!(
@@ -4138,12 +4139,21 @@ async fn p2b_sigkill_during_requested_reset_rewalks_the_run() {
         "the step after the interrupted one never ran: {snapc_gate} `/snapC` calls at the \
          gate, {snapc_after} at done"
     );
+    // The line the resume itself prints (`choose_start`, engine.rs), read last so the chunk
+    // counts above are what fails a walk-from-step-1 recovery.
+    assert!(
+        !lazy2
+            .log_lines_matching("reset steps resume at step")
+            .is_empty(),
+        "the restarted child logged no resume of the saved run: {:?}",
+        lazy2.log_path
+    );
     assert_all_keys(&mock, 1, total, "P2b snapshot rows");
     eprintln!(
-        "P2b: killed mid-snapB at `{state_at_gate}`; the restarted child re-walked the whole \
-         run from step 1 (/reset-announce {ann_frozen}->{ann_after}, /snapA {snapa_frozen}->\
-         {snapa_after}; the carried walk answered {} /snapB and {} /snapC calls across the \
-         kill)",
+        "P2b: killed mid-snapB at `{state_at_gate}`; the restarted child resumed at step 3 \
+         (finished steps added 0 calls: /reset-announce {ann_frozen}->{ann_after}, /snapA \
+         {snapa_frozen}->{snapa_after}; interrupted + trailing steps answered {} /snapB and \
+         {} /snapC calls across the kill)",
         snapb_after - snapb_at_gate,
         snapc_after - snapc_gate
     );
@@ -4402,6 +4412,284 @@ async fn p2c_sigkill_during_unrequested_reset_resumes_the_saved_step() {
          restarted child resumed at step 3 (finished steps added 0 calls: /reset-announce \
          {ann_frozen}->{ann_after}, /snapA {snapa_frozen}->{snapa_after}; interrupted and \
          trailing steps answered {} /snapB and {} /snapC calls across the kill)",
+        snapb_after - snapb_at_gate,
+        snapc_after - snapc_gate
+    );
+    assert_no_undelivered(&lazy);
+    assert_no_undelivered(&lazy2);
+    lazy2.kill();
+}
+
+// ------------------------------------------------- P2d requested reset resume, position past the request
+
+/// P2d (the shape P2b rests on, pinned down): P2b's rule, steps, paths and chunk counts,
+/// the same operator `UPDATE` and the same SIGKILL mid-`snapB` — but here the restart's
+/// saved position is made to sit PROVENLY past the write that asked for the reset: the
+/// binlog end is read right after that `UPDATE` commits, a transaction on a table of the
+/// test's own moves the stream above it, and the gate accepts the kill only once the
+/// persisted status row stands on `running: step 3/4 fp<digest> snapB: …` with a position
+/// above that mark. So the request event sits below everything this boot replays: no row
+/// event tells it about the request, and none needs to — the `running:` line is what says a
+/// reset is in flight, and the boot must continue that run at its recorded step all the
+/// same. The restarted child must send no further `/reset-announce` and no further `/snapA`
+/// (the two counters a walk-from-step-1 recovery moves), re-walk the interrupted `snapB`
+/// whole (at-least-once), run `snapC`, finish the row `done:`, leave the operator's stamp
+/// untouched, and deliver every `items` key at least once (#200, #203, #209, #212).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn p2d_sigkill_during_requested_reset_resumes_with_the_position_past_the_request() {
+    let root = need_db!();
+    let db = Db::fresh(&root, "chaos_p2d").await;
+    chaos_shop(&db).await;
+    let log = FaultLog::new();
+    let mock = Mock::start().await;
+    mock.set_fault_log(log.clone());
+    mock.tag("p2d-reset");
+    let host = server_addr(&root);
+    let mainp = FaultProxy::start(&host, "main", Some(log.clone())).await;
+    let binp = FaultProxy::start(&host, "binlog", Some(log.clone())).await;
+    let qp = FaultProxy::start(&host, "query", Some(log.clone())).await;
+    db.target("hook", "http", &mock.url(), None, "{}").await;
+
+    // P2b's four steps and counts, unchanged.
+    let total = 1_000;
+    let batch = 100u32;
+    let chunks = (total / batch) as usize;
+    let steps = serde_json::json!([
+        {
+            "name": "announce",
+            "once": true,
+            "template": "POST /reset-announce HTTP/1.1\n\n"
+        },
+        {
+            "name": "snapA",
+            "for_each": "snapshot",
+            "template": "POST /snapA HTTP/1.1\n\n{{join keys \",\"}}"
+        },
+        {
+            "name": "snapB",
+            "for_each": "snapshot",
+            "template": "POST /snapB HTTP/1.1\n\n{{join keys \",\"}}"
+        },
+        {
+            "name": "snapC",
+            "for_each": "snapshot",
+            "template": "POST /snapC HTTP/1.1\n\n{{join keys \",\"}}"
+        }
+    ]);
+    db.exec_params(
+        "INSERT INTO lazy_wire_fire_rule (name, target, template, snapshot_keys_sql, \
+         batch_max_keys, reset_steps, debounce_ms) VALUES (?, ?, ?, ?, ?, ?, 100)",
+        (
+            "snapr",
+            "hook",
+            "POST /hook HTTP/1.1\n\n{{join keys \",\"}}",
+            "SELECT id AS _key FROM items",
+            batch,
+            steps.to_string(),
+        ),
+    )
+    .await;
+    db.trigger("snapr", "items", Some("{{new.id}}"), None).await;
+
+    bulk_items(&db, 1, total).await;
+    let (dsn_main, dsn_bin, dsn_q) = (
+        via(&root, mainp.addr(), &db.schema),
+        via(&root, binp.addr(), &db.schema),
+        via(&root, qp.addr(), &db.schema),
+    );
+    let mut lazy = Lazy::start(
+        "p2d_sigkill_during_requested_reset",
+        &db,
+        &proxy_env(&dsn_main, &dsn_bin, &dsn_q),
+        Some(log.clone()),
+    );
+    ready_or_skip!(lazy, 60);
+
+    // P2b's precondition: the first start's reset drained to `done:` with every step
+    // answered, and no reset in progress.
+    wait_for(
+        Duration::from_secs(120),
+        "the first start's reset to finish (row `done:`, every step answered)",
+        || async {
+            let r = db.status("snapr").await.unwrap_or_default();
+            let walked = mock_path_hits(&mock, "/reset-announce") >= 1
+                && mock_path_hits(&mock, "/snapA") >= chunks
+                && mock_path_hits(&mock, "/snapB") >= chunks
+                && mock_path_hits(&mock, "/snapC") >= chunks;
+            (r.2.starts_with("done:") && walked).then_some(())
+        },
+    )
+    .await;
+    let before = db.status("snapr").await.expect("row after the first drain");
+    assert!(
+        !before.2.starts_with("running") && !before.2.starts_with("pending"),
+        "a reset was already in progress before the fault: reset_state = {:?}",
+        before.2
+    );
+
+    // The operator's lever, then the mark the position must pass: the binlog end as the
+    // `UPDATE` stood committed, and one transaction of the test's own above it — a table
+    // the engine watches nowhere, so it moves the stream and nothing else.
+    mock.delay(300, 3000);
+    log.add("operator requests a reset: reset_requested = NOW(6)");
+    db.exec("UPDATE lazy_wire_fire_rule SET reset_requested = NOW(6) WHERE name = 'snapr'")
+        .await;
+    let req_end = binlog_end(&db).await;
+    db.tick().await;
+
+    // The gate: the persisted row standing on step 3/4 with the step's calls advancing AND
+    // its position past `req_end` — the proof the request event sits below what a restart
+    // can replay. The row is written by the engine's own persist, so all three are
+    // conditions, not sleeps.
+    let snapb0 = mock_path_hits(&mock, "/snapB");
+    let (state_at_gate, snapb_at_gate, pos_at_gate) = wait_for(
+        Duration::from_secs(120),
+        "the persisted row to stand on `running: step 3/4 fp… snapB` past the request's binlog end",
+        || async {
+            let r = db.status("snapr").await.unwrap_or_default();
+            let hits = mock_path_hits(&mock, "/snapB");
+            let inside = r.2.starts_with("running: step 3/4 ") && r.2.contains(" snapB: ");
+            let past = (r.0.as_str(), r.1) > (req_end.0.as_str(), req_end.1);
+            (inside && hits > snapb0 && past).then(|| (r.2.clone(), hits, (r.0.clone(), r.1)))
+        },
+    )
+    .await;
+    assert!(
+        state_at_gate.starts_with("running: step 3/4 ")
+            && state_at_gate.contains(" snapB: ")
+            && reset_progress(&state_at_gate).is_none_or(|(step, n, name, _done, tot)| step == 3
+                && n == 4
+                && name == "snapB"
+                && tot == total as u64),
+        "the gate row must be the step-3 progress line of a full walk: {state_at_gate:?}"
+    );
+    log.add(format!(
+        "saved position {}:{} stands past the request (binlog end at its commit: {}:{})",
+        pos_at_gate.0, pos_at_gate.1, req_end.0, req_end.1
+    ));
+    let stamp_at_gate = reset_stamp(&db, "snapr").await;
+    assert!(
+        stamp_at_gate.is_some(),
+        "the kill must happen while the operator's request stands in the row — their \
+         stamp was not there to read before it"
+    );
+    // What the gate has proven about the steps before it, read as counters: the requested
+    // run answered the announcement and all 10 `snapA` batches (its walk passed them — a
+    // step advances only on answered chunks).
+    let ann_frozen = mock_path_hits(&mock, "/reset-announce");
+    let snapa_frozen = mock_path_hits(&mock, "/snapA");
+    let snapc_gate = mock_path_hits(&mock, "/snapC");
+    assert_eq!(
+        snapa_frozen,
+        2 * chunks,
+        "the requested run had not answered the finished step's 10 batches at the gate \
+         ({snapa_frozen} `/snapA` calls, counting the first start's walk): the gate row did \
+         not stand on step 3 of a walk that had passed snapA"
+    );
+    assert_eq!(
+        ann_frozen, 2,
+        "the requested run had not answered the announcement at the gate: {ann_frozen}"
+    );
+
+    log.add(format!(
+        "killing child 1 mid-snapB (row `{state_at_gate}`, step calls at the gate: \
+         /snapA={snapa_frozen} /snapB={snapb_at_gate} /snapC={snapc_gate})"
+    ));
+    lazy.kill();
+
+    // The restart replays from a position above the request event — no row event speaks of
+    // the request on this boot — and still owes the walk it carries the step that line
+    // records: the status row alone says the reset is in flight.
+    let mut lazy2 = Lazy::start(
+        "p2d_sigkill_during_requested_reset",
+        &db,
+        &proxy_env(&dsn_main, &dsn_bin, &dsn_q),
+        Some(log.clone()),
+    );
+    ready_or_skip!(lazy2, 60);
+    assert!(
+        !lazy2.log_lines_matching("reset steps start").is_empty(),
+        "the restarted child started no reset at all: the status row still said \
+         `running:` on the reset that served the operator's request, so the boot had to \
+         take it back up ({:?})",
+        db.status("snapr").await.map(|r| r.2)
+    );
+    assert!(
+        !lazy2
+            .log_lines_matching("starting from the saved positions")
+            .is_empty(),
+        "the restarted child did not boot on the saved positions: {:?}",
+        lazy2.log_path
+    );
+    wait_for(
+        Duration::from_secs(180),
+        "the resumed reset to finish (status row `done:`)",
+        || async {
+            let r = db.status("snapr").await.unwrap_or_default();
+            r.2.starts_with("done:").then_some(())
+        },
+    )
+    .await;
+    assert!(
+        !lazy2.log_lines_matching("reset steps done").is_empty(),
+        "the status row says done but the child never logged it: {:?}",
+        lazy2.log_path
+    );
+    // The engine never writes the operator's column: the finished rule still carries the
+    // very stamp the gate read before the kill.
+    assert_eq!(
+        reset_stamp(&db, "snapr").await,
+        stamp_at_gate,
+        "lazywf wrote the operator's request stamp"
+    );
+
+    // THE proof, both counters the gate froze standing where the kill left them: the
+    // position-past-the-event boot resumed at the recorded step, it did not re-walk.
+    let snapa_after = mock_path_hits(&mock, "/snapA");
+    assert_eq!(
+        snapa_after, snapa_frozen,
+        "the restarted child re-sent the finished snapA step although no request event \
+         replayed under its position: {snapa_frozen} `/snapA` calls stood answered at the \
+         kill, {snapa_after} after the reset finished — the `running:` line vouches for the \
+         steps before the interrupted one, whoever asked"
+    );
+    let ann_after = mock_path_hits(&mock, "/reset-announce");
+    assert_eq!(
+        ann_after, ann_frozen,
+        "the restarted child re-sent the finished announcement step: {ann_frozen} calls at \
+         the kill, {ann_after} after"
+    );
+    let snapb_after = mock_path_hits(&mock, "/snapB");
+    assert!(
+        snapb_after >= snapb_at_gate + chunks,
+        "the interrupted step must be re-sent whole from its beginning ({chunks} batches): \
+         {snapb_at_gate} `/snapB` calls at the gate, {snapb_after} at done"
+    );
+    let snapc_after = mock_path_hits(&mock, "/snapC");
+    assert!(
+        snapc_after >= snapc_gate + chunks,
+        "the step after the interrupted one never ran: {snapc_gate} `/snapC` calls at the \
+         gate, {snapc_after} at done"
+    );
+    // The line the resume itself prints (`choose_start`, engine.rs), read last.
+    assert!(
+        !lazy2
+            .log_lines_matching("reset steps resume at step")
+            .is_empty(),
+        "the restarted child logged no resume of the saved run: {:?}",
+        lazy2.log_path
+    );
+    assert_all_keys(&mock, 1, total, "P2d snapshot rows");
+    eprintln!(
+        "P2d: killed mid-snapB at `{state_at_gate}` with the saved position {}:{} past the \
+         request ({}:{}); the restarted child resumed at step 3 (finished steps added 0 \
+         calls: /reset-announce {ann_frozen}->{ann_after}, /snapA {snapa_frozen}->\
+         {snapa_after}; interrupted + trailing steps answered {} /snapB and {} /snapC calls \
+         across the kill)",
+        pos_at_gate.0,
+        pos_at_gate.1,
+        req_end.0,
+        req_end.1,
         snapb_after - snapb_at_gate,
         snapc_after - snapc_gate
     );
