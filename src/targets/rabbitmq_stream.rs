@@ -282,7 +282,7 @@ fn creds(vars: &Map<String, Value>) -> Result<(String, String)> {
     let password = var(vars, "password")
         .ok_or_else(|| anyhow!("kind rabbitmq-stream needs `vars.password`"))?;
     if !crate::secrets::is_reference(password) {
-        bail!("`vars.password` must be a reference (`env:NAME` or `file:/path`), never a literal");
+        return Err(crate::secrets::not_reference("`vars.password`", password));
     }
     Ok((username, password.to_string()))
 }

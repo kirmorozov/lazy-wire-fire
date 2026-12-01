@@ -69,7 +69,7 @@ echo "process: ${ids}"
 sql "$schema" -e "
   CREATE TABLE customers (id INT PRIMARY KEY, name VARCHAR(50));
   INSERT INTO lazy_wire_fire_target (name, kind, endpoints, vars)
-    VALUES ('cache', 'redis', '127.0.0.1:34379/7', '{\"password\": \"env:LWF_REDIS_PW\", \"prefix\": \"img_\"}');
+    VALUES ('cache', 'redis', '127.0.0.1:34379/7', '{\"password\": \"env://LWF_REDIS_PW\", \"prefix\": \"img_\"}');
   INSERT INTO lazy_wire_fire_rule (name, target, fire_per, selects, template, debounce_ms)
     VALUES ('docs', 'cache', 'key', 'SELECT id AS _key, name FROM customers WHERE id IN (:keys)',
             '{{#each docs}}SET {{redis_quote target.vars.prefix key}} {{redis_quote (json doc)}}{{/each}}', 100);

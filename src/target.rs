@@ -37,13 +37,14 @@ pub(crate) enum Transport {
         prefix: String,
         host_header: String,
     },
-    /// An http endpoint whose URL is a secret: `env:NAME` or `file:/path` (see
+    /// An http endpoint whose URL is a secret: `env://NAME` or `file:///absolute/path` (see
     /// [`crate::secrets`]), whose value is a full http(s) URL. It is resolved on every request,
     /// like the other credentials, so a rotated file applies without a reload.
     HttpSecret {
-        /// The reference itself. The value it names is never kept: it is resolved, used for one
-        /// request and dropped.
-        reference: String,
+        /// The reference itself, parsed when the target was built: the hot path reads and never
+        /// parses. The value it names is never kept: it is resolved, used for one request and
+        /// dropped.
+        reference: secrets::Reference,
         /// One keep-alive client per origin the reference has named (`scheme://host:port`). The
         /// key is the origin, never the URL: a pool entry cannot carry the secret.
         clients: Mutex<HashMap<String, Arc<HttpClient>>>,
@@ -131,18 +132,20 @@ pub enum RecordVerdict {
     Missing,
 }
 
-/// The AWS credentials of a target's `vars`, when it gives any.
-pub(crate) fn aws_refs(def: &TargetDef) -> Option<aws::Refs> {
+/// The AWS credentials of a target's `vars`, when it gives any, parsed once for the target's
+/// lifetime: an access key, its secret and the session token are read on every signature, and
+/// the reference is never parsed again.
+pub(crate) fn aws_refs(def: &TargetDef) -> Result<Option<aws::Refs>> {
     match (
         def_var(def, "access_key_ref"),
         def_var(def, "secret_key_ref"),
     ) {
-        (Some(a), Some(s)) => Some(aws::Refs {
-            access_key: a.to_string(),
-            secret_key: s.to_string(),
-            session_token: def_var(def, "session_token_ref").map(str::to_string),
-        }),
-        _ => None,
+        (Some(a), Some(s)) => Ok(Some(aws::Refs::new(
+            a,
+            s,
+            def_var(def, "session_token_ref"),
+        )?)),
+        _ => Ok(None),
     }
 }
 
@@ -269,8 +272,10 @@ pub(crate) fn check_host(list: &HostList, host: &str, port: u16) -> Result<()> {
 
 /// The URL behind a secret endpoint's reference, resolved and checked. `reference` is what an
 /// error names: the value it holds is the secret and never appears in a message.
-fn secret_url(reference: &str) -> Result<SecretUrl> {
-    let value = secrets::resolve(reference).with_context(|| format!("endpoint `{reference}`"))?;
+fn secret_url(reference: &secrets::Reference) -> Result<SecretUrl> {
+    let value = reference
+        .read()
+        .with_context(|| format!("endpoint `{reference}`"))?;
     SecretUrl::parse(&value).with_context(|| format!("endpoint `{reference}`"))
 }
 
@@ -440,7 +445,7 @@ impl Target {
             _ => {
                 // The plain http kinds. An endpoint is an address, or a reference whose value is
                 // the full URL — for an incoming webhook the URL *is* the credential, so it
-                // belongs behind `env:` / `file:` like any other secret.
+                // belongs behind `env://` / `file://` like any other secret.
                 for e in &def.endpoints {
                     if !secrets::is_reference(e) {
                         let base = BaseUrl::parse(e)?;
@@ -459,8 +464,11 @@ impl Target {
                         continue;
                     }
                     // Resolved once here to check the form and the allow-list; every request
-                    // resolves it again, so a rotated file applies without a reload.
-                    let url = secret_url(e)?;
+                    // resolves it again, so a rotated file applies without a reload. The parse is
+                    // done now and kept: a send reads the value and does not parse.
+                    let reference = secrets::parse(e)?
+                        .ok_or_else(|| secrets::not_reference("`endpoints`", e))?;
+                    let url = secret_url(&reference)?;
                     let ctx = json!({
                         "host": url.base.host,
                         "port": url.base.port,
@@ -470,7 +478,7 @@ impl Target {
                     endpoints.push(Endpoint {
                         ctx,
                         transport: Transport::HttpSecret {
-                            reference: e.clone(),
+                            reference,
                             clients: Mutex::new(HashMap::new()),
                         },
                     });

@@ -779,7 +779,7 @@ async fn redis_rules(
         .await
         .unwrap();
 
-    let mut vars = json!({"password": format!("env:{pw_var}"), "prefix": "app_"});
+    let mut vars = json!({"password": format!("env://{pw_var}"), "prefix": "app_"});
     if let Some(u) = username {
         vars["username"] = json!(u);
     }
@@ -914,7 +914,7 @@ async fn redis_an_expect_the_reply_will_not_vouch_for_is_refused_alone() {
         "redis",
         endpoint,
         Some("text = 'OK'"),
-        &json!({"password": "env:LWF_TEST_RWD_PW"}).to_string(),
+        &json!({"password": "env://LWF_TEST_RWD_PW"}).to_string(),
     )
     .await;
     db.exec_params(
@@ -1035,7 +1035,7 @@ async fn redis_a_reply_the_expect_cannot_be_answered_for_waits_and_lands() {
             "text IS NULL OR text REGEXP '^[A-Z0-9]+$' \
              OR '' NOT REGEXP COALESCE(NULLIF(JSON_UNQUOTE(text), ''), '^$')",
         ),
-        &json!({"password": "env:LWF_TEST_RWE_PW"}).to_string(),
+        &json!({"password": "env://LWF_TEST_RWE_PW"}).to_string(),
     )
     .await;
     db.exec_params(
@@ -1275,7 +1275,7 @@ async fn redis_stream_target() {
     let t = Duration::from_secs(3);
     direct.command(&[b"FLUSHDB".to_vec()], t).await.unwrap();
 
-    let vars = json!({"password": format!("env:{pw_var}")});
+    let vars = json!({"password": format!("env://{pw_var}")});
     db.target(
         "stream",
         "redis",
@@ -1494,7 +1494,7 @@ async fn s3_target() {
         "",
         Some("status IN (200, 204)"),
         &json!({"bucket": bucket, "region": "us-east-1", "endpoint": "http://127.0.0.1:34070", "path_style": true,
-                "access_key_ref": "env:LWF_TEST_S3_AK", "secret_key_ref": "env:LWF_TEST_S3_SK"})
+                "access_key_ref": "env://LWF_TEST_S3_AK", "secret_key_ref": "env://LWF_TEST_S3_SK"})
         .to_string(),
     )
     .await;
@@ -3143,7 +3143,7 @@ async fn targets_add_their_authentication() {
     std::fs::write(&secret, "s3cret\n").unwrap();
     // `file:` references must lie in a secret directory.
     std::env::set_var("LAZYWF_SECRET_DIRS", dir.display().to_string());
-    let file_ref = format!("file:{}", secret.display());
+    let file_ref = format!("file://{}", secret.display());
     let url = format!("{}/base", mock.url());
     db.target(
         "basic",
@@ -3158,7 +3158,7 @@ async fn targets_add_their_authentication() {
         "http.bearer",
         &url,
         None,
-        r#"{"token": "env:LWF_TEST_TOKEN"}"#,
+        r#"{"token": "env://LWF_TEST_TOKEN"}"#,
     )
     .await;
     db.target(
@@ -3167,7 +3167,7 @@ async fn targets_add_their_authentication() {
         &url,
         None,
         // The secret fields of the http kinds are references only.
-        r#"{"header": "X-Api-Key", "value": "env:LWF_TEST_HEADER_KEY", "note": "visible"}"#,
+        r#"{"header": "X-Api-Key", "value": "env://LWF_TEST_HEADER_KEY", "note": "visible"}"#,
     )
     .await;
     for t in ["basic", "bearer", "header"] {
@@ -3252,7 +3252,7 @@ async fn webhooks_signed_and_verified_by_the_receiver() {
         "http",
         &mock.url(),
         None,
-        r#"{"sign": "standard", "sign_secret_ref": "env:LWF_E2E_SIGN_STD"}"#,
+        r#"{"sign": "standard", "sign_secret_ref": "env://LWF_E2E_SIGN_STD"}"#,
     )
     .await;
     db.target(
@@ -3260,7 +3260,7 @@ async fn webhooks_signed_and_verified_by_the_receiver() {
         "http",
         &mock.url(),
         None,
-        r#"{"sign": "hmac", "sign_secret_ref": "env:LWF_E2E_SIGN_HMAC"}"#,
+        r#"{"sign": "hmac", "sign_secret_ref": "env://LWF_E2E_SIGN_HMAC"}"#,
     )
     .await;
     db.target(
@@ -3268,7 +3268,7 @@ async fn webhooks_signed_and_verified_by_the_receiver() {
         "http",
         &mock.url(),
         None,
-        r#"{"sign": "standard", "sign_secret_ref": "env:LWF_E2E_SIGN_WRONG"}"#,
+        r#"{"sign": "standard", "sign_secret_ref": "env://LWF_E2E_SIGN_WRONG"}"#,
     )
     .await;
     for (rule, target, path) in [
@@ -3618,7 +3618,7 @@ async fn search_elasticsearch8() {
             url,
             tls: Some(json!({"mode": "verify-ca", "ca": ca}).to_string()),
             kind: "http.basic",
-            vars: json!({"username": "elastic", "password": "env:LWF_TEST_ES_PW"}),
+            vars: json!({"username": "elastic", "password": "env://LWF_TEST_ES_PW"}),
             auth: Some("Basic ZWxhc3RpYzplbGFzdGljcHc=".into()),
             scroll: true,
         },
@@ -3751,7 +3751,7 @@ async fn sql_targets() {
         "mysql",
         &format!("{my_host}/lwf_sqlsink"),
         Some("affected_rows != 0"),
-        r#"{"username": "root", "password": "env:LWF_TEST_MY_PW"}"#,
+        r#"{"username": "root", "password": "env://LWF_TEST_MY_PW"}"#,
     )
     .await;
     std::env::set_var("LWF_TEST_MY_PW", "root");
@@ -3782,7 +3782,7 @@ async fn sql_targets() {
                 "pgsql",
                 "127.0.0.1:34432/sink",
                 None,
-                r#"{"username": "postgres", "password": "env:LWF_TEST_PG_PW"}"#,
+                r#"{"username": "postgres", "password": "env://LWF_TEST_PG_PW"}"#,
             )
             .await;
             db.exec_params(
@@ -3896,7 +3896,7 @@ async fn sql_target_one_statement() {
         "mysql",
         &my_host,
         None,
-        &json!({"username": user, "password": "env:LWF_TEST_ONE_PW"}).to_string(),
+        &json!({"username": user, "password": "env://LWF_TEST_ONE_PW"}).to_string(),
     )
     .await;
     // Rule, template: one per case. Each rule fires per key, on every customer.
@@ -4512,7 +4512,7 @@ async fn pg_target_stray_listing_reads_typed_rows() {
         "pgsql",
         "127.0.0.1:34432/sink",
         None,
-        r#"{"username": "postgres", "password": "env:LWF_TEST_PG_PW"}"#,
+        r#"{"username": "postgres", "password": "env://LWF_TEST_PG_PW"}"#,
     )
     .await;
     let steps = json!([
@@ -4634,7 +4634,7 @@ async fn pg_target_a_listing_that_renders_nothing_costs_a_retry() {
         "pgsql",
         "127.0.0.1:34432/sink",
         None,
-        r#"{"username": "postgres", "password": "env:LWF_TEST_PG_PW"}"#,
+        r#"{"username": "postgres", "password": "env://LWF_TEST_PG_PW"}"#,
     )
     .await;
     let stray = |list: &str| {
@@ -4776,7 +4776,7 @@ async fn pg_target_a_refused_listing_names_its_sqlstate_in_last_error() {
         "pgsql",
         "127.0.0.1:34432/sink",
         None,
-        r#"{"username": "postgres", "password": "env:LWF_TEST_PG_PW"}"#,
+        r#"{"username": "postgres", "password": "env://LWF_TEST_PG_PW"}"#,
     )
     .await;
     let steps = json!([
@@ -5048,8 +5048,8 @@ impl Sqs {
 fn sqs_creds() -> String {
     std::env::set_var("LWF_TEST_SQS_AK", "lazywf");
     std::env::set_var("LWF_TEST_SQS_SK", "lazywfsecret");
-    json!({"access_key_ref": "env:LWF_TEST_SQS_AK",
-           "secret_key_ref": "env:LWF_TEST_SQS_SK"})
+    json!({"access_key_ref": "env://LWF_TEST_SQS_AK",
+           "secret_key_ref": "env://LWF_TEST_SQS_SK"})
     .to_string()
 }
 
@@ -5248,8 +5248,8 @@ const LAMBDA_SELECTS: &str =
 fn lambda_creds() -> String {
     std::env::set_var("LWF_TEST_LAMBDA_AK", "lazywf");
     std::env::set_var("LWF_TEST_LAMBDA_SK", "lazywfsecret");
-    json!({"access_key_ref": "env:LWF_TEST_LAMBDA_AK",
-           "secret_key_ref": "env:LWF_TEST_LAMBDA_SK"})
+    json!({"access_key_ref": "env://LWF_TEST_LAMBDA_AK",
+           "secret_key_ref": "env://LWF_TEST_LAMBDA_SK"})
     .to_string()
 }
 
@@ -5693,8 +5693,8 @@ impl Kinesis {
 fn kinesis_creds() -> String {
     std::env::set_var("LWF_TEST_KINESIS_AK", "lazywf");
     std::env::set_var("LWF_TEST_KINESIS_SK", "lazywfsecret");
-    json!({"access_key_ref": "env:LWF_TEST_KINESIS_AK",
-           "secret_key_ref": "env:LWF_TEST_KINESIS_SK"})
+    json!({"access_key_ref": "env://LWF_TEST_KINESIS_AK",
+           "secret_key_ref": "env://LWF_TEST_KINESIS_SK"})
     .to_string()
 }
 
@@ -6600,7 +6600,7 @@ fn amqp_envelope(exchange: &str) -> String {
 /// secret-bearing field never holds the secret itself.
 fn amqp_vars() -> String {
     std::env::set_var("LWF_TEST_AMQP_PW", "lwftest");
-    json!({"username": "lwftest", "password": "env:LWF_TEST_AMQP_PW"}).to_string()
+    json!({"username": "lwftest", "password": "env://LWF_TEST_AMQP_PW"}).to_string()
 }
 
 /// The `amqp` kind as a message producer: one persistent JSON message per changed key on a bound
@@ -9225,7 +9225,7 @@ async fn sb_arrived(sb: &Sbus, queue: &str, n: usize) -> Vec<SbMsg> {
 /// kind's own vars demand them (`vars.password` by reference only).
 async fn sb_target(db: &Db, broker: &str, queue: &str, extra_vars: Value) {
     std::env::set_var(SB_PW_VAR, "lwftest");
-    let mut vars = json!({"username": "lwftest", "password": format!("env:{SB_PW_VAR}")});
+    let mut vars = json!({"username": "lwftest", "password": format!("env://{SB_PW_VAR}")});
     if let Some(extra) = extra_vars.as_object() {
         vars.as_object_mut().unwrap().extend(extra.clone());
     }
@@ -10777,7 +10777,7 @@ fn rabbitmq_stream_broker() -> Option<String> {
 /// The stream account of the compose broker (same user as the amqp tests).
 fn rabbitmq_stream_vars() -> String {
     std::env::set_var("LWF_TEST_RMQS_PW", "lwftest");
-    json!({"username": "lwftest", "password": "env:LWF_TEST_RMQS_PW"}).to_string()
+    json!({"username": "lwftest", "password": "env://LWF_TEST_RMQS_PW"}).to_string()
 }
 
 /// The (host, port) of the stream endpoint (the default port when the value has none).
@@ -12224,7 +12224,7 @@ async fn allowed_hosts_unset_denies_every_target() {
     inst.stop().await;
 }
 
-/// An http endpoint whose URL is a secret (`env:NAME` / `file:/path`): the incoming webhook of a
+/// An http endpoint whose URL is a secret (`env://NAME` / `file:///path`): the incoming webhook of a
 /// business app, where everything below the host *is* the credential. The URL is resolved on every
 /// request, so a rotated file applies without a reload; the template context, the log and
 /// `last_error` see the origin only; the request line calls the webhook exactly as the file gives
@@ -12254,7 +12254,7 @@ async fn a_secret_endpoint_calls_the_webhook_exactly_as_given() {
     db.target(
         "hook",
         "http",
-        &format!("file:{}", hook.display()),
+        &format!("file://{}", hook.display()),
         None,
         "{}",
     )
@@ -12544,8 +12544,8 @@ impl Moto {
 fn eventbridge_creds() -> String {
     std::env::set_var("LWF_TEST_EVENTBRIDGE_AK", "lazywf");
     std::env::set_var("LWF_TEST_EVENTBRIDGE_SK", "lazywfsecret");
-    json!({"access_key_ref": "env:LWF_TEST_EVENTBRIDGE_AK",
-           "secret_key_ref": "env:LWF_TEST_EVENTBRIDGE_SK"})
+    json!({"access_key_ref": "env://LWF_TEST_EVENTBRIDGE_AK",
+           "secret_key_ref": "env://LWF_TEST_EVENTBRIDGE_SK"})
     .to_string()
 }
 
@@ -12830,8 +12830,8 @@ impl Moto {
 fn sns_vars(extra: Option<(&str, Value)>) -> String {
     std::env::set_var("LWF_TEST_SNS_AK", "lazywf");
     std::env::set_var("LWF_TEST_SNS_SK", "lazywfsecret");
-    let mut vars = json!({"access_key_ref": "env:LWF_TEST_SNS_AK",
-                          "secret_key_ref": "env:LWF_TEST_SNS_SK"});
+    let mut vars = json!({"access_key_ref": "env://LWF_TEST_SNS_AK",
+                          "secret_key_ref": "env://LWF_TEST_SNS_SK"});
     if let Some((k, v)) = extra {
         vars.as_object_mut().unwrap().insert(k.into(), v);
     }

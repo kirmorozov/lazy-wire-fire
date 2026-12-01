@@ -38,8 +38,9 @@ pub fn install_crypto_provider() {
 /// Where a target's Google credentials come from.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Source {
-    /// `vars.credentials_ref`: a reference (`env:` or `file:`) to a service-account key (JSON).
-    Key(String),
+    /// `vars.credentials_ref`: an `env://` / `file://` reference to a service-account key (JSON),
+    /// parsed when the target was built and read on every token.
+    Key(secrets::Reference),
     /// Application Default Credentials (GOOGLE_APPLICATION_CREDENTIALS, the gcloud file, the
     /// metadata server).
     Adc,
@@ -140,7 +141,7 @@ impl Auth {
     fn resolve(&self) -> Result<([u8; 32], Option<String>)> {
         match &self.source {
             Source::Key(reference) => {
-                let json = secrets::resolve(reference).context("vars.credentials_ref")?;
+                let json = reference.read().context("vars.credentials_ref")?;
                 Ok((digest(json.as_bytes()), Some(json)))
             }
             Source::Adc => Ok(([0u8; 32], None)),
@@ -238,7 +239,9 @@ mod tests {
         let rt = tokio::runtime::Builder::new_current_thread()
             .build()
             .unwrap();
-        let auth = Auth::new(Source::Key("env:LWF_GCP_UNSET_FOR_TEST".into()));
+        let auth = Auth::new(Source::Key(secrets::Reference::Env {
+            name: "LWF_GCP_UNSET_FOR_TEST".into(),
+        }));
         assert!(rt.block_on(auth.token()).is_err());
     }
 

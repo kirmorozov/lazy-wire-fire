@@ -354,12 +354,17 @@ pub fn tls_config(spec: &TlsSpec, namespace: bool) -> Result<Option<Arc<rustls::
 /// What the connection does for auth (see the module docs).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Auth {
-    /// SAS through CBS: the key name and the key (a reference) — the Azure way.
-    Cbs { key_name: String, key_ref: String },
-    /// SASL PLAIN with the account (the local override: a broker without CBS).
+    /// SAS through CBS: the key name and the key reference, parsed when the target was built —
+    /// the Azure way.
+    Cbs {
+        key_name: String,
+        key_ref: crate::secrets::Reference,
+    },
+    /// SASL PLAIN with the account (the local override: a broker without CBS). The username is a
+    /// literal or a reference; the password is a reference.
     Plain {
         username: String,
-        password_ref: String,
+        password_ref: crate::secrets::Reference,
     },
     /// Nothing (the local override: a broker that takes anonymous connections).
     Anonymous,
@@ -390,11 +395,11 @@ pub fn auth_of(vars: &Map<String, Value>, namespace: bool) -> Result<Auth> {
             bail!("kind servicebus takes SASL credentials or SAS keys, not both (Service Bus allows CBS only on SASL ANONYMOUS)");
         }
         if !crate::secrets::is_reference(key) {
-            bail!("`vars.key` must be a reference (`env:NAME` or `file:/path`), never a literal");
+            return Err(crate::secrets::not_reference("`vars.key`", key));
         }
         return Ok(Auth::Cbs {
             key_name: key_name.to_string(),
-            key_ref: key.to_string(),
+            key_ref: crate::secrets::parse_reference("vars.key", key)?,
         });
     }
     match (user, pass) {
@@ -409,11 +414,11 @@ pub fn auth_of(vars: &Map<String, Value>, namespace: bool) -> Result<Auth> {
         }
         (Some(u), Some(p)) => {
             if !crate::secrets::is_reference(p) {
-                bail!("`vars.password` must be a reference (`env:NAME` or `file:/path`), never a literal");
+                return Err(crate::secrets::not_reference("`vars.password`", p));
             }
             Ok(Auth::Plain {
                 username: u.to_string(),
-                password_ref: p.to_string(),
+                password_ref: crate::secrets::parse_reference("vars.password", p)?,
             })
         }
         _ => bail!("`vars.username` and `vars.password` come together"),
@@ -910,7 +915,7 @@ impl Client {
                 password_ref,
             } => {
                 let username = crate::secrets::resolve(username).context("vars.username")?;
-                let password = crate::secrets::resolve(password_ref).context("vars.password")?;
+                let password = password_ref.read().context("vars.password")?;
                 builder = builder.sasl_profile(SaslProfile::Plain { username, password });
             }
         }
@@ -973,7 +978,8 @@ impl Client {
         let mut cbs = None;
         let token_exp = match &self.auth {
             Auth::Cbs { key_name, key_ref } => {
-                let key = crate::secrets::resolve(key_ref)
+                let key = key_ref
+                    .read()
                     .with_context(|| format!("vars.key for {}", self.url))?;
                 let audience = self.addr.audience();
                 let now = crate::time::unix_now_ms() / 1000;
@@ -1053,7 +1059,8 @@ impl Client {
         let now = crate::time::unix_now_ms() / 1000;
         if let (Some(cbs), Auth::Cbs { key_name, key_ref }) = (&mut inner.cbs, &self.auth) {
             if !token_stands(inner.token_exp, now) {
-                let key = crate::secrets::resolve(key_ref)
+                let key = key_ref
+                    .read()
                     .with_context(|| format!("vars.key for {}", self.url))?;
                 let audience = self.addr.audience();
                 let token = sas_token(&audience, key_name, &key, now, TOKEN_TTL_SECS)?;

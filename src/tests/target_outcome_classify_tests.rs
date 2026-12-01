@@ -29,7 +29,7 @@ fn target(kind: &str, endpoint: &str, vars: &str) -> Arc<Target> {
 /// The two credential references every AWS-kind target of these tests carries: real
 /// signing against a mock that does not check the signature, and no default-chain hunt.
 fn aws_vars() -> &'static str {
-    r#"{"access_key_ref":"env:LWF_TEST_AWS_AK","secret_key_ref":"env:LWF_TEST_AWS_SK"}"#
+    r#"{"access_key_ref":"env://LWF_TEST_AWS_AK","secret_key_ref":"env://LWF_TEST_AWS_SK"}"#
 }
 
 fn set_aws_env() {
@@ -306,7 +306,7 @@ async fn a_credential_that_cannot_be_resolved_waits() {
     let t = target(
         "http.bearer",
         &format!("http://{addr}/hook"),
-        r#"{"token":"env:LWF_TEST_BEARER_UNSET"}"#,
+        r#"{"token":"env://LWF_TEST_BEARER_UNSET"}"#,
     );
     let e = t.send(0, "POST / HTTP/1.1\n\nx").await.unwrap_err();
     assert!(
@@ -594,9 +594,9 @@ async fn kinds_that_only_append_or_push_refuse_to_list() {
     std::fs::write(&desc, crate::targets::grpc::contract::DESCRIPTOR).unwrap();
     std::env::set_var("LAZYWF_SECRET_DIRS", &dir);
     std::env::set_var("LWF_TEST_OUTCOME_PW", "p");
-    let creds = r#"{"username":"u","password":"env:LWF_TEST_OUTCOME_PW"}"#;
+    let creds = r#"{"username":"u","password":"env://LWF_TEST_OUTCOME_PW"}"#;
     let grpc_vars = format!(
-        r#"{{"descriptor_set":"file:{}","item_type":"lazywf.v1.Item"}}"#,
+        r#"{{"descriptor_set":"file://{}","item_type":"lazywf.v1.Item"}}"#,
         desc.display()
     );
     let cases = [
@@ -881,7 +881,7 @@ async fn a_transport_that_never_answers_per_item_fails_the_target_and_not_the_ke
     // literal `vars.password`), and it is set here, under the same `ENV_LOCK`, so the reference
     // resolves to something if the kind reads it before it is refused for the transport.
     std::env::set_var("LWF_TEST_PW", "p");
-    let with_pw = r#"{"username":"u","password":"env:LWF_TEST_PW"}"#;
+    let with_pw = r#"{"username":"u","password":"env://LWF_TEST_PW"}"#;
     let cases = [
         ("redis", "redis://cache.example.test:6380/0", "{}"),
         ("smtp", "smtp://mail.example.test:587", with_pw),

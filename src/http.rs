@@ -278,8 +278,9 @@ impl BaseUrl {
     }
 }
 
-/// The URL of a secret http endpoint: a full http(s) URL that lives behind an `env:` / `file:`
-/// reference (see [`crate::secrets`]) because its path or query *is* the credential — the
+/// The URL of a secret http endpoint: a full http(s) URL that lives behind an `env://` /
+/// `file://` reference (see [`crate::secrets`]) because its path or query *is* the credential —
+/// the
 /// incoming webhook of Slack, Microsoft Teams Workflows, Google Chat or Discord.
 ///
 /// Everything below the origin is a secret: the value is resolved on every request, is never

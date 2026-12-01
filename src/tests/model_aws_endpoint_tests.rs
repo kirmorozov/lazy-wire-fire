@@ -12,7 +12,7 @@ fn row(kind: &str, endpoints: Option<&str>, vars: &str) -> RawTarget {
 
 const QUEUE: &str = "aws-sqs://eu-west-1/123456789012/orders";
 const STREAM: &str = "aws-kinesis://eu-west-1/orders";
-const CREDS: &str = r#""access_key_ref":"env:AK","secret_key_ref":"env:SK""#;
+const CREDS: &str = r#""access_key_ref":"env://AK","secret_key_ref":"env://SK""#;
 
 #[test]
 fn sqs_accepts_the_url_forms_with_references() {
@@ -62,11 +62,11 @@ fn sqs_refuses_bad_endpoints() {
     assert!(TargetDef::from_row(&row(
         "sqs",
         Some(QUEUE),
-        r#"{"access_key_ref":"AKIA","secret_key_ref":"env:SK"}"#
+        r#"{"access_key_ref":"AKIA","secret_key_ref":"env://SK"}"#
     ))
     .is_err());
     assert!(
-        TargetDef::from_row(&row("sqs", Some(QUEUE), r#"{"access_key_ref":"env:AK"}"#)).is_err()
+        TargetDef::from_row(&row("sqs", Some(QUEUE), r#"{"access_key_ref":"env://AK"}"#)).is_err()
     );
 }
 
@@ -114,7 +114,7 @@ fn kinesis_refuses_bad_endpoints() {
     assert!(TargetDef::from_row(&row(
         "kinesis",
         Some(STREAM),
-        r#"{"access_key_ref":"AKIA","secret_key_ref":"env:SK"}"#
+        r#"{"access_key_ref":"AKIA","secret_key_ref":"env://SK"}"#
     ))
     .is_err());
 }
@@ -185,7 +185,7 @@ fn eventbridge_refuses_bad_endpoints() {
     assert!(TargetDef::from_row(&row(
         "eventbridge",
         Some(BUS),
-        r#"{"access_key_ref":"AKIA","secret_key_ref":"env:SK"}"#
+        r#"{"access_key_ref":"AKIA","secret_key_ref":"env://SK"}"#
     ))
     .is_err());
     // the other kinds refuse an aws-eventbridge:// endpoint
@@ -278,7 +278,7 @@ fn sns_refuses_bad_endpoints_and_vars() {
     assert!(TargetDef::from_row(&row(
         "sns",
         Some(TOPIC),
-        r#"{"access_key_ref":"AKIA","secret_key_ref":"env:SK"}"#
+        r#"{"access_key_ref":"AKIA","secret_key_ref":"env://SK"}"#
     ))
     .is_err());
     // the other kinds refuse an aws-sns:// endpoint
@@ -322,7 +322,7 @@ fn lambda_properties_and_endpoints() {
     ));
     assert!(ok(
         "aws-lambda://orders",
-        r#"{"access_key_ref":"env:AK","secret_key_ref":"env:SK"}"#
+        r#"{"access_key_ref":"env://AK","secret_key_ref":"env://SK"}"#
     ));
     // one endpoint, the aws-lambda:// form, no region var, references only
     assert!(!ok("https://example.com/orders", "{}"));
@@ -330,7 +330,7 @@ fn lambda_properties_and_endpoints() {
     assert!(!ok("aws-lambda://orders", r#"{"region":"eu-west-1"}"#));
     assert!(!ok(
         "aws-lambda://orders",
-        r#"{"access_key_ref":"AKIAEXAMPLE","secret_key_ref":"env:SK"}"#
+        r#"{"access_key_ref":"AKIAEXAMPLE","secret_key_ref":"env://SK"}"#
     ));
     assert!(!ok("aws-lambda://orders?invocation=batch", "{}"));
     // the other kinds refuse an aws-lambda:// endpoint

@@ -186,7 +186,7 @@ fn endpoint(kind: &str) -> &'static str {
 fn cc_vars(token: &str) -> String {
     format!(
         r#"{{"oauth": "client_credentials", "token_url": "{token}", "client_id": "cid",
-                 "client_secret_ref": "env:LWF_UNIT_OAUTH_SECRET"}}"#
+                 "client_secret_ref": "env://LWF_UNIT_OAUTH_SECRET"}}"#
     )
 }
 
@@ -490,14 +490,14 @@ fn a_foreign_kind_refuses_the_oauth_settings_and_pubsub_keeps_its_own() {
     assert!(e.contains("`vars.scope` is not used by kind kafka"), "{e}");
     let e = err(
         "pubsub",
-        r#"{"oauth": "client_credentials", "token_url": "https://a.test/t", "client_id": "c", "client_secret_ref": "env:S"}"#,
+        r#"{"oauth": "client_credentials", "token_url": "https://a.test/t", "client_id": "c", "client_secret_ref": "env://S"}"#,
     );
     assert!(e.contains("`vars.oauth` is not used by kind pubsub"), "{e}");
     // the setting without the grant name the grant
     let e = err("http", r#"{"token_url": "https://a.test/token"}"#);
     assert!(e.contains("needs `vars.oauth`"), "{e}");
     // two claims in one request are refused, both named
-    let e = err("http.bearer", r#"{"oauth": "google", "token": "env:T"}"#);
+    let e = err("http.bearer", r#"{"oauth": "google", "token": "env://T"}"#);
     assert!(e.contains("`vars.oauth`"), "{e}");
     assert!(e.contains("`vars.token`"), "{e}");
 
@@ -507,7 +507,7 @@ fn a_foreign_kind_refuses_the_oauth_settings_and_pubsub_keeps_its_own() {
         name: "t".into(),
         kind: Some("pubsub".into()),
         endpoints: Some(endpoint("pubsub").into()),
-        vars: Some(r#"{"credentials_ref": "file:/keys/sa.json"}"#.into()),
+        vars: Some(r#"{"credentials_ref": "file:///keys/sa.json"}"#.into()),
         ..Default::default()
     })
     .unwrap();
@@ -524,7 +524,7 @@ async fn the_secret_and_the_token_never_reach_the_target_definition_or_its_conte
     let api = Server::start(200, "ok").await;
     let vars = format!(
         r#"{{"oauth": "client_credentials", "token_url": "{}/token", "client_id": "cid",
-                 "client_secret_ref": "file:{}/client"}}"#,
+                 "client_secret_ref": "file://{}/client"}}"#,
         token.url(),
         dir.display()
     );
@@ -582,7 +582,7 @@ fn jwt_vars(token: &str) -> String {
     format!(
         r#"{{"oauth": "jwt_bearer", "token_url": "{token}", "client_id": "{JWT_ISS}",
                  "subject": "{JWT_SUB}", "audience": "{JWT_AUD}",
-                 "signing_key_ref": "env:LWF_UNIT_OAUTH_JWT_KEY"}}"#
+                 "signing_key_ref": "env://LWF_UNIT_OAUTH_JWT_KEY"}}"#
     )
 }
 

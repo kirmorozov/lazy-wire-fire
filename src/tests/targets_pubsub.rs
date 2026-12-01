@@ -43,7 +43,7 @@ fn credentials_and_the_scheme_are_checked_at_load() {
     let ok = vec!["gc-pubsub://p/t".to_string()];
     let mut vars = Map::new();
     assert!(check(&vars, &ok).is_ok());
-    vars.insert("credentials_ref".into(), json!("env:GOOGLE_KEY"));
+    vars.insert("credentials_ref".into(), json!("env://GOOGLE_KEY"));
     vars.insert("ordering".into(), json!(true));
     assert!(check(&vars, &ok).is_ok());
     vars.insert(
@@ -51,7 +51,7 @@ fn credentials_and_the_scheme_are_checked_at_load() {
         json!("{\"private_key\":\"literal\"}"),
     );
     assert!(check(&vars, &ok).is_err(), "a literal key was accepted");
-    vars.insert("credentials_ref".into(), json!("env:GOOGLE_KEY"));
+    vars.insert("credentials_ref".into(), json!("env://GOOGLE_KEY"));
     vars.insert("ordering".into(), json!("yes"));
     assert!(check(&vars, &ok).is_err());
     assert!(check(&Map::new(), &[]).is_err());

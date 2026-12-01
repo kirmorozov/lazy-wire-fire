@@ -32,7 +32,7 @@ fn vars(v: &str) -> Map<String, Value> {
 }
 
 const CC: &str = r#"{"oauth": "client_credentials", "token_url": "https://auth.test/token",
-        "client_id": "cid", "client_secret_ref": "env:LWF_OAUTH_TEST_SECRET"}"#;
+        "client_id": "cid", "client_secret_ref": "env://LWF_OAUTH_TEST_SECRET"}"#;
 
 #[test]
 fn the_vars_parse_and_every_load_refusal_names_its_setting() {
@@ -45,15 +45,15 @@ fn the_vars_parse_and_every_load_refusal_names_its_setting() {
     .is_ok());
     assert!(check(
         Kind::Http,
-        &vars(r#"{"oauth": "google", "credentials_ref": "file:/keys/sa.json"}"#)
+        &vars(r#"{"oauth": "google", "credentials_ref": "file:///keys/sa.json"}"#)
     )
     .is_ok());
     assert!(check(
         Kind::HttpHeader,
         &vars(
             r#"{"oauth": "client_credentials", "token_url": "https://a.test/t",
-                     "client_id": "cid", "client_secret_ref": "file:/etc/secret",
-                     "header": "X-Api-Key", "value": "env:V", "scope": "s"}"#
+                     "client_id": "cid", "client_secret_ref": "file:///etc/secret",
+                     "header": "X-Api-Key", "value": "env://V", "scope": "s"}"#
         )
     )
     .is_ok());
@@ -98,7 +98,9 @@ fn the_vars_parse_and_every_load_refusal_names_its_setting() {
                 "client_id": "c", "client_secret_ref": "hunter2"}"#,
     );
     assert!(
-        inline.contains("must be a reference (`env:NAME` or `file:/path`), never a literal"),
+        inline.contains(
+            "must be a reference (`env://NAME` or `file:///absolute/path`), never a literal"
+        ),
         "{inline}"
     );
     let inline = err(
@@ -133,8 +135,8 @@ fn the_vars_parse_and_every_load_refusal_names_its_setting() {
     let header = err(
         Kind::HttpHeader,
         r#"{"oauth": "client_credentials", "token_url": "https://a.test/t",
-                "client_id": "c", "client_secret_ref": "env:S", "header": "Authorization",
-                "value": "env:V"}"#,
+                "client_id": "c", "client_secret_ref": "env://S", "header": "Authorization",
+                "value": "env://V"}"#,
     );
     assert!(header.contains("`vars.header`"), "{header}");
     // a grant's var the other grant does not use
@@ -146,7 +148,7 @@ fn the_vars_parse_and_every_load_refusal_names_its_setting() {
     let stray = err(
         Kind::Http,
         r#"{"oauth": "client_credentials", "token_url": "https://a.test/t",
-                "client_id": "c", "client_secret_ref": "env:S", "credentials_ref": "env:K"}"#,
+                "client_id": "c", "client_secret_ref": "env://S", "credentials_ref": "env://K"}"#,
     );
     assert!(
         stray.contains("`vars.credentials_ref` is not used"),
@@ -174,14 +176,14 @@ fn first_var_names_the_first_setting_a_foreign_kind_carries() {
     // `pubsub` owns its `credentials_ref`: naming it would refuse a working target.
     assert_eq!(
         first_var(
-            &vars(r#"{"credentials_ref": "file:/k.json"}"#),
+            &vars(r#"{"credentials_ref": "file:///k.json"}"#),
             Kind::PubSub
         ),
         None
     );
     assert_eq!(
         first_var(
-            &vars(r#"{"credentials_ref": "file:/k.json"}"#),
+            &vars(r#"{"credentials_ref": "file:///k.json"}"#),
             Kind::HttpS3
         ),
         Some("credentials_ref")
@@ -365,7 +367,7 @@ fn cc_provider(server: &TokenServer, scope: Option<&str>) -> Provider {
         "oauth": "client_credentials",
         "token_url": server.base,
         "client_id": "cid",
-        "client_secret_ref": "env:LWF_OAUTH_TEST_SECRET",
+        "client_secret_ref": "env://LWF_OAUTH_TEST_SECRET",
     });
     if let Some(s) = scope {
         v["scope"] = serde_json::Value::String(s.to_string());
@@ -516,8 +518,8 @@ async fn the_client_id_and_secret_are_read_from_references_of_both_kinds() {
     let vars = serde_json::json!({
         "oauth": "client_credentials",
         "token_url": server.base,
-        "client_id": "env:LWF_OAUTH_TEST_ID",
-        "client_secret_ref": format!("file:{}/secret", base.display()),
+        "client_id": "env://LWF_OAUTH_TEST_ID",
+        "client_secret_ref": format!("file://{}/secret", base.display()),
     });
     let p = Provider::new(&target_def(vars), None).unwrap().unwrap();
     assert_eq!(p.authorization().await.unwrap(), "Bearer tok-0");
@@ -538,7 +540,7 @@ async fn every_token_endpoint_failure_class_is_transient_with_its_cause() {
     let provider = |url: String| {
         let vars = serde_json::json!({
             "oauth": "client_credentials", "token_url": url,
-            "client_id": "cid", "client_secret_ref": "env:LWF_OAUTH_TEST_SECRET",
+            "client_id": "cid", "client_secret_ref": "env://LWF_OAUTH_TEST_SECRET",
         });
         Provider::new(&target_def(vars), None).unwrap().unwrap()
     };
@@ -795,7 +797,7 @@ fn expect_for(pem: &[u8], scope: Option<&str>) -> jwt_check::Expect {
 #[test]
 fn the_jwt_bearer_vars_parse_and_every_load_refusal_names_its_setting() {
     let base = || {
-        jwt_vars_json("https://auth.test/token", "env:LWF_OAUTH_TEST_KEY", None)
+        jwt_vars_json("https://auth.test/token", "env://LWF_OAUTH_TEST_KEY", None)
             .as_object()
             .unwrap()
             .clone()
@@ -811,7 +813,7 @@ fn the_jwt_bearer_vars_parse_and_every_load_refusal_names_its_setting() {
     assert!(check(Kind::Http, &with_scope).is_ok());
     assert!(check(
         Kind::Http,
-        &jwt_vars_json("http://127.0.0.1:9/token", "file:/k/key.pem", None)
+        &jwt_vars_json("http://127.0.0.1:9/token", "file:///k/key.pem", None)
             .as_object()
             .unwrap()
             .clone()
@@ -842,7 +844,7 @@ fn the_jwt_bearer_vars_parse_and_every_load_refusal_names_its_setting() {
     );
     let e = err(&v);
     assert!(
-            e.contains("`vars.signing_key_ref` must be a reference (`env:NAME` or `file:/path`), never a literal"),
+            e.contains("`vars.signing_key_ref` must be a reference (`env://NAME` or `file:///absolute/path`), never a literal"),
             "{e}"
         );
     // the token URL: the same checks as client_credentials
@@ -864,7 +866,7 @@ fn the_jwt_bearer_vars_parse_and_every_load_refusal_names_its_setting() {
     // an oauth setting of another grant is refused with this one, naming it
     for k in ["credentials_ref", "client_secret_ref"] {
         let mut v = base();
-        v.insert(k.into(), Value::String("env:X".into()));
+        v.insert(k.into(), Value::String("env://X".into()));
         let e = err(&v);
         assert!(
             e.contains(&format!(
@@ -969,7 +971,11 @@ async fn the_key_reaches_success_in_both_encodings_and_from_both_reference_forms
     );
     let server = TokenServer::start().await;
     server.verify(expect_for(&key_pkcs8(), None));
-    let p = jwt_provider(jwt_vars_json(&server.base, "env:LWF_OAUTH_TEST_KEY", None));
+    let p = jwt_provider(jwt_vars_json(
+        &server.base,
+        "env://LWF_OAUTH_TEST_KEY",
+        None,
+    ));
     assert_eq!(p.authorization().await.unwrap(), "Bearer tok-0");
     assert_eq!(server.hits(), 1);
     // the second call is the cache, not a second token request
@@ -984,7 +990,7 @@ async fn the_key_reaches_success_in_both_encodings_and_from_both_reference_forms
     server2.verify(expect_for(&key_pkcs8(), Some("refresh_token api")));
     let p = jwt_provider(jwt_vars_json(
         &server2.base,
-        &format!("file:{}/key.pem", dir.display()),
+        &format!("file://{}/key.pem", dir.display()),
         Some("refresh_token api"),
     ));
     assert_eq!(p.authorization().await.unwrap(), "Bearer tok-0");
@@ -1015,7 +1021,13 @@ async fn the_key_reaches_success_in_both_encodings_and_from_both_reference_forms
 async fn a_key_that_is_not_rsa_or_not_a_key_is_transient_naming_the_cause() {
     let _env = crate::secrets::ENV_LOCK.lock().await;
     let server = TokenServer::start().await;
-    let provider = || jwt_provider(jwt_vars_json(&server.base, "env:LWF_OAUTH_TEST_KEY", None));
+    let provider = || {
+        jwt_provider(jwt_vars_json(
+            &server.base,
+            "env://LWF_OAUTH_TEST_KEY",
+            None,
+        ))
+    };
 
     // an EC key parses but cannot sign RS256: the cause names RSA
     std::env::set_var(
@@ -1052,7 +1064,7 @@ async fn a_key_that_is_not_rsa_or_not_a_key_is_transient_naming_the_cause() {
     std::env::set_var("LWF_OAUTH_TEST_KEY", "unused");
     let p = jwt_provider(jwt_vars_json(
         &server.base,
-        "env:LWF_OAUTH_TEST_KEY_DEFINITELY_MISSING",
+        "env://LWF_OAUTH_TEST_KEY_DEFINITELY_MISSING",
         None,
     ));
     let e = format!("{:#}", p.authorization().await.unwrap_err());
@@ -1074,7 +1086,7 @@ async fn new_bytes_behind_the_key_and_new_claims_drop_the_cached_token() {
     server.verify(expect_for(&key_pkcs8(), None));
     let mut vars = jwt_vars_json(
         &server.base,
-        &format!("file:{}/key.pem", dir.display()),
+        &format!("file://{}/key.pem", dir.display()),
         None,
     )
     .as_object()
@@ -1082,7 +1094,7 @@ async fn new_bytes_behind_the_key_and_new_claims_drop_the_cached_token() {
     .clone();
     vars.insert(
         "audience".into(),
-        Value::String("env:LWF_OAUTH_TEST_AUD".into()),
+        Value::String("env://LWF_OAUTH_TEST_AUD".into()),
     );
     let p = jwt_provider(Value::Object(vars));
     assert_eq!(p.authorization().await.unwrap(), "Bearer tok-0");
@@ -1119,7 +1131,8 @@ async fn every_jwt_token_endpoint_failure_class_is_transient_with_its_cause() {
         "LWF_OAUTH_TEST_KEY",
         String::from_utf8_lossy(&key_pkcs8()).into_owned(),
     );
-    let provider = |url: String| jwt_provider(jwt_vars_json(&url, "env:LWF_OAUTH_TEST_KEY", None));
+    let provider =
+        |url: String| jwt_provider(jwt_vars_json(&url, "env://LWF_OAUTH_TEST_KEY", None));
 
     // a closed port: the cause is the connection
     let closed = {
@@ -1251,7 +1264,11 @@ async fn the_jwt_provider_keeps_the_token_out_of_messages_and_debug() {
     );
     let server = TokenServer::start().await;
     server.set_answer(200, r#"{"access_token": "LWF-JWT-TOKEN-MARKER-7a1"}"#); // no expires_in: Salesforce's form
-    let p = jwt_provider(jwt_vars_json(&server.base, "env:LWF_OAUTH_TEST_KEY", None));
+    let p = jwt_provider(jwt_vars_json(
+        &server.base,
+        "env://LWF_OAUTH_TEST_KEY",
+        None,
+    ));
     // no `expires_in`: DEFAULT_LIFETIME applies (the short Salesforce session is covered
     // by the 401 drop, exactly as the design says)
     assert_eq!(

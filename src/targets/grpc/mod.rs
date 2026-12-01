@@ -8,7 +8,8 @@
 //! `grpc://<host>[:port]/<package.Service>/<Method>`, or `grpcs://` for TLS (default ports 80 /
 //! 443). One endpoint per target: an action's items go to a single endpoint, as for sqs, kinesis
 //! and kafka. No credentials in the URL (userinfo is a load error): `vars.token` is a reference
-//! (`env:NAME` or `file:/path`, never a literal) whose value goes out as the `authorization:
+//! (`env://NAME` or `file:///absolute/path`, never a literal) whose value goes out as the
+//! `authorization:
 //! Bearer <token>` metadata of every call. `tls` holds the TLS modes, as for `http` (see
 //! [`crate::tls`]).
 //!
@@ -16,7 +17,8 @@
 //!
 //! A schema is configuration, so nothing is generated at build time and no `protoc` is needed:
 //!
-//! - `vars.descriptor_set` is a `file:` reference to a protobuf descriptor set (the
+//! - `vars.descriptor_set` is a `file:///absolute/path` reference to a protobuf descriptor set
+//!   (the
 //!   `FileDescriptorSet` of `protoc --descriptor_set_out`, or of any other compiler), read when
 //!   the target loads;
 //! - `vars.item_type` names the message a document becomes (`catalog.v1.Item`), a message of
@@ -237,9 +239,10 @@ fn check_identifier(s: &str, what: &str, shown: &str) -> Result<()> {
 /// What a `grpc` target was configured with, read once when the target loads.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Options {
-    /// The bearer token reference of `vars.token` (`None`: no `authorization` metadata). Never
-    /// the value: it is resolved per call, so a rotated file is picked up without a reload.
-    pub token: Option<String>,
+    /// The bearer token reference of `vars.token`, parsed once here (`None`: no `authorization`
+    /// metadata). Never the value: it is read per call, so a rotated file is picked up without a
+    /// reload.
+    pub token: Option<secrets::Reference>,
     /// What `vars.compression` asks for.
     pub compression: Compression,
     /// The size a message must reach before it is worth compressing.
@@ -300,7 +303,9 @@ fn bytes_var(vars: &Map<String, Value>, k: &str, default: usize) -> Result<usize
 /// The target's call options, from its vars.
 pub fn options(vars: &Map<String, Value>) -> Result<Options> {
     let opts = Options {
-        token: var(vars, "token").map(str::to_string),
+        token: var(vars, "token")
+            .map(|t| secrets::parse_reference("vars.token", t))
+            .transpose()?,
         compression: Compression::parse(var(vars, "compression"))?,
         compress_min_bytes: bytes_var(vars, "compress_min_bytes", COMPRESS_MIN_BYTES)?,
         max_message_bytes: bytes_var(vars, "max_message_bytes", MAX_MESSAGE_BYTES)?,
@@ -380,7 +385,8 @@ impl Client {
             .ok_or_else(|| anyhow::anyhow!("kind grpc needs `vars.item_type` (the message a document becomes, e.g. catalog.v1.Item)"))?;
         let ds = var(&def.vars, "descriptor_set").ok_or_else(|| {
             anyhow::anyhow!(
-                "kind grpc needs `vars.descriptor_set` (a `file:` reference to a descriptor set)"
+                "kind grpc needs `vars.descriptor_set` (a `file:///absolute/path` reference to a descriptor \
+                set)"
             )
         })?;
         let bytes = secrets::read_bytes("vars.descriptor_set", ds)
@@ -453,7 +459,7 @@ pub fn check(endpoints: &[String], vars: &Map<String, Value>, tls: Option<&str>)
     for (k, need) in [
         (
             "descriptor_set",
-            "a `file:` reference to a protobuf descriptor set",
+            "a `file:///absolute/path` reference to a protobuf descriptor set",
         ),
         (
             "item_type",
@@ -467,15 +473,17 @@ pub fn check(endpoints: &[String], vars: &Map<String, Value>, tls: Option<&str>)
     }
     let ds = var(vars, "descriptor_set").unwrap_or_default();
     ensure!(
-        ds.starts_with("file:"),
-        "`vars.descriptor_set` `{ds}` is not a `file:` reference to a descriptor set (a schema \
-         is a file, never a value in the database)"
+        matches!(
+            secrets::parse(ds),
+            Ok(Some(secrets::Reference::File { .. }))
+        ),
+        "`vars.descriptor_set` `{ds}` is not a `file:///absolute/path` reference to a descriptor \
+         set (a schema is a file, never a value in the database)"
     );
     if let Some(t) = var(vars, "token") {
-        ensure!(
-            secrets::is_reference(t),
-            "`vars.token` must be a reference (`env:NAME` or `file:/path`), never a literal"
-        );
+        if !secrets::is_reference(t) {
+            return Err(secrets::not_reference("`vars.token`", t));
+        }
     }
     // A var lazywf does not read would silently do nothing, and these are the names an owner
     // reaches for when the schema is described elsewhere than here.
@@ -491,9 +499,9 @@ pub fn check(endpoints: &[String], vars: &Map<String, Value>, tls: Option<&str>)
     ] {
         ensure!(
             !vars.contains_key(k),
-            "`vars.{k}` is not used by kind grpc: the schema is `vars.descriptor_set` (a `file:` \
-             reference), the message is `vars.item_type`, and the service and method are the path \
-             of the endpoint"
+            "`vars.{k}` is not used by kind grpc: the schema is `vars.descriptor_set` (a \
+             `file:///absolute/path` reference), the message is `vars.item_type`, and the service and \
+             method are the path of the endpoint"
         );
     }
     options(vars)?;

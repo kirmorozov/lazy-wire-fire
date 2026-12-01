@@ -312,8 +312,8 @@ async fn references_are_read_on_every_call() {
     .await;
     let p = Provider::new(
         Some(Refs {
-            access_key: "env:LWF_AWS_TEST_AK".into(),
-            secret_key: format!("file:{key_file}"),
+            access_key: "env://LWF_AWS_TEST_AK".parse().unwrap(),
+            secret_key: format!("file://{key_file}").parse().unwrap(),
             session_token: None,
         }),
         "eu-west-1",
@@ -338,16 +338,29 @@ async fn references_are_read_on_every_call() {
 #[tokio::test]
 async fn a_literal_where_a_reference_belongs_is_an_error() {
     let _env = Env::set(&[]).await;
-    let p = Provider::new(
-        Some(Refs {
-            access_key: "AKIDLITERAL".into(),
-            secret_key: "env:LWF_AWS_TEST_SK".into(),
-            session_token: None,
-        }),
-        "eu-west-1",
-    );
-    let err = p.get().await.unwrap_err().to_string();
+    // The type itself takes no literal (a credential is a reference), so the refusal belongs to
+    // `Refs::new`, where the `vars` are read: it names the field and what to write instead.
+    let err = Refs::new("AKIDLITERAL", "env://LWF_AWS_TEST_SK", None)
+        .err()
+        .unwrap()
+        .to_string();
+    assert!(err.contains("`vars.access_key_ref`"), "{err}");
     assert!(err.contains("must be a reference"), "{err}");
+    // A reference in the other position is refused the same way, by its own name.
+    let err = Refs::new("env://LWF_AWS_TEST_AK", "literal-secret", None)
+        .err()
+        .unwrap()
+        .to_string();
+    assert!(err.contains("`vars.secret_key_ref`"), "{err}");
+    // And the old form is refused with the URL to write.
+    let err = Refs::new("env:LWF_AWS_TEST_AK", "env://LWF_AWS_TEST_SK", None)
+        .err()
+        .unwrap()
+        .to_string();
+    assert!(
+        err.contains("old form") && err.contains("env://LWF_AWS_TEST_AK"),
+        "{err}"
+    );
 }
 
 // ——— the cache in front of the chain, and the four places a region comes from ————————————

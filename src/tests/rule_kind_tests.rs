@@ -94,7 +94,7 @@ fn stray_steps_are_refused_for_append_only_kinds_only() {
 #[test]
 fn amqp_refuses_stray_steps_and_batches() {
     let t = "amqp://broker";
-    let v = r#"{"username": "u", "password": "env:P"}"#;
+    let v = r#"{"username": "u", "password": "env://P"}"#;
     let mut d = def();
     d.fire_per = FirePer::Key;
     d.reset_steps = vec![step(stray(), None)];

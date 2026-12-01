@@ -137,12 +137,16 @@ fn auth_forms() {
     let e = auth_of(&vars("{}"), true).unwrap_err();
     assert!(e.to_string().contains("key_name"), "{e}");
     // Keys by reference: the Azure way.
-    let a = auth_of(&vars(r#"{"key_name": "send", "key": "env:SB_KEY"}"#), true).unwrap();
+    let a = auth_of(
+        &vars(r#"{"key_name": "send", "key": "env://SB_KEY"}"#),
+        true,
+    )
+    .unwrap();
     assert_eq!(
         a,
         Auth::Cbs {
             key_name: "send".into(),
-            key_ref: "env:SB_KEY".into()
+            key_ref: "env://SB_KEY".parse().unwrap()
         }
     );
     // A literal key is refused.
@@ -152,18 +156,18 @@ fn auth_forms() {
     // `Debug` (and so a log line) to print a secret from.
     std::env::set_var("LWF_SB_UNIT_KEY", "c2VjcmV0LWtleQ==");
     let held = auth_of(
-        &vars(r#"{"key_name": "send", "key": "env:LWF_SB_UNIT_KEY"}"#),
+        &vars(r#"{"key_name": "send", "key": "env://LWF_SB_UNIT_KEY"}"#),
         true,
     )
     .unwrap();
     let shown = format!("{held:?}");
     assert!(
-        shown.contains("env:LWF_SB_UNIT_KEY") && !shown.contains("c2VjcmV0LWtleQ=="),
+        shown.contains("env://LWF_SB_UNIT_KEY") && !shown.contains("c2VjcmV0LWtleQ=="),
         "{shown}"
     );
     // Keys and SASL credentials at once: CBS allows only ANONYMOUS.
     assert!(auth_of(
-        &vars(r#"{"key_name": "s", "key": "env:K", "username": "u", "password": "env:P"}"#),
+        &vars(r#"{"key_name": "s", "key": "env://K", "username": "u", "password": "env://P"}"#),
         false
     )
     .is_err());
@@ -171,13 +175,13 @@ fn auth_forms() {
     assert_eq!(auth_of(&vars("{}"), false).unwrap(), Auth::Anonymous);
     assert_eq!(
         auth_of(
-            &vars(r#"{"username": "u", "password": "file:/x/pw"}"#),
+            &vars(r#"{"username": "u", "password": "file:///x/pw"}"#),
             false
         )
         .unwrap(),
         Auth::Plain {
             username: "u".into(),
-            password_ref: "file:/x/pw".into()
+            password_ref: "file:///x/pw".parse().unwrap()
         }
     );
     assert!(auth_of(&vars(r#"{"username": "u"}"#), false).is_err());
@@ -489,7 +493,7 @@ fn load_checks() {
             "sb://a.servicebus.windows.net/q".into(),
             "sb://a.servicebus.windows.net/r".into()
         ],
-        &vars(r#"{"key_name": "s", "key": "env:K"}"#),
+        &vars(r#"{"key_name": "s", "key": "env://K"}"#),
         None
     )
     .is_err());
@@ -545,7 +549,7 @@ const FAKE_KEY: &str = "LWF_SB_FAKE_KEY";
 fn fake_vars(extra: &str) -> String {
     std::env::set_var(FAKE_KEY, "c2VjcmV0LWtleQ==");
     assert!(extra.is_empty() || extra.starts_with(','), "{extra}");
-    format!(r#"{{"key_name":"send","key":"env:{FAKE_KEY}"{extra}}}"#)
+    format!(r#"{{"key_name":"send","key":"env://{FAKE_KEY}"{extra}}}"#)
 }
 
 fn fake_def(json: &str) -> TargetDef {
@@ -1705,7 +1709,7 @@ fn an_address_that_is_not_a_queue_or_topic_is_refused() {
 fn credentials_in_a_form_the_kind_cannot_take_are_refused_with_the_rule() {
     let cases = [
         (
-            r#"{"key": "env:SB_KEY"}"#,
+            r#"{"key": "env://SB_KEY"}"#,
             "`vars.key` needs `vars.key_name` (the authorization rule name)",
         ),
         (
@@ -1714,7 +1718,8 @@ fn credentials_in_a_form_the_kind_cannot_take_are_refused_with_the_rule() {
         ),
         (
             r#"{"username": "u", "password": "pw"}"#,
-            "`vars.password` must be a reference (`env:NAME` or `file:/path`), never a literal",
+            "`vars.password` must be a reference (`env://NAME` or `file:///absolute/path`), never a \
+             literal: it is the target's credential",
         ),
     ];
     for (json, why) in cases {
@@ -1734,7 +1739,7 @@ fn a_var_of_the_wrong_type_is_refused_at_load() {
         ),
         (r#""dedup": 1"#, "`vars.dedup` is 1 (a boolean)"),
     ] {
-        let json = format!(r#"{{"key_name":"send","key":"env:K",{extra}}}"#);
+        let json = format!(r#"{{"key_name":"send","key":"env://K",{extra}}}"#);
         let def = fake_def(&json);
         let e = Client::new(&def, "sb://127.0.0.1:34610/orders")
             .err()
@@ -1919,7 +1924,7 @@ async fn a_key_that_cannot_be_resolved_fails_before_the_wire() {
     let p = Peer::start(Script::happy()).await;
     let c = fake_client(
         p.port(),
-        r#"{"key_name":"send","key":"env:LWF_SB_ABSENT_KEY"}"#,
+        r#"{"key_name":"send","key":"env://LWF_SB_ABSENT_KEY"}"#,
     );
     let e = outcomes(&c, &msgs(&[msg("A")]), 1).await.unwrap_err();
     assert!(!crate::target::is_rejected(&e), "{e:#}");

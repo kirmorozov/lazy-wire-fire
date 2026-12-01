@@ -65,18 +65,18 @@ fn the_github_style_vector() {
 #[test]
 fn load_checks_name_the_setting() {
     assert!(check(&vars(
-        r#"{"sign": "standard", "sign_secret_ref": "env:SIGN_SECRET"}"#
+        r#"{"sign": "standard", "sign_secret_ref": "env://SIGN_SECRET"}"#
     ))
     .is_ok());
     assert!(check(&vars(
-        r#"{"sign": "hmac", "sign_secret_ref": "env:SIGN_SECRET"}"#
+        r#"{"sign": "hmac", "sign_secret_ref": "env://SIGN_SECRET"}"#
     ))
     .is_ok());
     assert!(check(&vars("{}")).is_ok()); // no signing at all
     let err = |v: &str| check(&vars(v)).unwrap_err().to_string();
     assert!(
-        err(r#"{"sign": "ed25519", "sign_secret_ref": "env:A"}"#).contains("`vars.sign`")
-            && err(r#"{"sign": "ed25519", "sign_secret_ref": "env:A"}"#)
+        err(r#"{"sign": "ed25519", "sign_secret_ref": "env://A"}"#).contains("`vars.sign`")
+            && err(r#"{"sign": "ed25519", "sign_secret_ref": "env://A"}"#)
                 .contains("standard or hmac")
     );
     assert!(err(r#"{"sign": "standard"}"#).contains("`vars.sign_secret_ref`"));
@@ -85,23 +85,23 @@ fn load_checks_name_the_setting() {
             .contains("`vars.sign_secret_ref` must be a reference")
     );
     // a signing setting without the scheme
-    assert!(err(r#"{"sign_secret_ref": "env:A"}"#).contains("`vars.sign`"));
+    assert!(err(r#"{"sign_secret_ref": "env://A"}"#).contains("`vars.sign`"));
     assert!(err(r#"{"sign_prefix": "x"}"#).contains("`vars.sign_prefix`"));
     assert!(err(r#"{"sign_header": "X-S"}"#).contains("`vars.sign_header`"));
     // the hmac header form
     assert!(
-        err(r#"{"sign": "hmac", "sign_secret_ref": "env:A", "sign_encoding": "bits"}"#)
+        err(r#"{"sign": "hmac", "sign_secret_ref": "env://A", "sign_encoding": "bits"}"#)
             .contains("`vars.sign_encoding`")
     );
     assert!(
-        err(r#"{"sign": "hmac", "sign_secret_ref": "env:A", "sign_header": "a b"}"#)
+        err(r#"{"sign": "hmac", "sign_secret_ref": "env://A", "sign_header": "a b"}"#)
             .contains("`vars.sign_header`")
     );
     // the standard scheme fixes its headers and value form
     for k in ["sign_header", "sign_encoding", "sign_prefix"] {
         assert!(
             err(&format!(
-                r#"{{"sign": "standard", "sign_secret_ref": "env:A", "{k}": "x"}}"#
+                r#"{{"sign": "standard", "sign_secret_ref": "env://A", "{k}": "x"}}"#
             ))
             .contains(&format!("`vars.{k}`")),
             "{k}"
@@ -113,7 +113,7 @@ fn load_checks_name_the_setting() {
 fn spec_for(scheme: Scheme, secret_ref: &str) -> Spec {
     Spec {
         scheme,
-        secret_ref: secret_ref.into(),
+        secret_ref: secret_ref.parse().unwrap(),
         header: "X-Signature-256".into(),
         encoding: Encoding::Hex,
         prefix: "sha256=".into(),
@@ -124,7 +124,7 @@ fn spec_for(scheme: Scheme, secret_ref: &str) -> Spec {
 fn hmac_spec(header: &str, encoding: Encoding, prefix: &str) -> Spec {
     Spec {
         scheme: Scheme::Hmac,
-        secret_ref: "env:LWF_SIGN_TEST_HMAC".into(),
+        secret_ref: "env://LWF_SIGN_TEST_HMAC".parse().unwrap(),
         header: header.into(),
         encoding,
         prefix: prefix.into(),
@@ -136,7 +136,7 @@ fn hmac_spec(header: &str, encoding: Encoding, prefix: &str) -> Spec {
 fn apply_standard_sets_the_spec_headers() {
     let _env = crate::secrets::ENV_LOCK.blocking_lock();
     std::env::set_var("LWF_SIGN_TEST_STD", STD_SECRET);
-    let spec = spec_for(Scheme::Standard, "env:LWF_SIGN_TEST_STD");
+    let spec = spec_for(Scheme::Standard, "env://LWF_SIGN_TEST_STD");
     let key = base64::engine::general_purpose::STANDARD
         .decode(STD_KEY)
         .unwrap();
@@ -168,7 +168,7 @@ fn apply_standard_sets_the_spec_headers() {
 fn apply_hmac_sets_the_configured_header() {
     let _env = crate::secrets::ENV_LOCK.blocking_lock();
     std::env::set_var("LWF_SIGN_TEST_HMAC", "0123456789");
-    let spec = spec_for(Scheme::Hmac, "env:LWF_SIGN_TEST_HMAC");
+    let spec = spec_for(Scheme::Hmac, "env://LWF_SIGN_TEST_HMAC");
     let body = br#"{"foo":"bar"}"#;
     let mut req = RawRequest {
         method: "POST".into(),
@@ -202,7 +202,7 @@ fn a_misformed_standard_secret_fails_naming_the_setting() {
     let _env = crate::secrets::ENV_LOCK.blocking_lock();
     for bad in ["no-prefix", "whsec_!!", "whsec_"] {
         std::env::set_var("LWF_SIGN_TEST_BAD", bad);
-        let spec = spec_for(Scheme::Standard, "env:LWF_SIGN_TEST_BAD");
+        let spec = spec_for(Scheme::Standard, "env://LWF_SIGN_TEST_BAD");
         let mut req = RawRequest {
             method: "POST".into(),
             target: "/".into(),
@@ -222,7 +222,7 @@ fn a_misformed_standard_secret_fails_naming_the_setting() {
             body: b"x".to_vec(),
         },
         "t",
-        &spec_for(Scheme::Hmac, "env:LWF_SIGN_TEST_MISSING"),
+        &spec_for(Scheme::Hmac, "env://LWF_SIGN_TEST_MISSING"),
         0,
     )
     .unwrap_err()

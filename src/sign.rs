@@ -1,8 +1,9 @@
 //! Webhook signing of the http kinds: `standard` (the Standard Webhooks specification) and
 //! `hmac` (one header over the body, GitHub-style).
 //!
-//! The secret is a reference (`env:NAME` or `file:/path`), checked at load and resolved on
-//! every use like the other credentials: it never reaches a template, a `{:?}` or a log.
+//! The secret is a reference (`env://NAME` or `file:///absolute/path`), checked at load, parsed
+//! once with the target and read on every use like the other credentials: it never reaches a
+//! template, a `{:?}` or a log.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -54,12 +55,12 @@ impl Encoding {
     }
 }
 
-/// The signing of an http target, as loaded from `vars`: the secret stays a reference, it is
-/// resolved on every use.
+/// The signing of an http target, as loaded from `vars`: the secret stays a reference, parsed
+/// once here and read on every use.
 pub struct Spec {
     pub scheme: Scheme,
-    /// `env:NAME` or `file:/path` (a reference, checked at load).
-    pub secret_ref: String,
+    /// `env://NAME` or `file:///absolute/path` (a reference, checked at load and parsed now).
+    pub secret_ref: crate::secrets::Reference,
     /// The header of the `hmac` scheme (`X-Signature-256` by default).
     pub header: String,
     /// The digest form of the `hmac` scheme (hex by default).
@@ -107,11 +108,12 @@ pub fn check(vars: &Map<String, Value>) -> Result<()> {
     let scheme = Scheme::parse(s)?;
     match vars.get("sign_secret_ref").and_then(Value::as_str) {
         None | Some("") => bail!(
-            "`vars.sign` needs `vars.sign_secret_ref` (an `env:NAME` or `file:/path` reference)"
+            "`vars.sign` needs `vars.sign_secret_ref` (an `env://NAME` or \
+             `file:///absolute/path` reference)"
         ),
-        Some(v) if !crate::secrets::is_reference(v) => bail!(
-            "`vars.sign_secret_ref` must be a reference (`env:NAME` or `file:/path`), never a literal"
-        ),
+        Some(v) if !crate::secrets::is_reference(v) => {
+            return Err(crate::secrets::not_reference("`vars.sign_secret_ref`", v));
+        }
         Some(_) => {}
     }
     match scheme {
@@ -176,11 +178,21 @@ pub fn spec(vars: &Map<String, Value>) -> Result<Option<Spec>> {
         .unwrap_or(1);
     Ok(Some(Spec {
         scheme: Scheme::parse(s)?,
-        secret_ref: vars
-            .get("sign_secret_ref")
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-            .into(),
+        // Parsed once, for the life of the target: `apply` reads the value and never parses.
+        secret_ref: {
+            let text = vars
+                .get("sign_secret_ref")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    anyhow!(
+                        "`vars.sign` needs `vars.sign_secret_ref` (an `env://NAME` or \
+                         `file:///absolute/path` reference)"
+                    )
+                })?;
+            crate::secrets::parse(text)?
+                .ok_or_else(|| crate::secrets::not_reference("`vars.sign_secret_ref`", text))?
+        },
         header,
         encoding,
         prefix,
@@ -240,10 +252,13 @@ fn next_id(target: &str, seq: &AtomicU64) -> String {
     format!("{target}-{:016x}", n)
 }
 
-/// Signs `req` in place, over the exact body it will send. The secret reference is resolved
-/// now (on every use, as for the other credentials); on failure the error names the setting.
+/// Signs `req` in place, over the exact body it will send. The secret reference is read now (on
+/// every use, as for the other credentials); on failure the error names the setting.
 pub fn apply(req: &mut RawRequest, target: &str, spec: &Spec, now: u64) -> Result<()> {
-    let secret = crate::secrets::resolve_reference("vars.sign_secret_ref", &spec.secret_ref)?;
+    let secret = spec
+        .secret_ref
+        .read()
+        .with_context(|| format!("vars.sign_secret_ref `{}`", spec.secret_ref))?;
     match spec.scheme {
         Scheme::Standard => {
             let key = standard_key(&secret)?;

@@ -145,7 +145,7 @@ pub fn check(kind: Kind, vars: &Map<String, Value>) -> Result<()> {
             }
             if let Some(r) = var(vars, "credentials_ref") {
                 if !secrets::is_reference(r) {
-                    bail!("`vars.credentials_ref` must be a reference (`env:NAME` or `file:/path`), never a literal");
+                    return Err(secrets::not_reference("`vars.credentials_ref`", r));
                 }
             }
             check_scope(vars)?;
@@ -165,10 +165,13 @@ pub fn check(kind: Kind, vars: &Map<String, Value>) -> Result<()> {
             var(vars, "client_id")
                 .ok_or_else(|| anyhow!("`vars.oauth=client_credentials` needs `vars.client_id`"))?;
             let secret = var(vars, "client_secret_ref").ok_or_else(|| {
-                anyhow!("`vars.oauth=client_credentials` needs `vars.client_secret_ref` (an `env:NAME` or `file:/path` reference)")
+                anyhow!(
+                    "`vars.oauth=client_credentials` needs `vars.client_secret_ref` (an \
+                     `env://NAME` or `file:///absolute/path` reference)"
+                )
             })?;
             if !secrets::is_reference(secret) {
-                bail!("`vars.client_secret_ref` must be a reference (`env:NAME` or `file:/path`), never a literal");
+                return Err(secrets::not_reference("`vars.client_secret_ref`", secret));
             }
             check_scope(vars)?;
         }
@@ -191,10 +194,13 @@ pub fn check(kind: Kind, vars: &Map<String, Value>) -> Result<()> {
                 anyhow!("`vars.oauth=jwt_bearer` needs `vars.audience` (the assertion's `aud`: the login host for Salesforce)")
             })?;
             let key = var(vars, "signing_key_ref").ok_or_else(|| {
-                anyhow!("`vars.oauth=jwt_bearer` needs `vars.signing_key_ref` (an `env:NAME` or `file:/path` reference to the PEM private key)")
+                anyhow!(
+                    "`vars.oauth=jwt_bearer` needs `vars.signing_key_ref` (an `env://NAME` or \
+                     `file:///absolute/path` reference to the PEM private key)"
+                )
             })?;
             if !secrets::is_reference(key) {
-                bail!("`vars.signing_key_ref` must be a reference (`env:NAME` or `file:/path`), never a literal");
+                return Err(secrets::not_reference("`vars.signing_key_ref`", key));
             }
             check_scope(vars)?;
         }
@@ -303,8 +309,9 @@ struct ClientCredentials {
     client: HttpClient,
     /// `vars.client_id`: an identifier, literal or reference (like `http.basic`'s username).
     client_id: String,
-    /// `vars.client_secret_ref`: a reference, resolved on every use and never kept.
-    client_secret_ref: String,
+    /// `vars.client_secret_ref`: a reference, parsed with the target and read on every use; the
+    /// secret itself is never kept.
+    client_secret_ref: secrets::Reference,
     scope: Option<String>,
     timeout: Duration,
     cache: Mutex<Option<Cached>>,
@@ -339,8 +346,8 @@ struct JwtBearer {
     /// `vars.audience`: the assertion's `aud` (the login host for Salesforce).
     audience: String,
     /// `vars.signing_key_ref`: a reference to the PEM private key (PKCS#8 or PKCS#1 RSA),
-    /// resolved on every use and never kept.
-    signing_key_ref: String,
+    /// parsed with the target and read on every use; the key itself is never kept.
+    signing_key_ref: secrets::Reference,
     scope: Option<String>,
     timeout: Duration,
     cache: Mutex<Option<Cached>>,
@@ -385,6 +392,13 @@ fn token_endpoint(
     Ok((base.origin(), path, client))
 }
 
+/// `vars.{k}` as a parsed reference, taken where the provider is built: the load check has
+/// already refused anything else, so the token path reads a value and never parses one.
+fn reference_field(vars: &Map<String, Value>, k: &str) -> Result<secrets::Reference> {
+    let text = var(vars, k).ok_or_else(|| anyhow!("`vars.{k}` is missing"))?;
+    secrets::parse_reference(k, text)
+}
+
 impl Provider {
     pub fn new(def: &TargetDef, allowed: Option<&HostList>) -> Result<Option<Provider>> {
         let Some(grant) = var(&def.vars, "oauth") else {
@@ -396,7 +410,7 @@ impl Provider {
                     .map(|s| s.split_ascii_whitespace().map(str::to_string).collect())
                     .unwrap_or_default();
                 let source = match var(&def.vars, "credentials_ref") {
-                    Some(r) => gcp::Source::Key(r.to_string()),
+                    Some(_) => gcp::Source::Key(reference_field(&def.vars, "credentials_ref")?),
                     None => gcp::Source::Adc,
                 };
                 Provider {
@@ -415,9 +429,7 @@ impl Provider {
                         issuer: var(&def.vars, "client_id").unwrap_or_default().to_string(),
                         subject: var(&def.vars, "subject").unwrap_or_default().to_string(),
                         audience: var(&def.vars, "audience").unwrap_or_default().to_string(),
-                        signing_key_ref: var(&def.vars, "signing_key_ref")
-                            .unwrap_or_default()
-                            .to_string(),
+                        signing_key_ref: reference_field(&def.vars, "signing_key_ref")?,
                         scope: var(&def.vars, "scope").map(str::to_string),
                         timeout: def.timeout,
                         cache: Mutex::new(None),
@@ -435,9 +447,7 @@ impl Provider {
                         path,
                         client,
                         client_id: var(&def.vars, "client_id").unwrap_or_default().to_string(),
-                        client_secret_ref: var(&def.vars, "client_secret_ref")
-                            .unwrap_or_default()
-                            .to_string(),
+                        client_secret_ref: reference_field(&def.vars, "client_secret_ref")?,
                         scope: var(&def.vars, "scope").map(str::to_string),
                         timeout: def.timeout,
                         cache: Mutex::new(None),
@@ -555,10 +565,13 @@ impl ClientCredentials {
         Ok(format!("Bearer {token}"))
     }
 
-    /// The references resolved now (as the other credentials of the tree are).
+    /// The references read now (as the other credentials of the tree are).
     fn resolve(&self) -> Result<(String, String)> {
         let id = secrets::resolve(&self.client_id).with_context(|| "vars.client_id")?;
-        let secret = secrets::resolve_reference("vars.client_secret_ref", &self.client_secret_ref)?;
+        let secret = self
+            .client_secret_ref
+            .read()
+            .with_context(|| format!("vars.client_secret_ref `{}`", self.client_secret_ref))?;
         Ok((id, secret))
     }
 
@@ -648,8 +661,10 @@ impl JwtBearer {
         let iss = secrets::resolve(&self.issuer).with_context(|| "vars.client_id")?;
         let sub = secrets::resolve(&self.subject).with_context(|| "vars.subject")?;
         let aud = secrets::resolve(&self.audience).with_context(|| "vars.audience")?;
-        let key = secrets::resolve_reference("vars.signing_key_ref", &self.signing_key_ref)
-            .with_context(|| "vars.signing_key_ref")?;
+        let key = self
+            .signing_key_ref
+            .read()
+            .with_context(|| format!("vars.signing_key_ref `{}`", self.signing_key_ref))?;
         Ok((iss, sub, aud, key))
     }
 
