@@ -1,10 +1,12 @@
 //! Test harness: a schema per test, the engine running in-process, a scriptable HTTP target, the
-//! in-process gRPC server of [`grpc_server`], and the in-process Kafka peer of [`kafka_broker`].
+//! in-process gRPC server of [`grpc_server`], the in-process Kafka peer of [`kafka_broker`], and
+//! the one queue-emulator gate of [`queues`].
 #![allow(dead_code)]
 
 pub mod fault;
 pub mod grpc_server;
 pub mod kafka_broker;
+pub mod queues;
 
 use std::collections::{BTreeSet, VecDeque};
 use std::net::SocketAddr;
