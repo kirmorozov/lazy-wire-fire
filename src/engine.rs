@@ -5887,6 +5887,13 @@ impl Engine {
         // position its own set is the set of (the text carries `file:pos` beside the set), and the
         // position columns say where the row stands: the row is honest about the difference, and a
         // resume on the older pair reads transactions again rather than skipping any.
+        //
+        // `kept` is the last pair a SUCCESSFUL save wrote, not what the run read at startup: the
+        // kept entry is updated with every saved cursor below, so the forced shutdown save —
+        // which is never exact when the stop lands mid-transaction, the shutdown check breaking
+        // the stream loop without clearing `in_txn` — rewrites the cursor with the set the last
+        // save carried instead of the run's startup value. Keeping the cursor beside the position
+        // is what makes "the last pair the engine believed together" true of `kept` in name.
         let kept = self.saved.get(INSTANCE_ROW).and_then(|s| s.cursor.clone());
         let exact = !unreal && resume == self.settled && !self.in_txn;
         let cursor = match self.consumed.text_for_save(&resume, exact) {
@@ -5969,7 +5976,13 @@ impl Engine {
         for w in rows {
             if w.rule == INSTANCE_ROW {
                 self.star_written = Some((w.pos.clone(), now));
-                self.saved.entry(w.rule.clone()).or_default().pos = Some(w.pos);
+                let saved = self.saved.entry(w.rule.clone()).or_default();
+                saved.pos = Some(w.pos);
+                // The cursor rides with the position: the pair a save wrote to the row becomes
+                // what `kept` holds, so a later inexact save rewrites what THIS run saved last —
+                // never the value the startup read found, which for the run that first learned a
+                // set is nothing, and wiping it strands the next start without a set to resume by.
+                saved.cursor = w.cursor;
             } else if let Some(st) = self.rules.get_mut(&w.rule) {
                 st.dirty = false;
                 st.written = Some((w.pos.clone(), now));

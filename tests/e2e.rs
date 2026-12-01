@@ -17172,6 +17172,220 @@ async fn a_rule_behind_the_instance_position_is_not_resumed_by_gtid() {
     inst.stop().await;
 }
 
+/// The shape the CI flake of #254 was a symptom of: a run saves its consumed set, and the STOP
+/// that follows takes it back off the row. The stop is made to land mid-transaction — a rule
+/// that lags (its action is stuck against a target that answers nothing) holds the engine's
+/// boundary at its key while a gigabyte-scale transaction is mid-read — and the
+/// save at shutdown, `persist(true)`, then cannot vouch for a set at the position it writes
+/// (`in_txn` says the stream stands inside a transaction the boundary never reached; the reconnect
+/// path that would clear it is on the other side of the `break`), so the save keeps `self.saved`
+/// instead: the position of the last saved pair and — this is the defect — the CURSOR of the run's
+/// STARTUP read, not of its last saved pair, because a successful save records the position and
+/// never the cursor it wrote. For the run that first learned the set (this one starts with none),
+/// the kept cursor is nothing, and the row that carried a set now carries none.
+///
+/// The wait past `STATUS_HEARTBEAT` is what makes this reproducible rather than a coin: while the
+/// stream stands in a transaction `next_wakeup` offers no persist tick at all, so the shutdown
+/// save is the next write there is — and the heartbeat gate makes that write rewrite the instance
+/// row. Red without the kept-cursor fix in `persist`, green with it.
+///
+/// The last stage is what the wiped row costs: with the set gone the next start cannot resume by
+/// GTID, and a key written while the instance was down is never told to the rules.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_stop_mid_transaction_keeps_the_saved_set_on_the_row() {
+    let root = need_db!();
+    let db = Db::fresh(&root, "gtidstop").await;
+    if !gtid_resume_available(&db).await {
+        return; // printed by the helper: nothing to save without GTIDs
+    }
+    shop(&db).await;
+    // Filler lives in a table NO rule reads, so the big transaction moves the stream without
+    // moving any rule: its rows decode to nothing and hold no lane.
+    db.exec("CREATE TABLE bulk_load (id INT PRIMARY KEY, blob_col BLOB)")
+        .await;
+    let mock = Mock::start().await;
+    db.target("hook", "http", &mock.url(), None, "{}").await;
+    // A target that answers nothing: connect succeeds (the backlog holds it), no response ever
+    // comes, and the action stays in flight until the target's own timeout — longer than the
+    // whole test, so the lagging rule's flushes are in flight (or re-pinned for a retry, which
+    // pins the rule's position just the same) at the forced shutdown save.
+    let blackhole = std::net::TcpListener::bind("127.0.0.1:0").expect("a free port to stall into");
+    db.target(
+        "stall",
+        "http",
+        &format!("http://{}", blackhole.local_addr().unwrap()),
+        None,
+        "{}",
+    )
+    .await;
+    db.exec_params(
+        "UPDATE lazy_wire_fire_target SET timeout_ms = 40000 WHERE name = 'stall'",
+        (),
+    )
+    .await;
+    for (name, target) in [("gts", "hook"), ("gtl", "stall")] {
+        db.exec_params(
+            "INSERT INTO lazy_wire_fire_rule (name, target, template, debounce_ms) \
+             VALUES (?, ?, 'POST /gts HTTP/1.1\n\n{{join keys \",\"}}', 50)",
+            (name, target),
+        )
+        .await;
+        db.trigger(name, "orders", Some("{{new.id}}"), None).await;
+    }
+
+    let inst = Instance::ready(config(&db, &[])).await;
+    // The rules were created before the start, but the engine adopts its tables on a config
+    // poll (observed at ~10 s from a cold start): give the poll its time, or the first key would
+    // arrive in a stream that does not know the rules yet.
+    tokio::time::sleep(Duration::from_secs(12)).await;
+    db.exec("INSERT INTO orders VALUES (1, 1, 'new', 1)").await;
+    wait_for(
+        Duration::from_secs(20),
+        "the lagging rule's key to reach its stuck target",
+        || async {
+            (fired(&mock.requests(), "/gts") == ["1"]
+                && !star_column(&db, "binlog_cursor").await.is_empty())
+            .then_some(())
+        },
+    )
+    .await;
+    // The set is ON the row — saved by a save that stood at a settled boundary. The lagging rule's
+    // transaction cannot stop this: its key is held in the rule's lane, and the boundary advances
+    // once the engine's jobs for a commit are done, which for the fast rule they are.
+    let saved = wait_for_saved_set(&db, "the run to save the consumed set").await;
+    // The lagging transactions: their keys go to the target that never answers, so the rule's
+    // flushes are in flight — and a failed flush re-pins the key at its position, retry or not —
+    // which freezes the engine's boundary (the minimum of the rule positions) at the last
+    // delivered commit, the pair every save from here on writes exactly.
+    db.exec("INSERT INTO orders VALUES (5, 1, 'lagging', 5)")
+        .await;
+    // Past STATUS_HEARTBEAT (30 s): the shutdown save will then REWRITE the instance row rather
+    // than skip it as unchanged, which is where the set disappears on main.
+    eprintln!("waiting out the 30 s status heartbeat so the shutdown save rewrites the row...");
+    tokio::time::sleep(Duration::from_secs(28)).await;
+    // A fresh lagging key just before the stop: its flush starts within ~100 ms (debounce 50)
+    // and runs 40 s, so the rule's lane is certainly taken — and its key certainly pinned —
+    // when the drain gives up at the stop grace and the forced save runs.
+    db.exec("INSERT INTO orders VALUES (6, 1, 'lagging', 6)")
+        .await;
+    tokio::time::sleep(Duration::from_secs(4)).await;
+    // The open transaction the stop lands inside of: a transaction reaches the stream only when
+    // the server flushes its binlog cache at COMMIT, and gigabytes cannot fit in the sockets
+    // between server and engine — so the engine reads the transaction's first events (`in_txn`
+    // set), then waits inside the read for the rest. The stop lands in that window: `break
+    // 'reconnect` leaves `in_txn` set — the tail that clears it is on the reconnect path, not the
+    // shutdown one — and the drain cannot close the transaction either: the commit event sits
+    // behind gigabytes of unread rows, and the lagging rule's lane is still taken when the stop
+    // grace ends. The rows are filler in a table no rule reads; the size is the point.
+    // Sized against the server's own packet limit (16 MB on MariaDB's default, 64 MB on MySQL's)
+    // and to ~3 GB total: loopback delivers that in 2-4 s, comfortably past the 3 s the stop's
+    // drain runs, and the dump's socket buffers (tens of MB at most) can never swallow it — so
+    // the commit event stays behind unread bytes, and `in_txn` behind the commit, until the final
+    // save is long done.
+    let max_packet: u64 = db
+        .query::<u64>("SELECT @@global.max_allowed_packet")
+        .await
+        .into_iter()
+        .next()
+        .unwrap();
+    let kilo = (max_packet / 2 / 1024).clamp(1024, 32768);
+    // 900 caps the recursive CTE under MySQL's default cte_max_recursion_depth (1000) and the
+    // MariaDB sequence table (1000 rows); at >= 1 MB per row the floor of 900 is still ~1 GB.
+    let rows = (3_221_225_472 / (kilo * 1024)).clamp(64, 900);
+    // `exec` on its own task and connection: the INSERT blocks in the server while the flush to
+    // the dump drains, and the connection must STAY open through the stop — cancelling it would
+    // abort the very transaction the stop is meant to land inside of.
+    // Rows from the server's own generator: MariaDB ships the sequence engine, MySQL needs a
+    // recursive CTE (at the statement head, under its default recursion depth).
+    let flavor = db
+        .query::<String>("SELECT VERSION()")
+        .await
+        .into_iter()
+        .next()
+        .unwrap_or_default();
+    let sql = if flavor.contains("MariaDB") {
+        format!(
+            "INSERT INTO bulk_load SELECT number, REPEAT('x', {kilo}) FROM \
+             (SELECT a.seq + b.seq * 10 + c.seq * 100 AS number \
+              FROM seq_0_to_9 a, seq_0_to_9 b, seq_0_to_9 c) bulk LIMIT {rows}"
+        )
+    } else {
+        format!(
+            "INSERT INTO bulk_load WITH RECURSIVE n(number) AS (SELECT 0 UNION ALL SELECT \
+             number + 1 FROM n WHERE number < 900) SELECT number, REPEAT('x', {kilo}) FROM n \
+             LIMIT {rows}"
+        )
+    };
+    let big_db = std::sync::Arc::new(db.clone());
+    let big = tokio::spawn(async move { big_db.exec(&sql).await });
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    inst.stop().await;
+    // The row is read FIRST: once the stop's socket drains, the stream finishes this transaction
+    // and a fresh exact save overwrites the row with a set of its own — which is no witness of
+    // what the stopped instance left there.
+    let left = star_column(&db, "binlog_cursor").await;
+    // The rest of the big transaction flows to the now-polling engine and the INSERT lands.
+    tokio::time::timeout(Duration::from_secs(60), big)
+        .await
+        .expect("the big insert to land once the engine reads on")
+        .expect("the big insert task");
+    // RED on main: the forced shutdown save — the next write, since `next_wakeup` offers no
+    // persist tick while `in_txn` stands, and a write because the heartbeat gate had matured —
+    // rewrote the cursor to the run's STARTUP value, nothing, because the kept cursor never
+    // followed the kept position.
+    assert!(
+        left.contains("[g=") && !cursor_set(&left).is_empty(),
+        "the stopped instance left no consumed set on its row (cursor reads {left:?}) although \
+         the run saved one while it was up ({saved:?}): the forced shutdown save ran off the \
+         settled boundary (the shutdown check breaks the stream loop without clearing `in_txn`), \
+         and an inexact save rewrites the cursor from the run's START value, which a successful \
+         save never updates — the kept cursor is not kept alongside the kept position"
+    );
+    assert_eq!(
+        cursor_set(&left),
+        cursor_set(&saved),
+        "the set on the row after the stop is not the set the run saved"
+    );
+    // And the set is not a fossil: the next start must be able to RESUME by it. A key written
+    // while the instance was down reaches the rule only through a resume on this set — with the
+    // row wiped, the start falls back to file and position and key 77 is skipped forever. The
+    // stalled target is dropped first: a re-run against it would only earn the rule a backoff.
+    drop(blackhole);
+    db.exec("INSERT INTO orders VALUES (77, 1, 'missed', 77)")
+        .await;
+    let other = "00000000-0000-0000-0000-00000000dead";
+    db.exec(&format!(
+        "UPDATE lazy_wire_fire_status SET server_identity = '{other}' WHERE rule = '*'"
+    ))
+    .await;
+    let base = warn_baselines(
+        &[&db.schema],
+        &["the server changed", "cannot resume by GTID"],
+    );
+    let inst = Instance::ready(config(&db, &[])).await;
+    wait_for(
+        Duration::from_secs(30),
+        "the key written while the instance was down to be read by the resume",
+        || async {
+            fired(&mock.requests(), "/gts")
+                .contains(&"77".to_string())
+                .then_some(())
+        },
+    )
+    .await;
+    assert!(
+        warn_grew(
+            &[&db.schema],
+            &["the server changed", "cannot resume by GTID"],
+            &base
+        )
+        .is_none(),
+        "the start did not resume on the saved set: {}",
+        status_dump(&db).await
+    );
+    inst.stop().await;
+}
+
 /// An install whose status table predates `binlog_cursor`, run by the account the documentation
 /// grants (`SELECT, INSERT, UPDATE, DELETE, CREATE` on its own schema, the replication grants, and
 /// NO `ALTER`): the tool starts, streams, fires and resumes by file and position, and says ONCE per
