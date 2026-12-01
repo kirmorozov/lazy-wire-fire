@@ -82,7 +82,7 @@ fn a_refused_endpoint_names_the_endpoint() {
 fn a_target_loads_its_schema() {
     let (_s, ds) = write_descriptor_set();
     let vars = format!(
-        r#"{{"descriptor_set":"file:{ds}","item_type":"orders.v1.Item","token":"env:LWF_UNIT_TOKEN"}}"#
+        r#"{{"descriptor_set":"file://{ds}","item_type":"orders.v1.Item","token":"env://LWF_UNIT_TOKEN"}}"#
     );
     let d = def(
         &vars,
@@ -97,7 +97,10 @@ fn a_target_loads_its_schema() {
     assert_eq!(ctx["item_type"], "orders.v1.Item");
     assert_eq!(client.addr.path(), "/catalog.v1.Ingest/Push");
     assert_eq!(client.mode, Some(Mode::VerifyFull));
-    assert_eq!(client.opts.token.as_deref(), Some("env:LWF_UNIT_TOKEN"));
+    assert_eq!(
+        client.opts.token.as_ref().map(|r| r.to_string()).as_deref(),
+        Some("env://LWF_UNIT_TOKEN")
+    );
     assert_eq!(client.opts.compress_min_bytes, COMPRESS_MIN_BYTES);
     assert_eq!(client.opts.max_message_bytes, MAX_MESSAGE_BYTES);
     assert_eq!(client.opts.compression, Compression::Auto);
@@ -108,7 +111,7 @@ fn a_target_loads_its_schema() {
 #[test]
 fn a_target_without_tls_is_plain() {
     let (_s, ds) = write_descriptor_set();
-    let vars = format!(r#"{{"descriptor_set":"file:{ds}","item_type":"orders.v1.Item"}}"#);
+    let vars = format!(r#"{{"descriptor_set":"file://{ds}","item_type":"orders.v1.Item"}}"#);
     let d = def(&vars, "grpc://h:9000/catalog.v1.Ingest/Push").unwrap();
     let (_, client) = Client::new(&d, &d.endpoints[0]).unwrap();
     assert_eq!(client.mode, None);
@@ -117,7 +120,7 @@ fn a_target_without_tls_is_plain() {
 #[test]
 fn a_grpcs_endpoint_with_tls_disabled_is_refused() {
     let (_s, ds) = write_descriptor_set();
-    let vars = format!(r#"{{"descriptor_set":"file:{ds}","item_type":"orders.v1.Item"}}"#);
+    let vars = format!(r#"{{"descriptor_set":"file://{ds}","item_type":"orders.v1.Item"}}"#);
     let mut r = raw(&vars, "grpcs://h:9000/catalog.v1.Ingest/Push");
     r.tls = Some("disabled".into());
     let e = TargetDef::from_row(&r).err();
@@ -134,7 +137,7 @@ fn a_target_needs_its_schema_vars_and_a_file_reference() {
             "vars.descriptor_set",
         ),
         (
-            r#"{"descriptor_set":"file:x"}"#.to_string(),
+            r#"{"descriptor_set":"file:///x"}"#.to_string(),
             "vars.item_type",
         ),
         (
@@ -142,30 +145,30 @@ fn a_target_needs_its_schema_vars_and_a_file_reference() {
             "file:",
         ),
         (
-            r#"{"descriptor_set":"env:X","item_type":"orders.v1.Item"}"#.to_string(),
+            r#"{"descriptor_set":"env://X","item_type":"orders.v1.Item"}"#.to_string(),
             "file:",
         ),
         (
             format!(
-                r#"{{"descriptor_set":"file:{ds}","item_type":"orders.v1.Item","token":"literal"}}"#
+                r#"{{"descriptor_set":"file://{ds}","item_type":"orders.v1.Item","token":"literal"}}"#
             ),
             "vars.token",
         ),
         (
             format!(
-                r#"{{"descriptor_set":"file:{ds}","item_type":"orders.v1.Item","schema":"file:x"}}"#
+                r#"{{"descriptor_set":"file://{ds}","item_type":"orders.v1.Item","schema":"orders.v1.Schema"}}"#
             ),
             "vars.schema",
         ),
         (
             format!(
-                r#"{{"descriptor_set":"file:{ds}","item_type":"orders.v1.Item","message_type":"x"}}"#
+                r#"{{"descriptor_set":"file://{ds}","item_type":"orders.v1.Item","message_type":"x"}}"#
             ),
             "vars.message_type",
         ),
         (
             format!(
-                r#"{{"descriptor_set":"file:{ds}","item_type":"orders.v1.Item","service":"a.b.C"}}"#
+                r#"{{"descriptor_set":"file://{ds}","item_type":"orders.v1.Item","service":"a.b.C"}}"#
             ),
             "vars.service",
         ),
@@ -188,8 +191,9 @@ fn an_unknown_compression_or_size_is_refused() {
         ("max_message_bytes", "10"),
         ("max_message_bytes", "many"),
     ] {
-        let vars =
-            format!(r#"{{"descriptor_set":"file:{ds}","item_type":"orders.v1.Item","{k}":"{v}"}}"#);
+        let vars = format!(
+            r#"{{"descriptor_set":"file://{ds}","item_type":"orders.v1.Item","{k}":"{v}"}}"#
+        );
         let e = def(&vars, "grpc://h:9000/p.S/M").err();
         let msg = format!(
             "{:#}",
@@ -199,13 +203,13 @@ fn an_unknown_compression_or_size_is_refused() {
     }
     for v in ["auto", "none", "gzip", "zstd", "identity", "GZIP"] {
         let vars = format!(
-            r#"{{"descriptor_set":"file:{ds}","item_type":"orders.v1.Item","compression":"{v}"}}"#
+            r#"{{"descriptor_set":"file://{ds}","item_type":"orders.v1.Item","compression":"{v}"}}"#
         );
         assert!(def(&vars, "grpc://h:9000/p.S/M").is_ok(), "compression {v}");
     }
     // A number is as good as a string of digits, and the compression names are the wire's.
     let vars = format!(
-        r#"{{"descriptor_set":"file:{ds}","item_type":"orders.v1.Item","compress_min_bytes":2048,"max_message_bytes":8192}}"#
+        r#"{{"descriptor_set":"file://{ds}","item_type":"orders.v1.Item","compress_min_bytes":2048,"max_message_bytes":8192}}"#
     );
     let d = def(&vars, "grpc://h:9000/p.S/M").unwrap();
     let o = options(&d.vars).unwrap();
@@ -218,7 +222,7 @@ fn an_unknown_compression_or_size_is_refused() {
 fn the_descriptor_set_must_hold_the_item_type() {
     let (_s, ds) = write_descriptor_set();
     for item_type in ["orders.v1.Missing", "orders.v1.Price", "orders.v1"] {
-        let vars = format!(r#"{{"descriptor_set":"file:{ds}","item_type":"{item_type}"}}"#);
+        let vars = format!(r#"{{"descriptor_set":"file://{ds}","item_type":"{item_type}"}}"#);
         let e = def(&vars, "grpc://h:9000/catalog.v1.Ingest/Push")
             .and_then(|d| Client::new(&d, &d.endpoints[0]).map(|_| ()))
             .err();
@@ -236,7 +240,7 @@ fn the_descriptor_set_must_hold_the_item_type() {
     let path = dir.join("not-a-desc");
     std::fs::write(&path, b"this is not protobuf").unwrap();
     let vars = format!(
-        r#"{{"descriptor_set":"file:{}","item_type":"orders.v1.Item"}}"#,
+        r#"{{"descriptor_set":"file://{}","item_type":"orders.v1.Item"}}"#,
         path.display()
     );
     let e = def(&vars, "grpc://h:9000/catalog.v1.Ingest/Push")
@@ -253,7 +257,7 @@ fn the_descriptor_set_must_hold_the_item_type() {
 fn the_endpoint_method_is_checked_against_the_descriptor_set() {
     let (_s, ds) = write_descriptor_set();
     let load = |service: &str, method: &str| {
-        let vars = format!(r#"{{"descriptor_set":"file:{ds}","item_type":"orders.v1.Item"}}"#);
+        let vars = format!(r#"{{"descriptor_set":"file://{ds}","item_type":"orders.v1.Item"}}"#);
         let ep = format!("grpc://h:9000/{service}/{method}");
         let d = def(&vars, &ep)?;
         Client::new(&d, &d.endpoints[0]).map(|_| ())
@@ -295,7 +299,7 @@ fn a_grpc_endpoint_is_only_for_grpc_and_grpc_takes_only_it() {
     assert!(format!("{e:#}").contains("kind grpc"), "{e:#}");
     let (_s, ds) = write_descriptor_set();
     let e = def(
-        &format!(r#"{{"descriptor_set":"file:{ds}","item_type":"orders.v1.Item"}}"#),
+        &format!(r#"{{"descriptor_set":"file://{ds}","item_type":"orders.v1.Item"}}"#),
         "https://h:9000/p.S/M",
     )
     .err()
@@ -311,7 +315,7 @@ fn a_grpc_endpoint_is_only_for_grpc_and_grpc_takes_only_it() {
 #[test]
 fn the_items_are_judged_before_the_wire_and_the_wire_never_loses_one() {
     let (_s, ds) = write_descriptor_set();
-    let vars = format!(r#"{{"descriptor_set":"file:{ds}","item_type":"orders.v1.Item"}}"#);
+    let vars = format!(r#"{{"descriptor_set":"file://{ds}","item_type":"orders.v1.Item"}}"#);
     let d = def(&vars, "grpc://h:9000/catalog.v1.Ingest/Push").unwrap();
     let (_, client) = Client::new(&d, &d.endpoints[0]).unwrap();
     let rt = tokio::runtime::Builder::new_current_thread()
@@ -387,7 +391,7 @@ fn the_items_are_judged_before_the_wire_and_the_wire_never_loses_one() {
 #[test]
 fn per_key_items_are_always_judged_against_their_keys() {
     let (_s, ds) = write_descriptor_set();
-    let vars = format!(r#"{{"descriptor_set":"file:{ds}","item_type":"orders.v1.Item"}}"#);
+    let vars = format!(r#"{{"descriptor_set":"file://{ds}","item_type":"orders.v1.Item"}}"#);
     let d = def(&vars, "grpc://h:9000/catalog.v1.Ingest/Push").unwrap();
     let (_, client) = Client::new(&d, &d.endpoints[0]).unwrap();
     let docs = r#"[{"key":"a","doc":{"id":1}},{"key":"b","doc":{"id":2}}]"#;
@@ -455,7 +459,7 @@ fn a_no_status_verdict_waits_once_and_says_so() {
     }
 
     let (_s, ds) = write_descriptor_set();
-    let vars = format!(r#"{{"descriptor_set":"file:{ds}","item_type":"orders.v1.Item"}}"#);
+    let vars = format!(r#"{{"descriptor_set":"file://{ds}","item_type":"orders.v1.Item"}}"#);
     let d = def(&vars, "grpc://h:9000/catalog.v1.Ingest/Push").unwrap();
     let (_, client) = Client::new(&d, &d.endpoints[0]).unwrap();
     let at = format!("item 0 (key `a`) of {}", client.url);
@@ -520,7 +524,7 @@ fn a_no_status_verdict_waits_once_and_says_so() {
 #[test]
 fn a_rule_is_checked_against_the_schema() {
     let (_s, ds) = write_descriptor_set();
-    let vars = format!(r#"{{"descriptor_set":"file:{ds}","item_type":"orders.v1.Item"}}"#);
+    let vars = format!(r#"{{"descriptor_set":"file://{ds}","item_type":"orders.v1.Item"}}"#);
     let d = def(&vars, "grpc://h:9000/catalog.v1.Ingest/Push").unwrap();
     let rule = |columns: &[(&str, docs::ValueKind)]| {
         // The columns of a select, with the `_key` one always has, and the document keys and

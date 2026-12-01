@@ -196,12 +196,92 @@ async fn compile_selects(
     Ok((out, all_columns))
 }
 
+/// A purge-like `once` reset step of one of the four AWS kinds that can purge: what the load
+/// WARN names. The step loads (the owner's ruling of 2026-11-29: *"we allow maximum
+/// flexibility, users may cause a problem for themselves"*); one line per such step says what
+/// the action costs beyond this rule's own records.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PurgeWarn {
+    pub step: String,
+    pub kind: &'static str,
+    pub action: &'static str,
+    /// What the action drops, in the WARN's own words.
+    pub cost: &'static str,
+}
+
+impl PurgeWarn {
+    /// The one WARN this step earns when the rule loads: it names the rule, the step, the
+    /// kind and the action, and what the action costs. The engine calls it once per step
+    /// when the rule is new or its steps changed — not on every config poll.
+    pub fn log(&self, rule: &str) {
+        tracing::warn!(
+            rule = %rule,
+            step = %self.step,
+            kind = self.kind,
+            action = self.action,
+            "reset step `{}` of rule `{rule}` on a {} target: {}",
+            self.step,
+            self.kind,
+            self.cost
+        );
+    }
+}
+
+/// The purge-like `once` steps `def` takes on a target of a purging kind: a queue purge
+/// (`PurgeQueue`), a stream delete (`DeleteStream`, which drops every record), an event bus
+/// delete (`DeleteEventBus`, which takes the bus and every rule on it) or a topic delete
+/// (`DeleteTopic`, which takes the topic and every subscription on it). Recognized by text,
+/// as the only names of such actions the templates can show us. [`kind_errors`] no longer
+/// refuses them; these are what the engine's load WARN names.
+pub fn purge_warnings(def: &RuleDef, target: &crate::model::TargetDef) -> Vec<PurgeWarn> {
+    use crate::model::Kind;
+    // The text that names the action in a template, the action, and what it costs.
+    let (word, action, cost) = match target.kind {
+        Kind::Sqs => (
+            "purgequeue",
+            "PurgeQueue",
+            "PurgeQueue drops every record in the queue, not only this rule's",
+        ),
+        Kind::Kinesis => (
+            "deletestream",
+            "DeleteStream",
+            "DeleteStream deletes the stream and drops every record in it, not only this rule's",
+        ),
+        Kind::EventBridge => (
+            "deleteeventbus",
+            "DeleteEventBus",
+            "DeleteEventBus deletes the event bus and every rule on it",
+        ),
+        Kind::Sns => (
+            "deletetopic",
+            "DeleteTopic",
+            "DeleteTopic deletes the topic and every subscription on it",
+        ),
+        _ => return Vec::new(),
+    };
+    def.reset_steps
+        .iter()
+        .filter(|s| {
+            s.kind == StepKind::Once
+                && s.template
+                    .as_deref()
+                    .is_some_and(|t| t.to_ascii_lowercase().contains(word))
+        })
+        .map(|s| PurgeWarn {
+            step: s.name.clone(),
+            kind: target.kind.name(),
+            action,
+            cost,
+        })
+        .collect()
+}
+
 /// Refusals that depend on the target's kind, checked when the rule loads (`columns`: every
 /// column the rule's selects return).
 ///
-/// - Append-only kinds (`sqs`): no `for_each: stray` step (a sent message cannot be recalled),
-///   and no `once` step that purges the queue (`PurgeQueue`; the only purge-like action named
-///   in the templates we can recognize, see the report).
+/// - Append-only kinds (`sqs`): no `for_each: stray` step (a sent message cannot be recalled).
+///   A `once` step that purges the queue (`PurgeQueue`) is allowed — the owner's ruling of
+///   2026-11-29 — and named by a load WARN (see [`purge_warnings`]).
 /// - `sqs`: a batch holds at most 10 keys (`batch_max_keys`, required) and 256 KiB.
 /// - A FIFO queue (the endpoint names a `.fifo` queue) needs a `version` column: it is the
 ///   `MessageDeduplicationId` (decision D5).
@@ -254,37 +334,6 @@ pub fn kind_errors(
     }
     if kind == Kind::Smtp {
         out.extend(crate::targets::smtp::rule_errors(def.fire_per));
-    }
-    if matches!(
-        kind,
-        Kind::Sqs | Kind::Kinesis | Kind::EventBridge | Kind::Sns
-    ) {
-        // Purge-like `once` actions: a queue purge (`PurgeQueue`), a stream delete
-        // (`DeleteStream`, which drops every record), an event bus delete (`DeleteEventBus`,
-        // which takes the bus and every rule on it) or a topic delete (`DeleteTopic`, which takes
-        // the topic and every subscription on it). Recognized by text, as the only names of
-        // such actions the templates can show us.
-        let (word, action) = match kind {
-            Kind::Sqs => ("purgequeue", "PurgeQueue"),
-            Kind::EventBridge => ("deleteeventbus", "DeleteEventBus"),
-            Kind::Sns => ("deletetopic", "DeleteTopic"),
-            _ => ("deletestream", "DeleteStream"),
-        };
-        for s in &def.reset_steps {
-            let purge = s.kind == StepKind::Once
-                && s.template.as_deref().is_some_and(|t| {
-                    let t = t.to_ascii_lowercase();
-                    t.contains(word)
-                });
-            if purge {
-                out.push(format!(
-                    "reset step `{}`: purging is refused (kind {}: {} would drop the records)",
-                    s.name,
-                    kind.name(),
-                    action
-                ));
-            }
-        }
     }
     if kind == Kind::PubSub {
         out.extend(crate::targets::pubsub::rule_errors(def));

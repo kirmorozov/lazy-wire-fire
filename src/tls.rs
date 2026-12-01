@@ -79,10 +79,17 @@ impl TlsSpec {
                 .collect(),
             Some(_) => bail!("tls.ca must be a path or a list of paths"),
         };
+        // A `ca` may be written as a `file://` URL, the one way the setup names a file; a bare
+        // path is taken as it is. A CA is not a credential, so it is not confined to
+        // `LAZYWF_SECRET_DIRS`: only its spelling is checked here.
         let ca = ca
             .into_iter()
-            .map(|c| c.strip_prefix("file:").map(str::to_string).unwrap_or(c))
-            .collect::<Vec<_>>();
+            .map(|c| match crate::secrets::file_url_path(&c) {
+                Ok(Some(path)) => Ok(path),
+                Ok(None) => Ok(c),
+                Err(e) => Err(e).with_context(|| format!("tls.ca `{c}`")),
+            })
+            .collect::<Result<Vec<_>>>()?;
         let mut mode = mode(m)?;
         if mode == Mode::Auto && !ca.is_empty() {
             mode = Mode::VerifyFull;

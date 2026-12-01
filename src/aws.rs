@@ -35,12 +35,29 @@ use crate::response::Expect;
 use crate::secrets;
 use crate::target::Item;
 
-/// The target's references (`access_key_ref`, `secret_key_ref`, `session_token_ref`).
+/// The target's references (`access_key_ref`, `secret_key_ref`, `session_token_ref`), parsed once
+/// when the target loads: what they must be is settled then, and the hot path only reads.
 #[derive(Clone, PartialEq, Eq)]
 pub struct Refs {
-    pub access_key: String,
-    pub secret_key: String,
-    pub session_token: Option<String>,
+    pub access_key: secrets::Reference,
+    pub secret_key: secrets::Reference,
+    pub session_token: Option<secrets::Reference>,
+}
+
+impl Refs {
+    /// The three references of a target's `vars`, parsed. A value that is not a reference, or is
+    /// one that does not parse, is refused here as it is at load: `from_row` checks the same
+    /// values, so the two never disagree about what is valid.
+    pub fn new(access_key: &str, secret_key: &str, session_token: Option<&str>) -> Result<Refs> {
+        let reference = |k: &str, v: &str| secrets::parse_reference(&format!("vars.{k}"), v);
+        Ok(Refs {
+            access_key: reference("access_key_ref", access_key)?,
+            secret_key: reference("secret_key_ref", secret_key)?,
+            session_token: session_token
+                .map(|t| reference("session_token_ref", t))
+                .transpose()?,
+        })
+    }
 }
 
 impl std::fmt::Debug for Refs {
@@ -59,15 +76,10 @@ impl std::fmt::Debug for Refs {
 impl Refs {
     /// The credentials the references name, read now.
     fn resolve(&self) -> Result<Credentials> {
-        let session_token = self
-            .session_token
-            .as_deref()
-            .map(|t| secrets::resolve_reference("session_token_ref", t))
-            .transpose()?;
         Ok(Credentials::new(
-            secrets::resolve_reference("access_key_ref", &self.access_key)?,
-            secrets::resolve_reference("secret_key_ref", &self.secret_key)?,
-            session_token,
+            self.access_key.read()?,
+            self.secret_key.read()?,
+            self.session_token.as_ref().map(|t| t.read()).transpose()?,
             None,
             "lazywf-references",
         ))
@@ -92,9 +104,7 @@ pub fn check_refs(vars: &Map<String, Value>) -> Result<()> {
     for k in ["access_key_ref", "secret_key_ref", "session_token_ref"] {
         if let Some(v) = crate::target::var(vars, k) {
             if !crate::secrets::is_reference(v) {
-                bail!(
-                    "`vars.{k}` must be a reference (`env:NAME` or `file:/path`), never a literal"
-                );
+                return Err(crate::secrets::not_reference(&format!("`vars.{k}`"), v));
             }
         }
     }
@@ -918,13 +928,19 @@ mod debug_tests {
     #[test]
     fn debug_masks_the_secret_key_and_the_session_token() {
         let refs = Refs {
-            access_key: "env:AK-NAME".into(),
-            secret_key: "SK-LITERAL-5".into(),
-            session_token: Some("ST-LITERAL-6".into()),
+            access_key: secrets::Reference::Env {
+                name: "AK-NAME".into(),
+            },
+            secret_key: secrets::Reference::File {
+                path: "/run/secrets/SK-LITERAL-5".into(),
+            },
+            session_token: Some(secrets::Reference::File {
+                path: "/run/secrets/ST-LITERAL-6".into(),
+            }),
         };
         let shown = format!("{refs:?}");
         assert!(!shown.contains("SK-LITERAL-5"), "{shown}");
         assert!(!shown.contains("ST-LITERAL-6"), "{shown}");
-        assert!(shown.contains("env:AK-NAME"), "{shown}");
+        assert!(shown.contains("env://AK-NAME"), "{shown}");
     }
 }

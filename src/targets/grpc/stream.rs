@@ -201,10 +201,10 @@ pub(crate) struct Shared {
     /// `src/tls.rs`, as for every other kind.
     uri: String,
     connector: tls::Connector,
-    /// The bearer token *reference* of `vars.token` (`None`: no `authorization` metadata),
-    /// resolved when a stream is opened: a rotated file is picked up at the next reconnect,
-    /// and the value itself is never kept.
-    token: Option<String>,
+    /// The bearer token *reference* of `vars.token`, parsed with the target (`None`: no
+    /// `authorization` metadata), read when a stream is opened: a rotated file is picked up at
+    /// the next reconnect, and the value itself is never kept.
+    token: Option<secrets::Reference>,
     /// The codec `vars.compression` names, or `None` for `auto`, which walks [`LADDER`].
     ask: Option<Codec>,
     /// The size a message has to reach before compressing it pays.
@@ -228,7 +228,7 @@ pub(crate) struct Endpoint0 {
     pub(crate) host: String,
     pub(crate) port: u16,
     pub(crate) connector: tls::Connector,
-    pub(crate) token: Option<String>,
+    pub(crate) token: Option<secrets::Reference>,
     pub(crate) compression: Option<Codec>,
     pub(crate) min_bytes: usize,
     pub(crate) max_message_bytes: usize,
@@ -982,11 +982,13 @@ async fn establish(shared: Arc<Shared>, id: u64) -> Result<Arc<Live>, Failure> {
 
     let mut request = TonicRequest::new(ReceiverStream::new(rx));
     if let Some(reference) = &shared.token {
-        // `resolve`, not `read_bytes`: `vars.token` is text and may be either reference form
-        // (`env:NAME` or `file:/path`), which is exactly what `check` accepted at load; only
-        // the descriptor set is bytes. Read at open, so a rotation is picked up by the next
-        // stream, and the failure quotes the variable's name or the path, never the value.
-        let value = secrets::resolve(reference)
+        // `read`, not `read_bytes`: `vars.token` is text and may be either reference form
+        // (`env://NAME` or `file:///absolute/path`), which is exactly what `check` accepted at
+        // load; only the descriptor set is bytes. Read at open, so a rotation is picked up by
+        // the next stream, and the failure quotes the variable's name or the path, never the
+        // value.
+        let value = reference
+            .read()
             .map_err(|e| wire::moment(format!("reading `vars.token`: {e:#}")))?;
         let value = format!("Bearer {}", value.trim_end_matches(['\r', '\n']));
         // Sensitive: the value is never to appear in a debug of the map, the log or a panic.

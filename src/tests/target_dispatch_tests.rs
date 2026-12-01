@@ -46,7 +46,7 @@ fn smtp() -> Arc<Target> {
 /// `vars` with a credential: the secret fields hold a reference, never the secret.
 fn cred_vars() -> &'static str {
     std::env::set_var("LWF_TEST_TARGET_PW", "p");
-    r#"{"username":"u","password":"env:LWF_TEST_TARGET_PW"}"#
+    r#"{"username":"u","password":"env://LWF_TEST_TARGET_PW"}"#
 }
 
 fn amqp() -> Arc<Target> {
@@ -304,7 +304,7 @@ async fn the_batch_front_of_a_transport_the_kind_does_not_speak_names_the_kind()
     std::fs::write(&desc, crate::targets::grpc::contract::DESCRIPTOR).unwrap();
     std::env::set_var("LAZYWF_SECRET_DIRS", &dir);
     let grpc_vars = format!(
-        r#"{{"descriptor_set":"file:{}","item_type":"lazywf.v1.Item"}}"#,
+        r#"{{"descriptor_set":"file://{}","item_type":"lazywf.v1.Item"}}"#,
         desc.display()
     );
     let cases = [
@@ -381,7 +381,7 @@ async fn the_size_a_batch_is_cut_to_follows_the_service_that_set_it() {
     std::env::set_var("LAZYWF_SECRET_DIRS", &dir);
     // The default of each kind: no `vars` raising it, no limit of its own to report.
     let grpc_default = format!(
-        r#"{{"descriptor_set":"file:{}","item_type":"lazywf.v1.Item"}}"#,
+        r#"{{"descriptor_set":"file://{}","item_type":"lazywf.v1.Item"}}"#,
         desc.display()
     );
     let grpc = target(
@@ -395,7 +395,7 @@ async fn the_size_a_batch_is_cut_to_follows_the_service_that_set_it() {
         "the kind's own maximum"
     );
     let grpc_big = format!(
-        r#"{{"descriptor_set":"file:{}","item_type":"lazywf.v1.Item","max_message_bytes":8388608}}"#,
+        r#"{{"descriptor_set":"file://{}","item_type":"lazywf.v1.Item","max_message_bytes":8388608}}"#,
         desc.display()
     );
     assert_eq!(
@@ -484,7 +484,7 @@ async fn credentials_that_are_empty_are_refused_before_the_signed_send() {
     let t = target(
         "sqs",
         "aws-sqs://eu-west-1/123456789012/orders?endpoint=http://127.0.0.1:34561",
-        r#"{"access_key_ref":"env:LWF_TEST_AWS_EMPTY_AK","secret_key_ref":"env:LWF_TEST_AWS_EMPTY_SK"}"#,
+        r#"{"access_key_ref":"env://LWF_TEST_AWS_EMPTY_AK","secret_key_ref":"env://LWF_TEST_AWS_EMPTY_SK"}"#,
     );
     let req = RawRequest::parse("POST / HTTP/1.1\n\n{}").unwrap().unwrap();
     let e = match t.prepare(req, "", "sqs.eu-west-1.amazonaws.com").await {

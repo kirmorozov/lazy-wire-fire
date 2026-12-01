@@ -18,7 +18,7 @@ fn raw(endpoints: &str, tls: Option<&str>, vars: &str) -> RawTarget {
     }
 }
 
-const CREDS: &str = r#"{"sasl": "scram-sha-256", "username": "env:LWF_TEST_KAFKA_USER", "password": "env:LWF_TEST_KAFKA_PW"}"#;
+const CREDS: &str = r#"{"sasl": "scram-sha-256", "username": "env://LWF_TEST_KAFKA_USER", "password": "env://LWF_TEST_KAFKA_PW"}"#;
 
 #[test]
 fn endpoints() {
@@ -107,7 +107,7 @@ fn sasl_forms() {
     let mut v = Map::new();
     v.insert("sasl".into(), json!("plain"));
     v.insert("username".into(), json!("lwf-user"));
-    v.insert("password".into(), json!("env:P"));
+    v.insert("password".into(), json!("env://P"));
     assert!(sasl_of(&v).unwrap().is_some());
     v.insert("password".into(), json!("literal"));
     assert!(sasl_of(&v).is_err());
@@ -388,13 +388,13 @@ fn from_row_checks() {
     assert!(TargetDef::from_row(&raw(
         "kafka://broker/orders",
         None,
-        r#"{"username": "env:U", "password": "env:P"}"#
+        r#"{"username": "env://U", "password": "env://P"}"#
     ))
     .is_err());
     assert!(TargetDef::from_row(&raw(
         "kafka://broker/orders",
         None,
-        r#"{"sasl": "plain", "username": "env:U", "password": "literal"}"#
+        r#"{"sasl": "plain", "username": "env://U", "password": "literal"}"#
     ))
     .is_err());
     // The URL forms refuse userinfo and query strings.

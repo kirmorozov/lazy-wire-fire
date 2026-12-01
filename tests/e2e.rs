@@ -789,7 +789,7 @@ async fn redis_rules(
         .await
         .unwrap();
 
-    let mut vars = json!({"password": format!("env:{pw_var}"), "prefix": "app_"});
+    let mut vars = json!({"password": format!("env://{pw_var}"), "prefix": "app_"});
     if let Some(u) = username {
         vars["username"] = json!(u);
     }
@@ -924,7 +924,7 @@ async fn redis_an_expect_the_reply_will_not_vouch_for_is_refused_alone() {
         "redis",
         endpoint,
         Some("text = 'OK'"),
-        &json!({"password": "env:LWF_TEST_RWD_PW"}).to_string(),
+        &json!({"password": "env://LWF_TEST_RWD_PW"}).to_string(),
     )
     .await;
     db.exec_params(
@@ -1045,7 +1045,7 @@ async fn redis_a_reply_the_expect_cannot_be_answered_for_waits_and_lands() {
             "text IS NULL OR text REGEXP '^[A-Z0-9]+$' \
              OR '' NOT REGEXP COALESCE(NULLIF(JSON_UNQUOTE(text), ''), '^$')",
         ),
-        &json!({"password": "env:LWF_TEST_RWE_PW"}).to_string(),
+        &json!({"password": "env://LWF_TEST_RWE_PW"}).to_string(),
     )
     .await;
     db.exec_params(
@@ -1285,7 +1285,7 @@ async fn redis_stream_target() {
     let t = Duration::from_secs(3);
     direct.command(&[b"FLUSHDB".to_vec()], t).await.unwrap();
 
-    let vars = json!({"password": format!("env:{pw_var}")});
+    let vars = json!({"password": format!("env://{pw_var}")});
     db.target(
         "stream",
         "redis",
@@ -1504,7 +1504,7 @@ async fn s3_target() {
         "",
         Some("status IN (200, 204)"),
         &json!({"bucket": bucket, "region": "us-east-1", "endpoint": "http://127.0.0.1:34070", "path_style": true,
-                "access_key_ref": "env:LWF_TEST_S3_AK", "secret_key_ref": "env:LWF_TEST_S3_SK"})
+                "access_key_ref": "env://LWF_TEST_S3_AK", "secret_key_ref": "env://LWF_TEST_S3_SK"})
         .to_string(),
     )
     .await;
@@ -3153,7 +3153,7 @@ async fn targets_add_their_authentication() {
     std::fs::write(&secret, "s3cret\n").unwrap();
     // `file:` references must lie in a secret directory.
     std::env::set_var("LAZYWF_SECRET_DIRS", dir.display().to_string());
-    let file_ref = format!("file:{}", secret.display());
+    let file_ref = format!("file://{}", secret.display());
     let url = format!("{}/base", mock.url());
     db.target(
         "basic",
@@ -3168,7 +3168,7 @@ async fn targets_add_their_authentication() {
         "http.bearer",
         &url,
         None,
-        r#"{"token": "env:LWF_TEST_TOKEN"}"#,
+        r#"{"token": "env://LWF_TEST_TOKEN"}"#,
     )
     .await;
     db.target(
@@ -3177,7 +3177,7 @@ async fn targets_add_their_authentication() {
         &url,
         None,
         // The secret fields of the http kinds are references only.
-        r#"{"header": "X-Api-Key", "value": "env:LWF_TEST_HEADER_KEY", "note": "visible"}"#,
+        r#"{"header": "X-Api-Key", "value": "env://LWF_TEST_HEADER_KEY", "note": "visible"}"#,
     )
     .await;
     for t in ["basic", "bearer", "header"] {
@@ -3262,7 +3262,7 @@ async fn webhooks_signed_and_verified_by_the_receiver() {
         "http",
         &mock.url(),
         None,
-        r#"{"sign": "standard", "sign_secret_ref": "env:LWF_E2E_SIGN_STD"}"#,
+        r#"{"sign": "standard", "sign_secret_ref": "env://LWF_E2E_SIGN_STD"}"#,
     )
     .await;
     db.target(
@@ -3270,7 +3270,7 @@ async fn webhooks_signed_and_verified_by_the_receiver() {
         "http",
         &mock.url(),
         None,
-        r#"{"sign": "hmac", "sign_secret_ref": "env:LWF_E2E_SIGN_HMAC"}"#,
+        r#"{"sign": "hmac", "sign_secret_ref": "env://LWF_E2E_SIGN_HMAC"}"#,
     )
     .await;
     db.target(
@@ -3278,7 +3278,7 @@ async fn webhooks_signed_and_verified_by_the_receiver() {
         "http",
         &mock.url(),
         None,
-        r#"{"sign": "standard", "sign_secret_ref": "env:LWF_E2E_SIGN_WRONG"}"#,
+        r#"{"sign": "standard", "sign_secret_ref": "env://LWF_E2E_SIGN_WRONG"}"#,
     )
     .await;
     for (rule, target, path) in [
@@ -3628,7 +3628,7 @@ async fn search_elasticsearch8() {
             url,
             tls: Some(json!({"mode": "verify-ca", "ca": ca}).to_string()),
             kind: "http.basic",
-            vars: json!({"username": "elastic", "password": "env:LWF_TEST_ES_PW"}),
+            vars: json!({"username": "elastic", "password": "env://LWF_TEST_ES_PW"}),
             auth: Some("Basic ZWxhc3RpYzplbGFzdGljcHc=".into()),
             scroll: true,
         },
@@ -3761,7 +3761,7 @@ async fn sql_targets() {
         "mysql",
         &format!("{my_host}/lwf_sqlsink"),
         Some("affected_rows != 0"),
-        r#"{"username": "root", "password": "env:LWF_TEST_MY_PW"}"#,
+        r#"{"username": "root", "password": "env://LWF_TEST_MY_PW"}"#,
     )
     .await;
     std::env::set_var("LWF_TEST_MY_PW", "root");
@@ -3792,7 +3792,7 @@ async fn sql_targets() {
                 "pgsql",
                 "127.0.0.1:34432/sink",
                 None,
-                r#"{"username": "postgres", "password": "env:LWF_TEST_PG_PW"}"#,
+                r#"{"username": "postgres", "password": "env://LWF_TEST_PG_PW"}"#,
             )
             .await;
             db.exec_params(
@@ -3906,7 +3906,7 @@ async fn sql_target_one_statement() {
         "mysql",
         &my_host,
         None,
-        &json!({"username": user, "password": "env:LWF_TEST_ONE_PW"}).to_string(),
+        &json!({"username": user, "password": "env://LWF_TEST_ONE_PW"}).to_string(),
     )
     .await;
     // Rule, template: one per case. Each rule fires per key, on every customer.
@@ -4522,7 +4522,7 @@ async fn pg_target_stray_listing_reads_typed_rows() {
         "pgsql",
         "127.0.0.1:34432/sink",
         None,
-        r#"{"username": "postgres", "password": "env:LWF_TEST_PG_PW"}"#,
+        r#"{"username": "postgres", "password": "env://LWF_TEST_PG_PW"}"#,
     )
     .await;
     let steps = json!([
@@ -4644,7 +4644,7 @@ async fn pg_target_a_listing_that_renders_nothing_costs_a_retry() {
         "pgsql",
         "127.0.0.1:34432/sink",
         None,
-        r#"{"username": "postgres", "password": "env:LWF_TEST_PG_PW"}"#,
+        r#"{"username": "postgres", "password": "env://LWF_TEST_PG_PW"}"#,
     )
     .await;
     let stray = |list: &str| {
@@ -4786,7 +4786,7 @@ async fn pg_target_a_refused_listing_names_its_sqlstate_in_last_error() {
         "pgsql",
         "127.0.0.1:34432/sink",
         None,
-        r#"{"username": "postgres", "password": "env:LWF_TEST_PG_PW"}"#,
+        r#"{"username": "postgres", "password": "env://LWF_TEST_PG_PW"}"#,
     )
     .await;
     let steps = json!([
@@ -5058,8 +5058,8 @@ impl Sqs {
 fn sqs_creds() -> String {
     std::env::set_var("LWF_TEST_SQS_AK", "lazywf");
     std::env::set_var("LWF_TEST_SQS_SK", "lazywfsecret");
-    json!({"access_key_ref": "env:LWF_TEST_SQS_AK",
-           "secret_key_ref": "env:LWF_TEST_SQS_SK"})
+    json!({"access_key_ref": "env://LWF_TEST_SQS_AK",
+           "secret_key_ref": "env://LWF_TEST_SQS_SK"})
     .to_string()
 }
 
@@ -5243,6 +5243,71 @@ async fn sqs_batch_with_one_bad_entry_retries_only_that_key() {
     sqs.delete(&url).await;
 }
 
+/// The `once` reset step that purges the queue (`PurgeQueue`) loads and runs (the owner's
+/// ruling of 2026-11-29; the WARN at load says what it costs): the messages the queue held
+/// before the engine ever started — not only this rule's — are gone once the reset is done.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn sqs_reset_once_purge_queue_step_empties_the_queue() {
+    let root = need_db!();
+    let sqs = Sqs::new(&need_sqs!());
+    let db = Db::fresh(&root, "sqs_purge").await;
+    let url = sqs
+        .create(&format!("lwf_purge_{}", common::run_suffix()), false)
+        .await;
+    // Two messages that are nobody's rule's: the purge has to drop them too.
+    for body in ["before-1", "before-2"] {
+        sqs.call("SendMessage", json!({"QueueUrl": url, "MessageBody": body}))
+            .await;
+    }
+    assert_eq!(sqs.count(&url).await, 2, "the queue holds the two messages");
+    db.exec("CREATE TABLE customers (id INT PRIMARY KEY, name VARCHAR(50), rev INT NULL)")
+        .await;
+    tables(&db).await;
+    // `status = 200`: the answer check of the target, kept to the status because `PurgeQueue`
+    // answers with an empty JSON object — a check on the body could match no message id.
+    db.target(
+        "purge",
+        "sqs",
+        &sqs.target(&url),
+        Some("status = 200"),
+        &sqs_creds(),
+    )
+    .await;
+    let step_tpl = format!(
+        "POST / HTTP/1.1\nX-Amz-Target: AmazonSQS.PurgeQueue\nContent-Type: application/x-amz-json-1.0\n\n{}",
+        json!({"QueueUrl": url})
+    );
+    let steps = json!([{"once": true, "template": step_tpl}]).to_string();
+    db.exec_params(
+        "INSERT INTO lazy_wire_fire_rule (name, target, fire_per, batch_max_keys, selects, template, reset_steps, debounce_ms) \
+         VALUES ('purge', 'purge', 'batch', 10, ?, ?, ?, 100)",
+        (
+            "SELECT c.id AS _key, c.id, c.name FROM customers c WHERE c.id IN (:keys)",
+            SQS_STANDARD,
+            steps,
+        ),
+    )
+    .await;
+    db.trigger("purge", "customers", Some("{{new.id}}"), None)
+        .await;
+    let inst = Instance::ready(config(&db, &[])).await;
+    // The first-start reset runs the step: once the reset is done, the purge has happened.
+    wait_for(Duration::from_secs(20), "the purge step", || async {
+        db.status("purge")
+            .await
+            .filter(|s| s.2.starts_with("done"))
+            .map(|_| ())
+    })
+    .await;
+    assert_eq!(
+        sqs.count(&url).await,
+        0,
+        "PurgeQueue dropped every message in the queue, not only the rule's"
+    );
+    inst.stop().await;
+    sqs.delete(&url).await;
+}
+
 // ---------------------------------------------------------------------------------------------
 // `lambda` targets, against an in-process Invoke stand-in (`Mock` in tests/common). The stand-in
 // answers the Invoke path with the status, `X-Amz-Function-Error` and body each test scripts, and
@@ -5258,8 +5323,8 @@ const LAMBDA_SELECTS: &str =
 fn lambda_creds() -> String {
     std::env::set_var("LWF_TEST_LAMBDA_AK", "lazywf");
     std::env::set_var("LWF_TEST_LAMBDA_SK", "lazywfsecret");
-    json!({"access_key_ref": "env:LWF_TEST_LAMBDA_AK",
-           "secret_key_ref": "env:LWF_TEST_LAMBDA_SK"})
+    json!({"access_key_ref": "env://LWF_TEST_LAMBDA_AK",
+           "secret_key_ref": "env://LWF_TEST_LAMBDA_SK"})
     .to_string()
 }
 
@@ -5659,6 +5724,46 @@ impl Kinesis {
         );
     }
 
+    /// True once the store no longer knows the stream: `DescribeStreamSummary` answers
+    /// `ResourceNotFoundException` once a delete settled (kinesis-mock follows AWS here).
+    /// `call` cannot ask: its 200 assert would panic on the not-found answer.
+    async fn stream_gone(&self, name: &str) -> bool {
+        let mut req = lazy_wire_fire::http::RawRequest {
+            method: "POST".into(),
+            target: "/".into(),
+            headers: Vec::new(),
+            body: json!({"StreamName": name}).to_string().into_bytes(),
+        };
+        req.set_header("Host", self.root.trim_start_matches("http://").to_string());
+        req.set_header("Content-Type", "application/x-amz-json-1.1".into());
+        req.set_header(
+            "X-Amz-Target",
+            "Kinesis_20131202.DescribeStreamSummary".into(),
+        );
+        req.set_header("X-Amz-Date", "20260101T000000Z".into());
+        req.set_header(
+            "Authorization",
+            "AWS4-HMAC-SHA256 Credential=lazywf/20260101/us-east-1/kinesis/aws4_request, SignedHeaders=host;x-amz-date, Signature=00".into(),
+        );
+        let resp = self
+            .client
+            .send(&req, Duration::from_secs(5))
+            .await
+            .unwrap();
+        if resp.status == 200 {
+            // kinesis-mock may linger in `DELETING` before the store forgets the stream; that
+            // state is itself proof the delete ran — nothing else deletes a stream here.
+            return resp.body_snippet().contains("\"DELETING\"");
+        }
+        assert!(
+            resp.status == 400 && resp.body_snippet().contains("ResourceNotFoundException"),
+            "DescribeStreamSummary({name}): {} {}",
+            resp.status,
+            resp.body_snippet()
+        );
+        true
+    }
+
     /// Every record of the stream, shard by shard, in the order they were put: the partition
     /// key and the decoded `Data`.
     async fn records(&self, stream: &str) -> Vec<(String, Vec<u8>)> {
@@ -5703,8 +5808,8 @@ impl Kinesis {
 fn kinesis_creds() -> String {
     std::env::set_var("LWF_TEST_KINESIS_AK", "lazywf");
     std::env::set_var("LWF_TEST_KINESIS_SK", "lazywfsecret");
-    json!({"access_key_ref": "env:LWF_TEST_KINESIS_AK",
-           "secret_key_ref": "env:LWF_TEST_KINESIS_SK"})
+    json!({"access_key_ref": "env://LWF_TEST_KINESIS_AK",
+           "secret_key_ref": "env://LWF_TEST_KINESIS_SK"})
     .to_string()
 }
 
@@ -5839,6 +5944,66 @@ async fn kinesis_delete_arrives_as_op_delete() {
     assert!(upserts.iter().all(|(k, _)| k == "1" || k == "2"));
     inst.stop().await;
     kin.delete_stream(&stream).await;
+}
+
+/// The `once` reset step that deletes the stream (`DeleteStream`) loads and runs (the owner's
+/// ruling of 2026-11-29; the WARN at load says what it costs): on kinesis-mock the stream is
+/// gone once the reset is done. The run-suffixed name is what keeps a failed run's leftover
+/// from breaking the next one, as for every store resource here.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn kinesis_reset_once_delete_stream_step_removes_the_stream() {
+    let root = need_db!();
+    let endpoint = need_kinesis!();
+    let kin = Kinesis::new(&endpoint);
+    let stream = format!("lwf_kin_purge_{}", common::run_suffix());
+    kin.create_stream(&stream).await;
+    let db = Db::fresh(&root, "kin_purge").await;
+    db.exec("CREATE TABLE customers (id INT PRIMARY KEY, name VARCHAR(50), active TINYINT NOT NULL DEFAULT 1)")
+        .await;
+    tables(&db).await;
+    // `status IN (200, 202)`: AWS answers `DeleteStream` with a 202 and no body (kinesis-mock
+    // follows it), so the target's answer check is kept to the status alone.
+    db.target(
+        "purge",
+        "kinesis",
+        &format!("aws-kinesis://us-east-1/{stream}?endpoint={endpoint}"),
+        Some("status IN (200, 202)"),
+        &kinesis_creds(),
+    )
+    .await;
+    let step_tpl = format!(
+        "POST / HTTP/1.1\nX-Amz-Target: Kinesis_20131202.DeleteStream\nContent-Type: application/x-amz-json-1.1\n\n{}",
+        json!({"StreamName": stream})
+    );
+    let steps = json!([{"once": true, "template": step_tpl}]).to_string();
+    db.exec_params(
+        "INSERT INTO lazy_wire_fire_rule (name, target, fire_per, batch_max_keys, selects, template, reset_steps, debounce_ms) \
+         VALUES ('purge', 'purge', 'batch', 500, ?, ?, ?, 100)",
+        (
+            "SELECT c.id AS _key, c.id, c.name FROM customers c WHERE c.id IN (:keys)",
+            KINESIS_PUT,
+            steps,
+        ),
+    )
+    .await;
+    db.trigger("purge", "customers", Some("{{new.id}}"), None)
+        .await;
+    let inst = Instance::ready(config(&db, &[])).await;
+    // The first-start reset runs the step.
+    wait_for(Duration::from_secs(20), "the delete step", || async {
+        db.status("purge")
+            .await
+            .filter(|s| s.2.starts_with("done"))
+            .map(|_| ())
+    })
+    .await;
+    // And it really ran: the store no longer knows the stream. There is nothing to clean up
+    // after the test — the step deleted the stream itself.
+    wait_for(Duration::from_secs(30), "the stream gone", || async {
+        kin.stream_gone(&stream).await.then_some(())
+    })
+    .await;
+    inst.stop().await;
 }
 
 // ——— the verdict of one record of a `PutRecords` answer ————————————————————————————
@@ -6610,7 +6775,7 @@ fn amqp_envelope(exchange: &str) -> String {
 /// secret-bearing field never holds the secret itself.
 fn amqp_vars() -> String {
     std::env::set_var("LWF_TEST_AMQP_PW", "lwftest");
-    json!({"username": "lwftest", "password": "env:LWF_TEST_AMQP_PW"}).to_string()
+    json!({"username": "lwftest", "password": "env://LWF_TEST_AMQP_PW"}).to_string()
 }
 
 /// The `amqp` kind as a message producer: one persistent JSON message per changed key on a bound
@@ -9235,7 +9400,7 @@ async fn sb_arrived(sb: &Sbus, queue: &str, n: usize) -> Vec<SbMsg> {
 /// kind's own vars demand them (`vars.password` by reference only).
 async fn sb_target(db: &Db, broker: &str, queue: &str, extra_vars: Value) {
     std::env::set_var(SB_PW_VAR, "lwftest");
-    let mut vars = json!({"username": "lwftest", "password": format!("env:{SB_PW_VAR}")});
+    let mut vars = json!({"username": "lwftest", "password": format!("env://{SB_PW_VAR}")});
     if let Some(extra) = extra_vars.as_object() {
         vars.as_object_mut().unwrap().extend(extra.clone());
     }
@@ -10787,7 +10952,7 @@ fn rabbitmq_stream_broker() -> Option<String> {
 /// The stream account of the compose broker (same user as the amqp tests).
 fn rabbitmq_stream_vars() -> String {
     std::env::set_var("LWF_TEST_RMQS_PW", "lwftest");
-    json!({"username": "lwftest", "password": "env:LWF_TEST_RMQS_PW"}).to_string()
+    json!({"username": "lwftest", "password": "env://LWF_TEST_RMQS_PW"}).to_string()
 }
 
 /// The (host, port) of the stream endpoint (the default port when the value has none).
@@ -12234,7 +12399,7 @@ async fn allowed_hosts_unset_denies_every_target() {
     inst.stop().await;
 }
 
-/// An http endpoint whose URL is a secret (`env:NAME` / `file:/path`): the incoming webhook of a
+/// An http endpoint whose URL is a secret (`env://NAME` / `file:///path`): the incoming webhook of a
 /// business app, where everything below the host *is* the credential. The URL is resolved on every
 /// request, so a rotated file applies without a reload; the template context, the log and
 /// `last_error` see the origin only; the request line calls the webhook exactly as the file gives
@@ -12264,7 +12429,7 @@ async fn a_secret_endpoint_calls_the_webhook_exactly_as_given() {
     db.target(
         "hook",
         "http",
-        &format!("file:{}", hook.display()),
+        &format!("file://{}", hook.display()),
         None,
         "{}",
     )
@@ -12554,8 +12719,8 @@ impl Moto {
 fn eventbridge_creds() -> String {
     std::env::set_var("LWF_TEST_EVENTBRIDGE_AK", "lazywf");
     std::env::set_var("LWF_TEST_EVENTBRIDGE_SK", "lazywfsecret");
-    json!({"access_key_ref": "env:LWF_TEST_EVENTBRIDGE_AK",
-           "secret_key_ref": "env:LWF_TEST_EVENTBRIDGE_SK"})
+    json!({"access_key_ref": "env://LWF_TEST_EVENTBRIDGE_AK",
+           "secret_key_ref": "env://LWF_TEST_EVENTBRIDGE_SK"})
     .to_string()
 }
 
@@ -12840,8 +13005,8 @@ impl Moto {
 fn sns_vars(extra: Option<(&str, Value)>) -> String {
     std::env::set_var("LWF_TEST_SNS_AK", "lazywf");
     std::env::set_var("LWF_TEST_SNS_SK", "lazywfsecret");
-    let mut vars = json!({"access_key_ref": "env:LWF_TEST_SNS_AK",
-                          "secret_key_ref": "env:LWF_TEST_SNS_SK"});
+    let mut vars = json!({"access_key_ref": "env://LWF_TEST_SNS_AK",
+                          "secret_key_ref": "env://LWF_TEST_SNS_SK"});
     if let Some((k, v)) = extra {
         vars.as_object_mut().unwrap().insert(k.into(), v);
     }

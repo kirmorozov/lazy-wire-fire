@@ -47,7 +47,9 @@ async fn a_fresh_cache_answers_without_touching_the_service() {
 async fn a_key_that_is_not_json_is_refused_by_name() {
     let _env = crate::secrets::ENV_LOCK.lock().await;
     std::env::set_var("LWF_TEST_GCP_KEY_NOT_JSON", "this is not JSON at all");
-    let auth = Auth::new(Source::Key("env:LWF_TEST_GCP_KEY_NOT_JSON".into()));
+    let auth = Auth::new(Source::Key(
+        "env://LWF_TEST_GCP_KEY_NOT_JSON".parse().unwrap(),
+    ));
     let e = auth.token().await.unwrap_err();
     assert!(
         format!("{e:#}").contains("the Google service-account key is not JSON"),
@@ -65,14 +67,16 @@ async fn a_json_that_is_not_a_service_account_key_says_so() {
         "LWF_TEST_GCP_KEY_NO_FIELDS",
         r#"{"type": "authorized_user"}"#,
     );
-    let auth = Auth::new(Source::Key("env:LWF_TEST_GCP_KEY_NO_FIELDS".into()));
+    let auth = Auth::new(Source::Key(
+        "env://LWF_TEST_GCP_KEY_NO_FIELDS".parse().unwrap(),
+    ));
     let e = auth.token().await.unwrap_err();
     assert!(
         format!("{e:#}").contains("Google service-account credentials:"),
         "{e:#}"
     );
     let scoped = Auth::with_scopes(
-        Source::Key("env:LWF_TEST_GCP_KEY_NO_FIELDS".into()),
+        Source::Key("env://LWF_TEST_GCP_KEY_NO_FIELDS".parse().unwrap()),
         vec!["https://www.googleapis.com/auth/pubsub".into()],
     );
     let e = scoped.token().await.unwrap_err();

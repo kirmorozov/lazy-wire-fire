@@ -257,7 +257,7 @@ fn specs() {
         TlsSpec::parse(Some("")).unwrap().effective(true),
         Mode::VerifyFull
     );
-    let j = TlsSpec::parse(Some(r#"{"ca": "file:/x.pem", "server_name": "es"}"#)).unwrap();
+    let j = TlsSpec::parse(Some(r#"{"ca": "file:///x.pem", "server_name": "es"}"#)).unwrap();
     assert_eq!(j.mode, Mode::VerifyFull);
     assert_eq!(j.ca, vec!["/x.pem".to_string()]);
     assert_eq!(j.server_name.as_deref(), Some("es"));

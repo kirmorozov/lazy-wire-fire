@@ -2522,6 +2522,30 @@ impl Engine {
                     }
                 }
             }
+            // A purge-like `once` step loads (the owner's ruling of 2026-11-29), and each one
+            // is said once: the same comparison the error arms above make against the stored
+            // rule, so a config poll that changed nothing does not repeat the line, while a
+            // new rule, an edit that moves the steps, and a disabled rule read again all say
+            // it. `PurgeWarn::log` names the rule, the step, the kind, the action and the cost.
+            let warns = rule
+                .target
+                .as_ref()
+                .map(|t| crate::rule::purge_warnings(&rule.def, &t.def))
+                .unwrap_or_default();
+            let changed = self.rules.get(&name).is_none_or(|s| {
+                let old = s
+                    .rule
+                    .target
+                    .as_ref()
+                    .map(|t| crate::rule::purge_warnings(&s.rule.def, &t.def))
+                    .unwrap_or_default();
+                old != warns
+            });
+            if changed {
+                for w in &warns {
+                    w.log(&name);
+                }
+            }
             if self.rules.contains_key(&name) {
                 self.update_rule(&name, rule);
             } else {

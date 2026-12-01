@@ -7,7 +7,7 @@ use super::*;
 #[tokio::test]
 async fn a_non_sql_transport_is_refused_by_name() {
     let transport = Transport::HttpSecret {
-        reference: "env:LWF_NO_SUCH_URL".into(),
+        reference: "env://LWF_NO_SUCH_URL".parse().unwrap(),
         clients: std::sync::Mutex::new(std::collections::HashMap::new()),
     };
     let pool = Pool::new("mysql://u:p@127.0.0.1:1/x");

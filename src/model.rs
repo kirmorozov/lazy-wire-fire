@@ -408,7 +408,7 @@ impl Kind {
     }
 
     /// The `vars` fields whose value is the target's password, token or key: since 0.3.0 they
-    /// accept an `env:` / `file:` reference only, and a literal is refused at load
+    /// accept an `env://` / `file://` reference only, and a literal is refused at load
     /// ([`TargetDef::from_row`]). The configuration rows are SQL: an INSERT grant must not be
     /// able to plant a credential that sits readable in the table. `username`, `client_id` and
     /// the header name are not secret and stay literals. The kinds' own `check` functions
@@ -523,12 +523,59 @@ pub(crate) fn refuse_vars(
     Ok(())
 }
 
+/// The two questions every text a target row carries is asked at load, before the kind's own
+/// checks: the removed `env:NAME` / `file:/path` forms are gone with no compatibility (owner's
+/// ruling of 2026-11-30), so an old value is a load error that names the field and the URL to
+/// write — `` `vars.token`: `env:HUB_TOKEN` is the old form; write `env://HUB_TOKEN` `` — and a
+/// value of a reference scheme must hold what that scheme takes, so a broken `file://host/x`
+/// never reaches a request. The value itself is never read here: confinement (the secret
+/// directories, `LAZYWF_*`) is decided where it is read, as it was.
+///
+/// A value that names no reference scheme is the literal it has always been: what a literal may
+/// be is each field's own business ([`crate::secrets::not_reference`]).
+fn check_setup_references(vars: &Map<String, Value>, endpoints: &[String]) -> Result<()> {
+    for (i, e) in endpoints.iter().enumerate() {
+        check_setup_reference(&format!("endpoints[{i}]"), e)?;
+    }
+    vars.iter()
+        .try_for_each(|(k, v)| check_setup_value(&format!("vars.{k}"), v))
+}
+
+/// [`check_setup_references`] one value down: an object or an array is walked, a string asked.
+fn check_setup_value(path: &str, v: &Value) -> Result<()> {
+    match v {
+        Value::String(s) => check_setup_reference(path, s),
+        Value::Array(items) => items
+            .iter()
+            .enumerate()
+            .try_for_each(|(i, x)| check_setup_value(&format!("{path}[{i}]"), x)),
+        Value::Object(map) => map
+            .iter()
+            .try_for_each(|(k, x)| check_setup_value(&format!("{path}.{k}"), x)),
+        _ => Ok(()),
+    }
+}
+
+fn check_setup_reference(path: &str, v: &str) -> Result<()> {
+    match crate::secrets::removed_form(v) {
+        Some(new) => bail!("`{path}`: `{v}` is the old form; write `{new}`"),
+        // `parse` says what to write; the path says which setting got it.
+        None => crate::secrets::parse(v)
+            .with_context(|| format!("`{path}`"))
+            .map(|_| ()),
+    }
+}
+
 impl TargetDef {
     pub fn from_row(r: &RawTarget) -> Result<TargetDef> {
         let kind = Kind::parse(r.kind.as_deref().unwrap_or("http"))?;
         let endpoints = list(r.endpoints.as_deref()).context("`endpoints`")?;
         let vars = json_object("vars", r.vars.as_deref())?;
-        // An endpoint that is a reference (`env:NAME` / `file:/path`) is for the plain http kinds:
+        // The two questions every text of the row is asked at load, before the kind's own checks:
+        // a value in a removed form names the field and the URL to write, and a value of a
+        // reference scheme must hold what that scheme takes.
+        check_setup_references(&vars, &endpoints)?;
+        // An endpoint that is a reference (`env://NAME` / `file:///path`) is for the plain http kinds:
         // there the URL itself can be the credential — the incoming webhook of Slack, Microsoft
         // Teams Workflows, Google Chat or Discord. Every other kind takes its address in plain
         // text and keeps its secrets in `vars`, so a reference there would only hide the address.
@@ -538,9 +585,9 @@ impl TargetDef {
                 Kind::Http | Kind::HttpBasic | Kind::HttpBearer | Kind::HttpHeader
             ) {
                 bail!(
-                    "`{e}`: an endpoint reference (`env:NAME` or `file:/path`) is for kind http, \
-                     http.basic, http.bearer and http.header; kind {} takes its address in plain \
-                     text and its credentials in `vars`",
+                    "`{e}`: an endpoint reference (`env://NAME` or `file:///absolute/path`) is for \
+                     kind http, http.basic, http.bearer and http.header; kind {} takes its address \
+                     in plain text and its credentials in `vars`",
                     kind.name()
                 );
             }
@@ -632,7 +679,7 @@ impl TargetDef {
             bail!("`endpoints` is empty");
         }
         // 0.3.0: the password- and token-bearing `vars` fields hold the target's credential,
-        // and a credential is never a literal in a SQL row — only an `env:` / `file:`
+        // and a credential is never a literal in a SQL row — only an `env://` / `file://`
         // reference. The kind checks above catch most of these first, with the same refusal.
         // An empty (or absent) value carries no secret and is not a credential to audit: `var`
         // reads empty as unset, so the loop sees only a non-empty value, which must be a
@@ -640,11 +687,10 @@ impl TargetDef {
         for k in kind.secret_ref_fields() {
             if let Some(v) = crate::target::var(&vars, k) {
                 if !crate::secrets::is_reference(v) {
-                    bail!(
-                        "`vars.{k}` of kind {} must be a reference (`env:NAME` or `file:/path`), \
-                         never a literal: it is the target's credential",
-                        kind.name()
-                    );
+                    return Err(crate::secrets::not_reference(
+                        &format!("`vars.{k}` of kind {}", kind.name()),
+                        v,
+                    ));
                 }
             }
         }

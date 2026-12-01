@@ -17,7 +17,7 @@ fn raw(endpoints: &str, tls: Option<&str>, vars: &str) -> RawTarget {
     }
 }
 
-const CREDS: &str = r#"{"username": "lwf", "password": "env:LWF_TEST_AMQP_PW"}"#;
+const CREDS: &str = r#"{"username": "lwf", "password": "env://LWF_TEST_AMQP_PW"}"#;
 
 #[test]
 fn rendered_form() {

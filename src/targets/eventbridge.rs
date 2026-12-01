@@ -10,10 +10,11 @@
 //! `PutEvents` answer becomes the items of a batch ([`entries_items`], [`eventbridge_verdict`]),
 //! the check of the rendered entries before the request goes out ([`eventbridge_entries_ok`]) and
 //! the URL its endpoint is written in ([`EventBridgeUrl`], with the two limits of one
-//! `PutEvents`). The purge-like `once` step is the one rule check that is not: it is refused for
-//! the four AWS kinds that can purge (a queue, a stream, an event bus, a topic) by the one
-//! segment in [`crate::rule::kind_errors`] that names them all, as the guards naming several
-//! kinds stay in [`crate::model`] — `sqs`, `kinesis` and `sns` share it and keep it there.
+//! `PutEvents`). The purge-like `once` step is the one rule check that is not: it loads, and the
+//! four AWS kinds that can purge (a queue, a stream, an event bus, a topic) share the one check,
+//! [`crate::rule::purge_warnings`], whose WARN the engine logs once per step at load — as the
+//! guards naming several kinds stay in [`crate::model`], `sqs`, `kinesis` and `sns` share it and
+//! keep it there.
 //!
 //! The rest of the send path is not here either, and that is deliberate. A rendered action is
 //! one `PutEvents` request: it goes out through the shared http-batch front of
@@ -67,9 +68,9 @@ pub fn check(endpoints: &[String], vars: &Map<String, Value>, kind: Kind) -> Res
 
 /// The `eventbridge` checks of a rule (from `kind_errors`): a batch is one `PutEvents`
 /// ([`EVENTBRIDGE_MAX_ENTRIES`] entries, [`EVENTBRIDGE_MAX_BYTES`]). The purge-like `once` step of
-/// these kinds is checked in [`crate::rule::kind_errors`], shared by the four AWS kinds that can
-/// purge (the tuple naming `DeleteEventBus` lives there, as the shared guards that name several
-/// kinds live in [`crate::model`]).
+/// these kinds is recognized in [`crate::rule::purge_warnings`], shared by the four AWS kinds that
+/// can purge (the tuple naming `DeleteEventBus` lives there, as the shared guards that name several
+/// kinds live in [`crate::model`]); the step loads and the WARN names it.
 pub fn rule_errors(def: &RuleDef) -> Vec<String> {
     let mut out = Vec::new();
     // One action is one PutEvents (`EVENTBRIDGE_MAX_ENTRIES` / `_MAX_BYTES`); the engine
@@ -120,7 +121,7 @@ pub(crate) fn build(def: &TargetDef) -> Result<(Value, Transport, aws::Sign)> {
         prefix: String::new(),
         host_header,
     };
-    let provider = aws::Provider::new(aws_refs(def), &region);
+    let provider = aws::Provider::new(aws_refs(def)?, &region);
     let sign = aws::Sign {
         service: "events",
         region,

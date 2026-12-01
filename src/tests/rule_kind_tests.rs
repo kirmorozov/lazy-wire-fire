@@ -94,7 +94,7 @@ fn stray_steps_are_refused_for_append_only_kinds_only() {
 #[test]
 fn amqp_refuses_stray_steps_and_batches() {
     let t = "amqp://broker";
-    let v = r#"{"username": "u", "password": "env:P"}"#;
+    let v = r#"{"username": "u", "password": "env://P"}"#;
     let mut d = def();
     d.fire_per = FirePer::Key;
     d.reset_steps = vec![step(stray(), None)];
@@ -109,14 +109,133 @@ fn amqp_refuses_stray_steps_and_batches() {
     assert!(kind_errors(&d, &target("amqp", t, v), &[]).is_empty());
 }
 
+/// A step under a given name (the WARN names the step, so the tests distinguish them).
+fn named_step(kind: StepKind, name: &str, template: Option<&str>) -> ResetStep {
+    ResetStep {
+        name: name.into(),
+        kind,
+        template: template.map(str::to_string),
+    }
+}
+
+/// A `MakeWriter` into a shared buffer, for reading back what the load WARN wrote (the pattern
+/// of `src/tests/engine.rs`).
+#[derive(Clone, Default)]
+struct Captured(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+impl std::io::Write for Captured {
+    fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(b);
+        Ok(b.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for Captured {
+    type Writer = Captured;
+    fn make_writer(&'a self) -> Captured {
+        self.clone()
+    }
+}
+
+/// The WARN lines `warns` produce for a rule named `rule`, one line per entry, with the JSON
+/// fields the engine logs.
+fn warn_lines(rule: &str, warns: &[PurgeWarn]) -> Vec<serde_json::Value> {
+    let out = Captured::default();
+    let sub = tracing_subscriber::fmt()
+        .json()
+        .with_writer(out.clone())
+        .with_max_level(tracing::Level::WARN)
+        .finish();
+    tracing::subscriber::with_default(sub, || {
+        for w in warns {
+            w.log(rule);
+        }
+    });
+    let text = String::from_utf8(out.0.lock().unwrap().clone()).unwrap();
+    text.lines()
+        .map(|l| serde_json::from_str(l).expect("one JSON line"))
+        .collect()
+}
+
+/// A purge-like `once` step loads (the owner's ruling of 2026-11-29) and earns exactly one
+/// WARN at load, naming the rule, the step, the kind, the action and what it costs.
 #[test]
-fn purge_once_steps_are_refused_for_sqs() {
+fn purge_once_step_is_allowed_and_warned_once_naming_everything() {
+    let mut d = def();
+    d.reset_steps = vec![
+        named_step(
+            StepKind::Once,
+            "wipe",
+            Some("X-Amz-Target: AmazonSQS.PurgeQueue\n\n{}"),
+        ),
+        named_step(
+            StepKind::Once,
+            "announce",
+            Some("POST / HTTP/1.1\n\n{\"announce\":true}"),
+        ),
+    ];
+    let t = target("sqs", QUEUE, "{}");
+    assert!(kind_errors(&d, &t, &[]).is_empty());
+    let w = purge_warnings(&d, &t);
+    assert_eq!(w.len(), 1, "one WARN per purge step: {w:?}");
+    assert_eq!(w[0].step, "wipe");
+    let lines = warn_lines("orders", &w);
+    assert_eq!(lines.len(), 1, "the WARN appears once: {lines:?}");
+    let v = &lines[0];
+    assert_eq!(v["level"], "WARN");
+    assert_eq!(v["fields"]["rule"], "orders", "names the rule");
+    assert_eq!(v["fields"]["step"], "wipe", "names the step");
+    assert_eq!(v["fields"]["kind"], "sqs", "names the kind");
+    assert_eq!(v["fields"]["action"], "PurgeQueue", "names the action");
+    let msg = v["fields"]["message"].as_str().unwrap();
+    for want in [
+        "orders",
+        "wipe",
+        "sqs",
+        "PurgeQueue",
+        "PurgeQueue drops every record in the queue, not only this rule's",
+    ] {
+        assert!(msg.contains(want), "the line names {want}: {msg}");
+    }
+    // The same rule with two purge steps earns one WARN per step.
+    d.reset_steps.push(named_step(
+        StepKind::Once,
+        "wipe2",
+        Some("x-amz-target: amazonsqs.purgequeue\n\n{}"),
+    ));
+    let w = purge_warnings(&d, &t);
+    assert_eq!(w.len(), 2, "one WARN per such step: {w:?}");
+    assert_eq!(warn_lines("orders", &w).len(), 2);
+    // The text is matched case-insensitively (`amazonsqs.purgequeue` above is one of them).
+    assert!(w.iter().any(|x| x.step == "wipe2"));
+    // Only `once` steps: the same text in a snapshot step (or a stray listing) is not a purge
+    // the WARN names (a stray of an append-only kind is refused on its own).
+    let mut d = def();
+    d.reset_steps = vec![named_step(
+        StepKind::Snapshot,
+        "walk",
+        Some("X-Amz-Target: AmazonSQS.PurgeQueue\n\n{}"),
+    )];
+    assert!(purge_warnings(&d, &t).is_empty());
+    // A target of another kind purges nothing this WARN knows of.
+    assert!(
+        purge_warnings(&d, &target("http", "https://h", "{}")).is_empty(),
+        "not the queue kinds"
+    );
+}
+
+#[test]
+fn purge_once_steps_are_allowed_for_sqs() {
     let mut d = def();
     d.reset_steps = vec![step(
         StepKind::Once,
         Some("X-Amz-Target: AmazonSQS.PurgeQueue\n\n{}"),
     )];
-    assert_eq!(kind_errors(&d, &target("sqs", QUEUE, "{}"), &[]).len(), 1);
+    // The step loads: no refusal stands (it used to be "purging is refused").
+    assert!(kind_errors(&d, &target("sqs", QUEUE, "{}"), &[]).is_empty());
     d.reset_steps = vec![step(
         StepKind::Once,
         Some("POST / HTTP/1.1\n\n{\"announce\":true}"),
@@ -186,20 +305,29 @@ fn kinesis_batches_hold_at_most_500_records_and_5_mib() {
 }
 
 #[test]
-fn kinesis_refuses_stray_and_stream_delete_resets() {
+fn kinesis_refuses_strays_and_warns_stream_deletes() {
     let mut d = def();
     d.reset_steps = vec![step(stray(), None)];
     let e = kind_errors(&d, &target("kinesis", STREAM, "{}"), &[]);
     assert_eq!(e.len(), 1, "{e:?}");
     assert!(e[0].contains("only appends"));
 
+    // A stream delete in a `once` step loads now, and the WARN names it.
     d.reset_steps = vec![step(
         StepKind::Once,
         Some("POST / HTTP/1.1\nX-Amz-Target: Kinesis_20131202.DeleteStream\n\n{}"),
     )];
-    assert_eq!(
-        kind_errors(&d, &target("kinesis", STREAM, "{}"), &[]).len(),
-        1
+    let t = target("kinesis", STREAM, "{}");
+    assert!(kind_errors(&d, &t, &[]).is_empty());
+    let w = purge_warnings(&d, &t);
+    assert_eq!(w.len(), 1, "{w:?}");
+    assert_eq!(w[0].kind, "kinesis");
+    assert_eq!(w[0].action, "DeleteStream");
+    assert!(w[0].cost.contains("DeleteStream"), "{:?}", w[0]);
+    assert!(
+        w[0].cost.contains("not only this rule's"),
+        "says what it costs: {:?}",
+        w[0]
     );
     // An announce record is a legitimate `once` action.
     d.reset_steps = vec![step(
@@ -207,6 +335,7 @@ fn kinesis_refuses_stray_and_stream_delete_resets() {
         Some("POST / HTTP/1.1\nX-Amz-Target: Kinesis_20131202.PutRecords\n\n{}"),
     )];
     assert!(kind_errors(&d, &target("kinesis", STREAM, "{}"), &[]).is_empty());
+    assert!(purge_warnings(&d, &target("kinesis", STREAM, "{}")).is_empty());
 }
 
 const KAFKA: &str = "kafka://broker:9092/orders";
@@ -258,7 +387,7 @@ fn eventbridge_batches_hold_at_most_ten_entries_and_1_mib() {
 }
 
 #[test]
-fn eventbridge_refuses_stray_and_bus_delete_resets() {
+fn eventbridge_refuses_strays_and_warns_bus_deletes() {
     let eb = || target("eventbridge", BUS, "{}");
     let mut d = def();
     d.reset_steps = vec![step(stray(), None)];
@@ -266,19 +395,28 @@ fn eventbridge_refuses_stray_and_bus_delete_resets() {
     assert_eq!(e.len(), 1, "{e:?}");
     assert!(e[0].contains("only appends"));
 
+    // An event bus delete in a `once` step loads now, and the WARN names it and its cost.
     d.reset_steps = vec![step(
         StepKind::Once,
         Some("POST / HTTP/1.1\nX-Amz-Target: AWSEvents.DeleteEventBus\n\n{}"),
     )];
-    let e = kind_errors(&d, &eb(), &[]);
-    assert_eq!(e.len(), 1, "{e:?}");
-    assert!(e[0].contains("DeleteEventBus"), "{e:?}");
+    assert!(kind_errors(&d, &eb(), &[]).is_empty());
+    let w = purge_warnings(&d, &eb());
+    assert_eq!(w.len(), 1, "{w:?}");
+    assert_eq!(w[0].kind, "eventbridge");
+    assert_eq!(w[0].action, "DeleteEventBus");
+    assert!(
+        w[0].cost.contains("the event bus and every rule on it"),
+        "says what it costs: {:?}",
+        w[0]
+    );
     // PutEvents is the kind's everyday action, not a purge.
     d.reset_steps = vec![step(
         StepKind::Once,
         Some("POST / HTTP/1.1\nX-Amz-Target: AWSEvents.PutEvents\n\n{}"),
     )];
     assert!(kind_errors(&d, &eb(), &[]).is_empty());
+    assert!(purge_warnings(&d, &eb()).is_empty());
 }
 
 // ——— `sns`: one PublishBatch, sized by the topic's MaximumMessageSize ——————————
@@ -341,4 +479,33 @@ fn a_fifo_topic_needs_a_version_column_for_its_deduplication_id() {
     .is_empty());
     // A standard topic needs no version.
     assert!(kind_errors(&d, &target("sns", TOPIC, "{}"), &cols(&["id"])).is_empty());
+}
+
+#[test]
+fn topic_delete_once_step_is_allowed_for_sns_and_warned() {
+    // A topic delete in a `once` step loads now (the owner's ruling of 2026-11-29), and the
+    // WARN names it and what it costs.
+    let mut d = def();
+    d.reset_steps = vec![step(
+        StepKind::Once,
+        Some("POST / HTTP/1.1\n\n<Action>DeleteTopic</Action>"),
+    )];
+    let t = target("sns", TOPIC, "{}");
+    assert!(kind_errors(&d, &t, &[]).is_empty());
+    let w = purge_warnings(&d, &t);
+    assert_eq!(w.len(), 1, "{w:?}");
+    assert_eq!(w[0].kind, "sns");
+    assert_eq!(w[0].action, "DeleteTopic");
+    assert!(
+        w[0].cost.contains("the topic and every subscription on it"),
+        "says what it costs: {:?}",
+        w[0]
+    );
+    // PublishBatch is the kind's everyday action, not a purge.
+    d.reset_steps = vec![step(
+        StepKind::Once,
+        Some("POST / HTTP/1.1\n\n<Action>PublishBatch</Action>"),
+    )];
+    assert!(kind_errors(&d, &t, &[]).is_empty());
+    assert!(purge_warnings(&d, &t).is_empty());
 }

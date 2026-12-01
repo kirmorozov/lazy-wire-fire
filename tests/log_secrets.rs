@@ -310,7 +310,7 @@ async fn no_secret_in_the_logs_at_any_level() {
         "http.basic",
         &url,
         None,
-        &json!({"username": "u", "password": format!("file:{}", dir.join("basic-pw").display())})
+        &json!({"username": "u", "password": format!("file://{}", dir.join("basic-pw").display())})
             .to_string(),
     )
     .await;
@@ -319,7 +319,7 @@ async fn no_secret_in_the_logs_at_any_level() {
         "http.bearer",
         &url,
         None,
-        r#"{"token": "env:LWF_LOGSECRETS_TOKEN"}"#,
+        r#"{"token": "env://LWF_LOGSECRETS_TOKEN"}"#,
     )
     .await;
     db.target(
@@ -327,7 +327,7 @@ async fn no_secret_in_the_logs_at_any_level() {
         "http.header",
         &url,
         None,
-        &json!({"header": "X-Api-Key", "value": "env:LWF_LOGSECRETS_HEADER_KEY"}).to_string(),
+        &json!({"header": "X-Api-Key", "value": "env://LWF_LOGSECRETS_HEADER_KEY"}).to_string(),
     )
     .await;
     db.target(
@@ -336,8 +336,8 @@ async fn no_secret_in_the_logs_at_any_level() {
         "",
         Some("status IN (200, 204)"),
         &json!({"bucket": bucket, "region": "us-east-1", "endpoint": "http://127.0.0.1:34070",
-                "path_style": true, "access_key_ref": "env:LWF_LOGSECRETS_S3_AK",
-                "secret_key_ref": "env:LWF_LOGSECRETS_S3_SK"})
+                "path_style": true, "access_key_ref": "env://LWF_LOGSECRETS_S3_AK",
+                "secret_key_ref": "env://LWF_LOGSECRETS_S3_SK"})
         .to_string(),
     )
     .await;
@@ -346,7 +346,7 @@ async fn no_secret_in_the_logs_at_any_level() {
         "redis",
         "127.0.0.1:34379/5",
         Some("text IS NULL OR text = 'OK' OR text REGEXP '^[0-9]+$'"),
-        &json!({"password": "env:LWF_LOGSECRETS_REDIS_PW", "prefix": "lwfls_"}).to_string(),
+        &json!({"password": "env://LWF_LOGSECRETS_REDIS_PW", "prefix": "lwfls_"}).to_string(),
     )
     .await;
     db.target(
@@ -354,7 +354,7 @@ async fn no_secret_in_the_logs_at_any_level() {
         "mysql",
         &format!("{my_host}/lwf_logsecrets_sink"),
         Some("affected_rows != 0"),
-        r#"{"username": "lwf_logsecrets", "password": "env:LWF_LOGSECRETS_SQL_PW"}"#,
+        r#"{"username": "lwf_logsecrets", "password": "env://LWF_LOGSECRETS_SQL_PW"}"#,
     )
     .await;
     // A credential in an endpoint: refused as an invalid target, and the refusal is logged.
@@ -363,7 +363,7 @@ async fn no_secret_in_the_logs_at_any_level() {
         "http.bearer",
         &format!("http://u:{URL_PW}@127.0.0.1:9/"),
         None,
-        r#"{"token": "env:LWF_LOGSECRETS_TOKEN"}"#,
+        r#"{"token": "env://LWF_LOGSECRETS_TOKEN"}"#,
     )
     .await;
     // The signing secrets: by reference only (the standard one is `whsec_` + base64 of its key).
@@ -379,7 +379,7 @@ async fn no_secret_in_the_logs_at_any_level() {
         "http",
         &url,
         None,
-        r#"{"sign": "standard", "sign_secret_ref": "env:LWF_LOGSECRETS_SIGN_STD"}"#,
+        r#"{"sign": "standard", "sign_secret_ref": "env://LWF_LOGSECRETS_SIGN_STD"}"#,
     )
     .await;
     db.target(
@@ -387,7 +387,7 @@ async fn no_secret_in_the_logs_at_any_level() {
         "http",
         &url,
         None,
-        r#"{"sign": "hmac", "sign_secret_ref": "env:LWF_LOGSECRETS_SIGN_HMAC"}"#,
+        r#"{"sign": "hmac", "sign_secret_ref": "env://LWF_LOGSECRETS_SIGN_HMAC"}"#,
     )
     .await;
 
@@ -525,9 +525,9 @@ async fn no_secret_in_the_logs_lambda() {
         "lambda",
         &format!("aws-lambda://us-east-1/orders?endpoint={}", mock.url()),
         None,
-        &json!({"access_key_ref": "env:LWF_LOGLM_AK",
-                "secret_key_ref": "env:LWF_LOGLM_SK",
-                "session_token_ref": "env:LWF_LOGLM_ST"})
+        &json!({"access_key_ref": "env://LWF_LOGLM_AK",
+                "secret_key_ref": "env://LWF_LOGLM_SK",
+                "session_token_ref": "env://LWF_LOGLM_ST"})
         .to_string(),
     )
     .await;
@@ -668,9 +668,9 @@ async fn no_secret_in_the_logs_sqs() {
         "sqs",
         &format!("aws-sqs://us-east-1/000000000000/{queue}?endpoint={sqs_root}"),
         None,
-        &json!({"access_key_ref": "env:LWF_LOGSQ_AK",
-                "secret_key_ref": "env:LWF_LOGSQ_SK",
-                "session_token_ref": "env:LWF_LOGSQ_ST"})
+        &json!({"access_key_ref": "env://LWF_LOGSQ_AK",
+                "secret_key_ref": "env://LWF_LOGSQ_SK",
+                "session_token_ref": "env://LWF_LOGSQ_ST"})
         .to_string(),
     )
     .await;
@@ -853,9 +853,9 @@ async fn no_secret_in_the_logs_kinesis() {
         "kinesis",
         &format!("aws-kinesis://us-east-1/{stream}?endpoint={kin_root}"),
         None,
-        &json!({"access_key_ref": "env:LWF_LOGKN_AK",
-                "secret_key_ref": "env:LWF_LOGKN_SK",
-                "session_token_ref": "env:LWF_LOGKN_ST"})
+        &json!({"access_key_ref": "env://LWF_LOGKN_AK",
+                "secret_key_ref": "env://LWF_LOGKN_SK",
+                "session_token_ref": "env://LWF_LOGKN_ST"})
         .to_string(),
     )
     .await;
@@ -1114,7 +1114,8 @@ async fn no_secret_in_the_logs_amqp() {
         "amqp",
         &format!("amqp://{broker}/"),
         None,
-        &json!({"username": "env:LWF_LOGAMQP_USER", "password": "env:LWF_LOGAMQP_PW"}).to_string(),
+        &json!({"username": "env://LWF_LOGAMQP_USER", "password": "env://LWF_LOGAMQP_PW"})
+            .to_string(),
     )
     .await;
     db.exec_params(
@@ -1336,7 +1337,8 @@ async fn no_secret_in_the_logs_rabbitmq_stream() {
         "rabbitmq-stream",
         &format!("rabbitmq-stream://{broker}/{stream}"),
         Some("JSON_EXTRACT(body, '$.publishing_id') IS NOT NULL"),
-        &json!({"username": "env:LWF_LOGRMQS_USER", "password": "env:LWF_LOGRMQS_PW"}).to_string(),
+        &json!({"username": "env://LWF_LOGRMQS_USER", "password": "env://LWF_LOGRMQS_PW"})
+            .to_string(),
     )
     .await;
     db.exec_params(
@@ -1356,7 +1358,8 @@ async fn no_secret_in_the_logs_rabbitmq_stream() {
         "rabbitmq-stream",
         &format!("rabbitmq-stream://{broker}/{stream}"),
         None,
-        &json!({"username": "env:LWF_LOGRMQS_USER", "password": "env:LWF_LOGRMQS_BAD"}).to_string(),
+        &json!({"username": "env://LWF_LOGRMQS_USER", "password": "env://LWF_LOGRMQS_BAD"})
+            .to_string(),
     )
     .await;
     db.exec_params(
@@ -1461,7 +1464,7 @@ async fn servicebus_secrets_never_appear() {
          VALUES ('sb', 'servicebus', ?, 'off', ?, 8000)",
         (
             format!("sb://{broker}/queues/{q}"),
-            json!({"username": "env:LWF_LOGSB_USER", "password": "env:LWF_LOGSB_PW",
+            json!({"username": "env://LWF_LOGSB_USER", "password": "env://LWF_LOGSB_PW",
                    "dedup": true})
             .to_string(),
         ),
@@ -1485,7 +1488,7 @@ async fn servicebus_secrets_never_appear() {
          VALUES ('sbsas', 'servicebus', ?, 'off', ?, 3000)",
         (
             format!("sb://{broker}/queues/{q}"),
-            json!({"key_name": "RootManageSharedAccessKey", "key": "env:LWF_LOGSB_KEY"})
+            json!({"key_name": "RootManageSharedAccessKey", "key": "env://LWF_LOGSB_KEY"})
                 .to_string(),
         ),
     )
@@ -1709,7 +1712,7 @@ async fn no_secret_in_the_logs_pubsub() {
         "pubsub",
         &format!("gc-pubsub://lwf-test/{topic}?endpoint={ps_root}"),
         Some("JSON_LENGTH(JSON_EXTRACT(body, '$.messageIds')) > 0"),
-        &json!({"credentials_ref": "env:LWF_LOGPS_SA_KEY"}).to_string(),
+        &json!({"credentials_ref": "env://LWF_LOGPS_SA_KEY"}).to_string(),
     )
     .await;
     db.exec_params(
@@ -1807,7 +1810,7 @@ async fn no_secret_in_the_logs_smtp() {
         "INSERT INTO lazy_wire_fire_target (name, kind, endpoints, tls, vars) VALUES ('mail', 'smtp', ?, 'off', ?)",
         (
             format!("smtp://{s}"),
-            json!({"username": "env:LWF_LOGSMTP_USER", "password": "env:LWF_LOGSMTP_PW"})
+            json!({"username": "env://LWF_LOGSMTP_USER", "password": "env://LWF_LOGSMTP_PW"})
                 .to_string(),
         ),
     )
@@ -2190,8 +2193,8 @@ async fn no_secret_in_the_logs_kafka() {
         &format!("kafka://{broker}/{topic}"),
         Some("JSON_EXTRACT(body, '$.offset') IS NOT NULL"),
         &json!({"sasl": "scram-sha-256",
-                "username": "env:LWF_LOGKAFKA_USER",
-                "password": "env:LWF_LOGKAFKA_PW"})
+                "username": "env://LWF_LOGKAFKA_USER",
+                "password": "env://LWF_LOGKAFKA_PW"})
         .to_string(),
     )
     .await;
@@ -2496,9 +2499,9 @@ async fn no_secret_in_the_logs_eventbridge() {
         "eventbridge",
         &format!("aws-eventbridge://us-east-1/{bus}?endpoint={moto_root}"),
         None,
-        &json!({"access_key_ref": "env:LWF_LOGB_AK",
-                "secret_key_ref": "env:LWF_LOGB_SK",
-                "session_token_ref": "env:LWF_LOGB_ST"})
+        &json!({"access_key_ref": "env://LWF_LOGB_AK",
+                "secret_key_ref": "env://LWF_LOGB_SK",
+                "session_token_ref": "env://LWF_LOGB_ST"})
         .to_string(),
     )
     .await;
@@ -2565,9 +2568,9 @@ async fn no_secret_in_the_logs_sns() {
         "sns",
         &format!("aws-sns://us-east-1/123456789012/{topic}?endpoint={moto_root}"),
         None,
-        &json!({"access_key_ref": "env:LWF_LOGSNS_AK",
-                "secret_key_ref": "env:LWF_LOGSNS_SK",
-                "session_token_ref": "env:LWF_LOGSNS_ST"})
+        &json!({"access_key_ref": "env://LWF_LOGSNS_AK",
+                "secret_key_ref": "env://LWF_LOGSNS_SK",
+                "session_token_ref": "env://LWF_LOGSNS_ST"})
         .to_string(),
     )
     .await;
@@ -2640,7 +2643,7 @@ async fn no_secret_in_the_logs_grpc() {
 
     let ep = "grpcs://ingest.example.test:9000/lazywf.v1.Sink/Push";
     let good = format!(
-        r#"{{"descriptor_set":"file:{}","item_type":"lazywf.v1.Item","token":"env:LWF_LOGGRPC_TOKEN"}}"#,
+        r#"{{"descriptor_set":"file://{}","item_type":"lazywf.v1.Item","token":"env://LWF_LOGGRPC_TOKEN"}}"#,
         desc.display()
     );
     let row = |vars: String, endpoint: &str| lazy_wire_fire::model::RawTarget {
@@ -2673,7 +2676,7 @@ async fn no_secret_in_the_logs_grpc() {
     // bytes here are the token.
     let bad = lazy_wire_fire::model::TargetDef::from_row(&row(
         format!(
-            r#"{{"descriptor_set":"file:{}","item_type":"lazywf.v1.Item","token":"env:LWF_LOGGRPC_TOKEN"}}"#,
+            r#"{{"descriptor_set":"file://{}","item_type":"lazywf.v1.Item","token":"env://LWF_LOGGRPC_TOKEN"}}"#,
             not_desc.display()
         ),
         ep,
@@ -2695,7 +2698,7 @@ async fn no_secret_in_the_logs_grpc() {
         (
             "a literal token",
             format!(
-                r#"{{"descriptor_set":"file:{}","item_type":"lazywf.v1.Item","token":"{GRPC_TOKEN}"}}"#,
+                r#"{{"descriptor_set":"file://{}","item_type":"lazywf.v1.Item","token":"{GRPC_TOKEN}"}}"#,
                 desc.display()
             ),
             ep.to_string(),
@@ -2708,7 +2711,7 @@ async fn no_secret_in_the_logs_grpc() {
         (
             "a token that is a bare path instead of a reference",
             format!(
-                r#"{{"descriptor_set":"file:{}","item_type":"lazywf.v1.Item","token":"{}"}}"#,
+                r#"{{"descriptor_set":"file://{}","item_type":"lazywf.v1.Item","token":"{}"}}"#,
                 desc.display(),
                 dir.join("grpc-token").display()
             ),
@@ -2727,7 +2730,7 @@ async fn no_secret_in_the_logs_grpc() {
     let keys: Vec<String> = vec!["1".into(), "2".into()];
     let body = common::grpc_server::rendered(&["1", "2"]);
     let flush_vars = format!(
-        r#"{{"descriptor_set":"file:{}","item_type":"{}","token":"env:LWF_LOGGRPC_TOKEN"}}"#,
+        r#"{{"descriptor_set":"file://{}","item_type":"{}","token":"env://LWF_LOGGRPC_TOKEN"}}"#,
         schema,
         common::grpc_server::ITEM_TYPE,
     );
@@ -2791,7 +2794,7 @@ async fn no_secret_in_the_logs_grpc() {
     assert!(leaks.is_empty(), "secrets in the logs: {leaks:#?}");
 }
 
-/// An `http` target whose endpoint is itself a reference (`file:/path`, `env:NAME`): the incoming
+/// An `http` target whose endpoint is itself a reference (`file:///path`, `env://NAME`): the incoming
 /// webhook of a business app, where everything below the host is the credential. The flow
 /// delivers to a stand-in at the exact secret path, while a third target whose reference names a
 /// port nothing listens on keeps failing — which is what fills the log at `trace`. The captured
@@ -2839,9 +2842,9 @@ async fn no_secret_in_the_logs_webhook_endpoint() {
     .unwrap();
 
     for (name, endpoint) in [
-        ("hook", format!("file:{}", hook.display())),
-        ("teams", "env:LWF_LOGWEB_TEAMS".to_string()),
-        ("dead", format!("file:{}", broken.display())),
+        ("hook", format!("file://{}", hook.display())),
+        ("teams", "env://LWF_LOGWEB_TEAMS".to_string()),
+        ("dead", format!("file://{}", broken.display())),
     ] {
         db.target(name, "http", &endpoint, None, "{}").await;
         db.exec_params(
@@ -3018,7 +3021,7 @@ async fn no_secret_in_the_logs_oauth() {
             "oauth": "client_credentials",
             "token_url": format!("{}/token", mock.url()),
             "client_id": "lwf-client",
-            "client_secret_ref": format!("file:{}", secret_file.display()),
+            "client_secret_ref": format!("file://{}", secret_file.display()),
         })
         .to_string(),
     )
@@ -3233,7 +3236,7 @@ async fn no_secret_in_the_logs_oauth_jwt() {
             "client_id": "3MVG9IssuerKey",
             "subject": "integration@company.test",
             "audience": "https://company.my.salesforce.com",
-            "signing_key_ref": format!("file:{}", key_file.display()),
+            "signing_key_ref": format!("file://{}", key_file.display()),
         })
         .to_string(),
     )
