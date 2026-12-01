@@ -246,34 +246,47 @@ test-e2e-search:
 # tests are run per kind with their env vars, and the services are removed even when a test fails.
 # The kafka tests run one at a time (the restart one stops the shared broker). The log_secrets
 # binary runs against the emulators too (the same vars; its lambda flow needs none of them).
+# The runs themselves are QUEUE_RUNS below: `coverage-e2e` expands the same list instrumented.
 QUEUE_PROFILES := --profile sqs --profile kinesis --profile amqp --profile pubsub --profile smtp \
   --profile kafka --profile eventbridge --profile sns
 QUEUE_SERVICES := elasticmq kinesis-mock rabbitmq pubsub-emulator mailpit kafka moto
 QUEUE_SERVERS := mysql84 s3 redis $(QUEUE_SERVICES)
+# Every var at once: what the `log_secrets` binary gates its queue flows on (each flow reads its own
+# var and its lambda flow needs none), so one run of it covers the redaction path of every kind.
+QUEUE_ENV := LAZYWF_TEST_SQS=http://127.0.0.1:34561 LAZYWF_TEST_KINESIS=http://127.0.0.1:34562 \
+  LAZYWF_TEST_AMQP=127.0.0.1:34560 LAZYWF_TEST_PUBSUB=http://127.0.0.1:34563 \
+  LAZYWF_TEST_RABBITMQ_STREAM=127.0.0.1:34572 LAZYWF_TEST_SMTP=127.0.0.1:34565 \
+  LAZYWF_TEST_EVENTBRIDGE=http://127.0.0.1:34569 LAZYWF_TEST_SNS=http://127.0.0.1:34569 \
+  LAZYWF_TEST_KAFKA=127.0.0.1:34564 LAZYWF_TEST_KAFKA_ADMIN=http://127.0.0.1:34567 \
+  LAZYWF_TEST_SERVICEBUS=127.0.0.1:34610
+# The queue kinds' runs as one shell snippet, which both `test-e2e-queues` and `coverage-e2e` expand:
+# the kinds, their name filters, their env vars and their thread counts are then one list and cannot
+# drift apart, so the coverage job measures exactly what the queues job runs. `$(1)` is the run
+# command: `$(CARGO) test`, or `$(COV_ENV) $(CARGO) llvm-cov test --no-report`, which writes the same
+# profile data — the `test` subcommand, not the bare `cargo llvm-cov`, because 0.9.1 reads the first
+# positional of the bare form as its own subcommand and answers a name filter with "unrecognized
+# subcommand sqs_"; filtering is what the subcommand adds. Each kind goes on its own and every run is
+# `|| rc=1`: an emulator that flakes costs that kind's tests, not the other nine kinds' and not the
+# report.
+QUEUE_RUNS = \
+  $(E2E_DB) LAZYWF_TEST_SQS=http://127.0.0.1:34561 $(1) --test e2e sqs_ || rc=1; \
+  $(E2E_DB) LAZYWF_TEST_KINESIS=http://127.0.0.1:34562 $(1) --test e2e kinesis_ || rc=1; \
+  $(E2E_DB) LAZYWF_TEST_AMQP=127.0.0.1:34560 $(1) --test e2e amqp_ || rc=1; \
+  $(E2E_DB) LAZYWF_TEST_SERVICEBUS=127.0.0.1:34610 $(1) --test e2e servicebus_ -- --test-threads=1 || rc=1; \
+  $(E2E_DB) LAZYWF_TEST_RABBITMQ_STREAM=127.0.0.1:34572 LAZYWF_TEST_AMQP=127.0.0.1:34560 $(1) --test e2e rabbitmq_stream_ || rc=1; \
+  $(E2E_DB) LAZYWF_TEST_PUBSUB=http://127.0.0.1:34563 $(1) --test e2e pubsub_ || rc=1; \
+  $(E2E_DB) LAZYWF_TEST_SMTP=127.0.0.1:34565 $(1) --test e2e smtp_ || rc=1; \
+  $(E2E_DB) LAZYWF_TEST_KAFKA=127.0.0.1:34564 $(1) --test e2e kafka_ -- --test-threads=1 || rc=1; \
+  $(E2E_DB) LAZYWF_TEST_EVENTBRIDGE=http://127.0.0.1:34569 $(1) --test e2e eventbridge_ || rc=1; \
+  $(E2E_DB) LAZYWF_TEST_SNS=http://127.0.0.1:34569 $(1) --test e2e sns_ || rc=1; \
+  $(E2E_DB) $(QUEUE_ENV) $(1) --test log_secrets -- --test-threads=$(E2E_THREADS) || rc=1;
 test-e2e-queues:
 	@set -e; rc=0; \
 	$(SUITE_GUARD); \
 	trap '[ -n "$(KEEP_SERVERS)" ] || $(COMPOSE) $(QUEUE_PROFILES) rm -sfv $(QUEUE_SERVERS) >/dev/null 2>&1 || true' EXIT; \
 	trap 'exit 1' INT TERM; \
 	$(COMPOSE) $(QUEUE_PROFILES) up -d --wait $(QUEUE_SERVERS); \
-	  $(E2E_DB) LAZYWF_TEST_SQS=http://127.0.0.1:34561 $(CARGO) test --test e2e sqs_ || rc=1; \
-	  $(E2E_DB) LAZYWF_TEST_KINESIS=http://127.0.0.1:34562 $(CARGO) test --test e2e kinesis_ || rc=1; \
-	  $(E2E_DB) LAZYWF_TEST_AMQP=127.0.0.1:34560 $(CARGO) test --test e2e amqp_ || rc=1; \
-	  $(E2E_DB) LAZYWF_TEST_SERVICEBUS=127.0.0.1:34610 $(CARGO) test --test e2e servicebus_ -- --test-threads=1 || rc=1; \
-	  $(E2E_DB) LAZYWF_TEST_RABBITMQ_STREAM=127.0.0.1:34572 LAZYWF_TEST_AMQP=127.0.0.1:34560 $(CARGO) test --test e2e rabbitmq_stream_ || rc=1; \
-	  $(E2E_DB) LAZYWF_TEST_PUBSUB=http://127.0.0.1:34563 $(CARGO) test --test e2e pubsub_ || rc=1; \
-	  $(E2E_DB) LAZYWF_TEST_SMTP=127.0.0.1:34565 $(CARGO) test --test e2e smtp_ || rc=1; \
-	  $(E2E_DB) LAZYWF_TEST_KAFKA=127.0.0.1:34564 $(CARGO) test --test e2e kafka_ -- --test-threads=1 || rc=1; \
-	  $(E2E_DB) LAZYWF_TEST_EVENTBRIDGE=http://127.0.0.1:34569 $(CARGO) test --test e2e eventbridge_ || rc=1; \
-	  $(E2E_DB) LAZYWF_TEST_SNS=http://127.0.0.1:34569 $(CARGO) test --test e2e sns_ || rc=1; \
-	  $(E2E_DB) LAZYWF_TEST_SQS=http://127.0.0.1:34561 LAZYWF_TEST_KINESIS=http://127.0.0.1:34562 \
-	    LAZYWF_TEST_AMQP=127.0.0.1:34560 LAZYWF_TEST_PUBSUB=http://127.0.0.1:34563 \
-	    LAZYWF_TEST_RABBITMQ_STREAM=127.0.0.1:34572 \
-	    LAZYWF_TEST_SMTP=127.0.0.1:34565 LAZYWF_TEST_EVENTBRIDGE=http://127.0.0.1:34569 \
-	    LAZYWF_TEST_SNS=http://127.0.0.1:34569 \
-	    LAZYWF_TEST_KAFKA=127.0.0.1:34564 LAZYWF_TEST_KAFKA_ADMIN=http://127.0.0.1:34567 \
-	    LAZYWF_TEST_SERVICEBUS=127.0.0.1:34610 \
-	    $(CARGO) test --test log_secrets -- --test-threads=$(E2E_THREADS) || rc=1; \
+	$(call QUEUE_RUNS,$(CARGO) test) \
 	exit $$rc
 
 # The pgoutput source tests against the `pgsrc` compose service (a PostgreSQL with
@@ -318,10 +331,13 @@ PRERELEASE := mariadb131-rc:34131 mariadb132-pre:34132
 test-prerelease:
 	@$(MAKE) --no-print-directory test-matrix MATRIX="$(PRERELEASE)"
 
-# Test coverage, informational (not a gate): the unit tests and the e2e suite (against $(E2E_DSN),
-# so `make servers` up) under one instrumented build with cargo-llvm-cov, pinned to 0.9.1. The two
-# --no-report runs accumulate their profile data; coverage-report turns it into one lcov file,
-# one HTML report (tmp/coverage/) and the summary table (scripts/coverage-summary.py).
+# Test coverage, informational (not a gate): the unit tests and, on the e2e side, every suite that
+# talks to a server — the e2e suite, the queue kinds against their emulators, grpc_stream, reserved
+# and log_secrets — under one instrumented build with cargo-llvm-cov, pinned to 0.9.1. The runs go
+# --no-report and accumulate their profile data in one place; coverage-report turns it into one lcov
+# file, one HTML report (tmp/coverage/) and the summary table (scripts/coverage-summary.py).
+# A run that fails costs its own coverage and the exit status, never the report: make runs the three
+# targets with -k, so the table is printed whatever happened.
 # CI installs the published 0.9.1 prebuilt binary (checksum verified); locally:
 # cargo install cargo-llvm-cov --version 0.9.1. CARGO_PROFILE_*_DEBUG=0: an instrumented build
 # with debug info does not fit a shared host; the coverage data is unaffected.
@@ -335,10 +351,31 @@ coverage-unit coverage-e2e coverage-report: CARGO := CARGO_BUILD_JOBS=$(COVERAGE
 coverage-unit:
 	$(COV_ENV) $(CARGO) llvm-cov --no-report --lib --bins
 
+# What the e2e side measures, all of it inside the suite lock and all of it into one profile data:
+# the whole e2e suite (MySQL 8.4 and the targets of $(E2E_TARGETS)), then the suites a plain run left
+# out — which is where the queue kinds and the grpc client understated themselves by 20 to 50 points
+# each (the coverage audit of 2026-11-29, §1 and §5 item 9). Those are the two in-process suites no
+# other run pairs with a server (`grpc_stream`, `reserved`) and the per-kind queue runs of
+# `test-e2e-queues`, shared as QUEUE_RUNS so the coverage job measures exactly what that job runs.
+# Every run is `|| rc=1` and the whole job gates nothing: one emulator that will not start, or one
+# kind that flakes, costs that kind's coverage and the exit status — not the other runs, not the
+# report. The three runs that need no emulator go first, so a failed `up` cannot cost their data and
+# the emulators are up only while they are used. The step brings the server and targets it runs
+# against up itself (against a standing set, `up -d --wait` is a no-op; CI's `make servers` and the
+# operator's are that set) and removes exactly the eight emulators it added, never the standing set —
+# dropping that stays `make servers-down`'s job. KEEP_SERVERS=1 leaves the emulators to the caller.
 coverage-e2e:
-	@set -e; \
+	@set -e; rc=0; \
 	$(SUITE_GUARD); \
-	$(E2E_DB) $(COV_ENV) $(CARGO) llvm-cov --no-report --test e2e -- --test-threads=$(E2E_THREADS)
+	trap '[ -n "$(KEEP_SERVERS)" ] || $(COMPOSE) $(QUEUE_PROFILES) rm -sfv $(QUEUE_SERVICES) >/dev/null 2>&1 || true' EXIT; \
+	trap 'exit 1' INT TERM; \
+	$(COMPOSE) up -d --wait mysql84 $(E2E_TARGETS); \
+	$(E2E_DB) $(COV_ENV) $(CARGO) llvm-cov --no-report --test e2e -- --test-threads=$(E2E_THREADS) || rc=1; \
+	$(COV_ENV) $(CARGO) llvm-cov --no-report --test grpc_stream || rc=1; \
+	$(COV_ENV) $(CARGO) llvm-cov --no-report --test reserved || rc=1; \
+	$(COMPOSE) $(QUEUE_PROFILES) up -d --wait $(QUEUE_SERVICES); \
+	$(call QUEUE_RUNS,$(COV_ENV) $(CARGO) llvm-cov test --no-report) \
+	exit $$rc
 
 coverage-report:
 	@mkdir -p tmp/coverage
@@ -349,13 +386,18 @@ coverage-report:
 	@python3 scripts/coverage-summary.py tmp/coverage/cov.json vendor/lazyview.lock \
 	  | tee tmp/coverage/summary.md
 
+# The version guard is a POSIX test, not `[[ ]]`: make hands a recipe to /bin/sh, and on a Debian
+# runner that is dash, where `[[` is not a builtin — the guard printed "[[: not found", took the
+# false branch and let a run without cargo-llvm-cov start anyway.
 coverage:
 	@v=$$(cargo llvm-cov --version 2>/dev/null | awk '{print $$2}'); \
-	if [[ -z $$v ]]; then \
+	if [ -z "$$v" ]; then \
 	  echo "cargo-llvm-cov not found: cargo install cargo-llvm-cov --version 0.9.1 (CI uses the 0.9.1 prebuilt)" >&2; exit 1; \
 	fi; \
-	if [[ $$v != 0.9.1 ]]; then echo "note: cargo-llvm-cov $$v found, CI pins the 0.9.1 prebuilt" >&2; fi
-	$(MAKE) --no-print-directory coverage-unit coverage-e2e coverage-report
+	if [ "$$v" != 0.9.1 ]; then echo "note: cargo-llvm-cov $$v found, CI pins the 0.9.1 prebuilt" >&2; fi
+	@rc=0; $(MAKE) --no-print-directory -k coverage-unit coverage-e2e coverage-report || rc=1; \
+	  if [ $$rc != 0 ]; then echo "coverage: a suite failed; the job is informational, it gates nothing" >&2; fi; \
+	  exit $$rc
 
 # A loaded image, checked without a shell inside it: version, exit 2 without configuration,
 # user, entrypoint, health check, no shell. CI runs it on both platforms of every build.
