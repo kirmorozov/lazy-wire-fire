@@ -43,7 +43,8 @@ LAZYWF_DSN=mysql://lazywf:secret@db:3306/app LAZYWF_ALLOWED_HOSTS=opensearch laz
 
 Since 0.3.0 an unset `LAZYWF_ALLOWED_HOSTS` denies every target host, so the run lists the one
 host the search target below points at (`opensearch`); a target to an unlisted host fails at
-load with a refusal naming the setting. Upgrading? [Upgrading to 0.3.0](#upgrading-to-030).
+load with a refusal naming the setting. Upgrading? [Upgrading to 0.3.0](#upgrading-to-030) and
+[Upgrading to 0.4.0](#upgrading-to-040).
 
 On macOS or Windows, run that inside Docker or WSL 2: [Platforms](#platforms).
 
@@ -145,7 +146,7 @@ Environment variables:
 | `LAZYWF_INSTANCE` | `default` | instance name: status rows and the instance lock (one active copy per schema and name; a second one stands by) |
 | `LAZYWF_SERVER_ID` | random | replica server id |
 | `LAZYWF_HEALTH_ADDR` | `127.0.0.1:8081` | `/livez`, `/readyz`, `/status`; `off` disables |
-| `LAZYWF_HEALTH_TOKEN` (or `LAZYWF_HEALTH_TOKEN_FILE`) | — | the one token for both listeners: when set, `/status` on the health listener and `GET /metrics` on the metrics one answer only to `Authorization: Bearer <token>` (compared in constant time), a miss being 401 with `WWW-Authenticate: Bearer`; `_FILE` holds the **path** of a file whose trimmed contents are the token, so both set at once, an unreadable file, and a file with no token in it are startup errors naming the variable and never the value; unlike a target's `vars`, the value is literal and the path plain — no `env:` / `file:` grammar. Unset or blank leaves both endpoints open, as before. `/livez`, `/readyz`, the two index pages and `lazywf healthcheck` never ask for it, so container health never needs it. It replaces `LAZYWF_STATUS_TOKEN`, which is not read at all ([Upgrading to 0.3.0](#upgrading-to-030)) |
+| `LAZYWF_HEALTH_TOKEN` (or `LAZYWF_HEALTH_TOKEN_FILE`) | — | the one token for both listeners: when set, `/status` on the health listener and `GET /metrics` on the metrics one answer only to `Authorization: Bearer <token>` (compared in constant time), a miss being 401 with `WWW-Authenticate: Bearer`; `_FILE` holds the **path** of a file whose trimmed contents are the token, so both set at once, an unreadable file, and a file with no token in it are startup errors naming the variable and never the value; unlike a target's `vars`, the value is literal and the path plain — no `env://` / `file://` grammar. Unset or blank leaves both endpoints open, as before. `/livez`, `/readyz`, the two index pages and `lazywf healthcheck` never ask for it, so container health never needs it. It replaces `LAZYWF_STATUS_TOKEN`, which is not read at all ([Upgrading to 0.3.0](#upgrading-to-030)) |
 | `LAZYWF_METRICS_ADDR` | — (off) | `host:port` to serve Prometheus `GET /metrics` on its own listener (separate from the health one); unset or `off`: off entirely, malformed: startup error; `LAZYWF_HEALTH_TOKEN` gates it the way it gates `/status`, and neither listener has TLS — expose them internally ([Prometheus metrics](docs/reference.md#prometheus-metrics)) |
 | `LAZYWF_HEARTBEAT_MS` | `5000` | binlog heartbeat (a silent connection is dropped after 3×) |
 | `LAZYWF_VISIBILITY_DELAY_MS` | `20` | the last-resort visibility fence, when GTIDs, a consistent-snapshot position and the commit fence are all unavailable ([server setup](docs/server-setup.md#binlog-settings)) |
@@ -155,7 +156,7 @@ Environment variables:
 | `LAZYWF_CONFIG_POLL_MS` | `30000` | rules are re-read this often besides on their own binlog events |
 | `LAZYWF_MAX_BACKOFF_MS` | `60000` | longest retry wait |
 | `LAZYWF_STOP_GRACE_MS` | `10000` | on SIGTERM, how long running actions may finish |
-| `LAZYWF_SECRET_DIRS` | `/run/secrets:/var/run/secrets` | where `file:` secret references may point |
+| `LAZYWF_SECRET_DIRS` | `/run/secrets:/var/run/secrets` | where `file://` secret references may point |
 | `LAZYWF_ALLOWED_HOSTS` | deny-all | the endpoint hosts a target may connect to (exact names, `*.` suffixes, IP literals or CIDR ranges, each optionally with a port); unset: every target host is denied and each target fails at load naming the setting; `*` allows any host (the pre-0.3 behaviour) ([security](docs/reference.md#security)) |
 | `RUST_LOG`, `LAZYWF_LOG_FORMAT` | `info`, `text` | log level, `json` |
 
@@ -175,7 +176,7 @@ opt-out:
 |---|---|---|
 | TLS to the source is the default | unset `LAZYWF_TLS` means `required` unless the DSN host is loopback (a `127.0.0.0/8` or `::1` address, `localhost`, an empty host, or a `socket=` DSN): a server without TLS refuses the connection and the engine does not start | `LAZYWF_TLS=disabled` reaches a remote host in plaintext as before and logs one loud WARN at start; `LAZYWF_TLS_CA` implies `verify-full` |
 | deny-all target egress | unset `LAZYWF_ALLOWED_HOSTS` denies every target host: each target fails at load with a refusal naming the setting (the rule keeps its position and pending keys), and the start log says so at WARN | list the hosts, or `LAZYWF_ALLOWED_HOSTS=*` to allow any host (the pre-0.3 behaviour, not recommended) |
-| credentials by reference | a literal in a password-, token- or key-bearing `vars` field is refused at load ("must be a reference … never a literal") | none: the value moves to `env:NAME` or `file:/path` (the [field list](docs/reference.md#targets); names like `vars.username` stay literals) |
+| credentials by reference | a literal in a password-, token- or key-bearing `vars` field is refused at load ("must be a reference … never a literal") | none: the value moves to `env://NAME` or `file:///absolute/path`, the 0.4.0 spelling of a reference ([Upgrading to 0.4.0](#upgrading-to-040); the [field list](docs/reference.md#targets), where names like `vars.username` stay literals) |
 | the health endpoints can require a token | nothing: unset `LAZYWF_HEALTH_TOKEN` leaves `/status` and `/metrics` open as before | set `LAZYWF_HEALTH_TOKEN` (or `LAZYWF_HEALTH_TOKEN_FILE`) and `/status` and `/metrics` both need `Authorization: Bearer <token>` (401 with `WWW-Authenticate: Bearer` without); `/livez`, `/readyz`, the two index pages and `lazywf healthcheck` stay open |
 
 `LAZYWF_HEALTH_TOKEN` is new in 0.3.0 under this name: the pre-release builds that first gated
@@ -189,6 +190,55 @@ re-reads the target rows and delivers the pending keys without a restart. `LAZYW
 like every other `LAZYWF_*` setting, is read only at start, and that is the one list every reload
 applies when it builds targets — widening it takes a restart, after which the rule resumes from
 its confirmed position.
+
+## Upgrading to 0.4.0
+
+A secret reference is a URL. `env:NAME` is now `env://NAME`, and a file's `file:/path` is now
+`file:///absolute/path` — RFC 8089, so the authority is empty (the three slashes) or `localhost`,
+which name the same file, and the path is absolute. Nothing after the authority is decoded: a `%`,
+a `?` or a `#` is a byte of the file's name, exactly as it was in the old form. Which fields must be
+references, and the two rules that confine them (a reference never names one of lazywf's own
+`LAZYWF_*` variables, and a file resolves, symlinks followed, inside `LAZYWF_SECRET_DIRS`), are
+unchanged from 0.3.0; so is reading the value on every use, which is what lets a rotated secret
+apply without a restart. Templates are unchanged too: `target.vars` is the target's `vars` with its
+credential fields dropped before the context is built, so a credential never reaches a template and
+no template can render one.
+
+The old spellings are not read. A target that still holds one is refused at load, and the message
+names the field and the spelling to write:
+
+    `vars.token`: `env:HUB_TOKEN` is the old form; write `env://HUB_TOKEN`
+
+A refused target keeps its position and its pending keys, as with any load error.
+
+Find the rows that can need it. The load asks the spelling question of a `vars` value or an
+`endpoints` entry, and of nothing else, so this lists every row that holds a reference at all — a
+target's `tls` holds a mode or a JSON object whose `ca` was a plain path in 0.3.0, and a `file:///`
+URL there is new in 0.4.0, so there is nothing in it to rewrite:
+
+    SELECT name, kind, vars, endpoints
+      FROM lazy_wire_fire_target
+     WHERE vars REGEXP '"(env|file):'
+        OR endpoints REGEXP '"(env|file):';
+
+A listed row may already be right: what the load accepts is `env://NAME` or
+`file:///absolute/path`, and `file://localhost/absolute/path` names the same file. Read the rows
+rather than rewriting the table — the old spelling is a prefix of the new one, so one table-wide
+text replacement would widen the references that are already correct.
+
+Fix the row by editing the value that is wrong: both columns hold JSON, so the JSON functions reach
+one key and leave the rest of the row alone.
+
+    UPDATE lazy_wire_fire_target
+       SET vars = JSON_SET(vars, '$.token', 'env://HUB_TOKEN')
+     WHERE name = 'hub';
+
+    UPDATE lazy_wire_fire_target
+       SET endpoints = JSON_SET(endpoints, '$[0]', 'env://HOOK_URL')
+     WHERE name = 'hook';
+
+The engine's own load is the check: it names the field and the spelling to write, and once a row
+reads as a URL the next config reload delivers that target's pending keys with no restart.
 
 ## Undelivered keys
 
@@ -263,8 +313,8 @@ To query `/status` from the host: run with host networking (port 8081 free), or 
 `docker exec <name> /lazywf healthcheck` needs neither. With a health token the pattern on top of
 that is `-e LAZYWF_HEALTH_TOKEN=…`, or
 `-e LAZYWF_HEALTH_TOKEN_FILE=/run/secrets/lazywf_health_token` for a mounted file (the path is
-plain and the value literal: no `env:` / `file:` grammar here). The health port stays published to
-loopback only, and the token is handed to the readers that send
+plain and the value literal: no `env://` / `file://` grammar here). The health port stays published
+to loopback only, and the token is handed to the readers that send
 `-H 'Authorization: Bearer <token>'` (curl, or a reverse proxy in front that adds the header); the
 same token gates `/metrics` on its own port the same way, and the image's `HEALTHCHECK` runs
 `lazywf healthcheck` inside the container against `/livez`, so container health never needs the
@@ -298,11 +348,10 @@ no migration, is the contract in [docs/compatibility.md](docs/compatibility.md).
 
 ## Supported servers
 
-Every vendor-supported LTS line at its latest build, each product's current GA, the lines Amazon
-RDS / Aurora still run after their community end of life, and the newest MariaDB release candidate
-and preview. The whole integration suite runs on each, one CI runner per server; every tier but
-pre-release blocks `edge` and releases. Builds are pinned exactly in
-[docker-compose.test.yml](docker-compose.test.yml) (the preview by digest).
+Every vendor-supported LTS line at its latest build, each product's current GA, and the lines
+Amazon RDS / Aurora still run after their community end of life. The whole integration suite runs
+on each, one CI runner per server, and every tier blocks `edge` and releases. Builds are pinned
+exactly in [docker-compose.test.yml](docker-compose.test.yml).
 
 | product | line | tested build | tier | vendor support ends (as of 2026-10-25) |
 |---|---|---|---|---|
@@ -310,16 +359,14 @@ pre-release blocks `edge` and releases. Builds are pinned exactly in
 | MySQL | 8.4 LTS | 8.4.13 | LTS, blocking | Premier 2029-04-30, Extended 2032-04-30 (third-party dates, from Oracle's 5 + 3 year rule) |
 | MySQL | 9.7 LTS | 9.7.4 | LTS, blocking | Premier 2031-04-30, Extended 2034-04-30 (third-party dates, from Oracle's 5 + 3 year rule) |
 | MySQL | 26.10 Innovation | 26.10.0 | GA, blocking | with the next Innovation release (no fixed date) |
-| Percona Server | 8.4 LTS | 8.4.11-11 | LTS, blocking | end of life 2032-04-30 (its table also lists 2029-04-30 under "extended support") |
-| Percona Server | 9.7 LTS | 9.7.2-2 | LTS, blocking | end of life 2034-04-21 (its table also lists 2031-04-21 under "extended support") |
+| Percona Server | 8.4 LTS | 8.4.11-12 | LTS, blocking | end of life 2032-04-30 (its table also lists 2029-04-30 under "extended support") |
+| Percona Server | 9.7 LTS | 9.7.2-3 | LTS, blocking | end of life 2034-04-21 (its table also lists 2031-04-21 under "extended support") |
 | MariaDB | 10.6 | 10.6.28 (final) | AWS-only (RDS), blocking until 2026-12-31 | community: 2026-07-06; RDS standard support: 2026-12-31 |
-| MariaDB | 10.11 LTS | 10.11.19 | LTS, blocking | 2028-02-16 |
+| MariaDB | 10.11 LTS | 10.11.20 | LTS, blocking | 2028-02-16 |
 | MariaDB | 11.4 LTS | 11.4.13 | LTS, blocking | 2029-05-29 |
 | MariaDB | 11.8 LTS | 11.8.9 | LTS, blocking | 2028-06-04 |
 | MariaDB | 12.3 LTS | 12.3.3 | LTS, blocking | 2029-06-12 |
 | MariaDB | 13.0 rolling | 13.0.2 | GA, blocking | Q4 2026 |
-| MariaDB | 13.1 | 13.1.1 RC | pre-release, advisory | pre-release; GA date unknown (policy page: end of life Q1 2027) |
-| MariaDB | 13.2 | 13.2 Preview | pre-release, advisory | pre-release; unknown |
 
 Also supported: Amazon RDS for MySQL and MariaDB, and Aurora MySQL, on the lines above; setup in [docs/server-setup.md](docs/server-setup.md#amazon-rds-and-aurora).
 AWS offers only some of them: RDS for MySQL 8.4 and 8.0, RDS for MariaDB 10.6 to 12.3, Aurora
@@ -359,27 +406,30 @@ contracts are in [docs/reference.md](docs/reference.md#targets); the images are 
 
 | target | `kind` | endpoint | one action is | per-key answer | stray cleanup | credentials | tested against |
 |---|---|---|---|---|---|---|---|
-| HTTP endpoint: webhooks, Elasticsearch / OpenSearch, Varnish | `http` (also `https`, or empty), and the auth variants `http.basic`, `http.bearer`, `http.header` ([targets](docs/reference.md#targets)) | `http(s)://host:port[/prefix]`, or, for these four kinds, one `env:` / `file:` reference whose value is the whole URL ([secret http endpoints](docs/reference.md#secret-http-endpoints)) | one HTTP request, optionally signed ([webhook signing](docs/reference.md#webhook-signing)) | for the action | allowed | the auth variants' credential `vars` (`vars.password`, `vars.token`, `vars.value`): a reference only, `env:` / `file:`; the names (`vars.username`, `vars.header`) a literal or a reference; the plain four kinds can also carry an OAuth 2.0 access token, `vars.oauth` ([OAuth access tokens](docs/reference.md#oauth-access-tokens)); the signing secret `vars.sign_secret_ref`: a reference only | OpenSearch 2.19, Elasticsearch 7.17 / 8.17 (security on), Varnish 7.6 — CI |
+| HTTP endpoint: webhooks, Elasticsearch / OpenSearch, Varnish | `http` (also `https`, or empty), and the auth variants `http.basic`, `http.bearer`, `http.header` ([targets](docs/reference.md#targets)) | `http(s)://host:port[/prefix]`, or, for these four kinds, one `env://` / `file://` reference whose value is the whole URL ([secret http endpoints](docs/reference.md#secret-http-endpoints)) | one HTTP request, optionally signed ([webhook signing](docs/reference.md#webhook-signing)) | for the action | allowed | the auth variants' credential `vars` (`vars.password`, `vars.token`, `vars.value`): a reference only, `env://` / `file://`; the names (`vars.username`, `vars.header`) a literal or a reference; the plain four kinds can also carry an OAuth 2.0 access token, `vars.oauth` ([OAuth access tokens](docs/reference.md#oauth-access-tokens)); the signing secret `vars.sign_secret_ref`: a reference only | OpenSearch 2.19, Elasticsearch 7.17 / 8.17 (security on), Varnish 7.6 — CI |
 | S3 API | `http.s3` ([targets](docs/reference.md#targets)) | the service URL, optional (derived from `vars` when empty) | one signed S3 request | for the action | allowed | `access_key_ref` / `secret_key_ref` (references only; optional `session_token_ref`), else the [AWS default chain](docs/reference.md#aws-credentials) | versitygw 1.10 — CI |
 | Redis / Valkey, Streams included | `redis` ([targets](docs/reference.md#targets)) | `host:port/db` (or `redis://` / `rediss://`) | one Redis command | for the action | allowed | `vars.password` (a reference only), optional `vars.username` for ACLs (a literal or a reference) | Redis 7.4, Valkey 8.1 — CI |
 | MySQL / MariaDB | `mysql` (also `mariadb`) ([SQL targets](docs/reference.md#sql-targets)) | `host:port/database` | one SQL statement | for the action | allowed | `vars.username` (a literal or a reference), `vars.password` (a reference only) | MySQL 8.4 — CI |
 | PostgreSQL | `pgsql` (also `postgres`, `postgresql`) ([SQL targets](docs/reference.md#sql-targets)) | `host:port/database` | one SQL statement | for the action | allowed | `vars.username` (a literal or a reference), `vars.password` (a reference only) | PostgreSQL 17 — CI |
-| Amazon SQS | `sqs` ([SQS targets](docs/reference.md#sqs-targets)) | `aws-sqs://[<region>/]<account-id>/<queue-name>` | one `SendMessageBatch` | per entry, per key | refused at load (append-only; a purging `once` step too) | as `http.s3`; never in the URL | ElasticMQ 1.6 — CI (release gate) |
-| Amazon Kinesis Data Streams | `kinesis` ([Kinesis targets](docs/reference.md#kinesis-targets)) | `aws-kinesis://[<region>/]<stream-name>` | one `PutRecords` | per record, per key | refused at load (append-only; a stream-deleting `once` step too) | as `http.s3`; never in the URL | kinesis-mock 0.2 — CI (release gate) |
+| Amazon SQS | `sqs` ([SQS targets](docs/reference.md#sqs-targets)) | `aws-sqs://[<region>/]<account-id>/<queue-name>` | one `SendMessageBatch` | per entry, per key | refused at load (append-only); a purging `once` step (`PurgeQueue`) loads, and one WARN names what it costs | as `http.s3`; never in the URL | ElasticMQ 1.6 — CI (release gate) |
+| Amazon Kinesis Data Streams | `kinesis` ([Kinesis targets](docs/reference.md#kinesis-targets)) | `aws-kinesis://[<region>/]<stream-name>` | one `PutRecords` | per record, per key | refused at load (append-only); a stream-deleting `once` step (`DeleteStream`) loads, and one WARN names what it costs | as `http.s3`; never in the URL | kinesis-mock 0.2 — CI (release gate) |
 | AWS Lambda | `lambda` ([Lambda targets](docs/reference.md#lambda-targets)) | `aws-lambda://[<region>/]<function-name>[:<qualifier>]` (`?invocation=sync\|event`) | one `Invoke` | per item: the result's `batchItemFailures` | refused at load (a function cannot list its invocations) | as `http.s3`; never in the URL | a stand-in Invoke service — CI |
-| Amazon EventBridge | `eventbridge` ([EventBridge targets](docs/reference.md#eventbridge-targets)) | `aws-eventbridge://[<region>/]<event-bus-name-or-arn>` | one `PutEvents` | per entry, per key | refused at load (append-only; a bus-deleting `once` step too) | as `http.s3`; never in the URL | moto 5.2.5 — CI (release gate) |
-| Amazon SNS | `sns` ([SNS targets](docs/reference.md#sns-targets)) | `aws-sns://[<region>/]<account-id>/<topic-name>` | one `PublishBatch` | per entry, per key | refused at load (append-only; a topic-deleting `once` step too) | as `http.s3`; never in the URL | moto 5.2.5 — CI (release gate) |
+| Amazon EventBridge | `eventbridge` ([EventBridge targets](docs/reference.md#eventbridge-targets)) | `aws-eventbridge://[<region>/]<event-bus-name-or-arn>` | one `PutEvents` | per entry, per key | refused at load (append-only); a bus-deleting `once` step (`DeleteEventBus`) loads, and one WARN names what it costs | as `http.s3`; never in the URL | moto 5.2.5 — CI (release gate) |
+| Amazon SNS | `sns` ([SNS targets](docs/reference.md#sns-targets)) | `aws-sns://[<region>/]<account-id>/<topic-name>` | one `PublishBatch` | per entry, per key | refused at load (append-only); a topic-deleting `once` step (`DeleteTopic`) loads, and one WARN names what it costs | as `http.s3`; never in the URL | moto 5.2.5 — CI (release gate) |
 | AMQP 0-9-1 broker | `amqp` ([AMQP targets](docs/reference.md#amqp-targets)) | `amqp(s)://host[:port][/vhost]` | one confirmed publish | for the action (one message per action: `fire_per = key`) | refused at load (append-only) | `vars.username` (a literal or a reference), `vars.password` (a reference only); never in the URL | RabbitMQ 4.3 — CI (release gate) |
 | SMTP server | `smtp` ([SMTP targets](docs/reference.md#smtp-targets)) | `smtp(s)://host[:port]` (587 / 465 by default) | one mail | for the action (one message per action: `fire_per = key`) | refused at load (append-only) | `vars.username` (a literal or a reference), `vars.password` (a reference only); never in the URL | Mailpit 1.33 — CI (release gate) |
 | Google Cloud Pub/Sub | `pubsub` ([Pub/Sub targets](docs/reference.md#pubsub-targets)) | `gc-pubsub://<project>/<topic>` | one `topics.publish` | for the action | refused at load (append-only; publish-only reset steps) | `vars.credentials_ref` (reference only), else Application Default Credentials; never in the URL | the Pub/Sub emulator — CI (release gate) |
 | Kafka-protocol broker (Apache Kafka, Redpanda, MSK, Event Hubs) | `kafka` ([Kafka targets](docs/reference.md#kafka-targets)) | `kafka(s)://<broker>[:port][,<broker>[:port]…]/<topic>` | one produce of a batch of records | per record, per key | refused at load (append-only; a listing is refused too) | `vars.sasl` (`plain`, `scram-sha-256`, `scram-sha-512`) with `vars.username` (a literal or a reference) and `vars.password` (a reference only); never in the URL | Redpanda 26.1.20 — CI (release gate) |
 | RabbitMQ stream (native stream protocol, super streams included) | `rabbitmq-stream` ([RabbitMQ stream targets](docs/reference.md#rabbitmq-stream-targets)) | `rabbitmq-stream://<host>[:port]/[<vhost>/]<stream>`, or `rabbitmq-stream+tls://…` for TLS (5552 / 5551) | one publish batch of records | per record, per key | refused at load (append-only; a listing is refused too) | `vars.username` (a literal or a reference) and `vars.password` (a reference only); never in the URL | RabbitMQ 4.3 with the stream plugin — CI (release gate) |
 | Azure Service Bus (queues, topics) | `servicebus` ([Service Bus targets](docs/reference.md#service-bus-targets)) | `sb://<namespace>.servicebus.windows.net/<queue-or-topic>` (a local broker: `sb://<host>:<port>/<address>`) | one batch of messages over AMQP 1.0, TLS on 5671, a disposition awaited per message | per message, per key | refused at load (append-only; a listing is refused too) | `vars.key_name` with `vars.key` (a reference only) for a SAS token over `$cbs`, or `vars.username` with `vars.password` (a reference only) for SASL PLAIN on a broker without CBS; no Entra ID; never in the URL | RabbitMQ 4.3 answering AMQP 1.0 on its 5672 (SASL PLAIN; no local broker has a `$cbs` node) — CI (release gate) |
-| gRPC server (bidirectional streaming, per-item acks) | `grpc` ([gRPC targets](docs/reference.md#grpc-targets)) | `grpc(s)://<host>[:port]/<package.Service>/<Method>` (default ports 80 / 443) | one `Envelope` of items written onto one long-lived bidirectional stream per endpoint | per item, per key: an acknowledgement matched by sequence number and verified by hash | refused at load (append-only; a listing is refused too) | `vars.token` as a bearer credential (a reference only, `env:` / `file:`); the schema is `vars.descriptor_set` (a `file:` reference) with `vars.item_type`; never in the URL | the suite's own in-process gRPC server (`make test-grpc` — CI: the unit job) |
+| gRPC server (bidirectional streaming, per-item acks) | `grpc` ([gRPC targets](docs/reference.md#grpc-targets)) | `grpc(s)://<host>[:port]/<package.Service>/<Method>` (default ports 80 / 443) | one `Envelope` of items written onto one long-lived bidirectional stream per endpoint | per item, per key: an acknowledgement matched by sequence number and verified by hash | refused at load (append-only; a listing is refused too) | `vars.token` as a bearer credential (a reference only, `env://` / `file://`); the schema is `vars.descriptor_set` (a `file://` reference) with `vars.item_type`; never in the URL | the suite's own in-process gRPC server (`make test-grpc` — CI: the unit job) |
 
-The append-only kinds and `lambda` refuse a stray cleanup at load, and `sqs` / `kinesis` /
-`eventbridge` / `sns` / `pubsub` refuse purge-like or non-publishing reset steps; no other kind
-refuses one.
+The append-only kinds and `lambda` refuse a stray cleanup at load, and `pubsub` refuses a `once` or
+`snapshot` step that is not a publish; no other kind refuses a reset step. The four AWS kinds that
+can purge carry out a purge-like `once` step — its text naming `PurgeQueue`, `DeleteStream`,
+`DeleteEventBus` or `DeleteTopic` — and say what it costs: the load logs one WARN per such step,
+naming the rule, the step, the kind, the action and what the action drops, when the rule is new or
+its steps change ([Reset steps](docs/reference.md#reset-steps)).
 
 ## Development
 
@@ -389,11 +439,10 @@ make test-grpc                 # the grpc streaming suite alone (the kind's clie
 make servers                   # MySQL 8.4, MariaDB 10.11, Redis, Valkey, PostgreSQL, S3 (docker)
 make test-e2e                  # integration tests on MySQL 8.4; test-e2e-all: MySQL 8.4 and MariaDB 10.11, and on each the twelve unit tests that need a live server
 make test-matrix               # every other blocking line of "Supported servers", one at a time
-make test-prerelease           # the advisory MariaDB 13.1 RC and 13.2 preview
 make test-e2e-search           # OpenSearch, Elasticsearch 7 and 8, one at a time
 make test-e2e-queues           # SQS, Kinesis, AMQP, Service Bus, RabbitMQ Streams, Pub/Sub, SMTP, Kafka, EventBridge and SNS against their emulators (the sqs, kinesis, amqp, pubsub, smtp, kafka, eventbridge and sns compose profiles; the servicebus flows ride the amqp profile's RabbitMQ, whose listener answers AMQP 1.0 too, and the rabbitmq-stream flows its stream plugin on port 5552)
 make test-e2e-pgsrc            # the pgoutput source tests (`pg_*`) against the opt-in `pgsrc` service: a PostgreSQL 17 with wal_level=logical, its own container (not started by `make servers`) — the engine cannot read a PostgreSQL source yet; CI's postgres-src job is advisory
-make coverage                  # unit tests + e2e under cargo-llvm-cov 0.9.1 into tmp/coverage (informational, not a gate)
+make coverage                  # unit tests, the e2e suite, the queue kinds, `grpc_stream`, `reserved` and `log_secrets` under cargo-llvm-cov 0.9.1 into tmp/coverage (informational, not a gate)
 docker buildx build -t lazywf:dev --load .   # static musl binary on distroless
 make docker-smoke docker-e2e   # the loaded lazywf:dev: no shell, uid 65532; a row fires through Redis
 ```
@@ -421,29 +470,44 @@ Docker for the test servers.
 The compose project these targets bring up has fixed container names and fixed host ports, so it is
 one host's resource rather than a run's own: every target that brings it up or runs its tests
 against it — `servers`, `servers-down`, `test-e2e`, `test-e2e-all`, `test-e2e-search`,
-`test-e2e-queues`, `test-e2e-pgsrc`, `test-chaos`, `test-chaos-all`, `test-matrix`
-(`test-prerelease` delegates to it), `coverage-e2e`, `docker-e2e` — holds one **suite lock** for its
-whole body, `up`, tests and teardown alike, so two runs take turns instead of colliding on a port or
-recreating each other's containers. The lock is `tmp/out/lwf-heavy-suite.lock` of the main checkout
+`test-e2e-queues`, `test-e2e-pgsrc`, `test-chaos`, `test-chaos-all`, `test-matrix`,
+`coverage-e2e`, `docker-e2e` — holds one **suite lock** for its whole body, `up`, tests and
+teardown alike, so two runs take turns instead of colliding on a port or recreating each other's
+containers. The lock is `tmp/out/lwf-heavy-suite.lock` of the main checkout
 (`SUITE_LOCK=` moves it), which is why the worktrees of one repository queue behind each other;
 `make` prints what it is waiting for, and a caller that already holds the lock —
 `LWF_HEAVY_HELD=1`, or the file open on an inherited descriptor — is never made to wait for itself.
 
 CI ([ci.yml](.github/workflows/ci.yml)) runs on every push and pull request, weekly and on demand:
-lint, unit tests (with the grpc streaming suite: `make test` runs `make test-grpc`), the
-integration suite on the default servers (Varnish included; the twelve unit tests that need a live
-server run there too, one run per server, so one that skipped fails CI), on every other server (one
-runner each, pre-releases advisory), with the search engines, with the queue
-emulators (SQS, Kinesis, AMQP, Service Bus, RabbitMQ Streams, Pub/Sub, SMTP, Kafka (Redpanda),
-EventBridge (moto) and SNS (moto)), with the PostgreSQL source tests (`make test-e2e-pgsrc` in
-the advisory `postgres-src` job: the pgoutput `pg_*` tests against a logical-decoding
-PostgreSQL 17 — the engine cannot read a PG source yet), and the image for both platforms. Two jobs run on narrower
-triggers: the `coverage (informational)` job (pull requests and pushes to `main`; the table in the
-job summary, the lcov and HTML in the `coverage` artifact for 14 days) and the weekly
-`lazyview drift (advisory)` job (`scripts/sync-lazyview.sh --drift`, a warning per drifted file,
-never red). Pushes to `main` publish `edge` once every blocking job passes; `v*` tags a release,
-which also needs the search engines and the queue emulators. Dependabot bumps actions, crates,
-base images and the test servers' patch builds weekly.
+lint, unit tests (with the grpc streaming suite: `make test` runs `make test-grpc`), the integration
+suite on the default servers (Varnish included; the twelve unit tests that need a live server run
+there too, one run per server, so one that skipped fails CI), on every other server (one runner
+each), with the search engines, with the queue emulators (SQS, Kinesis, AMQP, Service Bus, RabbitMQ
+Streams, Pub/Sub, SMTP, Kafka (Redpanda), EventBridge (moto) and SNS (moto)), with the PostgreSQL
+source tests (`make test-e2e-pgsrc` in the advisory `postgres-src` job: the pgoutput `pg_*` tests
+against a logical-decoding PostgreSQL 17 — the engine cannot read a PG source yet), and the image
+for both platforms. Two jobs run on narrower triggers: the `coverage (informational)` job (pull
+requests and pushes to `main`; `make coverage` — the unit tests and every suite that talks to a
+server, merged into one table in the job summary, the lcov and HTML in the `coverage` artifact for
+14 days; the queue emulators come up and go away inside `make coverage-e2e`, which holds the suite
+lock for its whole run) and the weekly `lazyview drift (advisory)` job
+(`scripts/sync-lazyview.sh --drift`, a warning per drifted file, never red). Two more workflows run
+on their own schedules and never on a pull request.
+[chaos.yml](.github/workflows/chaos.yml) runs `make test-chaos-all` — the chaos suite
+(`tests/chaos.rs`: the engine as a child process behind in-process fault proxies) on MySQL 8.4 and
+MariaDB 10.11 — nightly, on every push to `main`, and on demand, and uploads `chaos.log`, the
+engine children's logs under `tmp/out/chaos/` and the server logs as the `chaos-logs` artifact for
+14 days; it is its own workflow file rather than jobs in `ci.yml`, so a red chaos run reports
+itself and blocks no publish.
+[security-advisories.yml](.github/workflows/security-advisories.yml) is the daily RustSec scan —
+`cargo-deny check advisories` (a pinned, checksum-verified binary) over `Cargo.lock` with
+[deny.toml](deny.toml) — daily, on demand, and again in no publish `needs`: it gates no PR. A
+finding makes the job red and its step summary names each advisory, its crate and pinned version,
+its kind and severity, the fix cargo-deny offers and the path that pulls it in; `deny.toml` carries
+`[advisories]` only and `ignore = []`, an entry in that list being the owner's decision. Pushes to
+`main` publish `edge` once every blocking job passes; `v*` tags a release, which also needs the
+search engines and the queue emulators. Dependabot bumps actions, crates, base images and the test
+servers' patch builds weekly.
 
 Every file `vendor/lazyview.lock` lists is an unmodified copy of
 [lazyview](https://github.com/kirmorozov/lazyview)'s, pinned in that lock and updated with

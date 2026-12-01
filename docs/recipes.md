@@ -50,11 +50,13 @@ query ([reference → security](reference.md#security)).
 | `http.header` | `vars.header`, `vars.value` | `<vars.header>: <resolved value>` — one header |
 
 The credential of each kind (`vars.password`, `vars.token`, `vars.value`) is **reference-only
-since 0.3.0** — `env:NAME` or `file:/path`, a literal is refused at load; `vars.username` and
-`vars.header` name things and may stay literals. A file's trailing newline is dropped and
-a reference is resolved on every request, so a rotated secret applies without a restart. `file:`
-must resolve inside `LAZYWF_SECRET_DIRS` (default `/run/secrets:/var/run/secrets`) and `env:`
-cannot name lazywf's own `LAZYWF_*` settings. **References are resolved in `vars` and, for these
+since 0.3.0**, and since 0.4.0 a reference is a URL — `env://NAME` or `file:///absolute/path`,
+the 0.3.0 `env:NAME` and `file:/path` being refused at load; a literal in these fields is refused
+too. `vars.username` and `vars.header` name things and may stay literals. A file's trailing newline
+is dropped and a reference is resolved on every request, so a rotated secret applies without a
+restart. `file://` must resolve inside `LAZYWF_SECRET_DIRS` (default
+`/run/secrets:/var/run/secrets`) and `env://` cannot name lazywf's own `LAZYWF_*` settings.
+**References are resolved in `vars` and, for these
 four kinds, in `endpoints`** — there an entry may be a whole webhook URL, the case where the URL
 below the host *is* the credential
 ([reference → secret http endpoints](reference.md#secret-http-endpoints)). Nothing is resolved in
@@ -112,7 +114,7 @@ in the log, in `/status`, and in `last_error` as soon as it fires. Send one chan
 | | |
 |---|---|
 | **Endpoint** | `POST /indexes/{index_uid}/documents` (add or replace, an array of objects), `POST /indexes/{index_uid}/documents/delete-batch` (an array of primary key values) |
-| **Auth** | `kind = 'http.bearer'`, `vars.token` → `env:MEILI_MASTER_KEY`. Without a master key set on the instance, use `kind = 'http'` and no credential |
+| **Auth** | `kind = 'http.bearer'`, `vars.token` → `env://MEILI_MASTER_KEY`. Without a master key set on the instance, use `kind = 'http'` and no credential |
 | **Renders** | `[{…},{…}]` with `Content-Type: application/json` (the add endpoint also takes `application/x-ndjson` and `text/csv`) |
 | **`expect`** | `status BETWEEN 200 AND 299 AND JSON_UNQUOTE(JSON_EXTRACT(body, '$.status')) IN ('enqueued','processing','succeeded')` — both endpoints answer **HTTP 202**, not 200 |
 | **Batch limit** | No document-count limit is documented. The instance refuses a payload over `MEILI_HTTP_PAYLOAD_SIZE_LIMIT` (default `100000000`, ~100 MB), so set `batch_max_bytes` from one worst-case document; it is a refusal, not a retry |
@@ -122,7 +124,7 @@ in the log, in `/status`, and in `last_error` as soon as it fires. Send one chan
 INSERT INTO lazy_wire_fire_target (name, kind, endpoints, expect, vars) VALUES
  ('meili', 'http.bearer', 'http://search:7700',
   'status BETWEEN 200 AND 299 AND JSON_UNQUOTE(JSON_EXTRACT(body, ''$.status'')) IN (''enqueued'', ''processing'', ''succeeded'')',
-  '{"token": "env:MEILI_MASTER_KEY"}');
+  '{"token": "env://MEILI_MASTER_KEY"}');
 
 INSERT INTO lazy_wire_fire_rule (name, target, fire_per, batch_max_bytes, selects, template) VALUES
  ('meili_add', 'meili', 'batch', 8000000,
@@ -151,7 +153,7 @@ POST /indexes/products/documents HTTP/1.1
 Content-Type: application/json
 User-Agent: lazywf/<version>
 Host: search:7700
-Authorization: Bearer <what env:MEILI_MASTER_KEY holds>
+Authorization: Bearer <what env://MEILI_MASTER_KEY holds>
 Content-Length: 71
 
 [{"id":1,"name":"Bowl","price":12.50},{"id":2,"name":"Mat","price":30}]
@@ -195,7 +197,7 @@ Content-Length: 71
 | | |
 |---|---|
 | **Endpoint** | `POST /collections/{collection}/documents/import?action=create\|update\|upsert` (`batch_size=N` is the server's own chunking, default 40; `return_id=true` puts ids in the answer) |
-| **Auth** | `kind = 'http.header'`, `vars.header` = `x-typesense-api-key`, `vars.value` → `env:TYPESENSE_API_KEY` |
+| **Auth** | `kind = 'http.header'`, `vars.header` = `x-typesense-api-key`, `vars.value` → `env://TYPESENSE_API_KEY` |
 | **Renders** | JSON Lines: one document object per line, no array, no trailing comma |
 | **`expect`** | Required. Import answers **HTTP 200 always** and reports each document on its own line (`{"success": true, "id":"0"}` / `{"success": false, "error": …}`), so the status band alone passes a rejected batch: `status BETWEEN 200 AND 299 AND text NOT LIKE '%"success": false%' AND text NOT LIKE '%"success":false%'` |
 | **Batch limit** | 10 GB per import request, far above any `batch_max_keys` worth setting. The knob that matters is `timeout_ms`: an import that outlives it is a transient failure and the whole batch goes again, so `upsert` (not `create`) is the safe action |
@@ -208,7 +210,7 @@ results.
 INSERT INTO lazy_wire_fire_target (name, kind, endpoints, expect, timeout_ms, vars) VALUES
  ('ts_import', 'http.header', 'http://search:8108',
   'status BETWEEN 200 AND 299 AND text NOT LIKE ''%"success": false%'' AND text NOT LIKE ''%"success":false%''',
-  300000, '{"header": "x-typesense-api-key", "value": "env:TYPESENSE_API_KEY"}');
+  300000, '{"header": "x-typesense-api-key", "value": "env://TYPESENSE_API_KEY"}');
 
 INSERT INTO lazy_wire_fire_rule (name, target, fire_per, batch_max_keys, selects, template) VALUES
  ('ts_add', 'ts_import', 'batch', 500,
@@ -221,7 +223,7 @@ Content-Type: application/x-ndjson
 
 INSERT INTO lazy_wire_fire_target (name, kind, endpoints, vars) VALUES
  ('ts_delete', 'http.header', 'http://search:8108',
-  '{"header": "x-typesense-api-key", "value": "env:TYPESENSE_API_KEY"}');
+  '{"header": "x-typesense-api-key", "value": "env://TYPESENSE_API_KEY"}');
 
 INSERT INTO lazy_wire_fire_rule (name, target, fire_per, template) VALUES
  ('ts_del', 'ts_delete', 'key',
@@ -238,7 +240,7 @@ POST /collections/products/documents/import?action=upsert HTTP/1.1
 Content-Type: application/x-ndjson
 User-Agent: lazywf/<version>
 Host: search:8108
-x-typesense-api-key: <what env:TYPESENSE_API_KEY holds>
+x-typesense-api-key: <what env://TYPESENSE_API_KEY holds>
 Content-Length: 69
 
 {"id":1,"name":"Bowl","price":12.50}
@@ -266,7 +268,7 @@ Content-Length: 69
 | | |
 |---|---|
 | **Endpoint** | `POST /?query=INSERT%20INTO%20…%20FORMAT%20JSONEachRow&wait_end_of_query=1`, the rows in the body (writes are **POST-only**: a GET is readonly) |
-| **Auth** | `kind = 'http.basic'`, `vars.username` and `vars.password` → `env:CLICKHOUSE_PASSWORD`. ClickHouse also takes `X-ClickHouse-User` / `X-ClickHouse-Key`, which needs two headers — `http.header` carries one, so use Basic, or one header from `vars` and the other written by the template |
+| **Auth** | `kind = 'http.basic'`, `vars.username` and `vars.password` → `env://CLICKHOUSE_PASSWORD`. ClickHouse also takes `X-ClickHouse-User` / `X-ClickHouse-Key`, which needs two headers — `http.header` carries one, so use Basic, or one header from `vars` and the other written by the template |
 | **Renders** | The rows, after the statement in the `query` URL parameter (a line feed goes between the two parts) |
 | **`expect`** | `status = 200 AND text = ''` — a request that returns no data table answers with an **empty body**, and errors come back as HTTP 500 with the text in the body |
 | **Batch limit** | None per request is documented for writes; the statement travels in the URL and URLs are capped at 1 MiB by default (`http_max_uri_size`), so keep data in the body and set `batch_max_bytes` from the rendered size |
@@ -276,7 +278,7 @@ Content-Length: 69
 INSERT INTO lazy_wire_fire_target (name, kind, endpoints, expect, timeout_ms, vars) VALUES
  ('clickhouse', 'http.basic', 'http://analytics:8123',
   'status = 200 AND text = ''''',
-  60000, '{"username": "ingest", "password": "env:CLICKHOUSE_PASSWORD"}');
+  60000, '{"username": "ingest", "password": "env://CLICKHOUSE_PASSWORD"}');
 
 INSERT INTO lazy_wire_fire_rule (name, target, fire_per, batch_max_keys, batch_max_bytes, selects, template) VALUES
  ('ch_add', 'clickhouse', 'batch', 5000, 4000000,
@@ -329,7 +331,7 @@ Content-Length: 69
 | | |
 |---|---|
 | **Endpoint** | `POST /client/v4/zones/{zone_id}/purge_cache`, one request per zone |
-| **Auth** | `kind = 'http.bearer'`, `vars.token` → `env:CLOUDFLARE_API_TOKEN` (an API token is the preferred scheme; the legacy pair is `X-Auth-Email` + `X-Auth-Key`, which two `http.header`-style headers would need — one of them written by the template, and it is a secret, so use a token) |
+| **Auth** | `kind = 'http.bearer'`, `vars.token` → `env://CLOUDFLARE_API_TOKEN` (an API token is the preferred scheme; the legacy pair is `X-Auth-Email` + `X-Auth-Key`, which two `http.header`-style headers would need — one of them written by the template, and it is a secret, so use a token) |
 | **Renders** | `{"files":["https://…","https://…"]}`. One of `files`, `tags`, `hosts`, `prefixes` or `purge_everything` per request; `purge_everything` cannot be combined with the others |
 | **`expect`** | `status BETWEEN 200 AND 299 AND JSON_CONTAINS(body, 'true', '$.success')` — the API answers HTTP 200 with `{"success":true,"errors":[],"messages":[]}`, and a `success: false` answer looks healthy at the status band alone |
 | **Batch limit** | 100 operations per request on every plan (500 for a single-file purge on Enterprise) → `batch_max_keys = 100`; the request *rate* is plan-dependent too (Free 5 per minute up to Enterprise 50 per second), which one lane per rule absorbs |
@@ -343,7 +345,7 @@ cached or that any edge dropped it — Cloudflare's own check is to fetch the UR
 INSERT INTO lazy_wire_fire_target (name, kind, endpoints, expect, vars) VALUES
  ('cloudflare', 'http.bearer', 'https://api.cloudflare.com',
   'status BETWEEN 200 AND 299 AND JSON_CONTAINS(body, ''true'', ''$.success'')',
-  '{"token": "env:CLOUDFLARE_API_TOKEN"}');
+  '{"token": "env://CLOUDFLARE_API_TOKEN"}');
 
 INSERT INTO lazy_wire_fire_rule (name, target, fire_per, batch_max_keys, vars, template, debounce_ms, max_delay_ms) VALUES
  ('cf_purge', 'cloudflare', 'batch', 100, '{"zone": "0a1b2c3d4e5f60718293a4b5c6d7e8f9"}',
@@ -362,7 +364,7 @@ POST /client/v4/zones/0a1b2c3d4e5f60718293a4b5c6d7e8f9/purge_cache HTTP/1.1
 Content-Type: application/json
 User-Agent: lazywf/<version>
 Host: api.cloudflare.com
-Authorization: Bearer <what env:CLOUDFLARE_API_TOKEN holds>
+Authorization: Bearer <what env://CLOUDFLARE_API_TOKEN holds>
 Content-Length: 92
 
 {"files": ["https://www.example.com/products/bowl", "https://www.example.com/products/mat"]}
@@ -387,7 +389,7 @@ Content-Length: 92
 | | |
 |---|---|
 | **Endpoint** | `POST /service/{service_id}/purge` (a batch of keys), also `POST /service/{service_id}/purge/{surrogate_key}`, `POST /purge/{cached_url}` and `POST /service/{service_id}/purge_all` |
-| **Auth** | `kind = 'http.header'`, `vars.header` = `Fastly-Key`, `vars.value` → `env:FASTLY_API_TOKEN` |
+| **Auth** | `kind = 'http.header'`, `vars.header` = `Fastly-Key`, `vars.value` → `env://FASTLY_API_TOKEN` |
 | **Renders** | `{"surrogate_keys":["a","b"]}` — or no body at all with the keys in a `Surrogate-Key: a b c` header line the template writes |
 | **`expect`** | NULL: rely on the 2xx band. The purge endpoints are documented by their request shape and their headers; no response-body contract is given, so there is nothing to assert beyond the status |
 | **Batch limit** | **256 surrogate keys per request** → `batch_max_keys = 256` |
@@ -396,7 +398,7 @@ Content-Length: 92
 ```sql
 INSERT INTO lazy_wire_fire_target (name, kind, endpoints, vars) VALUES
  ('fastly', 'http.header', 'https://api.fastly.com',
-  '{"header": "Fastly-Key", "value": "env:FASTLY_API_TOKEN"}');
+  '{"header": "Fastly-Key", "value": "env://FASTLY_API_TOKEN"}');
 
 INSERT INTO lazy_wire_fire_rule (name, target, fire_per, batch_max_keys, vars, template, debounce_ms) VALUES
  ('fastly_purge', 'fastly', 'batch', 256, '{"service": "SERVICE_ID"}',
@@ -418,7 +420,7 @@ Content-Type: application/json
 Fastly-Soft-Purge: 1
 User-Agent: lazywf/<version>
 Host: api.fastly.com
-Fastly-Key: <what env:FASTLY_API_TOKEN holds>
+Fastly-Key: <what env://FASTLY_API_TOKEN holds>
 Content-Length: 51
 
 {"surrogate_keys": ["product_bowl", "product_mat"]}
@@ -454,7 +456,7 @@ headers, over the exact bytes the request sends
 ```sql
 INSERT INTO lazy_wire_fire_target (name, kind, endpoints, expect, vars) VALUES
  ('hub', 'http', 'https://hub.example', 'status = 200 AND text = ''ok''',
-  '{"sign": "standard", "sign_secret_ref": "file:/run/secrets/hub_whsec"}');
+  '{"sign": "standard", "sign_secret_ref": "file:///run/secrets/hub_whsec"}');
 
 INSERT INTO lazy_wire_fire_rule (name, target, fire_per, batch_max_keys, batch_max_bytes, template) VALUES
  ('hub_orders', 'hub', 'batch', 200, 200000,
@@ -485,7 +487,7 @@ Content-Length: 40
   HMAC-SHA256 of `<id>.<timestamp>.<body>`, and the secret must be the spec's `whsec_…` form.
   `hmac` is one header — by default `X-Signature-256: sha256=<hex>`, the GitHub-style form — with
   `vars.sign_header`, `vars.sign_prefix` and `vars.sign_encoding` (`hex` or `base64`) to match what
-  the receiver expects. `vars.sign_secret_ref` is a reference only (`env:` or `file:`), never a
+  the receiver expects. `vars.sign_secret_ref` is a reference only (`env://` or `file://`), never a
   literal, and it stays out of templates and logs.
 * **The signature covers the bytes on the wire**, so nothing re-formats the body between signing
   and sending. A receiver that recomputes it must read the raw request body, not a re-serialised
@@ -505,7 +507,7 @@ Content-Length: 40
 
 | | |
 |---|---|
-| **Endpoint** | the incoming-webhook URL whole: `https://hooks.slack.com/services/T00000000/B00000000/PLACEHOLDER-TOKEN`. `endpoints` holds a `file:` reference to it and the template's request line is `POST /` |
+| **Endpoint** | the incoming-webhook URL whole: `https://hooks.slack.com/services/T00000000/B00000000/PLACEHOLDER-TOKEN`. `endpoints` holds a `file://` reference to it and the template's request line is `POST /` |
 | **Auth** | **None — leave `vars` empty for this target.** The URL is the credential: it contains a secret, and Slack revokes a leaked one — which is exactly why it belongs in a file outside the tables rather than in a column |
 | **Renders** | `{"text":"…"}`, optionally with `blocks`, as `Content-Type: application/json` |
 | **`expect`** | `status = 200 AND text = 'ok'` — a posted message answers 200 with the plain string `ok`, which is not JSON, so `body` is NULL and only `text` can confirm it |
@@ -517,7 +519,7 @@ Content-Length: 40
 -- https://hooks.slack.com/services/T00000000/B00000000/PLACEHOLDER-TOKEN
 
 INSERT INTO lazy_wire_fire_target (name, kind, endpoints, expect, timeout_ms) VALUES
- ('slack', 'http', 'file:/run/secrets/slack_webhook', 'status = 200 AND text = ''ok''', 10000);
+ ('slack', 'http', 'file:///run/secrets/slack_webhook', 'status = 200 AND text = ''ok''', 10000);
 
 INSERT INTO lazy_wire_fire_rule (name, target, fire_per, selects, template, debounce_ms, max_delay_ms) VALUES
  ('stock_alerts', 'slack', 'key',
@@ -548,7 +550,7 @@ origin reaches a template.
 
 * **The URL is a credential, so it lives outside the tables.** `endpoints` holds the reference and
   the file holds the URL: it must sit inside `LAZYWF_SECRET_DIRS` (default
-  `/run/secrets:/var/run/secrets`) and an `env:` reference may not name a `LAZYWF_*` variable.
+  `/run/secrets:/var/run/secrets`) and an `env://` reference may not name a `LAZYWF_*` variable.
   Rewriting the file **is** the rotation — the next request uses the new URL, with no reload and
   no restart, and the value is not held between requests. The log at every `RUST_LOG` level,
   `/status`, `last_error` and `endpoint.url` show `https://hooks.slack.com/…` and nothing below

@@ -8,7 +8,7 @@ House rules for commits, branches and pull requests on this repository.
   (plain statement or imperative). Examples from the log:
   `vendor: re-sync lazyview's planner to 808e743`,
   `engine: a re-enabled rule replays what it missed instead of resetting`,
-  `test servers: pin the MariaDB 13.1.1 RC by digest`.
+  `test servers: the pins follow lazyview — MariaDB 13.1.2 blocks, 13.2.1-rc is advisory`.
 - The area is the part of the tool the change touches: `engine`, `binlog`,
   `vendor`, `ci`, `docs`, `test servers`.
 - No co-author lines and no "generated with" lines.
@@ -19,8 +19,9 @@ House rules for commits, branches and pull requests on this repository.
 - The pull request is merged only when CI (`.github/workflows/ci.yml`) is
   green: lint, unit tests, the integration default set (MySQL 8.4 and
   MariaDB 10.11 with the targets), the full server matrix, search and the
-  image jobs. The MariaDB pre-release matrix entries are advisory
-  (`continue-on-error`) and never block.
+  image jobs. Advisory pre-release matrix entries are (`continue-on-error`)
+  and never block; none run at the moment — the MariaDB 13.x lines are held
+  for the row-image probe fix (the note in `docker-compose.test.yml`).
 - Merge by squashing, so `main` stays a linear history of one commit per
   change, and delete the branch afterwards. The squash message is a pointer:
   subject `<the PR title> (#<n>)`, body `Squash-merged PR #<n>.` — not the

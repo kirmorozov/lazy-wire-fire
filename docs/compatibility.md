@@ -14,7 +14,7 @@ that and not in the middle of the behaviour reference.
 | surface | what is promised | where it is defined |
 |---|---|---|
 | the environment | the `LAZYWF_*` names and the values each accepts, and `RUST_LOG` and `NO_COLOR`: `LAZYWF_DSN`, `LAZYWF_HOST` / `_PORT` / `_USER` / `_PASSWORD` / `_DATABASE`, `LAZYWF_BINLOG_DSN` / `_USER` / `_PASSWORD`, `LAZYWF_QUERY_DSN` / `_USER` / `_PASSWORD`, `LAZYWF_TLS`, `LAZYWF_TLS_CA`, `LAZYWF_INSTANCE`, `LAZYWF_SERVER_ID`, `LAZYWF_HEALTH_ADDR`, `LAZYWF_HEALTH_TOKEN`, `LAZYWF_HEALTH_TOKEN_FILE`, `LAZYWF_METRICS_ADDR`, `LAZYWF_HEARTBEAT_MS`, `LAZYWF_VISIBILITY_DELAY_MS`, `LAZYWF_POOL_SIZE`, `LAZYWF_SEND_CONCURRENCY`, `LAZYWF_STATUS_MS`, `LAZYWF_CONFIG_POLL_MS`, `LAZYWF_MAX_BACKOFF_MS`, `LAZYWF_STOP_GRACE_MS`, `LAZYWF_SECRET_DIRS`, `LAZYWF_ALLOWED_HOSTS`, `LAZYWF_LOG_FORMAT` | [Configuration](../README.md#configuration). Removing or renaming one, changing what a value means, or moving a default that changes behaviour is breaking; adding one whose absence keeps today's behaviour is not. `LAZYWF_STATUS_TOKEN` is the precedent for a rename: the name is not read at all, no alias and no fallback, which is exactly why the 0.3.0 write-up names the consequence for a run that still sets only it ([Upgrading to 0.3.0](../README.md#upgrading-to-030)) |
-| the configuration keys — what an operator writes | the columns of `lazy_wire_fire_target`, `_rule` and `_trigger` and everything in them: `kind` and its names, `endpoints`, `tls`, `timeout_ms`, `expect`, `vars` (including which fields must be a reference), `selects`, `snapshot_keys_sql`, `template`, `fire_per` (`batch`, `key`), `batch_max_keys`, `batch_max_bytes`, `debounce_ms`, `max_delay_ms`, `reset_steps` and its step fields, `reset_requested`, `on`, `changed_columns`, `key`, `keys_sql`, and the `_key` / `_op` / `column[]` conventions a select's result must follow | [reference](reference.md). A rule is an operator's config file written in SQL: a key that stops meaning what it meant, or a grammar that begins refusing a row that loaded before, is breaking |
+| the configuration keys — what an operator writes | the columns of `lazy_wire_fire_target`, `_rule` and `_trigger` and everything in them: `kind` and its names, `endpoints`, `tls`, `timeout_ms`, `expect`, `vars` (including which fields must be a reference, and since 0.4.0 the grammar of a reference: a value of the `env` or the `file` scheme is a URL — `env://NAME`, `file:///absolute/path` — so a `file://` authority other than empty or `localhost` is refused, and the bytes after the authority are the file's name exactly as written, with no percent decoding: both are promises a later scheme must not break), `selects`, `snapshot_keys_sql`, `template`, `fire_per` (`batch`, `key`), `batch_max_keys`, `batch_max_bytes`, `debounce_ms`, `max_delay_ms`, `reset_steps` and its step fields, `reset_requested`, `on`, `changed_columns`, `key`, `keys_sql`, and the `_key` / `_op` / `column[]` conventions a select's result must follow | [reference](reference.md). A rule is an operator's config file written in SQL: a key that stops meaning what it meant, or a grammar that begins refusing a row that loaded before, is breaking |
 | the status table | `instance`, `rule`, `binlog_file`, `binlog_pos`, `lag_ms`, `reset_state`, `last_error`, `last_error_at`, `server_identity`, `updated_at`, and the `reset_state` vocabulary (`none`, `pending: …`, `running: step i/n fp<digest> <step>: …`, `done: …`, `missing: …`) including the `fp…` token a resume depends on | [Status](reference.md#status). Dashboards read these columns; renaming one, retyping it, or changing what it counts is breaking |
 | the tool's own tables as tables | the columns each `CREATE TABLE IF NOT EXISTS` makes, in that order | [the migration policy](#the-control-schema-migration-policy). Operators grant on them, dump them and read them, and the engine reads `lazy_wire_fire_rule`'s row image by column **position**, so the order is part of it |
 | the template context and helpers | `keys`, `docs` (each `{key, doc, op}`), `rule`, `target` (`{name, vars}`), `vars`, `endpoint` (per kind), `reset`, the names still meaning the top level inside `{{#each}}` / `{{#with}}`, and the helper list (`json`, `yaml`, `url_encode`, `regex_escape`, `redis_quote`, `sql_quote`, `sql_ident`, `base64`, `join`, `replace`, `add`, `upper`, `lower` and the Handlebars built-ins) | [Templates](reference.md#templates). Every template in every rule depends on this: removing or renaming a name or a helper, or changing what one renders, is breaking |
@@ -42,6 +42,12 @@ today stop working, or work differently:
   a stricter grammar that refuses rows that loaded before;
 * **hardening a default**, which changes no name and is still breaking: TLS on, deny-all
   `LAZYWF_ALLOWED_HOSTS`, credentials by reference, and the health token are the four 0.3.0 shipped;
+* changing the **spelling** of a value an operator writes, which changes no name and no meaning and
+  is still breaking: 0.4.0 re-reads a secret reference as a URL (`env://NAME`,
+  `file:///absolute/path`) and refuses the 0.3.0 `env:NAME` / `file:/path` at load with the new form
+  in the message, so a target that loaded before does not. Which fields must be a reference and the
+  two rules that confine one are 0.3.0's and unchanged
+  ([Upgrading to 0.4.0](../README.md#upgrading-to-040));
 * adding a column to one of the four tables, or changing a column's type or order: with no
   migration path, an existing installation cannot start until its tables are changed by hand
   ([the migration policy](#the-control-schema-migration-policy));
@@ -55,7 +61,10 @@ can carry out, it carries out; what a legal-but-dangerous setting costs is said 
 prevented — one line at startup nobody can miss, and the consequence written down here.
 `LAZYWF_TLS=disabled` against a host off loopback says the binlog stream carries every watched row;
 an unset `LAZYWF_ALLOWED_HOSTS` says target egress is denied and every target will fail at load,
-and `LAZYWF_ALLOWED_HOSTS=*` says a target row can then reach any address; a server binlog filter
+and `LAZYWF_ALLOWED_HOSTS=*` says a target row can then reach any address; a `once` reset step that
+purges a queue or deletes a stream, an event bus or a topic says what it drops — every record in it,
+not only this rule's, in one WARN naming the rule, the step and the action — and then does it;
+a server binlog filter
 over a watched schema says its triggers will never fire; a rule with no `reset_steps` that loses its
 position says the changes in between are not covered. A refusal is kept only where **lazywf itself
 could not produce correct output** — where the alternative to refusing is sending the wrong
