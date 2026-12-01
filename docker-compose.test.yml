@@ -1,11 +1,11 @@
 # Servers for the integration tests (tests/e2e.rs). Ports bind to 127.0.0.1 only. Every image is
-# pinned to an exact build (the preview by digest); Dependabot proposes patch bumps. Which lines
+# pinned to an exact build (the pre-release by digest); Dependabot proposes patch bumps. Which lines
 # are tested and why: README "Supported servers".
 #
 #   make servers             # the default set: MySQL 8.4, MariaDB 10.11 and the targets
 #   make test-e2e-all        # the integration tests on both, and the unit tests that need a server
 #   make test-matrix         # every other required line (profile `matrix`), one at a time
-#   make test-prerelease     # the advisory MariaDB RC and preview (profile `prerelease`)
+#   make test-prerelease     # the advisory MariaDB 13.2 RC (profile `prerelease`)
 #   docker compose -f docker-compose.test.yml --profile search up -d --wait    # + OpenSearch, Elasticsearch 8 / 7
 #   docker compose -f docker-compose.test.yml --profile varnish up -d --wait   # + Varnish (host network)
 #   docker compose -f docker-compose.test.yml --profile amqp up -d --wait      # + RabbitMQ (the amqp target tests)
@@ -37,7 +37,7 @@ services:
     healthcheck: { test: ["CMD", "mysqladmin", "ping", "-h127.0.0.1", "-uroot", "-proot", "--silent"], interval: 2s, retries: 60 }
 
   mariadb1011:
-    image: mariadb:10.11.19
+    image: mariadb:10.11.20
     network_mode: bridge
     command: ["--server-id=1", "--log-bin=mysql-bin", "--binlog-format=ROW", "--binlog-row-image=FULL",
               "--max-connections=500", "--innodb-buffer-pool-size=128M"]
@@ -60,7 +60,7 @@ services:
     ports: ["127.0.0.1:34380:6379"]
 
   postgres:
-    image: postgres:17.11-alpine
+    image: postgres:17.12-alpine
     network_mode: bridge
     environment: { POSTGRES_PASSWORD: pgpw, POSTGRES_DB: sink }
     ports: ["127.0.0.1:34432:5432"]
@@ -74,7 +74,7 @@ services:
   # decoding on (wal_level=logical, the slot and walsender budgets the reader needs); the
   # replication role the tests connect as is created by docker/pgsrc/init.sql.
   pgsrc:
-    image: postgres:17.11-alpine
+    image: postgres:17.12-alpine
     network_mode: bridge
     profiles: ["pgsrc"]
     command: ["-c", "wal_level=logical", "-c", "max_replication_slots=16", "-c", "max_wal_senders=16"]
@@ -282,7 +282,7 @@ services:
     healthcheck: { test: ["CMD", "mysqladmin", "ping", "-h127.0.0.1", "-uroot", "-proot", "--silent"], interval: 2s, retries: 60 }
 
   percona84:
-    image: percona/percona-server:8.4.11-11
+    image: percona/percona-server:8.4.11-12
     network_mode: bridge
     profiles: ["matrix"]
     command: ["--server-id=1", "--gtid-mode=ON", "--enforce-gtid-consistency=ON", "--log-bin=binlog",
@@ -292,7 +292,7 @@ services:
     healthcheck: { test: ["CMD", "mysqladmin", "ping", "-h127.0.0.1", "-uroot", "-proot", "--silent"], interval: 2s, retries: 60 }
 
   percona97:
-    image: percona/percona-server:9.7.2-2
+    image: percona/percona-server:9.7.2-3
     network_mode: bridge
     profiles: ["matrix"]
     command: ["--server-id=1", "--gtid-mode=ON", "--enforce-gtid-consistency=ON", "--log-bin=binlog",
@@ -314,7 +314,7 @@ services:
     healthcheck: { test: ["CMD", "healthcheck.sh", "--connect", "--innodb_initialized"], interval: 2s, retries: 60 }
 
   mariadb114:
-    image: mariadb:11.4.13
+    image: mariadb:11.4.14
     network_mode: bridge
     profiles: ["matrix"]
     command: ["--server-id=1", "--log-bin=mysql-bin", "--binlog-format=ROW", "--binlog-row-image=FULL",
@@ -324,7 +324,7 @@ services:
     healthcheck: { test: ["CMD", "healthcheck.sh", "--connect", "--innodb_initialized"], interval: 2s, retries: 60 }
 
   mariadb118:
-    image: mariadb:11.8.9
+    image: mariadb:11.8.10
     network_mode: bridge
     profiles: ["matrix"]
     command: ["--server-id=1", "--log-bin=mysql-bin", "--binlog-format=ROW", "--binlog-row-image=FULL",
@@ -334,7 +334,7 @@ services:
     healthcheck: { test: ["CMD", "healthcheck.sh", "--connect", "--innodb_initialized"], interval: 2s, retries: 60 }
 
   mariadb123:
-    image: mariadb:12.3.3
+    image: mariadb:12.3.4
     network_mode: bridge
     profiles: ["matrix"]
     command: ["--server-id=1", "--log-bin=mysql-bin", "--binlog-format=ROW", "--binlog-row-image=FULL",
@@ -353,25 +353,32 @@ services:
     ports: ["127.0.0.1:34130:3306"]
     healthcheck: { test: ["CMD", "healthcheck.sh", "--connect", "--innodb_initialized"], interval: 2s, retries: 60 }
 
-  # ---- profile `prerelease`: advisory, never required (make test-prerelease) ----------------
-  # MySQL and Percona publish no pre-release image (MySQL early access ships as downloads only).
-  mariadb131-rc:
-    image: mariadb:13.1.1-rc@sha256:fa0f01b29a8a082133834957dacf0b3d2cddb0de63a9b71da26866783c208d9a
+  # MariaDB 13.1, now a GA line (13.1.2): the newest GA, so BLOCKING under the matrix rule, as
+  # lazyview's own matrix moved it at its 6ae976a. It was the advisory `mariadb131-rc` line on
+  # mariadb:13.1.1-rc until the line shipped, so that RC tag is gone from this file.
+  mariadb131:
+    image: mariadb:13.1.2
     network_mode: bridge
-    profiles: ["prerelease"]
+    profiles: ["matrix"]
     command: ["--server-id=1", "--log-bin=mysql-bin", "--binlog-format=ROW", "--binlog-row-image=FULL",
               "--max-connections=500", "--innodb-buffer-pool-size=128M"]
     environment: { MARIADB_ROOT_PASSWORD: root }
     ports: ["127.0.0.1:34131:3306"]
     healthcheck: { test: ["CMD", "healthcheck.sh", "--connect", "--innodb_initialized"], interval: 2s, retries: 60 }
 
-  # MariaDB 13.2 Preview: no Docker Hub image; the MariaDB Foundation's devel image, pinned by
-  # digest (the tag moves). Its my.cnf puts the socket and pid file under /run/mariadbd, which the
-  # image does not create, and its data directory /var/lib/mariadb (renamed in 13.2) ships
-  # pre-initialized, so the entrypoint would skip the first-start setup (root password). Use the
-  # paths the other images use, and a TCP health check (only the real server listens on TCP).
+  # ---- profile `prerelease`: advisory, never required (make test-prerelease) ----------------
+  # MySQL and Percona publish no pre-release image (MySQL early access ships as downloads only), so
+  # MariaDB 13.2.1-rc is the only advisory leg: 13.1 is a GA line now and runs in `matrix`.
+  #
+  # MariaDB 13.2 Release Candidate: the line has an official Docker Hub image now (this was the
+  # Foundation's devel image quay.io/mariadb-foundation/mariadb-devel:13.2-preview while no official
+  # build existed), pinned by digest because an rc tag moves while a GA tag does not. Its my.cnf
+  # still puts the socket and pid file under /run/mariadbd and moves the data directory to
+  # /var/lib/mariadb (renamed in 13.2), which the entrypoint would then take as an initialized
+  # server and skip the first-start setup (root password). Pin the paths the other images use, and
+  # check it over TCP (only the real server listens there).
   mariadb132-pre:
-    image: quay.io/mariadb-foundation/mariadb-devel:13.2-preview@sha256:b065780c004aa1031ec674444d47667530c025c17d27b9ed35750b0394d7b6bb
+    image: mariadb:13.2.1-rc@sha256:7875e0274e26706550ed6de2e2571931bc517c237f1ff5c105a8a3c099d34f3f
     network_mode: bridge
     profiles: ["prerelease"]
     command: ["--server-id=1", "--socket=/run/mysqld/mysqld.sock", "--pid-file=/run/mysqld/mysqld.pid",
@@ -406,7 +413,7 @@ services:
   # (see `action::fence` and its `snapshot_fence`). No engine runs here (no row events to read);
   # only direct fence calls do.
   mariadb1011-nobin:
-    image: mariadb:10.11.19
+    image: mariadb:10.11.20
     network_mode: bridge
     profiles: ["fences"]
     command: ["--server-id=1", "--max-connections=500", "--innodb-buffer-pool-size=128M"]
