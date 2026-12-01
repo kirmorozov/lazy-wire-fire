@@ -129,6 +129,8 @@ struct Hot {
     invalid: Vec<(String, u64, String)>,
     lossy: Vec<(String, u64, String)>,
     lossy_refusals: HashSet<(String, u64)>,
+    short: Vec<(String, u64, String)>,
+    short_refusals: HashSet<(String, u64)>,
 }
 
 impl Hot {
@@ -145,6 +147,9 @@ impl Hot {
         rules.insert(RULE.to_string(), state(&rule));
         let triggers = vec![(RULE.to_string(), rule, 0)];
         let any_on = Engine::watched_kinds(&triggers);
+        // Built as the route builds it; a full image never asks it, so the measurements below are
+        // of the full-image path, which is the one that must stay free.
+        let reads = Engine::reads_for(&layout, &triggers);
         Hot {
             w: Watched {
                 layout,
@@ -154,6 +159,7 @@ impl Hot {
                 any_on,
                 key_hexes: Vec::new(),
                 hex_keys_sql: Vec::new(),
+                reads,
             },
             marks: HashMap::new(),
             rules,
@@ -163,6 +169,8 @@ impl Hot {
             invalid: Vec::new(),
             lossy: Vec::new(),
             lossy_refusals: HashSet::new(),
+            short: Vec::new(),
+            short_refusals: HashSet::new(),
         }
     }
 
@@ -178,6 +186,8 @@ impl Hot {
             invalid,
             lossy,
             lossy_refusals,
+            short,
+            short_refusals,
         } = self;
         let mut ctx = RowCtx {
             marks,
@@ -188,8 +198,21 @@ impl Hot {
             invalid,
             lossy,
             lossy_refusals,
+            short,
+            short_refusals,
         };
-        Engine::row_keys(w, kind, before, after, &mut ctx);
+        // The full-image case, which is the case these counts are about: `ImageMap::Full` carries
+        // no data, so the reads below are the positional ones the servers that write complete
+        // images always gave.
+        Engine::row_keys(
+            w,
+            kind,
+            before,
+            after,
+            &(ImageMap::Full, ImageMap::Full),
+            false,
+            &mut ctx,
+        );
     }
 
     /// The keys the rule has marked, as a flush would render them (empty when it marked none).

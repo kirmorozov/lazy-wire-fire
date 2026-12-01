@@ -39,7 +39,7 @@ use crate::keyspace::{op_text, text_set, IdSets, KeySpaces};
 use crate::lock;
 use crate::metrics::{FlushOutcome, Metrics, PairHandle, RuleHandle};
 use crate::model::{self, On, RuleDef, StepKind, TargetDef, TriggerDef};
-use crate::rows::{table_map_names, Catalog, Layout, LayoutMismatch};
+use crate::rows::{table_map_names, Catalog, Image, ImageMap, Layout, LayoutMismatch};
 use crate::rule::{self, KeyTemplate, Rule};
 use crate::source::{self, Flavor, Item, Position, RowsKind};
 use crate::status::{self, Saved, INSTANCE_ROW};
@@ -855,6 +855,101 @@ struct Watched {
     /// column needs it — the statement compiled at load then goes out unchanged. Expanded once
     /// per route rather than per row: the text does not depend on the row.
     hex_keys_sql: Vec<Option<Arc<str>>>,
+    /// Per entry of [`Watched::triggers`], in the same order: what that trigger takes from a row
+    /// image (see [`TriggerReads`]). Asked only of an event whose image came up short, so a full
+    /// image — every INSERT, and on the servers that write complete images every UPDATE and DELETE
+    /// too — never looks at it.
+    reads: Vec<TriggerReads>,
+}
+
+/// What one trigger takes from a row image, decided when the route is built.
+///
+/// The engine needs it to answer one question per row of a SHORT image: does this trigger read a
+/// column the image does not carry? If it does, the row is refused for the trigger (see
+/// [`Engine::on_rows`]); if it does not, every value the trigger reads is in the image and paired
+/// to its own column, and the trigger marks as it always did. A full image carries all of it, so
+/// nothing is asked of these fields then.
+pub(crate) struct TriggerReads {
+    /// The layout indices the trigger reads: the columns its key names, the columns its
+    /// `keys_sql` binds, and the columns it compares (`changed_columns`). Sorted, and the
+    /// duplicates gone.
+    cols: Vec<usize>,
+    /// A Handlebars key that can read columns it never names — a bare `this`, `new`, `old` or
+    /// `row` in one of its tags — so a short image cannot be judged for it column by column.
+    whole_row: bool,
+}
+
+impl TriggerReads {
+    /// What `t`'s keys, its `keys_sql` and its comparisons take from a row image, decided for the
+    /// route: the layout indices of every column it reads — the columns its key names (a `Simple`
+    /// key's `Seg::Col` names, the paths a Handlebars key makes inside its tags), the columns its
+    /// `keys_sql` binds, and its `changed_columns` — sorted and deduped, and whether a Handlebars
+    /// key can render the row itself (see [`hb_scan`]), which no list of columns covers.
+    fn build(t: &crate::rule::Trigger, layout: &Layout) -> TriggerReads {
+        // The key's columns and its bound columns: what `refuse_binary_keys` asks too (see
+        // [`key_column_reads`]), plus what the trigger compares, which reads both images of the row.
+        let mut cols = key_column_reads(t, layout);
+        for c in &t.def.changed_columns {
+            cols.extend(layout.index(c));
+        }
+        cols.sort_unstable();
+        cols.dedup();
+        TriggerReads {
+            cols,
+            whole_row: match &t.key {
+                // Only a template that reaches for the row as a whole can name a column the rule
+                // never wrote down; a `Simple` key names all of its own reads. Each line of a Full
+                // key is a template of its own (see [`KeyTemplate::Full`]), so one bare row root
+                // anywhere in the key makes the whole key unjudgeable column by column — hence the
+                // source the lines were compiled from, the same text [`key_marked_columns`] reads.
+                // A Full key whose source this build does not have is answered as the row itself:
+                // nothing here can say what it reads.
+                Some(KeyTemplate::Full(_)) => match &t.def.key {
+                    Some(src) => hb_scan(src).1,
+                    None => true,
+                },
+                _ => false,
+            },
+        }
+    }
+
+    /// The list for a trigger this build cannot account for — a route whose trigger index leads
+    /// nowhere. It reads the whole row, so a short image refuses its rows: the answer to a question
+    /// this build cannot ask.
+    fn blind() -> TriggerReads {
+        TriggerReads {
+            cols: Vec::new(),
+            whole_row: true,
+        }
+    }
+
+    /// What this trigger reads of `imgs` that the images cannot give it: `None` when every value it
+    /// takes is there (and paired to its own column), `Some` with the reason the row is refused.
+    ///
+    /// A blind image — short, and nothing said which columns its values are — answers `false` for
+    /// every column, so a trigger that reads anything at all is refused by it.
+    fn unread(&self, imgs: &[Option<Image<'_>>; 2]) -> Option<ShortRead> {
+        if self.whole_row {
+            // A template that can name any column of the row cannot be checked column by column,
+            // and an image that is missing one cannot be rendered for it at all.
+            return Some(ShortRead::WholeRow);
+        }
+        // The first read the images cannot give, named as the report says it.
+        self.cols
+            .iter()
+            .copied()
+            .find(|i| imgs.iter().flatten().any(|img| !img.carries(*i)))
+            .map(ShortRead::Col)
+    }
+}
+
+/// What a trigger reads of a row image the server left short, and cannot be given.
+enum ShortRead {
+    /// A column the image carries no value for.
+    Col(usize),
+    /// The whole row: a Handlebars key with a bare row root in it can read any column, so an
+    /// image that is missing one cannot be rendered for it.
+    WholeRow,
 }
 
 impl Watched {
@@ -986,6 +1081,11 @@ struct RowCtx<'a> {
     invalid: &'a mut Vec<(String, u64, String)>,
     lossy: &'a mut Vec<(String, u64, String)>,
     lossy_refusals: &'a mut HashSet<(String, u64)>,
+    /// Rows dropped because their image came up short and the trigger reads a column of it the
+    /// server did not write: collected here and reported by [`Engine::on_rows`] once per trigger
+    /// through `short_refusals`, with the whole sentence the rule carries.
+    short: &'a mut Vec<(String, u64, String)>,
+    short_refusals: &'a mut HashSet<(String, u64)>,
 }
 
 struct XaTxn {
@@ -1086,16 +1186,9 @@ pub struct Engine {
     /// Tables whose binlog layout does not match (reported once).
     mismatched: HashSet<(String, String)>,
     column_warnings: HashSet<(String, u64, String)>,
-    /// The server is a MariaDB 11.4 or newer, whose UPDATE and DELETE row images leave generated
-    /// columns — VIRTUAL or STORED — out (see `maria_skips_generated`).
-    maria_skips_generated: bool,
-    /// Per watched table, the index and name of its first generated column, of either kind
-    /// (`None` when it has none). Read once per table like the layout, and dropped with it:
-    /// `on_statement` and the mismatch path invalidate both, so a DDL that adds a generated
-    /// column is seen again.
-    generated_first: HashMap<(String, String), Option<(usize, String)>>,
-    /// Triggers already reported as unreadable (see `refuse_generated_reads`), warned about once.
-    generated_refusals: HashSet<(String, u64)>,
+    /// Triggers already reported as reading a row image the server left short (see
+    /// [`Engine::on_rows`]), warned about once.
+    short_refusals: HashSet<(String, u64)>,
     /// Triggers already reported as keying on bytes no charset defines (see
     /// `refuse_binary_keys`), warned about once.
     binary_refusals: HashSet<(String, u64)>,
@@ -1188,67 +1281,15 @@ fn binlog_unusable(e: &anyhow::Error) -> bool {
             && position_unavailable(e))
 }
 
-/// Whether this MariaDB leaves generated columns — VIRTUAL **or STORED** — out of its UPDATE and
-/// DELETE row images.
-///
-/// It stopped writing them at 11.4: 10.6.28 and 10.11.19 still write them, as do MySQL 8.0.46,
-/// 8.4.13, 9.7.4 and Percona 8.4.11. Measured on 11.4.13 and 11.8.9 (the compose servers,
-/// `binlog_row_image=FULL`, a table with `code_hex CHAR(32) AS (HEX(code)) STORED` beside an
-/// identical one with a real `CHAR(32)`): the INSERT event carries every column, the UPDATE and
-/// DELETE events carry one value less than the table map names, while the table with the real
-/// column carries all of them — MariaDB stopped writing generated columns into those images and
-/// the two kinds are left out together. Such an image and the reader that pairs values with
-/// columns by position make every column from the first generated one on read as its neighbour's
-/// value — a key built from the wrong value, with nothing logged. A version that cannot be read
-/// counts as unaffected: refusing on a parse failure would stop a working installation over a
-/// version string.
-// Temporary: remove this and `Engine::refuse_generated_reads` when the vendored reader learns to
-// decode images whose values skip columns (lazyview issue #7); until then lazywf refuses the
-// triggers that would read them, which is visible on `/status` instead of silently wrong.
-fn maria_skips_generated(version: &str) -> bool {
-    // A replication proxy reports the server it fronts as `5.5.5-<its version>`.
-    let v = version.strip_prefix("5.5.5-").unwrap_or(version);
-    let mut parts = v.split('.');
-    let num = |p: Option<&str>| p.and_then(|p| p.parse::<u32>().ok());
-    match (num(parts.next()), num(parts.next())) {
-        (Some(major), Some(minor)) => (major, minor) >= (11, 4),
-        _ => false,
-    }
-}
-
-/// What a trigger reads of a row image the server left short.
-#[derive(Debug, PartialEq, Eq)]
-enum ShortRead {
-    /// A column standing at or after the table's first generated column.
-    Col(String),
-    /// The whole row. A `KeyTemplate::Full` is any Handlebars template, so there is no telling
-    /// from the rule whether it names the shifted columns: it may read every column, so it is
-    /// refused for any table that has a generated one.
-    Full,
-}
-
-/// The first thing `reads` takes from an image that skips its generated columns: `reads` holds the
-/// columns the trigger names together with their index in the layout (columns the table does not
-/// have are left out — `check_columns` reports those), `full` says whether the trigger renders
-/// the whole row, and `from` is the index of the table's first generated column. A rule
-/// that reads only columns before `from` reads values the image does carry, so it stays allowed.
-fn unreadable_read(reads: &[(&str, usize)], full: bool, from: usize) -> Option<ShortRead> {
-    if full {
-        return Some(ShortRead::Full);
-    }
-    reads
-        .iter()
-        .find(|(_, i)| *i >= from)
-        .map(|(c, _)| ShortRead::Col((*c).to_string()))
-}
-
-/// The path segments a Handlebars key template names inside its `{{ }}` tags: `{{new.code}}`,
-/// `{{code}}` and `{{helper arg=this.code}}` all yield `code`, while literal text outside the
-/// tags, comments and raw-block content — none of which resolve paths — cannot. A quoted
-/// argument spelled like a column name does count, which errs towards refusing. Roots
-/// (`new`, `row`, …) and literals (`true`, …) are filtered: a column cannot be named one of
-/// those and resolve.
-fn hb_refs(source: &str) -> Vec<&str> {
+/// The path segments a Handlebars key template names inside its `{{ }}` tags, and whether it can
+/// read columns it never names: `{{new.code}}`, `{{code}}` and `{{helper arg=this.code}}` all yield
+/// `code`, while literal text outside the tags, comments and raw-block content — none of which
+/// resolve paths — cannot. A quoted argument spelled like a column name does count, which errs
+/// towards refusing. Roots (`new`, `row`, …) and literals (`true`, …) are filtered: a column cannot
+/// be named one of those and resolve. The second answer is what a template holding a bare row root
+/// (`{{json this}}`, `{{#each row}}`) does — it takes the whole row as an object, so nothing said at
+/// load time tells which of its values the template will render.
+fn hb_scan(source: &str) -> (Vec<&str>, bool) {
     // `get` everywhere instead of indexing: the offsets are proven by the `find`s and the
     // `starts_with` guards around them, and the panic-site gate reads the indexing, not
     // the argument.
@@ -1256,6 +1297,7 @@ fn hb_refs(source: &str) -> Vec<&str> {
         t.get(n..).unwrap_or("")
     }
     let mut out = Vec::new();
+    let mut whole_row = false;
     let mut rest = source;
     while let Some(open) = rest.find("{{") {
         let tag = from(rest, open);
@@ -1291,25 +1333,31 @@ fn hb_refs(source: &str) -> Vec<&str> {
                 None => ("", ""),
             }
         };
-        for seg in body
-            .split(|c: char| !(c.is_alphanumeric() || matches!(c, '_' | '$' | '@' | '.' | '/')))
-            .flat_map(|tok| tok.split(['.', '/']))
+        for tok in
+            body.split(|c: char| !(c.is_alphanumeric() || matches!(c, '_' | '$' | '@' | '.' | '/')))
         {
-            if !seg.is_empty()
-                && !seg.starts_with('@')
-                && !matches!(seg, "this" | "true" | "false" | "null")
-                && !template::KEY_ROOTS.contains(&seg)
-            {
-                out.push(seg);
+            // A path that IS one of the row roots hands the whole row to a helper or to the
+            // output, so this template can read columns nobody named it.
+            if matches!(tok, "this" | "old" | "new" | "row") {
+                whole_row = true;
+            }
+            for seg in tok.split(['.', '/']) {
+                if !seg.is_empty()
+                    && !seg.starts_with('@')
+                    && !matches!(seg, "this" | "true" | "false" | "null")
+                    && !template::KEY_ROOTS.contains(&seg)
+                {
+                    out.push(seg);
+                }
             }
         }
         rest = next;
     }
-    out
+    (out, whole_row)
 }
 
 /// The columns a trigger builds its key from, as layout indices: the `Seg::Col` names of a
-/// `Simple` key (exact), the names a Handlebars key makes inside its tags (see [`hb_refs`]),
+/// `Simple` key (exact), the names a Handlebars key makes inside its tags (see [`hb_scan`]),
 /// and the columns bound to its `keys_sql` — the bound values reach the user's statement as
 /// decoded text, so bytes with no charset reach the `WHERE` as replacement characters too and
 /// can answer with another row's `_key`. A trigger's `changed_columns` are not key reads and
@@ -1342,7 +1390,7 @@ fn key_marked_columns(t: &crate::rule::Trigger, layout: &Layout) -> Vec<usize> {
         Some(KeyTemplate::Full(_)) => {
             // The source the compiled templates were registered from — what the user wrote.
             if let Some(src) = &t.def.key {
-                for c in hb_refs(src) {
+                for c in hb_scan(src).0 {
                     out.extend(layout.index(c));
                 }
             }
@@ -1424,41 +1472,6 @@ fn key_hex_of(t: &crate::rule::Trigger, layout: &Layout) -> Result<Option<bool>,
             text_cols.join(", ")
         )),
     }
-}
-
-/// The first generated column of `rows`, which are the table's columns in
-/// `information_schema` order as (name, EXTRA): its index in that order (the order
-/// `rows::Catalog::load` builds a layout from) and its name. Either kind counts, because a
-/// server that leaves generated columns out of its UPDATE and DELETE images leaves both out
-/// (`maria_skips_generated`). Only the two generated wordings match: `DEFAULT_GENERATED`,
-/// which MySQL writes for a column with an expression default, describes a default and not a
-/// column the image skips.
-fn generated_first_of(rows: &[(String, String)]) -> Option<(usize, String)> {
-    rows.iter()
-        .enumerate()
-        .find(|(_, (_, extra))| {
-            let e = extra.to_ascii_uppercase();
-            e.contains("VIRTUAL GENERATED") || e.contains("STORED GENERATED")
-        })
-        .map(|(i, (name, _))| (i, name.clone()))
-}
-
-/// The columns of one table, in `information_schema` order, as (name, EXTRA).
-async fn read_generated_first(
-    conn: &mut Conn,
-    schema: &str,
-    table: &str,
-) -> Result<Option<(usize, String)>> {
-    // The `CAST`s keep the columns out of the binary charset, as in `rows::Catalog::load`.
-    let rows: Vec<(String, String)> = conn
-        .exec(
-            "SELECT CAST(COLUMN_NAME AS CHAR), CAST(EXTRA AS CHAR) \
-             FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ? ORDER BY ORDINAL_POSITION",
-            (schema, table),
-        )
-        .await
-        .with_context(|| format!("reading the columns of `{schema}`.`{table}`"))?;
-    Ok(generated_first_of(&rows))
 }
 
 async fn connect_wait(
@@ -1712,16 +1725,9 @@ pub async fn run(
         ),
         None => info!("no allow-list: target endpoints may use any host (tests only)"),
     }
-    // Whether the server's row images can come up short (see `maria_skips_generated`). Read once:
-    // the server does not change underneath a running engine.
-    let skips_generated = info.flavor == Flavor::MariaDb && maria_skips_generated(&info.version);
-    if skips_generated {
-        info!(
-            server = %info.version,
-            "this MariaDB leaves generated columns (VIRTUAL or STORED) out of its UPDATE and \
-             DELETE row images: a trigger that reads a column from the first one on is refused"
-        );
-    }
+    // Whether a row image can come up short is decided per event, from the event itself (see
+    // [`ImageMap`]): the server is never asked its version for it, and nothing is refused at load
+    // for generated columns.
     let (tx, rx) = mpsc::unbounded_channel();
     let mut e = Engine {
         lock: lock_name,
@@ -1777,9 +1783,7 @@ pub async fn run(
         target_backoff: HashMap::new(),
         mismatched: HashSet::new(),
         column_warnings: HashSet::new(),
-        maria_skips_generated: skips_generated,
-        generated_first: HashMap::new(),
-        generated_refusals: HashSet::new(),
+        short_refusals: HashSet::new(),
         binary_refusals: HashSet::new(),
         key_kinds: HashMap::new(),
         lossy_refusals: HashSet::new(),
@@ -3092,10 +3096,12 @@ impl Engine {
                             render_warnings,
                             invalid_keys,
                             lossy_refusals,
+                            short_refusals,
                             ..
                         } = self;
                         let mut invalid = Vec::new();
                         let mut lossy = Vec::new();
+                        let mut short = Vec::new();
                         let mut ctx = RowCtx {
                             marks: txn_marks,
                             rules,
@@ -3105,6 +3111,8 @@ impl Engine {
                             invalid: &mut invalid,
                             lossy: &mut lossy,
                             lossy_refusals,
+                            short: &mut short,
+                            short_refusals,
                         };
                         Engine::on_rows(&w, kind, || reader.rows(table_id, &event), &mut ctx)?;
                     }
@@ -3261,9 +3269,6 @@ impl Engine {
                     .filter_map(|(n, i)| self.rules.get(n).map(|s| (n.clone(), s.rule.clone(), *i)))
                     .collect();
                 self.check_columns(&layout, &key.0, &key.1, &triggers);
-                let triggers = self
-                    .refuse_generated_reads(&nkey, &layout, &key.0, &key.1, triggers)
-                    .await?;
                 // What each trigger may keep running says about its keys, and why the rest are
                 // refused (see [`Engine::refuse_binary_keys`]).
                 let (triggers, key_hexes) =
@@ -3302,6 +3307,11 @@ impl Engine {
                         }
                     })
                     .collect();
+                // What each trigger takes from a row image, decided once for the route (see
+                // [`TriggerReads`]): an event whose image came up short is judged against it, and a
+                // full image — the case the servers that write complete images always give — never
+                // looks at these lists.
+                let reads = Self::reads_for(&layout, &triggers);
                 let w = Arc::new(Watched {
                     layout,
                     table: format!("{}.{}", key.0, key.1),
@@ -3310,13 +3320,13 @@ impl Engine {
                     any_on,
                     key_hexes,
                     hex_keys_sql,
+                    reads,
                 });
                 // Cached until the rules change (`rebuild_routes` clears this cache), a reset
                 // starts (`start_reset` does too), or the layout behind it is dropped:
-                // `forget_columns` takes the entry with the catalog entry and `generated_first`,
-                // and every other catalog invalidation is caught by the generation the entry
-                // was stamped with. The probe's identity check is what a stale entry must
-                // still fail on its own.
+                // `forget_columns` takes the entry with the catalog entry, and every other
+                // catalog invalidation is caught by the generation the entry was stamped with.
+                // The probe's identity check is what a stale entry must still fail on its own.
                 self.route_cache
                     .insert(nkey, w.clone(), self.catalog.generation());
                 Ok(Route::Watched(w))
@@ -3336,142 +3346,14 @@ impl Engine {
         }
     }
 
-    /// The index and name of the table's first generated column, of either kind, on a server that
-    /// leaves those columns out of its row images; `Ok(None)` everywhere else and for a table
-    /// without one. Read once per table, like the layout cache it lives and dies with.
-    ///
-    /// `key` is the table's identity as [`Engine::route`] knows it, so a cached answer costs no
-    /// allocation; `schema` and `table` are the names to ask the server about.
-    async fn first_generated_column(
-        &mut self,
-        key: &(String, String),
-        schema: &str,
-        table: &str,
-    ) -> Result<Option<(usize, String)>> {
-        if !self.maria_skips_generated {
-            return Ok(None);
-        }
-        if let Some(found) = self.generated_first.get(key) {
-            return Ok(found.clone());
-        }
-        // An image whose columns cannot be read is an image that must not be read: a server that
-        // will not answer them is an error, as it is for the layout read above, and the caller
-        // retries. A table that is really gone fails there too, not here.
-        let found = ctl(
-            &self.gate.control_stalled,
-            "reading the generated columns of the table",
-            CONTROL_STATEMENT_TIMEOUT,
-            read_generated_first(&mut self.control, schema, table),
-        )
-        .await?;
-        self.generated_first.insert(key.clone(), found.clone());
-        Ok(found)
-    }
-
-    /// Drops what is cached about a table's columns, so both the layout and the position of its
-    /// first generated column are read again: a DDL changed the table, or its layout did not match
-    /// the binlog. The built route goes with them — a DDL changes the columns a `Watched` decodes.
+    /// Drops what is cached about a table's columns, so the layout is read again: a DDL changed the
+    /// table, or its layout did not match the binlog. The built route goes with them — a DDL changes
+    /// the columns a `Watched` decodes, the generated columns its short images are judged against,
+    /// and what each trigger reads.
     fn forget_columns(&mut self, schema: &str, table: &str) {
         self.catalog.invalidate(schema, table);
         let key = self.norm(schema, table);
-        if table == "*" {
-            self.generated_first.retain(|(s, _), _| *s != key.0);
-        } else {
-            self.generated_first.remove(&key);
-        }
         self.route_cache.forget(&key);
-    }
-
-    /// Refuses the triggers that would read what the row images do not carry, and returns those
-    /// that may keep running.
-    ///
-    /// On MariaDB 11.4+ an UPDATE or DELETE image holds one value less than the table map names
-    /// (its generated columns, VIRTUAL or STORED alike, are not written), and the reader pairs
-    /// values with columns by position, so the first generated column and every column after it
-    /// are read as their neighbour's value. Such a trigger marks keys that do not describe the
-    /// row, so it marks nothing at all and carries the reason on `/status` the way an unknown
-    /// column does. Every read of an image counts, not only the key: `changed_columns` (a
-    /// comparison of the two images that would compare shifted values), the columns a `Simple`
-    /// key names and the columns a `keys_sql` binds, and the whole row for a Handlebars key,
-    /// which may name any column of it and is therefore refused for a table that has a generated
-    /// column at all. The rule's own `selects` and its doc template read the selects' rows, not
-    /// the image, so they are not reads of it.
-    /// Temporary, see [`maria_skips_generated`].
-    async fn refuse_generated_reads(
-        &mut self,
-        key: &(String, String),
-        layout: &Layout,
-        schema: &str,
-        table: &str,
-        triggers: Vec<(String, Arc<Rule>, usize)>,
-    ) -> Result<Vec<(String, Arc<Rule>, usize)>> {
-        let Some((from, gen_col)) = self.first_generated_column(key, schema, table).await? else {
-            return Ok(triggers);
-        };
-        let mut kept = Vec::with_capacity(triggers.len());
-        for (name, rule, ti) in triggers {
-            let t = &rule.triggers[ti];
-            // Every read of an image the trigger has: the same columns `check_columns` looks at
-            // (its `changed_columns`, its key's columns and the columns its `keys_sql` binds),
-            // and the whole row for a Full key. A Handlebars key is not scanned for names: it may
-            // read any column, so a table with a generated column refuses it outright.
-            let mut reads: Vec<(&str, usize)> = Vec::new();
-            for c in &t.def.changed_columns {
-                if let Some(i) = layout.index(c) {
-                    reads.push((c.as_str(), i));
-                }
-            }
-            if let Some(KeyTemplate::Simple(lines)) = &t.key {
-                for seg in lines.iter().flatten() {
-                    if let template::Seg::Col(c) = seg {
-                        if let Some(i) = layout.index(c) {
-                            reads.push((c, i));
-                        }
-                    }
-                }
-            }
-            if let Some(ks) = &t.keys_sql {
-                for c in &ks.columns {
-                    if let Some(i) = layout.index(c) {
-                        reads.push((c.as_str(), i));
-                    }
-                }
-            }
-            let full = matches!(t.key, Some(KeyTemplate::Full(_)));
-            let Some(read) = unreadable_read(&reads, full, from) else {
-                kept.push((name, rule, ti));
-                continue;
-            };
-            // Refused whether or not it was reported: what it would mark is wrong either way.
-            if self.generated_refusals.insert((name.clone(), t.def.id)) {
-                let msg = match &read {
-                    ShortRead::Col(c) => format!(
-                        "trigger {}: `{schema}`.`{table}` reads `{c}`; this MariaDB leaves the \
-                         generated column `{gen_col}` (VIRTUAL or STORED) out of its UPDATE and \
-                         DELETE row images, and every column after it moves up a place, so \
-                         lazywf cannot read `{c}` and refuses the trigger (move `{gen_col}` \
-                         after every column this trigger reads, or read a plain column the \
-                         application keeps)",
-                        t.def.id
-                    ),
-                    ShortRead::Full => format!(
-                        "trigger {}: `{schema}`.`{table}` uses a Handlebars key template, which \
-                         can read any column of the row, including the generated column \
-                         `{gen_col}` and the columns after it that this MariaDB's UPDATE and \
-                         DELETE row images shift; lazywf refuses the trigger (move `{gen_col}` \
-                         after every column the template reads, or use a plain {{{{new.col}}}} \
-                         key over columns before it)",
-                        t.def.id
-                    ),
-                };
-                warn!(rule = %name, "{msg}");
-                if let Some(st) = self.rules.get_mut(&name) {
-                    st.last_error = Some((msg, crate::time::unix_now_ms()));
-                    st.dirty = true;
-                }
-            }
-        }
-        Ok(kept)
     }
 
     /// Refuses the triggers that cannot name a document with their keys, and returns the ones
@@ -3497,8 +3379,8 @@ impl Engine {
     ///   marking is always right about its own keys and the other marks nothing (a stale
     ///   document, never a wrong delete).
     ///
-    /// Either way the trigger never marks, the way an unreadable read does not (see
-    /// [`Engine::refuse_generated_reads`]), and the rule carries the reason on `/status`. The
+    /// Either way the trigger never marks, the way a read the row image cannot give does not (see
+    /// [`TriggerReads::unread`]), and the rule carries the reason on `/status`. The
     /// columns a `keys_sql` BINDS are not asked: a `binary`-family parameter is bound as hex
     /// text instead (see [`Watched::hex_keys_sql`]).
     fn refuse_binary_keys(
@@ -3516,8 +3398,8 @@ impl Engine {
         // How the refusal names the table the answers are being taken from.
         let fq = format!("`{schema}`.`{table}`");
         for (name, rule, ti) in triggers {
-            // `get`, not indexing: a route's trigger index is trusted, and the panic-site
-            // gate keeps the one allowlisted index to `refuse_generated_reads` alone.
+            // `get`, not indexing: a route's trigger index is trusted, and the panic-site gate
+            // counts every index of the engine's own code.
             let Some(t) = rule.triggers.get(ti) else {
                 kept.push((name, rule, ti));
                 kinds.push(None);
@@ -3575,30 +3457,20 @@ impl Engine {
                                 (
                                     format!("column `{col}` of type `{ty}`"),
                                     why.to_string(),
-                                    // The workaround has to work on the server the rule runs on.
-                                    // A generated column projects the bytes exactly, but a
-                                    // MariaDB that leaves generated columns out of its UPDATE and
-                                    // DELETE images cannot key on one either (see
-                                    // `refuse_generated_reads`), so there the advice is the plain
-                                    // column the application keeps; both shapes carry `HEX`,
-                                    // which is the point of them.
-                                    if self.maria_skips_generated {
-                                        format!(
-                                            "key on a text or number column, or on a plain \
-                                             column the application keeps, for example \
-                                             `{col}_hex CHAR(64)` written as HEX(`{col}`) and a \
-                                             key over that column (a generated column cannot \
-                                             carry a key on this server: its UPDATE and DELETE \
-                                             images leave generated columns out)"
-                                        )
-                                    } else {
-                                        format!(
-                                            "key on a text or number column, or on a STORED \
-                                             generated column that projects it, for example \
-                                             `AS (HEX(`{col}`)) STORED` and a key over that \
-                                             column"
-                                        )
-                                    },
+                                    // The two ways out of a bytes key, in the order a user should
+                                    // read them. A STORED generated column projects the bytes
+                                    // exactly and is what the row-image probe's own message names
+                                    // (see `a_stored_hex_projection_carries_the_key`); where a
+                                    // server leaves the generated columns out of its UPDATE and
+                                    // DELETE images, a key over such a projection is refused for
+                                    // those rows — never read shifted — and the first advice is the
+                                    // one that holds everywhere, a column of the table itself.
+                                    format!(
+                                        "key on a text or number column, or on a STORED \
+                                         generated column that projects it, for example \
+                                         `AS (HEX(`{col}`)) STORED` and a key over that \
+                                         column"
+                                    ),
                                 )
                             })
                     }
@@ -3669,7 +3541,20 @@ impl Engine {
         }
     }
 
-    /// The row kinds any trigger of the table fires on: the union of their `on` flags,
+    /// What each entry of `triggers` takes from a row image, in the same order (see
+    /// [`TriggerReads`]). Built with the route, asked only of an event whose image came up short.
+    fn reads_for(layout: &Layout, triggers: &[(String, Arc<Rule>, usize)]) -> Vec<TriggerReads> {
+        triggers
+            .iter()
+            .map(|(_, rule, ti)| {
+                rule.triggers
+                    .get(*ti)
+                    .map_or_else(TriggerReads::blind, |t| TriggerReads::build(t, layout))
+            })
+            .collect()
+    }
+
+    /// The kinds at least one trigger of the table fires on. the union of their `on` flags,
     /// computed once at route time (see [`Watched::watches`]).
     fn watched_kinds(triggers: &[(String, Arc<Rule>, usize)]) -> On {
         let mut on = On::default();
@@ -3680,6 +3565,28 @@ impl Engine {
             on.delete |= t.delete;
         }
         on
+    }
+
+    /// How the two images of one rows event stand against the table's columns (see [`ImageMap`]).
+    ///
+    /// The bitmap of the columns an image carries belongs to the event, not to its rows, so the
+    /// event's first row answers for all of them: two comparisons of counts for the whole event
+    /// when both images are full, and the pairing work — an allocation or two — only when one of
+    /// them is not. An absent image (an insert has no before-image, a delete no after-image) is
+    /// answered `Full`: it is never read.
+    fn image_maps(
+        w: &Watched,
+        rows: &[(Option<BinlogRow>, Option<BinlogRow>)],
+    ) -> (ImageMap, ImageMap) {
+        let (before, after) = match rows.first() {
+            Some(pair) => (pair.0.as_ref(), pair.1.as_ref()),
+            // An event with no rows marks nothing: there is no image to measure.
+            None => return (ImageMap::Full, ImageMap::Full),
+        };
+        (
+            before.map_or(ImageMap::Full, |r| ImageMap::of(&w.layout, r)),
+            after.map_or(ImageMap::Full, |r| ImageMap::of(&w.layout, r)),
+        )
     }
 
     /// One `Rows` event of a watched table: decode its row images, mark every row's keys for
@@ -3709,6 +3616,13 @@ impl Engine {
             return Ok(());
         }
         let rows = decode()?;
+        // What the event says of its own images: one comparison of a row's value count with the
+        // layout's column count per image of the event's first row — the present-columns bitmap
+        // belongs to the event, so every row it holds has the same shape. Full images, which is
+        // every event of every server that writes them, cost that comparison and nothing else:
+        // `ImageMap::Full` carries no data and the row path reads them as it always did.
+        let maps = Self::image_maps(w, &rows);
+        let short = !(maps.0.is_full() && maps.1.is_full());
         // The pieces borrowed as one bag, re-borrowed per row, so a row's keys are built with
         // no borrow of the whole engine (see `row_keys`).
         for (before, after) in &rows {
@@ -3721,8 +3635,23 @@ impl Engine {
                 invalid: &mut *ctx.invalid,
                 lossy: &mut *ctx.lossy,
                 lossy_refusals: &mut *ctx.lossy_refusals,
+                short: &mut *ctx.short,
+                short_refusals: &mut *ctx.short_refusals,
             };
-            Self::row_keys(w, kind, before, after, &mut row);
+            Self::row_keys(w, kind, before, after, &maps, short, &mut row);
+        }
+        // A row image the server left short: the rows whose keys could not be read were dropped by
+        // `row_keys`, and this is where the rule says why — once per trigger, the way an
+        // unreadable key's bytes and a key that cannot be rendered do.
+        for (name, trigger, msg) in std::mem::take(&mut *ctx.short) {
+            if !ctx.short_refusals.insert((name.clone(), trigger)) {
+                continue;
+            }
+            warn!(rule = %name, "{msg}");
+            if let Some(st) = ctx.rules.get_mut(&name) {
+                st.last_error = Some((msg, crate::time::unix_now_ms()));
+                st.dirty = true;
+            }
         }
         // The keys whose bytes no charset could be read as: the row marked nothing under them
         // (see `row_keys`), and this is where that becomes visible — once per trigger, on the
@@ -3826,11 +3755,18 @@ impl Engine {
     /// can feed a row without an engine; a row of a table whose triggers use Simple keys costs
     /// no allocation at all (`KeyScratch` holds the key text, the images are an array, and row
     /// objects exist only for a table with a Full-key trigger).
+    ///
+    /// `maps` says where each image holds each column's value (see [`ImageMap`]) and `short`
+    /// whether either of them came up short at all: a full pair reads exactly as it always did and
+    /// asks nothing of [`TriggerReads`], and a short one drops the rows whose keys it cannot read
+    /// (see [`TriggerReads::unread`]) rather than build them from shifted values.
     fn row_keys(
         w: &Watched,
         kind: RowsKind,
         before: &Option<BinlogRow>,
         after: &Option<BinlogRow>,
+        maps: &(ImageMap, ImageMap),
+        short: bool,
         ctx: &mut RowCtx<'_>,
     ) {
         let op = match kind {
@@ -3839,11 +3775,15 @@ impl Engine {
             RowsKind::Delete => key::Op::Delete,
         };
         // Both images at hand, the unused slot `None` (an insert or a delete has one): an
-        // array, so a row costs no `Vec`.
-        let images: [Option<&BinlogRow>; 2] = match kind {
-            RowsKind::Insert => [after.as_ref(), None],
-            RowsKind::Delete => [before.as_ref(), None],
-            RowsKind::Update => [before.as_ref(), after.as_ref()],
+        // array, so a row costs no `Vec`. Each is read through its own map, which is the engine's
+        // answer to what the event says it holds.
+        let images: [Option<Image>; 2] = match kind {
+            RowsKind::Insert => [after.as_ref().map(|r| Image::new(r, &maps.1)), None],
+            RowsKind::Delete => [before.as_ref().map(|r| Image::new(r, &maps.0)), None],
+            RowsKind::Update => [
+                before.as_ref().map(|r| Image::new(r, &maps.0)),
+                after.as_ref().map(|r| Image::new(r, &maps.1)),
+            ],
         };
         // The images as objects, which only a Full key reads: allocated for a table that has a
         // Full-key trigger and never for one that has none (see `Watched::any_full`). Both
@@ -3859,6 +3799,7 @@ impl Engine {
             render_warnings,
             invalid,
             lossy,
+            short: short_rows,
             ..
         } = ctx;
         for (pos, (name, rule, ti)) in w.triggers.iter().enumerate() {
@@ -3876,8 +3817,75 @@ impl Engine {
             if !on {
                 continue;
             }
+            // A row image the server left short: the trigger that reads a column of it the image
+            // does not carry marks NOTHING for this row — no key, no bound query, no delete — and
+            // says so once on the rule. A value read out of the wrong slot would mark a key that
+            // names no row, and its DELETE could remove another row's document; the row the server
+            // did describe is left alone, which is what `short` decided for the whole event.
+            if short {
+                let reads = w.reads.get(pos);
+                // A route without a read list for this trigger refuses the row: it is the shape
+                // `route` always builds, so its absence means a `Watched` nobody built, and the
+                // safe answer to an image this build cannot account for is the row dropped.
+                let refused = reads
+                    .map(|r| r.unread(&images))
+                    .unwrap_or(Some(ShortRead::WholeRow));
+                if let Some(read) = refused {
+                    let col = match &read {
+                        ShortRead::Col(i) => w.layout.column_name(*i).unwrap_or("?").to_string(),
+                        ShortRead::WholeRow => String::new(),
+                    };
+                    let what = match &read {
+                        ShortRead::Col(_) => format!("reads `{col}`"),
+                        ShortRead::WholeRow => "renders the whole row, so it may read any of its \
+                                                columns"
+                            .to_string(),
+                    };
+                    // Which shortness this is, from the maps the event itself answered. A paired
+                    // image leaves out exactly the table's generated columns, so the sentence can
+                    // name one and say how to get the row back. A `Blind` image leaves out
+                    // something else — a `binlog_row_image=MINIMAL` subset, a partial update's
+                    // changed columns, a table map that no longer matches the layout — and naming a
+                    // generated column for it would be a guess, which is the one thing this path
+                    // never does.
+                    let blind =
+                        matches!(maps.0, ImageMap::Blind) || matches!(maps.1, ImageMap::Blind);
+                    let msg = if blind {
+                        format!(
+                            "trigger {}: `{}` {what}; this server's row images of this table came \
+                             up short — they hold fewer values than the table has columns, and \
+                             their own column names do not say which ones they leave out — so \
+                             lazy-wire-fire reads nothing of this row and marks nothing for it: no \
+                             key, no `keys_sql` lookup and no delete goes out (write the whole row \
+                             in its images, and the row is readable again)",
+                            t.def.id, w.table,
+                        )
+                    } else {
+                        let gen = w
+                            .layout
+                            .generated()
+                            .map(|g| g.first.clone())
+                            .unwrap_or_default();
+                        format!(
+                            "trigger {}: `{}` {what}; this server's row images of this table came \
+                             up short — they hold fewer values than the table has columns, and the \
+                             generated column `{gen}` (VIRTUAL or STORED) is what they leave out \
+                             — so lazy-wire-fire cannot read that column of this row and marks \
+                             nothing for it: no key, no `keys_sql` lookup and no delete goes out \
+                             (move `{gen}` after every column this trigger reads, and the row is \
+                             readable again)",
+                            t.def.id, w.table,
+                        )
+                    };
+                    short_rows.push((name.clone(), t.def.id, msg));
+                    continue;
+                }
+            }
             if kind == RowsKind::Update && !t.def.changed_columns.is_empty() {
-                let (Some(b), Some(a)) = (images[0], images[1]) else {
+                let (Some(b), Some(a)) = (
+                    images.first().and_then(Option::as_ref),
+                    images.get(1).and_then(Option::as_ref),
+                ) else {
                     continue;
                 };
                 let changed = t
@@ -3885,7 +3893,7 @@ impl Engine {
                     .changed_columns
                     .iter()
                     .any(|c| match w.layout.index(c) {
-                        Some(i) => w.layout.changed(b, a, i),
+                        Some(i) => b.changed(a, &w.layout, i),
                         None => true,
                     });
                 if !changed {
@@ -3907,8 +3915,8 @@ impl Engine {
             if key_kind.is_some() {
                 marks.keys_hex = key_kind;
             }
-            for ii in 0..2 {
-                let Some(img) = images[ii] else {
+            for (ii, image) in images.iter().enumerate() {
+                let Some(img) = image.as_ref() else {
                     continue;
                 };
                 match &t.key {
@@ -3926,9 +3934,9 @@ impl Engine {
                                         // its bytes; any other key is the value as it renders (see
                                         // [`Layout::key_value`]).
                                         let v = if hex {
-                                            w.layout.key_value(img, i)
+                                            img.key_value(&w.layout, i)
                                         } else {
-                                            w.layout.value(img, i)
+                                            img.value(&w.layout, i)
                                         };
                                         if v.is_null() {
                                             continue 'line;
@@ -3938,7 +3946,7 @@ impl Engine {
                                         // it would mark nothing and its DELETE could carry
                                         // another row's key. Such a line marks nothing at all
                                         // (see [`Layout::key_is_lossy`]).
-                                        if w.layout.key_is_lossy(img, i, &v) {
+                                        if img.key_is_lossy(&w.layout, i, &v) {
                                             lossy.push((name.clone(), t.def.id, c.clone()));
                                             continue 'line;
                                         }
@@ -3965,9 +3973,9 @@ impl Engine {
                         let obj = objs[hex as usize][ii]
                             .get_or_insert_with(|| {
                                 if hex {
-                                    w.layout.key_object(img)
+                                    img.key_object(&w.layout)
                                 } else {
-                                    w.layout.object(img)
+                                    img.object(&w.layout, false)
                                 }
                             })
                             .clone();
@@ -4000,11 +4008,11 @@ impl Engine {
                                             .into_iter()
                                             .find(|&i| {
                                                 let v = if hex {
-                                                    w.layout.key_value(img, i)
+                                                    img.key_value(&w.layout, i)
                                                 } else {
-                                                    w.layout.value(img, i)
+                                                    img.value(&w.layout, i)
                                                 };
-                                                w.layout.key_is_lossy(img, i, &v)
+                                                img.key_is_lossy(&w.layout, i, &v)
                                             })
                                             .and_then(|i| w.layout.column_name(i))
                                             .map(str::to_string);
@@ -4058,11 +4066,11 @@ impl Engine {
                         match w.layout.index(c) {
                             Some(i) => {
                                 let v = if w.layout.key_is_hex(i) {
-                                    w.layout.key_value(img, i)
+                                    img.key_value(&w.layout, i)
                                 } else {
-                                    w.layout.value(img, i)
+                                    img.value(&w.layout, i)
                                 };
-                                if w.layout.key_is_lossy(img, i, &v) {
+                                if img.key_is_lossy(&w.layout, i, &v) {
                                     bad = Some(c.clone());
                                     break;
                                 }
@@ -5931,6 +5939,9 @@ mod binary_key_tests;
 #[cfg(test)]
 #[path = "tests/engine_lossy_key_tests.rs"]
 mod lossy_key_tests;
+#[cfg(test)]
+#[path = "tests/engine_short_image_tests.rs"]
+mod short_image_tests;
 #[cfg(test)]
 #[path = "tests/engine_skip_kinds_tests.rs"]
 mod skip_kinds_tests;

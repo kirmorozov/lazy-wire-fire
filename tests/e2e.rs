@@ -2034,13 +2034,13 @@ async fn an_alter_mid_run_rebuilds_the_route_and_the_rule_keeps_decoding() {
     inst.stop().await;
 }
 
-/// Editing a rule rebuilds the routes of its tables, and a rebuild re-runs every check the
-/// first build ran — including the refusal of a trigger that reads past a `VIRTUAL` column on
-/// a server that leaves those columns out of its images. A cached route that skipped the
-/// checks would hand the refused trigger back with the edit. Only the servers that run short
-/// have a refusal to protect: the others log the skip and pass.
+/// Editing a rule rebuilds the routes of its tables, and a rebuild re-runs every check the first
+/// build ran and rebuilds every list they produced — including the per-trigger read lists a short
+/// row image is judged against. A route that came back without them would refuse every short row it
+/// cannot judge, and the rule that reads only real columns would stop marking after an edit: that is
+/// what this pins, on the servers that run short, where the lists are asked at all.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_rule_edit_does_not_resurrect_a_refused_virtual_read() {
+async fn a_rule_edit_keeps_the_reads_a_short_image_is_judged_against() {
     /// The keys every request carried in its `X-Keys` header.
     fn keys(m: &Mock) -> std::collections::BTreeSet<String> {
         m.requests()
@@ -2048,6 +2048,19 @@ async fn a_rule_edit_does_not_resurrect_a_refused_virtual_read() {
             .filter_map(|r| r.header("x-keys"))
             .flat_map(|k| k.split('|').map(str::to_string))
             .collect()
+    }
+
+    /// The rule's row of `/status`, once the engine has written one. A key reaching the target and
+    /// the status row being written are separate ticks (the row rides the persist deadline, and a
+    /// busy shared server pushes that tick out), so a test that reads the row right after a key
+    /// arrived must poll for it — the pattern of the test above this one.
+    async fn status_of(db: &Db, rule: &'static str) -> (String, u64, String, Option<String>) {
+        wait_for(
+            Duration::from_secs(15),
+            "the rule's row of /status",
+            || async { db.status(rule).await },
+        )
+        .await
     }
 
     let root = need_db!();
@@ -2073,13 +2086,6 @@ async fn a_rule_edit_does_not_resurrect_a_refused_virtual_read() {
     let short = facts.iter().any(|l| {
         l.starts_with("Update") && l.contains("value(s)") && !l.contains("row image 5 value(s)")
     });
-    if !short {
-        println!(
-            "vnores: this server's images hold the VIRTUAL column, so its trigger is never \
-             refused and there is nothing to resurrect; skipping"
-        );
-        return;
-    }
 
     let mock = Mock::start().await;
     mock.respond(|_| (200, "{}".into()));
@@ -2091,30 +2097,61 @@ async fn a_rule_edit_does_not_resurrect_a_refused_virtual_read() {
     )
     .await;
     db.trigger("v", "items", Some("{{new.name}}"), None).await;
+    // The rule that reads the VIRTUAL column itself: the one rule here whose rows a short image
+    // cannot answer, so it is the one whose refusal the rebuild has to keep reporting.
+    db.exec(
+        "INSERT INTO lazy_wire_fire_rule (name, target, template, debounce_ms) VALUES \
+         ('g', 'hook', 'PURGE /keys HTTP/1.1\nHost: {{endpoint.host}}\nX-Keys: \
+          {{#each keys}}{{this}}{{#unless @last}}|{{/unless}}{{/each}}\n', 100)",
+    )
+    .await;
+    db.trigger("g", "items", Some("px_{{new.price_x2}}"), None)
+        .await;
     let inst = Instance::ready(config(&db, &[])).await;
     db.exec("INSERT INTO items (id, price, name, stock) VALUES (2, 7, 'gadget', 4)")
         .await;
     db.exec("UPDATE items SET stock = 5 WHERE id = 2").await;
-    inst.quiet().await;
-    assert!(
-        !keys(&mock).contains("gadget"),
-        "the refused trigger marked before any edit: {:?}",
-        keys(&mock)
-    );
-    wait_for(
+    let got = wait_for(
         Duration::from_secs(15),
-        "the refusal on the status",
+        "the name of the row, on either kind of server",
         || async {
-            let s = db.status("v").await?;
-            (s.3.as_deref()
-                .is_some_and(|e| e.contains("price_x2") && e.contains("name")))
-            .then_some(())
+            let got = keys(&mock);
+            (got.contains("gadget") && got.contains("px_14")).then_some(got)
         },
     )
     .await;
+    assert!(
+        got.contains("gadget") && got.contains("px_14"),
+        "a rule that reads real columns did not mark from a complete or paired image: {got:?}"
+    );
+    // Nothing is refused at load: the rule that reads a column behind the VIRTUAL one reports
+    // nothing, because the image's own names tell it where that column's value is.
+    let s = status_of(&db, "v").await;
+    assert!(
+        s.3.is_none(),
+        "the rule that reads real columns reports {:?}",
+        s.3
+    );
+    if short {
+        // The UPDATE of `stock` could not be answered for the rule on the VIRTUAL column, and that
+        // refusal is on the rule the moment the row is read.
+        wait_for(
+            Duration::from_secs(15),
+            "the refusal on the status",
+            || async {
+                let s = db.status("g").await?;
+                (s.3.as_deref()
+                    .is_some_and(|e| e.contains("price_x2") && e.contains("came up short")))
+                .then_some(())
+            },
+        )
+        .await;
+    }
 
-    // The edit: the rule's routes are dropped and built again — and the trigger that reads
-    // past the VIRTUAL column is refused again, not remembered as it was never refused.
+    // The edit: the rule's routes are dropped and built again. The rebuilt route must carry the read
+    // lists its triggers were judged by — a rebuild that lost them would refuse every short row
+    // (`'bolt'` below would never mark) — and must keep reporting the refusal of the row it cannot
+    // answer, rather than remembering it as a rule that was never refused.
     db.exec(
         "UPDATE lazy_wire_fire_rule SET template = 'PURGE /keys2 HTTP/1.1\nHost: {{endpoint.host}}\nX-Keys: \
           {{#each keys}}{{this}}{{#unless @last}}|{{/unless}}{{/each}}\n' WHERE name = 'v'",
@@ -2123,19 +2160,60 @@ async fn a_rule_edit_does_not_resurrect_a_refused_virtual_read() {
     db.exec("UPDATE items SET stock = 6 WHERE id = 2").await;
     db.exec("INSERT INTO items (id, price, name, stock) VALUES (3, 2, 'bolt', 1)")
         .await;
-    inst.quiet().await;
-    let got = keys(&mock);
+    let got = wait_for(
+        Duration::from_secs(15),
+        "the name of the row after the rebuild",
+        || async {
+            let got = keys(&mock);
+            (got.contains("bolt")).then_some(got)
+        },
+    )
+    .await;
     assert!(
-        !got.contains("gadget") && !got.contains("bolt"),
-        "the rebuild resurrected the refused trigger: {got:?}"
+        got.contains("gadget"),
+        "the rebuild lost the keys of the rows it can read: {got:?}"
     );
-    let s = db.status("v").await.expect("the status row");
-    let err =
-        s.3.expect("the rebuilt route still says why the trigger marks nothing");
-    assert!(
-        err.contains("price_x2"),
-        "the refusal after the edit says {err}"
-    );
+    let s = status_of(&db, "v").await;
+    assert!(s.3.is_none(), "the rebuilt route reports {:?}", s.3);
+    if short {
+        let err = status_of(&db, "g")
+            .await
+            .3
+            .expect("the rebuilt route still says why the row is refused");
+        assert!(
+            err.contains("price_x2"),
+            "the refusal after the edit says {err}"
+        );
+        // and still nothing of a refused row reaches the target. What a positional read of that
+        // UPDATE image would have handed the trigger is the value of the column standing where
+        // `price_x2` would have been — the row's own `name` — so `px_gadget` is the key that proves
+        // the row was read by position. It never arrives. `px_4` does, from the INSERT of the row
+        // after the rebuild: an INSERT image holds every column, so the same rule keeps keying the
+        // rows it can read. The refusal is about a row, not about the rule.
+        inst.quiet().await;
+        let got = keys(&mock);
+        assert!(
+            !got.iter().any(|k| k.starts_with("px_gadget")),
+            "a refused row was read by position and keyed under its name: {got:?}"
+        );
+        assert!(
+            got.contains("px_4"),
+            "the refusal of one row silenced the rule for its readable inserts too: {got:?}"
+        );
+    } else {
+        wait_for(
+            Duration::from_secs(15),
+            "the generated value of the new row",
+            || async { keys(&mock).contains("px_4").then_some(()) },
+        )
+        .await;
+        let s = status_of(&db, "g").await;
+        assert!(
+            s.3.is_none(),
+            "the rule that reads the column reports {:?}",
+            s.3
+        );
+    }
     inst.stop().await;
 }
 
@@ -2481,19 +2559,25 @@ where
     out
 }
 
-/// A `VIRTUAL` generated column is stored nowhere, and MariaDB 11.4+ leaves it out of the UPDATE
-/// and DELETE row images while the table map and `information_schema` still list it (the vendored
-/// reader learning to decode those images is lazyview #7). lazywf names an image's values by
-/// position, so on such a server the VIRTUAL column and every column after it would be read as
-/// their neighbour's value — a key built from the wrong value, with nothing logged. So:
+/// A `VIRTUAL` generated column is stored nowhere, and some servers leave it out of the UPDATE and
+/// DELETE row images while the table map and `information_schema` still list it (measured: MariaDB
+/// 11.4.13, 11.8.9, 12.3.3 omit it and 11.4.14 onward writes it; the vendored reader learning to
+/// decode those images is lazyview #7). Which of the two worlds a run is in comes from the printed
+/// wire facts, never from the version string, and the engine decides the same way — from the image's
+/// own column names. So on BOTH servers:
 ///
-/// * on a server whose images carry the column (MariaDB before 11.4, MySQL, Percona — which of the
-///   two worlds a run is in comes from the printed facts, not from the version), the rule reads
-///   the value it asked for and marks its keys;
-/// * on a server that leaves it out, the trigger that would read it is refused, with the reason on
-///   `/status`, and marks nothing at all;
-/// * a rule that reads only columns standing BEFORE the first VIRTUAL column is allowed on every
-///   server, because those values are in the image everywhere.
+/// * a rule that reads real columns marks the same keys with the row's own values, whether those
+///   columns stand before the gap or behind it (a positional read could not reach the ones behind);
+/// * a rule that reads the generated column itself marks what the image holds: on a server that
+///   writes it, everything; on one that omits it, its INSERT rows (an INSERT image is complete) and
+///   nothing for its UPDATE and DELETE rows, which are refused one row at a time with the reason on
+///   `/status`;
+/// * a short image whose gap is NOT the table's generated columns is refused too — its row path is
+///   pinned by `an_unaccountable_short_image_refuses_its_row` and its server side by
+///   `a_minimal_row_image_refuses_its_rows`.
+///
+/// Nothing here is refused at load time any more: the rules below are the same rules on every
+/// server, and what differs is only what a row's image can answer.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn virtual_generated_column_between_real_columns() {
     let root = need_db!();
@@ -2571,8 +2655,10 @@ async fn virtual_generated_column_between_real_columns() {
         facts.join("\n")
     );
     // Whatever an image carries, the table map names all five columns and the layout the engine
-    // reads is the table `information_schema` describes: that is why the count check below cannot
-    // see a short image, and why the reads have to be refused by name instead.
+    // reads is the table `information_schema` describes. That is the whole difficulty: nothing in the
+    // layout or the table map says the image holds four values, so the count of the image ITSELF is
+    // what [`crate::rows::ImageMap`] measures, and the image's own column names are what pairs its
+    // values to columns.
     for line in &images {
         for want in [
             "table map 5 columns",
@@ -2593,13 +2679,17 @@ async fn virtual_generated_column_between_real_columns() {
         "the insert image does not carry the VIRTUAL column:\n{}",
         facts.join("\n")
     );
-    // Which of the two worlds this server is in, from its own wire rather than its version string.
+    // Which of the two worlds this server is in, from its own wire rather than its version string:
+    // the same question [`crate::rows::ImageMap::of`] asks of the event, asked here of the printed
+    // facts so the expectations below can say which read the server owes.
     let short = images
         .iter()
         .any(|l| l.starts_with("Update") && !l.contains("row image 5 value(s)"));
     if short {
-        // The two symptoms the refusal answers: a value the image ran out of, and a real column's
-        // value sitting on the VIRTUAL column's name.
+        // What a positional read of this image would have handed out, and the reason the pairing
+        // exists: `l.object` is the read BY INDEX, so the column behind the gap wears its
+        // neighbour's value and the last column has no value at all. Every key the engine builds
+        // below comes from the PAIRED read, and none of this reaches it.
         for want in [r#""price_x2":"thing""#, r#""stock":null"#] {
             assert!(
                 facts
@@ -2696,6 +2786,19 @@ async fn virtual_generated_column_between_real_columns() {
         None,
     )
     .await;
+    // The rule that reads the generated column ITSELF. It is not refused at load on any server
+    // either: on one whose images hold the column it keys on the value the server computed, and on
+    // one that leaves the column out it still keys its INSERTs (an INSERT image holds everything)
+    // and gives up only the rows whose image cannot answer — which is what the end of this test
+    // tells apart.
+    db.exec(
+        "INSERT INTO lazy_wire_fire_rule (name, target, template, debounce_ms) VALUES \
+         ('gen', 'hook', 'PURGE /keys HTTP/1.1\nHost: {{endpoint.host}}\nX-Keys: \
+          {{#each keys}}{{this}}{{#unless @last}}|{{/unless}}{{/each}}\n', 200)",
+    )
+    .await;
+    db.trigger("gen", "items", Some("px_{{new.price_x2}}"), None)
+        .await;
     let inst = Instance::ready(config(&db, &[])).await;
 
     // The status row, so a later failure's log already carries what the rule itself says.
@@ -2712,59 +2815,45 @@ async fn virtual_generated_column_between_real_columns() {
     db.exec("INSERT INTO wide (id, name, stock) VALUES (2, 'gamma', 7), (3, 'delta', 9)")
         .await;
 
-    // The rule that reads nothing past the VIRTUAL column marks its keys on every server: those
-    // values are in the image wherever the run happens.
-    let got = keys_until(&mock, &["k_alpha", "k_beta"], "the kept rule's names").await;
+    // Every rule that reads a REAL column marks its keys on every server: the values it reads are in
+    // the image wherever the run happens, and on a server that runs short they are the row's own
+    // values — `name` and `stock` stand behind the VIRTUAL column, and a read by their index would
+    // have handed the engine `price_x2`'s neighbour instead.
+    let got = keys_until(
+        &mock,
+        &["k_alpha", "k_beta", "gadget", "bolt"],
+        "the names of both tables' rows",
+    )
+    .await;
     assert!(
-        !got.contains("5") && !got.contains("6"),
+        !got.contains("5") && !got.contains("6") && !got.contains("4") && !got.contains("8"),
         "the stock values reached the keys: {got:?}"
     );
-    if short {
-        // The other rule reads `name` and `stock`, both behind the VIRTUAL column: refused, and
-        // nothing of it reaches the target — neither the right key nor the wrong one.
-        assert!(
-            !got.contains("gadget")
-                && !got.contains("bolt")
-                && !got.iter().any(|k| k.starts_with("s_")),
-            "a refused trigger marked {got:?}"
-        );
-    } else {
-        let got = keys_until(&mock, &["gadget", "bolt"], "the names of both rows").await;
-        assert!(
-            !got.contains("4") && !got.contains("8"),
-            "the stock values reached the keys: {got:?}"
-        );
-    }
+    // The generated column's own value, from an image that is complete on every server: the inserts
+    // of rows 2 and 3 (prices 7 and 1) key under what the server computed. The set is kept: the mock
+    // is cleared twice below, and the last part of the test asks again whether a short image refused
+    // the whole rule rather than its unreadable rows — which is a question about THESE requests.
+    let inserted = keys_until(
+        &mock,
+        &["px_14", "px_2"],
+        "the generated value of both inserts",
+    )
+    .await;
 
-    // `stock` changes: the `changed_columns` trigger marks its key, on the columns before the
-    // VIRTUAL one; the rule behind it stays refused or silent.
+    // `stock` changes: the `changed_columns` trigger marks its key — a comparison reads BOTH images
+    // of the row, so on a server that runs short the row is only readable because the pairing knows
+    // which value of each image is `stock`.
     inst.quiet().await;
     mock.clear();
     db.exec("UPDATE items SET stock = 12 WHERE id = 2").await;
     db.exec("UPDATE kept SET stock = 12 WHERE id = 2").await;
     db.exec("UPDATE wide SET stock = 12 WHERE id = 2").await;
-    let got = keys_until(&mock, &["n_2"], "the stock change of the kept row").await;
-    if short {
-        assert!(
-            !got.iter().any(|k| k.starts_with("s_")),
-            "a refused trigger marked {got:?}"
-        );
-    } else {
-        keys_until(&mock, &["s_2"], "the stock change of row 2").await;
-    }
-    // The Handlebars key reads the whole row, so on a server that runs short there is no telling
-    // which of its values the template wanted: the rule is refused for the VIRTUAL column, and
-    // marks nothing. Elsewhere it renders like any other key.
-    if short {
-        inst.quiet().await;
-        assert!(
-            !keys(&mock).iter().any(|k| k.starts_with("t_")),
-            "the refused Handlebars rule marked {:?}",
-            keys(&mock)
-        );
-    } else {
-        keys_until(&mock, &["t_2"], "the Handlebars key of the changed row").await;
-    }
+    keys_until(&mock, &["n_2", "s_2"], "the stock change of both rows").await;
+
+    // The Handlebars key names the two columns it reads (`name` and `id`), so a short image answers
+    // it too: a template is judged by what its tags name, and only a template that takes the row
+    // itself has to be refused (see `a_short_image_refuses_a_key_that_renders_the_whole_row`).
+    keys_until(&mock, &["t_2"], "the Handlebars key of the changed row").await;
 
     // `stock` unchanged: that trigger marks nothing (the other one does, which is how we know the
     // update was read at all).
@@ -2772,23 +2861,53 @@ async fn virtual_generated_column_between_real_columns() {
     mock.clear();
     db.exec("UPDATE items SET price = 8 WHERE id = 3").await;
     db.exec("UPDATE kept SET name = 'beta2' WHERE id = 3").await;
+    keys_until(&mock, &["bolt"], "the price change of row 3").await;
+    assert!(
+        !keys(&mock).iter().any(|k| k.starts_with("s_")),
+        "stock did not change, yet the trigger fired: {:?}",
+        keys(&mock)
+    );
+
+    // This is where the two servers part, and it is the only place they part: `price` moved, so
+    // `price_x2` moved with it, and the rule that keys on the generated column can see that only
+    // from an image that holds it. Where the image leaves the column out, the row is refused for
+    // that trigger alone — no key, no `keys_sql` lookup, no delete — while every rule above keeps
+    // marking, on the same rows, from the same event.
     if short {
         inst.quiet().await;
-        let got = keys(&mock);
         assert!(
-            !got.iter().any(|k| k.starts_with("s_") || k == "bolt"),
-            "a refused trigger marked {got:?}"
-        );
-    } else {
-        keys_until(&mock, &["bolt"], "the price change of row 3").await;
-        assert!(
-            !keys(&mock).iter().any(|k| k.starts_with("s_")),
-            "stock did not change, yet the trigger fired: {:?}",
+            !keys(&mock).iter().any(|k| k == "px_16"),
+            "the value of a column the image does not carry reached the target: {:?}",
             keys(&mock)
         );
+        let err = wait_for(
+            Duration::from_secs(15),
+            "the refusal of the row that reads the generated column",
+            || async { db.status("gen").await.and_then(|s| s.3) },
+        )
+        .await;
+        println!("vcol gen last_error: {err}");
+        for want in [
+            "came up short",
+            "generated column `price_x2`",
+            "reads `price_x2`",
+        ] {
+            assert!(err.contains(want), "the refusal says {err:?}, not `{want}`");
+        }
+        // The INSERTs of the same rule were read all the same: the refusal is about a row, not
+        // about a trigger, and nothing about it is decided before the event arrives. Asked of the
+        // requests the inserts made (the mock has been cleared since), so the answer is about the
+        // rows and not about whether a request is still in the log.
+        assert!(
+            inserted.contains("px_14") && inserted.contains("px_2"),
+            "a short image refused the whole rule, not its unreadable rows: {inserted:?}"
+        );
+    } else {
+        keys_until(&mock, &["px_16"], "the moved generated value").await;
     }
 
-    // The rule keeps its continuity either way; what differs is whether it reports a refusal.
+    // The rules keep their continuity either way; and no rule that reads only real columns carries
+    // a refusal on any server — that is the point of deciding it from the event.
     let status = wait_for(Duration::from_secs(15), "the status position", || async {
         let s = db.status("items").await?;
         (!s.0.is_empty() && s.1 > 0).then_some(s)
@@ -2799,32 +2918,26 @@ async fn virtual_generated_column_between_real_columns() {
         reset.starts_with("missing: first start"),
         "the rule lost continuity: {reset}"
     );
-    if short {
-        let err = err.expect("the refused trigger reports why it marks nothing");
-        println!("vcol last_error: {err}");
-        for want in [
-            "generated column `price_x2`",
-            "UPDATE and DELETE row images",
-            "refuses the trigger",
-        ] {
-            assert!(err.contains(want), "the refusal says {err:?}, not `{want}`");
-        }
-        assert!(
-            err.contains("reads `name`") || err.contains("reads `stock`"),
-            "the refusal does not name the column it cannot read: {err}"
-        );
-    } else {
-        assert!(err.is_none(), "the rule reports {err:?} (reset {reset:?})");
-    }
+    assert!(err.is_none(), "the rule reports {err:?} (reset {reset:?})");
     // The rule that reads the columns before the VIRTUAL one never carries a refusal, on any
-    // server.
-    let kept = db.status("kept").await.expect("the kept rule's status row");
+    // server. Polled to a written position first, so the assertion below is about an answer and not
+    // about a status row the persist tick has not written yet.
+    let kept = wait_for(
+        Duration::from_secs(15),
+        "the kept rule's position",
+        || async {
+            let s = db.status("kept").await?;
+            (!s.0.is_empty() && s.1 > 0).then_some(s)
+        },
+    )
+    .await;
     assert!(
         kept.3.is_none(),
         "the rule that reads before the VIRTUAL column reports {:?}",
         kept.3
     );
-    // The Handlebars rule: refused where the images run short, silent and marking where they do.
+    // The Handlebars rule either: judged by the columns its tags name, it reads the same values on
+    // both servers and says nothing about either.
     let tpl = wait_for(
         Duration::from_secs(15),
         "the Handlebars rule's position",
@@ -2834,22 +2947,7 @@ async fn virtual_generated_column_between_real_columns() {
         },
     )
     .await;
-    if short {
-        let err = tpl
-            .3
-            .expect("the Handlebars rule says why it marks nothing");
-        println!("vcol handlebars last_error: {err}");
-        for want in [
-            "Handlebars key template",
-            "generated column `note`",
-            "UPDATE and DELETE row images",
-            "refuses the trigger",
-        ] {
-            assert!(err.contains(want), "the refusal says {err:?}, not `{want}`");
-        }
-    } else {
-        assert!(tpl.3.is_none(), "the Handlebars rule reports {:?}", tpl.3);
-    }
+    assert!(tpl.3.is_none(), "the Handlebars rule reports {:?}", tpl.3);
     inst.stop().await;
 }
 
@@ -17900,10 +17998,11 @@ async fn geometry_key_is_refused_at_load() {
 /// The workaround the refusal message names, proven on a server that writes generated columns
 /// into its row images: a STORED generated column that projects the binary column as hex carries
 /// the key exactly — the bytes stay in `code`, the key is the utf8mb4 text of `code_hex`, and the
-/// document follows the row and its delete. A MariaDB 11.4+ cannot use that workaround at all:
-/// the projection is one of the columns its UPDATE and DELETE images run short of, so there the
-/// same trigger is refused with the reason on `/status` instead of keying on shifted values.
-/// Which of the two worlds the run is in comes from the printed wire facts, not the version.
+/// document follows the row and its delete. On a server that leaves the projection out of its UPDATE
+/// and DELETE images the same rule keys its INSERTs all the same (an INSERT image holds every
+/// column) and has the rows it cannot answer refused one at a time, the reason on `/status` — never a
+/// document under a shifted key, and never a delete driven by one. Which of the two worlds the run
+/// is in comes from the printed wire facts, not the version.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_stored_hex_projection_carries_the_key() {
     let root = need_db!();
@@ -17965,30 +18064,59 @@ async fn a_stored_hex_projection_carries_the_key() {
         .await;
     db.tick().await;
     if short {
-        // This server's image does not carry the projection, so the key would be the shifted
-        // value of `code`: refused, and nothing of it reaches the target.
+        // This server leaves the projection out of its UPDATE and DELETE images. An INSERT image
+        // holds every column, so the row arrives under the key the server computed — read from the
+        // slot the image's own names say it is, which is the whole point of the pairing. What this
+        // server cannot answer is the rows whose image runs short, and this rule's key IS the column
+        // they leave out: those rows are refused one at a time, so neither a shifted key nor the
+        // delete a later DELETE might drive goes out.
+        wait_for(
+            Duration::from_secs(15),
+            "the insert under F09F9880, read from a complete image",
+            || async {
+                last_docs(&mock.requests())
+                    .get("F09F9880")
+                    .cloned()
+                    .flatten()
+                    .filter(|v| v["qty"] == json!(5))
+            },
+        )
+        .await;
+        db.exec("UPDATE codes SET qty = 6 WHERE id = 1").await;
+        db.tick().await;
         let err = wait_for(
             Duration::from_secs(15),
-            "the refusal of a key over a STORED generated column",
+            "the refusal of a key on the column a short image leaves out",
             || async { db.status("codes").await.and_then(|s| s.3) },
         )
         .await;
         println!("keyhex last_error: {err}");
         for want in [
+            "came up short",
             "generated column `code_hex`",
-            "UPDATE and DELETE row images",
-            "refuses the trigger",
+            "reads `code_hex`",
         ] {
             assert!(err.contains(want), "the refusal says {err:?}, not `{want}`");
         }
+        // The refused row marked nothing, and the DELETE behind it cannot remove the document of a
+        // key it never read.
         db.exec("DELETE FROM codes WHERE id = 1").await;
         db.tick().await;
         sleep_ms(2_000).await;
+        let reqs = mock.requests();
         assert!(
-            mock.requests().is_empty(),
-            "the refused trigger still fired {} request(s), keys {:?}",
-            mock.requests().len(),
-            bulk_keys(&mock.requests()),
+            deleted_keys(&reqs).is_empty(),
+            "a row whose image was refused deleted a document: {:?}",
+            deleted_keys(&reqs)
+        );
+        assert!(
+            last_docs(&reqs)
+                .get("F09F9880")
+                .cloned()
+                .flatten()
+                .is_none_or(|v| v["qty"] != json!(6)),
+            "the value of a refused row reached the target: {:?}",
+            bulk_keys(&reqs)
         );
         inst.stop().await;
         return;
@@ -18171,18 +18299,23 @@ async fn a_plain_hex_column_carries_the_key() {
     inst.stop().await;
 }
 
-/// A STORED generated column leaves the UPDATE and DELETE images of a MariaDB 11.4+ just as a
-/// VIRTUAL one does, so a rule reading a *plain* column that stands behind it is refused there —
-/// the value the layout would name `name` is the one written for the projection. Two things this
-/// pins that the `VIRTUAL` probe does not:
+/// A STORED generated column leaves the UPDATE and DELETE images of some servers just as a VIRTUAL
+/// one does. Two things this pins that the `VIRTUAL` probe does not:
 ///
-/// * the refusal is about what the rule READS, not about the image being short: the control rule
-///   reads only columns standing before the projection, on a table whose image runs short in the
-///   same way, and marks its keys correctly on every server;
-/// * on a server that does write the projection (MariaDB before 11.4, MySQL, Percona) the same
-///   two rules run untouched, with the values the server computed.
+/// * a rule reading a *plain* column that stands BEHIND the projection reads its own value on every
+///   server — the value the layout names `name` is the one written for `name`, because the image's
+///   own column names say so. It is the rule that reads the projection itself that has nothing to
+///   read on a server that omits it, and it is refused for those rows alone;
+/// * the control rule on the other table reads only columns standing before the projection, on a
+///   table whose image runs short in the same way, and marks its keys correctly on every server —
+///   the shape of the table decides nothing, what the rule reads does.
+///
+/// Which of the two worlds a run is in comes from the printed wire facts, not the version: servers
+/// that write the projection into their images (MySQL and Percona do; among MariaDB, 11.4.14, 11.8.10,
+/// 12.3.4, 13.1.2 and 13.2.1-rc write it and 11.4.13, 11.8.9 and 12.3.3 leave it out) run all three
+/// rules untouched, with the values the server computed.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_rule_reading_past_a_stored_column_is_refused_where_images_run_short() {
+async fn a_rule_reading_past_a_stored_column_reads_what_the_image_carries() {
     let root = need_db!();
     let db = Db::fresh(&root, "storedread").await;
     db.exec(
@@ -18284,6 +18417,18 @@ async fn a_rule_reading_past_a_stored_column_is_refused_where_images_run_short()
          FROM kept WHERE name IN (:keys)",
     )
     .await;
+    // The third rule is the one that reads the projection itself, which is the only column a short
+    // image of this table does not hold. It is a rule like any other at load time on every server:
+    // what differs is what an event can answer for it, row by row.
+    bulk_rule(
+        &db,
+        "hexed",
+        "items",
+        "{{new.price_hex}}",
+        "SELECT price_hex AS _key, price AS price, IF(price < 0, 'delete', NULL) AS _op \
+         FROM items WHERE price_hex IN (:keys)",
+    )
+    .await;
     let inst = Instance::ready(config(&db, &[])).await;
 
     db.exec("INSERT INTO items (id, price, name) VALUES (2, 7, 'gadget'), (3, 1, 'bolt')")
@@ -18312,68 +18457,269 @@ async fn a_rule_reading_past_a_stored_column_is_refused_where_images_run_short()
             .collect(),
         "the rule that reads before the projection marked {got:?}"
     );
-    let kept = db
-        .status("kept")
-        .await
-        .expect("the control rule's status row");
+    let kept = wait_for(
+        Duration::from_secs(15),
+        "the control rule's status row",
+        || async { db.status("kept").await },
+    )
+    .await;
     assert!(
         kept.3.is_none(),
         "the rule that reads before the projection reports {:?}",
         kept.3
     );
 
+    // The rule that reads a plain column standing BEHIND the projection: the same keys, with the
+    // row's own values, on every server. Where the image runs short this is exactly the case the
+    // pairing answers — a read by index would have handed `name` the value of the column before it,
+    // or no value at all — and where the image is complete it is the read this server always made.
+    let got = wait_for(
+        Duration::from_secs(15),
+        "the names of both rows",
+        || async {
+            let got: std::collections::BTreeSet<String> = bulk_keys(&mock.requests())
+                .into_iter()
+                .filter(|k| k == "gadget" || k == "bolt")
+                .collect();
+            (got.contains("gadget") && got.contains("bolt")).then_some(got)
+        },
+    )
+    .await;
+    assert_eq!(
+        got,
+        ["gadget".to_string(), "bolt".to_string()]
+            .into_iter()
+            .collect(),
+        "the rule that reads a plain column after a STORED one marked {got:?}"
+    );
+    // Nothing is refused at load any more: the rule that reads past the projection carries no
+    // refusal on either kind of server, because what it reads is in every image of this table.
+    let err = wait_for(
+        Duration::from_secs(15),
+        "the items rule's status row",
+        || async {
+            let s = db.status("items").await?;
+            (!s.0.is_empty() && s.1 > 0).then_some(s.3)
+        },
+    )
+    .await;
+    assert!(
+        err.is_none(),
+        "the rule that reads past the projection reports {err:?}"
+    );
+
+    // The rule on the projection itself — the one column a short image of this table does not hold.
+    // Its INSERT rows are readable wherever the run happens (`price` is an INT, so `HEX(price)` is the
+    // hex of the NUMBER: HEX(7) is `7` and HEX(1) is `1`), and here the two kinds of server part.
+    // Polled by hand rather than with `wait_for`, because a failure here can only be read from what
+    // the mock saw and what each rule's status row says: the panic names both.
+    let until = std::time::Instant::now() + deadline(Duration::from_secs(15));
+    let got = loop {
+        let got: std::collections::BTreeSet<String> = bulk_keys(&mock.requests())
+            .into_iter()
+            .filter(|k| k == "7" || k == "1")
+            .collect();
+        if got.contains("7") && got.contains("1") {
+            break got;
+        }
+        if std::time::Instant::now() > until {
+            panic!(
+                "the rule that reads the projection marked neither of its insert rows: every key \
+                 the mock saw {:?}; the three rules' status rows: items={:?} kept={:?} hexed={:?}",
+                bulk_keys(&mock.requests()),
+                db.status("items").await,
+                db.status("kept").await,
+                db.status("hexed").await,
+            );
+        }
+        sleep_ms(100).await;
+    };
+    assert_eq!(
+        got,
+        ["7".to_string(), "1".to_string()].into_iter().collect(),
+        "the rule that reads the projection marked {got:?} from its insert images"
+    );
+    db.exec("UPDATE items SET price = 9 WHERE id = 3").await;
+    db.tick().await;
     if short {
-        // The image skips the projection, so `name` is not the value its name says: refused,
-        // and none of its keys — right or shifted — reach the target. Waiting for the report is
-        // also how the test knows these rows were read at all, so the empty log below is a
-        // statement about a rule that ran, not about rows that never arrived.
+        // `price_hex` is the column this server's UPDATE image leaves out, so the row cannot say
+        // what its key is: that row is refused for this trigger — the other two rules marked from
+        // the same event — and the new value never arrives.
         let err = wait_for(
             Duration::from_secs(15),
-            "the refusal of the read past the STORED column",
-            || async { db.status("items").await.and_then(|s| s.3) },
+            "the refusal of the rule that reads the projection",
+            || async { db.status("hexed").await.and_then(|s| s.3) },
         )
         .await;
-        println!("storedread last_error: {err}");
+        println!("storedread hexed last_error: {err}");
         for want in [
+            "came up short",
             "generated column `price_hex`",
-            "UPDATE and DELETE row images",
-            "reads `name`",
-            "refuses the trigger",
+            "reads `price_hex`",
         ] {
             assert!(err.contains(want), "the refusal says {err:?}, not `{want}`");
         }
         sleep_ms(1_000).await;
         let got: Vec<String> = bulk_keys(&mock.requests())
             .into_iter()
-            .filter(|k| k == "gadget" || k == "bolt")
+            .filter(|k| k == "9")
             .collect();
         assert!(
             got.is_empty(),
-            "the refused rule marked {got:?} (status said: {err})"
+            "a row whose image does not carry the projection marked its key: {got:?} (status: {err})"
         );
     } else {
-        let err = db.status("items").await.and_then(|s| s.3);
-        assert!(err.is_none(), "the rule reports {err:?}");
-        let got = wait_for(
+        wait_for(Duration::from_secs(15), "the moved projection", || async {
+            bulk_keys(&mock.requests()).contains("9").then_some(())
+        })
+        .await;
+        let err = wait_for(
             Duration::from_secs(15),
-            "the names of both rows",
+            "the hexed rule's status row",
             || async {
-                let got: std::collections::BTreeSet<String> = bulk_keys(&mock.requests())
-                    .into_iter()
-                    .filter(|k| k == "gadget" || k == "bolt")
-                    .collect();
-                (got.contains("gadget") && got.contains("bolt")).then_some(got)
+                let s = db.status("hexed").await?;
+                (!s.0.is_empty() && s.1 > 0).then_some(s.3)
             },
         )
         .await;
-        assert_eq!(
-            got,
-            ["gadget".to_string(), "bolt".to_string()]
-                .into_iter()
-                .collect(),
-            "the rule that reads a plain column after a STORED one marked {got:?}"
+        assert!(
+            err.is_none(),
+            "the rule that reads the projection reports {err:?}"
         );
     }
+    inst.stop().await;
+}
+
+/// The other kind of short image — and the reason the decision cannot be simply "the images are
+/// missing the generated columns". `binlog_row_image=MINIMAL` for ONE session (a session variable:
+/// the server keeps its own `FULL`, which is what every other connection on it sees) writes an
+/// UPDATE after-image of the changed columns alone and a before-image of the primary key alone. That
+/// subset is nobody's generated columns, and nothing in the event says which column its one value
+/// belongs to, so the engine pairs nothing from it: the row is refused for the trigger — no key, no
+/// `keys_sql` lookup, no delete — with the reason once on the rule, and no version number asked
+/// anywhere. The INSERT of the same table, whose image holds every column, is read as it always was,
+/// which is what makes the refusal an answer about a row and not about the rule.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_minimal_row_image_refuses_its_rows() {
+    let root = need_db!();
+    let db = Db::fresh(&root, "minimal").await;
+    db.exec(
+        "CREATE TABLE docs (id INT PRIMARY KEY, tag VARCHAR(30) NOT NULL, stock INT NOT NULL) \
+         ENGINE=InnoDB",
+    )
+    .await;
+    tables(&db).await;
+    let mock = Mock::start().await;
+    mock.respond(|_| (200, r#"{"errors":false,"items":[]}"#.into()));
+    keyed_rule(
+        &db,
+        &mock,
+        "docs",
+        "docs",
+        "{{new.tag}}",
+        "SELECT tag AS _key, stock AS stock, IF(stock < 0, 'delete', NULL) AS _op \
+         FROM docs WHERE tag IN (:keys)",
+    )
+    .await;
+    let inst = Instance::ready(config(&db, &[])).await;
+
+    db.exec("INSERT INTO docs (id, tag, stock) VALUES (1, 'probe', 1)")
+        .await;
+    db.tick().await;
+    // The rule's first row: an INSERT image holds every column (there is no before-image to leave
+    // anything out of), so it is read like any other and the document arrives under its own key.
+    wait_for(
+        Duration::from_secs(15),
+        "the insert under probe",
+        || async {
+            last_docs(&mock.requests())
+                .get("probe")
+                .cloned()
+                .flatten()
+                .filter(|v| v["stock"] == json!(1))
+        },
+    )
+    .await;
+    assert!(
+        wait_for(
+            Duration::from_secs(15),
+            "the docs rule's status row",
+            || async { db.status("docs").await },
+        )
+        .await
+        .3
+        .is_none(),
+        "a complete image reports nothing"
+    );
+
+    // Both writes on ONE session, because `binlog_row_image` is a session variable and it is the
+    // session that writes whose images are being described.
+    let mut w = db.conn().await;
+    w.query_drop("SET SESSION binlog_row_image = MINIMAL")
+        .await
+        .expect("SET SESSION binlog_row_image = MINIMAL");
+    let seen: Option<String> = w
+        .exec_first("SELECT @@SESSION.binlog_row_image", ())
+        .await
+        .unwrap();
+    assert_eq!(
+        seen.as_deref(),
+        Some("MINIMAL"),
+        "the session did not take it"
+    );
+    // One column changes: the after-image is `stock` alone and the before-image is `id` alone, out
+    // of a table of three columns. No name says where either value belongs.
+    w.query_drop("UPDATE docs SET stock = 9 WHERE id = 1")
+        .await
+        .expect("UPDATE docs");
+    quit(w).await;
+    db.tick().await;
+    let err = wait_for(
+        Duration::from_secs(15),
+        "the refusal of an image nobody can account for",
+        || async { db.status("docs").await.and_then(|s| s.3) },
+    )
+    .await;
+    println!("minimal last_error: {err}");
+    for want in [
+        "came up short",
+        "do not say which ones they leave out",
+        "reads `tag`",
+    ] {
+        assert!(err.contains(want), "the refusal says {err:?}, not `{want}`");
+    }
+    // It does not blame a generated column: this table has none, and an image that cannot say is not
+    // the generated columns' story.
+    assert!(!err.contains("generated column"), "{err}");
+    // Nothing of the refused row reached the target: no document under the value it could not read.
+    sleep_ms(1_000).await;
+    assert!(
+        last_docs(&mock.requests())
+            .get("probe")
+            .cloned()
+            .flatten()
+            .is_none_or(|v| v["stock"] != json!(9)),
+        "the value of an image nobody could account for reached the target: {:?}",
+        bulk_keys(&mock.requests())
+    );
+
+    // And the DELETE behind it — a before-image of the primary key alone — cannot remove a document
+    // whose key the engine never read.
+    let mut w = db.conn().await;
+    w.query_drop("SET SESSION binlog_row_image = MINIMAL")
+        .await
+        .expect("SET SESSION binlog_row_image = MINIMAL");
+    w.query_drop("DELETE FROM docs WHERE id = 1")
+        .await
+        .expect("DELETE FROM docs");
+    quit(w).await;
+    db.tick().await;
+    sleep_ms(2_000).await;
+    assert!(
+        deleted_keys(&mock.requests()).is_empty(),
+        "a refused delete removed a document: {:?}",
+        deleted_keys(&mock.requests())
+    );
     inst.stop().await;
 }
 

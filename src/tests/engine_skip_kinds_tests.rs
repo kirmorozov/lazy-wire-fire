@@ -136,6 +136,8 @@ struct Skip {
     invalid: Vec<(String, u64, String)>,
     lossy: Vec<(String, u64, String)>,
     lossy_refusals: HashSet<(String, u64)>,
+    short: Vec<(String, u64, String)>,
+    short_refusals: HashSet<(String, u64)>,
 }
 
 impl Skip {
@@ -150,15 +152,20 @@ impl Skip {
             triggers.push((name.to_string(), rule, 0));
         }
         let any_on = Engine::watched_kinds(&triggers);
+        let layout = layout();
+        // The read lists, built the way the route builds them: these events all carry full images,
+        // so nothing asks them — but a `Watched` without them is not a `Watched` the engine builds.
+        let reads = Engine::reads_for(&layout, &triggers);
         Skip {
             w: Watched {
-                layout: layout(),
+                layout,
                 table: "shop.orders".into(),
                 triggers,
                 any_full: false,
                 any_on,
                 key_hexes: Vec::new(),
                 hex_keys_sql: Vec::new(),
+                reads,
             },
             marks: HashMap::new(),
             rules: states,
@@ -168,6 +175,8 @@ impl Skip {
             invalid: Vec::new(),
             lossy: Vec::new(),
             lossy_refusals: HashSet::new(),
+            short: Vec::new(),
+            short_refusals: HashSet::new(),
         }
     }
 
@@ -187,6 +196,8 @@ impl Skip {
             invalid,
             lossy,
             lossy_refusals,
+            short,
+            short_refusals,
         } = self;
         let mut ctx = RowCtx {
             marks,
@@ -197,6 +208,8 @@ impl Skip {
             invalid,
             lossy,
             lossy_refusals,
+            short,
+            short_refusals,
         };
         Engine::on_rows(w, kind, decode, &mut ctx)
     }
@@ -215,6 +228,8 @@ impl Skip {
                 invalid,
                 lossy,
                 lossy_refusals,
+                short,
+                short_refusals,
             } = self;
             let mut ctx = RowCtx {
                 marks,
@@ -225,8 +240,20 @@ impl Skip {
                 invalid,
                 lossy,
                 lossy_refusals,
+                short,
+                short_refusals,
             };
-            Engine::row_keys(w, kind, before, after, &mut ctx);
+            // The full-image case: every image carries the table's every column, which is what the
+            // rows of these events hold.
+            Engine::row_keys(
+                w,
+                kind,
+                before,
+                after,
+                &(ImageMap::Full, ImageMap::Full),
+                false,
+                &mut ctx,
+            );
         }
     }
 
