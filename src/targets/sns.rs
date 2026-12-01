@@ -8,9 +8,10 @@
 //! checks ([`rule_errors`]), the endpoint and the signer of a loaded target ([`build`]), what
 //! the target knows of its topic ([`Sns`]) with the pre-check of a rendered batch
 //! ([`pre_check`]), and the URL its endpoint is written in ([`SnsUrl`] with its constants). The
-//! purge-like `once` step is the one rule check that is not: it is refused for the four AWS
-//! kinds that can purge (a queue, a stream, an event bus, a topic) by the one segment in
-//! [`crate::rule::kind_errors`] that names them all, as the guards naming several kinds stay in
+//! purge-like `once` step is the one rule check that is not: it loads, and the four AWS kinds
+//! that can purge (a queue, a stream, an event bus, a topic) share the one check,
+//! [`crate::rule::purge_warnings`], whose WARN the engine logs once per step at load — as the
+//! guards naming several kinds stay in
 //! [`crate::model`] — `sqs`, `kinesis` and `eventbridge` share it and keep it there.
 //!
 //! The rest of the send path is not here either, and that is deliberate: a rendered action goes
