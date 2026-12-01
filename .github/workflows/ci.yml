@@ -532,8 +532,10 @@ jobs:
   coverage:
     # Informational: it reports, it does not gate (continue-on-error), a merge, edge or a release.
     # Pull requests and pushes to main only: a tag run publishes the release and its commit already
-    # got its coverage on main. The servers are the integration job's set; the instrumented build
-    # drops debug info (CARGO_PROFILE_*_DEBUG=0 in make coverage) to fit the runner.
+    # got its coverage on main. The servers are the integration job's set; the queue emulators
+    # come up and go away inside `make coverage-e2e`, which holds the suite lock for its whole run.
+    # The instrumented build drops debug info (CARGO_PROFILE_*_DEBUG=0 in make coverage) to fit
+    # the runner.
     name: coverage (informational)
     if: github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref == 'refs/heads/main')
     runs-on: ubuntu-24.04
@@ -579,7 +581,7 @@ jobs:
           {
             echo "### Test coverage (informational)"
             echo
-            echo "cargo-llvm-cov 0.9.1: the unit tests plus the e2e suite (MySQL 8.4 + the default targets), merged into one report."
+            echo "cargo-llvm-cov 0.9.1: the unit tests plus every suite that talks to a server — the e2e suite (MySQL 8.4 + the default targets), the queue kinds against their eight emulators, grpc_stream, reserved and log_secrets — merged into one report."
             echo
             if [[ -s tmp/coverage/summary.md ]]; then
               cat tmp/coverage/summary.md
