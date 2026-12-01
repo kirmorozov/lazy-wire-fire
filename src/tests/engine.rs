@@ -670,11 +670,16 @@ fn an_unfinished_reset_names_its_reason() {
     }
 }
 
-/// The recognizer a boot into a still-standing request reads through: the saved line that lets
-/// it continue the requested run at the step it died in, and every line that keeps the walk
-/// starting over from step 1 — including a line whose digest no longer matches the loaded rule.
+/// The recognizer both carry-over arms read through: the saved `running:` line that lets a
+/// restart continue the dead process's walk at the step it died in — whichever reason it was
+/// running under, the operator's request ([#200, #203, #209]) or the rule's own (#212). The
+/// status row is what says a reset is in flight, so no boot re-walks target-confirmed steps
+/// for one reason and not the other. The def proofs are the line's own: the digest token must
+/// match the loaded rule (a def edited while the process was down ran those finished steps
+/// under a contract the loaded def no longer stands behind — the drift `Engine::update_rule`
+/// restarts a live run for) and the recorded step count and name must still match the steps.
 #[test]
-fn a_saved_requested_run_resumes_only_from_what_the_line_vouches_for() {
+fn the_running_line_of_any_unfinished_run_vouches_for_its_step() {
     let steps = || {
         vec![
             model::ResetStep {
@@ -698,221 +703,185 @@ fn a_saved_requested_run_resumes_only_from_what_the_line_vouches_for() {
     // walk continues only on a line whose token digests exactly this fingerprint.
     const FP: &str = "target|steps|template";
     let tok = format!("fp{}", fingerprint_digest(FP));
-    // The two lines `drive_reset` writes for a live step, carrying a reason only a run that
-    // serves the request writes: the walk continues at the step it was interrupted in.
-    assert_eq!(
-        resume_requested_reset(
-            &format!("running: step 3/3 {tok} snapB: reset_requested"),
-            &steps(),
-            FP
+    // The reasons of the runs that serve the operator's request, in the two shapes
+    // `drive_reset` puts on the line, and the carry-over wordings of a run already taken up
+    // once: each continues at the step it was interrupted in.
+    for (state, want, tail) in [
+        (
+            format!("running: step 3/3 {tok} snapB: reset_requested"),
+            2,
+            "reset_requested",
         ),
-        Some(2),
-        "the line a step begins on names the step to continue from"
-    );
-    assert_eq!(
-        resume_requested_reset(
-            &format!("running: step 3/3 {tok} snapB: 250/1000 keys: reset_requested"),
-            &steps(),
-            FP
+        (
+            format!("running: step 3/3 {tok} snapB: 250/1000 keys: reset_requested"),
+            2,
+            "250/1000 keys: reset_requested",
         ),
-        Some(2),
-        "the batches line continues at the same step the loop-top line would"
-    );
-    assert_eq!(
-        resume_requested_reset(
-            &format!(
-                "running: step 2/3 {tok} snapA: reset_requested raised again while the finished reset was being cleared"
+        (
+            format!("running: step 2/3 {tok} snapA: reset_requested"),
+            1,
+            "reset_requested",
+        ),
+        (
+            format!("running: step 2/3 {tok} snapA: 100/1000 keys: reset_requested"),
+            1,
+            "100/1000 keys: reset_requested",
+        ),
+        (
+            format!(
+                "running: step 2/3 {tok} snapA: reset_requested arrived while the previous reset was running"
             ),
-            &steps(),
-            FP
+            1,
+            "reset_requested arrived while the previous reset was running",
         ),
-        Some(1),
-        "the re-run raised again in the clear window is a requested run too"
-    );
-    // The same step names under a different fingerprint — the step bodies, their listing SQL,
-    // a template or the target moved while the process was down — start the walk over: the
-    // finished steps ran under a contract the loaded rule no longer stands behind, exactly
-    // the drift `Engine::update_rule` restarts a live run for.
-    assert_eq!(
-        resume_requested_reset(
-            &format!("running: step 3/3 {tok} snapB: reset_requested"),
-            &steps(),
-            "target|steps|a DIFFERENT template"
+        (
+            format!("running: step 2/3 {tok} snapA: reset_requested (resumed after restart)"),
+            1,
+            "reset_requested (resumed after restart)",
         ),
-        None,
-        "same step names, edited def: the finished steps are not this def's"
-    );
-    // A line from before the token existed vouches for nothing: it starts over too.
-    assert_eq!(
-        resume_requested_reset("running: step 3/3 snapB: reset_requested", &steps(), FP),
-        None,
-        "a line written without the digest token is no proof of the def it ran under"
-    );
-    // Everything else starts the walk over: no step was reached (or the line says nothing to
-    // trust), the run was not the request's own (its carry-over wordings are not the two a
-    // requested run writes), the def moved while the process was down, or the shape is odd.
-    // The tokened shapes carry the right digest, so each fails for its own reason, not the
-    // token's; `fpdeadbeef` is the one another rule's (or a re-hashed build's) line.
+        (
+            format!("running: step 2/3 {tok} snapA: 100/1000 keys: reset_requested (resumed after the rule was added again)"),
+            1,
+            "100/1000 keys: reset_requested (resumed after the rule was added again)",
+        ),
+        (
+            format!("running: step 2/3 {tok} snapA: reset_requested; restarted after the rule changed"),
+            1,
+            "reset_requested; restarted after the rule changed",
+        ),
+        // The reasons a run that started on its own writes (#212), the two shapes and the
+        // carry-over wordings included: the same proof, the same continuation.
+        (
+            format!("running: step 2/3 {tok} snapA: new rule"),
+            1,
+            "new rule",
+        ),
+        (
+            format!("running: step 3/3 {tok} snapB: 250/1000 keys: binlog position mysql-bin.000003:4 is no longer available"),
+            2,
+            "250/1000 keys: binlog position mysql-bin.000003:4 is no longer available",
+        ),
+        (
+            format!("running: step 1/3 {tok} announce: the server changed (position saved on old, this is new)"),
+            0,
+            "the server changed (position saved on old, this is new)",
+        ),
+        (
+            format!("running: step 2/3 {tok} snapA: its triggers work again after an error"),
+            1,
+            "its triggers work again after an error",
+        ),
+        (
+            format!("running: step 2/3 {tok} snapA: new rule (resumed after restart)"),
+            1,
+            "new rule (resumed after restart)",
+        ),
+        (
+            format!("running: step 2/3 {tok} snapA: 100/1000 keys: new rule (resumed after restart)"),
+            1,
+            "100/1000 keys: new rule (resumed after restart)",
+        ),
+        (
+            format!("running: step 2/3 {tok} snapA: new rule; restarted after the rule changed"),
+            1,
+            "new rule; restarted after the rule changed",
+        ),
+    ] {
+        assert_eq!(
+            saved_reset_run(&state, &steps(), FP),
+            Some((want, tail)),
+            "{state:?} is a saved run a restart continues at its step"
+        );
+    }
+    // Everything the line cannot vouch for starts the walk over: no step reached, no token
+    // (or another def's), a moved step name, a wrong count, a finished or absent state.
+    // `fpdeadbeef` is the one another rule's (or a re-hashed build's) line.
     for state in [
         "pending: reset_requested",
+        "pending: new rule",
         "running: step 2/3 snapA: continuity lost at binlog 4",
         "running: step 2/3 snapA: reset_requested (resumed after restart)",
         "running: step 2/3 snapA: reset_requested (resumed after the rule was added again)",
         "running: step 2/3 snapA: reset_requested; restarted after the rule changed",
-        "running: step 2/3 snapA: 100/1000 keys: reset_requested (resumed after restart)",
+        "running: step 2/3 snapA: new rule",
         "running: step 2/2 snapA: reset_requested",
         "running: step 2/3 snapC: reset_requested",
         "running: step 0/3 snapA: reset_requested",
         "running: step 4/3 snapB: reset_requested",
         "running: step 2/3",
-        "done: 2026-11-24T00:00:00Z",
-        "none",
-        "",
-        "running: step 2/3 fpdeadbeef snapA: reset_requested",
-        &format!("running: step 2/3 {tok} snapZ: reset_requested"),
-        &format!("running: step 2/4 {tok} snapA: reset_requested"),
-        // With the token in place these fail for their reason: a run that carries over a
-        // restart word is a run that already restarted, and one listing keys under a
-        // continuity reason was never the request's own.
-        &format!("running: step 2/3 {tok} snapA: reset_requested (resumed after restart)"),
-        &format!("running: step 2/3 {tok} snapA: reset_requested (resumed after the rule was added again)"),
-        &format!("running: step 2/3 {tok} snapA: reset_requested; restarted after the rule changed"),
-        &format!("running: step 2/3 {tok} snapA: 100/1000 keys: reset_requested (resumed after restart)"),
-        &format!("running: step 2/3 {tok} snapA: continuity lost at binlog 4"),
-    ] {
-        assert_eq!(
-            resume_requested_reset(state, &steps(), FP),
-            None,
-            "{state:?} is no saved run a restart may skip finished steps for"
-        );
-    }
-}
-
-/// The recognizer `choose_start`'s carry-over arm reads through for a run that started on
-/// its own: the same `running:` line and the same def proofs as the requested arm (#209),
-/// but the reason test inverted — the two requested reasons are the request's own and keep
-/// starting over (a leftover one under a cleared flag is `add_rule`'s to judge, and #209
-/// refuses it there), while every continuity reason, restart and re-add wording resumes at
-/// the step it died in. Whether the rule kept its position is the boot's to know
-/// (`choose_start`'s lost set), not the line's; a rule that lost it gets a fresh step-0 run
-/// and never reaches this test.
-#[test]
-fn an_unrequested_run_resumes_from_its_line_except_the_request_s_own() {
-    let steps = || {
-        vec![
-            model::ResetStep {
-                name: "announce".into(),
-                kind: StepKind::Once,
-                template: None,
-            },
-            model::ResetStep {
-                name: "snapA".into(),
-                kind: StepKind::Snapshot,
-                template: None,
-            },
-            model::ResetStep {
-                name: "snapB".into(),
-                kind: StepKind::Snapshot,
-                template: None,
-            },
-        ]
-    };
-    const FP: &str = "target|steps|template";
-    let tok = format!("fp{}", fingerprint_digest(FP));
-    // The reasons a run that started on its own writes, in the two shapes `drive_reset`
-    // puts on the line: each continues at the step it was interrupted in.
-    for (state, want) in [
-        (
-            format!("running: step 2/3 {tok} snapA: new rule"),
-            1,
-        ),
-        (
-            format!("running: step 3/3 {tok} snapB: 250/1000 keys: binlog position mysql-bin.000003:4 is no longer available"),
-            2,
-        ),
-        (
-            format!("running: step 1/3 {tok} announce: the server changed (position saved on old, this is new)"),
-            0,
-        ),
-        (
-            format!("running: step 2/3 {tok} snapA: its triggers work again after an error"),
-            1,
-        ),
-        // The carry-over wordings are runs that started on their own too: a crash inside
-        // one takes it up at its step again, exactly as a crash inside the first attempt.
-        (
-            format!("running: step 2/3 {tok} snapA: new rule (resumed after restart)"),
-            1,
-        ),
-        (
-            format!("running: step 2/3 {tok} snapA: new rule (resumed after the rule was added again)"),
-            1,
-        ),
-        (
-            format!("running: step 2/3 {tok} snapA: 100/1000 keys: new rule (resumed after restart)"),
-            1,
-        ),
-        // A run the live rule change restarted under these very steps is the loaded def's
-        // own again (its line carries this fingerprint), so it continues where it stood.
-        (
-            format!("running: step 2/3 {tok} snapA: new rule; restarted after the rule changed"),
-            1,
-        ),
-        // A requested line whose flag was cleared under the dead process became, when the
-        // boot took it up, an unrequested run like any other — the carry-over arms started
-        // it with `requested` false, so its own interruption resumes at its step.
-        (
-            format!("running: step 2/3 {tok} snapA: reset_requested (resumed after restart)"),
-            1,
-        ),
-    ] {
-        assert_eq!(
-            resume_unrequested_reset(&state, &steps(), FP),
-            Some(want),
-            "{state:?} is a saved unrequested run a restart continues at its step"
-        );
-    }
-    // The two texts a run serving the request writes are the request's own and never this
-    // arm's (with them, #209's `add_rule` arm is the judge: while the flag stands it
-    // resumes its own, and a leftover under a cleared flag starts over). Everything the
-    // line cannot vouch for — no step reached, no token, another def's token, a moved step
-    // name, a wrong count, a finished state — starts over too.
-    for state in [
-        "pending: new rule",
+        "running",
         "done: 2026-11-24T00:00:00Z",
         "missing: new rule",
         "none",
         "",
-        "running: step 2/3 snapA: new rule",
-        "running: step 2/3",
-        "running",
+        "running: step 2/3 fpdeadbeef snapA: reset_requested",
         "running: step 2/3 fpdeadbeef snapA: new rule",
+        &format!("running: step 2/3 {tok} snapZ: reset_requested"),
         &format!("running: step 2/3 {tok} snapZ: new rule"),
+        &format!("running: step 2/4 {tok} snapA: reset_requested"),
         &format!("running: step 2/4 {tok} snapA: new rule"),
         &format!("running: step 0/3 {tok} snapA: new rule"),
         &format!("running: step 4/3 {tok} snapB: new rule"),
-        &format!("running: step 2/3 {tok} snapA: reset_requested"),
-        &format!("running: step 2/3 {tok} snapA: 100/1000 keys: reset_requested"),
-        &format!("running: step 2/3 {tok} snapA: reset_requested raised again while the finished reset was being cleared"),
-        &format!("running: step 2/3 {tok} snapA: 1/3 keys: reset_requested raised again while the finished reset was being cleared"),
     ] {
         assert_eq!(
-            resume_unrequested_reset(state, &steps(), FP),
+            saved_reset_run(state, &steps(), FP),
             None,
-            "{state:?} is no saved unrequested run a restart may skip finished steps for"
+            "{state:?} is no saved run a restart may skip finished steps for"
         );
     }
-    // The line from a rule whose def moved while the process was down vouches for nothing,
-    // whatever its reason.
-    assert_eq!(
-        resume_unrequested_reset(
-            &format!("running: step 3/3 {tok} snapB: new rule"),
-            &steps(),
-            "target|steps|a DIFFERENT template"
-        ),
-        None,
-        "same step names, edited def: the finished steps are not this def's"
-    );
+    // The lines of a rule whose def moved while the process was down vouch for nothing,
+    // whatever their reason: the finished steps ran under a contract the loaded def no
+    // longer stands behind.
+    for tail in ["reset_requested", "new rule"] {
+        assert_eq!(
+            saved_reset_run(
+                &format!("running: step 3/3 {tok} snapB: {tail}"),
+                &steps(),
+                "target|steps|a DIFFERENT template"
+            ),
+            None,
+            "same step names, edited def: the finished steps are not this def's ({tail:?})"
+        );
+    }
+}
+
+/// The join [`Engine::serve_request`] makes when the stream replays the write that asked for a
+/// reset while the boot (or a re-add) already took that very walk back up: which in-flight run
+/// IS the request's own. Only a reason one of the two request texts, under one of the two
+/// carry-over wordings, joins; a run that started for a continuity reason, or restarted under a
+/// request a boot carried twice (the wording stacks, and a run that has been carried over twice
+/// is not the one this event started for a second time), buys the queued walk instead.
+#[test]
+fn only_the_request_s_own_carry_over_run_joins_the_replayed_event() {
+    for reason in [
+        "reset_requested (resumed after restart)",
+        "reset_requested (resumed after the rule was added again)",
+        "reset_requested arrived while the previous reset was running (resumed after restart)",
+        "step 2/3 fp12345678 snapA: 100/1000 keys: reset_requested (resumed after restart)",
+    ] {
+        assert!(
+            carried_requested_run(reason),
+            "{reason:?} is the run this request started"
+        );
+    }
+    for reason in [
+        "",
+        "reset_requested",
+        "new rule",
+        "new rule (resumed after restart)",
+        "binlog position mysql-bin.000003:4 is no longer available",
+        "reset_requested; restarted after the rule changed",
+        // A wording that stacked: the boot carried this run twice, so the event the stream
+        // replays is not what started it — the queued walk is.
+        "reset_requested (resumed after restart) (resumed after restart)",
+        // The word in the middle of a reason is not the reason.
+        "the operator wrote reset_requested by hand (resumed after restart)",
+    ] {
+        assert!(
+            !carried_requested_run(reason),
+            "{reason:?} is a run the request did not start"
+        );
+    }
 }
 
 /// The other half of the carry-over arm's decision, the part the line cannot carry: whether
@@ -958,8 +927,15 @@ fn a_rule_that_lost_continuity_on_this_boot_restarts_its_carry_over_run() {
         None,
         "a boot that lost the rule's position may not skip its finished steps over"
     );
-    // Same for the plain reasons: the position, not the reason text, is what the boot checks.
-    for reason in ["first start", "new rule", "the server changed (a, b)"] {
+    // Same for every reason, the two a run serving the request writes included: the
+    // position, not the reason text, is what the boot checks (#200, #203, #209).
+    for reason in [
+        "first start",
+        "new rule",
+        "the server changed (a, b)",
+        "reset_requested",
+        "reset_requested arrived while the previous reset was running",
+    ] {
         let line = format!("running: step 2/3 {tok} snapA: {reason}");
         assert_eq!(
             carried_reset_resume(true, &line, &steps(), FP),
@@ -1050,6 +1026,7 @@ impl XaEngine {
             queries: IndexMap::new(),
             rows: keys.len() as u64,
             keys_hex: Some(false),
+            request: false,
         };
         self.e.txn_marks.insert(XA_RULE.to_string(), m);
     }
@@ -1195,8 +1172,7 @@ async fn xa_engine(fence_flavor: Option<crate::source::Flavor>) -> Option<XaEngi
         reset_state: String::new(),
         last_error: None,
         backoff: Backoff::default(),
-        pending_clear: false,
-        reset_request_seen: false,
+        reset_again: false,
         counters: Counters::default(),
         applied_ts: 0,
         strikes: HashMap::new(),
@@ -1268,7 +1244,6 @@ async fn xa_engine(fence_flavor: Option<crate::source::Flavor>) -> Option<XaEngi
         lossy_refusals: HashSet::new(),
         tx,
         last_persist: now,
-        clear_retry: None,
         star_written: None,
         render_warnings: 0,
         invalid_keys: 0,
