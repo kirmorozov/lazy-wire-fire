@@ -20268,10 +20268,17 @@ async fn a_malformed_otel_config_warns_and_the_run_goes_on_without_telemetry() {
 
     // The collector is up so that "no telemetry" is an observed fact, not an absence of proof.
     let collector = common::otlp::Collector::start().await;
-    let file = write_otel_config(
-        "malformed.json",
+    // Written raw, NOT through `write_otel_config`: that helper refuses to hand a child a file that is not
+    // valid JSON, and this test's whole subject IS a file that is not valid JSON — going through the helper
+    // would test the helper and never reach the child (and it does fail: `the test's own otel config is not
+    // valid JSON`, CI on `9f8da37`). What this test checks is that the refusal happens in the CHILD: the
+    // WARN below, the normal start, the action, and zero exports.
+    let file = otel_config_path("malformed.json");
+    std::fs::write(
+        &file,
         r#"{ "file_format": "1.2", "tracer_provider": { "processors": [ ---"#,
-    );
+    )
+    .unwrap_or_else(|e| panic!("write {}: {e}", file.display()));
     let endpoint = collector.endpoint();
     let mut inst = common::fault::Lazy::start(
         "otel_malformed",
