@@ -8,9 +8,9 @@ name: ci
 #   integration  make servers + make test-e2e-all: MySQL 8.4 and MariaDB 10.11 (the default set)
 #                with Redis, Valkey, PostgreSQL, S3 and Varnish as targets
 #   matrix       make test-matrix, one job per server: every other required line (MySQL 8.0, 9.7,
-#                26.10; Percona 8.4, 9.7; MariaDB 10.6, 11.4, 11.8, 12.3, 13.0). No pre-release leg
-#                runs at the moment: the MariaDB 13.x lines are held for the row-image probe fix
-#                (the note in docker-compose.test.yml)
+#                26.10; Percona 8.4, 9.7; MariaDB 10.6, 11.4, 11.4-short-image, 11.8, 12.3, 13.0,
+#                13.1) and, advisory (continue-on-error, never blocking), the MariaDB 13.2.1-rc
+#                pre-release
 #   search       make test-e2e-search: OpenSearch 2.19, Elasticsearch 7.17 and 8.17
 #   queues       make test-e2e-queues: the sqs, kinesis, amqp, pubsub, smtp and kafka targets
 #                against ElasticMQ, kinesis-mock, RabbitMQ, Google's Pub/Sub emulator, Mailpit
@@ -27,9 +27,11 @@ name: ci
 #                always green — a ::warning annotation and a step summary when lazyview's main
 #                changed a locked file, grew its copy set, or dropped one (lint's lock check runs
 #                on every event; this one watches main)
-#   coverage        pull requests and pushes to main only: make coverage — the unit tests and the
-#                e2e suite under cargo-llvm-cov 0.9.1 (pinned), informational (continue-on-error,
-#                it gates nothing); the lcov file and the HTML report stay 14 days as artifacts
+#   coverage        pull requests and pushes to main only: make coverage — the unit tests plus
+#                every suite that talks to a server (the e2e suite, the queue kinds against their
+#                seven emulators, grpc_stream, reserved, log_secrets) under cargo-llvm-cov 0.9.1
+#                (pinned), informational (continue-on-error, it gates nothing); the lcov file and
+#                the HTML report stay 14 days as artifacts
 # Commands live in the Makefile; this file only provides servers, toolchain and caches.
 #
 # Images go to ghcr.io/kirmorozov/lazy-wire-fire (publish-image.yml) only for pushes:
@@ -184,10 +186,9 @@ jobs:
 
   matrix:
     # Every required line besides the default set, one runner per server (make test-matrix runs
-    # them one after another locally). No advisory pre-release entry at the moment — the MariaDB
-    # 13.x legs are held for the row-image probe fix (the note in docker-compose.test.yml) — so
-    # `continue-on-error` waits for the next one. Redis, Valkey, PostgreSQL and S3 are the targets.
-    # Policy: README "Supported servers".
+    # them one after another locally), plus the newest MariaDB pre-release as an advisory entry:
+    # continue-on-error, so it is reported (annotation + summary) but never blocks edge or a
+    # release. Redis, Valkey, PostgreSQL and S3 are the targets. Policy: README "Supported servers".
     name: integration (${{ matrix.title }} (${{ matrix.tier }}))
     runs-on: ubuntu-24.04
     timeout-minutes: 40
@@ -207,20 +208,27 @@ jobs:
           - { title: Percona 9.7.2-3, tier: LTS, service: percona97, port: 34297, advisory: false }
           # AWS-only while RDS for MariaDB 10.6 has standard support: drop after 2026-12-31.
           - { title: MariaDB 10.6.28, tier: AWS-only, service: mariadb106, port: 34106, advisory: false }
-          - { title: MariaDB 11.4.13, tier: LTS, service: mariadb114, port: 34114, advisory: false }
-          - { title: MariaDB 11.8.9, tier: LTS, service: mariadb118, port: 34118, advisory: false }
-          - { title: MariaDB 12.3.3, tier: LTS, service: mariadb123, port: 34123, advisory: false }
+          - { title: MariaDB 11.4.14, tier: LTS, service: mariadb114, port: 34114, advisory: false }
+          # The short-row-image line (compose note): the last 11.4 patch that leaves the generated-
+          # column projection out of the row images, keeping the per-row path #264 built proven.
+          # expect_short arms the canary (env below): red if this entry's server stops writing short
+          # images — a Dependabot bump of the compose pin lands here, red, not silently green.
+          - { title: MariaDB 11.4.13 short-image, tier: LTS, service: mariadb114short, port: 34113, advisory: false, expect_short: 1 }
+          - { title: MariaDB 11.8.10, tier: LTS, service: mariadb118, port: 34118, advisory: false }
+          - { title: MariaDB 12.3.4, tier: LTS, service: mariadb123, port: 34123, advisory: false }
           - { title: MariaDB 13.0.2, tier: GA, service: mariadb130, port: 34130, advisory: false }
-          # MariaDB 11.4.14 / 11.8.10 / 12.3.4 / 13.1.2 and the 13.2.1-rc pre-release are held (the
-          # three above stay at their current patches, and there is no 13.1 or pre-release leg) until
-          # the row-image probe in src/engine.rs measures the server instead of its version: those
-          # patches write the full row images again. docker-compose.test.yml keeps the pins and the
-          # ports the follow-up restores.
+          # The newest GA (the line shipped 2026-12), so blocking (lazyview 6ae976a moved it too).
+          - { title: MariaDB 13.1.2, tier: GA, service: mariadb131, port: 34131, advisory: false }
+          # The newest pre-release (MySQL and Percona publish none in a registry).
+          - { title: MariaDB 13.2.1-rc, tier: "pre-release, advisory", service: mariadb132-pre, port: 34132, advisory: true }
     env:
       COMPOSE_PROFILES: matrix,prerelease
       SERVICES: redis valkey postgres s3 ${{ matrix.service }}
       MATRIX: ${{ matrix.service }}:${{ matrix.port }}
       TITLE: "Integration: ${{ matrix.title }} (${{ matrix.tier }})"
+      # The short-image canary: set to 1 only by the mariadb114short entry below; the test then
+      # fails if that server stopped writing short row images (the pin moved — compose note).
+      LAZYWF_TEST_EXPECT_SHORT_IMAGES: ${{ matrix.expect_short }}
       # `make test-matrix` keeps the servers it started (the one under test and the target services):
       # the job pre-starts them, reads their logs after a failed run, and ends with
       # `make servers-down` (Makefile).
@@ -585,7 +593,7 @@ jobs:
           {
             echo "### Test coverage (informational)"
             echo
-            echo "cargo-llvm-cov 0.9.1: the unit tests plus every suite that talks to a server — the e2e suite (MySQL 8.4 + the default targets), the queue kinds against their eight emulators, grpc_stream, reserved and log_secrets — merged into one report."
+            echo "cargo-llvm-cov 0.9.1: the unit tests plus every suite that talks to a server — the e2e suite (MySQL 8.4 + the default targets), the queue kinds against their seven emulators, grpc_stream, reserved and log_secrets — merged into one report."
             echo
             if [[ -s tmp/coverage/summary.md ]]; then
               cat tmp/coverage/summary.md

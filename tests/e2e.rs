@@ -19426,6 +19426,22 @@ async fn a_rule_reading_past_a_stored_column_reads_what_the_image_carries() {
     let short = images
         .iter()
         .any(|l| l.starts_with("Update") && !l.contains("row image 4 value(s)"));
+    // The short-image line's canary (docker-compose.test.yml, `mariadb114short`). This line exists
+    // only for a server that omits the STORED projection from the UPDATE/DELETE images; every
+    // assertion above passes on BOTH kinds of image, so a pin drift to a full-image patch (a
+    // Dependabot bump, a hand edit) would silently empty the line of its purpose. The matrix entry
+    // for that line sets LAZYWF_TEST_EXPECT_SHORT_IMAGES=1 (ci.yml; the Makefile's test-matrix
+    // loop) and the drift then fails HERE.
+    if std::env::var("LAZYWF_TEST_EXPECT_SHORT_IMAGES").is_ok_and(|v| v == "1") {
+        assert!(
+            short,
+            "the line no longer writes short images and its pin was moved: this server writes FULL \
+             UPDATE row images, but the matrix entry asks for the short-image line — the image must \
+             stay MariaDB 11.4.13, the last 11.4 patch that leaves the STORED projection out of the \
+             UPDATE/DELETE images (see the docker-compose.test.yml note and #264):\n{}",
+            facts.join("\n")
+        );
+    }
     // The control's image runs short in exactly the same way where this server skips STORED
     // columns — which is what makes its keys the proof that reads before the projection are safe.
     let kept_images: Vec<&String> = kept_facts
