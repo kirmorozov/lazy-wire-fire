@@ -2541,9 +2541,10 @@ where
         let (before, after) = rows[0].clone();
         let image = after.as_ref().or(before.as_ref());
         let names = lazy_wire_fire::rows::table_map_names(tme);
+        let facts = lazy_wire_fire::rows::MapFacts::of(tme);
         let mut control = db.conn().await;
         let layout = catalog
-            .layout(&mut control, &db.schema, table, Some(tme))
+            .layout(&mut control, &db.schema, table, Some(&facts))
             .await;
         control.disconnect().await.ok();
         out.push(format!(

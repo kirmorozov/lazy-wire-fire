@@ -820,6 +820,32 @@ pub fn table_map_names(tme: &TableMapEvent<'_>) -> Option<Vec<String>> {
     None
 }
 
+/// What a TABLE_MAP event says about its table's images, taken out of it once, at the event
+/// (owned, so nothing of the reader has to live past that point). [`Catalog::layout`] answers a
+/// layout from exactly two facts of the event — how many columns it declares, and the names it
+/// carries when it carries any — and the stream loop takes them synchronously where the event is
+/// still in hand: the reader is not `Sync` (the copy's `Tracker` image-map memo is a `RefCell`,
+/// lazyview #353; upstream #492 restores the bound), and rustc keeps every shared reference an
+/// `async fn` takes alive across every await of its body, so a `&BinlogReader` may not be handed
+/// into an async call at all while the run loop is spawned (tests/common spawns it; lazyview's
+/// own engine keeps its stream on the main task, where `!Send` is free).
+pub struct MapFacts {
+    /// `columns_count` as the event declares it.
+    pub(crate) count: usize,
+    /// The event's own column names: `None` on a server with `binlog_row_metadata=MINIMAL`.
+    pub(crate) names: Option<Vec<String>>,
+}
+
+impl MapFacts {
+    /// The two facts of one TABLE_MAP event.
+    pub fn of(tme: &TableMapEvent<'_>) -> MapFacts {
+        MapFacts {
+            count: tme.columns_count() as usize,
+            names: table_map_names(tme),
+        }
+    }
+}
+
 /// The layout an event's own column names describe: every column keeps the kind, the
 /// charset and the data type of the `information_schema` column of the same name (a name
 /// the read does not know is plain, in [`Charset::Unknown`] — nobody said what its bytes
@@ -1081,10 +1107,10 @@ impl Catalog {
         conn: &mut Conn,
         schema: &str,
         table: &str,
-        tme: Option<&TableMapEvent<'_>>,
+        tme: Option<&MapFacts>,
     ) -> Result<Arc<Layout>> {
         let key = (schema.to_string(), table.to_string());
-        let have = tme.map(|t| t.columns_count() as usize);
+        let have = tme.map(|t| t.count);
         let mut info = match self.cache.get(&key) {
             Some(l) => l.clone(),
             None => {
@@ -1093,7 +1119,7 @@ impl Catalog {
                 l
             }
         };
-        if let Some(names) = tme.and_then(table_map_names) {
+        if let Some(names) = tme.and_then(|t| t.names.clone()) {
             return Ok(self.full_layout(&key, &names, &info));
         }
         if let Some(have) = have {
