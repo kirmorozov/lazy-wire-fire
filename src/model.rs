@@ -53,7 +53,7 @@ pub const DDL: [&str; 4] = [
   `debounce_ms` INT UNSIGNED NOT NULL DEFAULT 1000,
   `max_delay_ms` INT UNSIGNED NOT NULL DEFAULT 5000,
   `reset_steps` MEDIUMTEXT NULL,
-  `reset_requested` TINYINT(1) NOT NULL DEFAULT 0,
+  `reset_requested` DATETIME(6) NULL,
   `vars` TEXT NULL,
   PRIMARY KEY (`name`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin",
@@ -87,9 +87,10 @@ pub const DDL: [&str; 4] = [
 
 /// `lazy_wire_fire_rule`'s columns in the order [`DDL`] creates them. The table is the engine's
 /// own, so a row image of it is exactly these columns and in this order: that is how the engine
-/// finds a `reset_requested` write in one on a server without `binlog_row_metadata=FULL`, where
-/// the table map names nothing (see the clear in [`crate::engine`]'s `housekeeping`). A row image
-/// whose column count is not this one is not read at all.
+/// finds a write that changed `reset_requested` — the operator's request stamp — in one on a
+/// server without `binlog_row_metadata=FULL`, where the table map names nothing (see
+/// [`crate::engine`]'s `requested_rules`). A row image whose column count is not this one is
+/// not read at all.
 pub const RULE_COLS: [&str; 14] = [
     "name",
     "enabled",
@@ -206,6 +207,39 @@ async fn ensure_cursor_column(conn: &mut Conn) -> Result<bool> {
             Ok(false)
         }
     }
+}
+
+/// The one `ALTER` an install that predates 0.4.0 has to run by hand: `reset_requested` was a
+/// `TINYINT` flag the engine cleared itself, and it is now the operator's request stamp — a
+/// value the operator writes and the engine never touches. The migration policy runs no
+/// `ALTER`, so [`check_reset_column`] only names this statement when it finds the old type.
+pub const RESET_COLUMN_ALTER: &str =
+    "ALTER TABLE `lazy_wire_fire_rule` MODIFY `reset_requested` DATETIME(6) NULL";
+
+/// One `ERROR` naming [`RESET_COLUMN_ALTER`] when the rule table still holds the pre-0.4.0
+/// `TINYINT` flag: `CREATE TABLE IF NOT EXISTS` never changes an existing column, so the
+/// statement is the operator's to run. The engine starts anyway (the maximum-flexibility rule)
+/// and still counts a change of the column's binlog events as a request — a `0`→`1` flip is a
+/// change like any other — so an un-migrated install keeps working until the operator runs it.
+pub async fn check_reset_column(conn: &mut Conn) -> Result<()> {
+    static NAMED: std::sync::Once = std::sync::Once::new();
+    let dtype: Option<String> = conn
+        .exec_first(
+            "SELECT DATA_TYPE FROM information_schema.COLUMNS \
+             WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = ? AND COLUMN_NAME = ?",
+            (RULE, "reset_requested"),
+        )
+        .await?;
+    if dtype.as_deref() == Some("tinyint") {
+        NAMED.call_once(|| {
+            tracing::error!(
+                "`reset_requested` of `{RULE}` is still the old TINYINT flag: run `{}`; \
+                 lazywf treats a change of the column as a reset request until you do",
+                RESET_COLUMN_ALTER
+            );
+        });
+    }
+    Ok(())
 }
 
 pub fn is_config_table(table: &str) -> bool {
@@ -825,7 +859,6 @@ pub struct RuleDef {
     pub debounce: Duration,
     pub max_delay: Duration,
     pub reset_steps: Vec<ResetStep>,
-    pub reset_requested: bool,
     pub vars: Map<String, Value>,
 }
 
@@ -952,7 +985,6 @@ impl RuleDef {
             debounce: Duration::from_millis(r.debounce_ms.unwrap_or(1000)),
             max_delay: Duration::from_millis(r.max_delay_ms.unwrap_or(5000).max(1)),
             reset_steps: parse_reset_steps(r.reset_steps.as_deref())?,
-            reset_requested: r.reset_requested,
             vars: json_object("vars", r.vars.as_deref())?,
         };
         if rule.target.is_empty() {
@@ -982,7 +1014,6 @@ impl RuleDef {
             debounce: Duration::from_millis(r.debounce_ms.unwrap_or(1000)),
             max_delay: Duration::from_millis(r.max_delay_ms.unwrap_or(5000).max(1)),
             reset_steps: Vec::new(),
-            reset_requested: false,
             vars: Map::new(),
         }
     }
@@ -1136,7 +1167,6 @@ pub struct RawRule {
     pub debounce_ms: Option<u64>,
     pub max_delay_ms: Option<u64>,
     pub reset_steps: Option<String>,
-    pub reset_requested: bool,
     pub vars: Option<String>,
 }
 
@@ -1183,7 +1213,7 @@ pub async fn load(conn: &mut Conn) -> Result<RawConfig> {
         .query(
             "SELECT CAST(`name` AS CHAR), `enabled` <> 0, CAST(`target` AS CHAR), CAST(`selects` AS CHAR), \
              CAST(`snapshot_keys_sql` AS CHAR), CAST(`template` AS CHAR), CAST(`fire_per` AS CHAR), `batch_max_keys`, \
-             `batch_max_bytes`, `debounce_ms`, `max_delay_ms`, CAST(`reset_steps` AS CHAR), `reset_requested` <> 0, \
+             `batch_max_bytes`, `debounce_ms`, `max_delay_ms`, CAST(`reset_steps` AS CHAR), \
              CAST(`vars` AS CHAR) FROM `lazy_wire_fire_rule` ORDER BY `name`",
         )
         .await
@@ -1224,8 +1254,7 @@ pub async fn load(conn: &mut Conn) -> Result<RawConfig> {
                 debounce_ms: n(r, 9),
                 max_delay_ms: n(r, 10),
                 reset_steps: s(r, 11),
-                reset_requested: n(r, 12) == Some(1),
-                vars: s(r, 13),
+                vars: s(r, 12),
             })
             .collect(),
         triggers: triggers

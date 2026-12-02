@@ -576,7 +576,6 @@ fn rule_def(batch_max_bytes: Option<usize>) -> RuleDef {
         debounce: std::time::Duration::ZERO,
         max_delay: std::time::Duration::from_secs(1),
         reset_steps: Vec::new(),
-        reset_requested: false,
         vars: Map::new(),
     }
 }

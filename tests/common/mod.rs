@@ -46,6 +46,7 @@ macro_rules! need_db {
     };
 }
 
+#[derive(Clone)]
 pub struct Db {
     pub schema: String,
     pub dsn: String,
