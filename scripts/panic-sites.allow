@@ -65,8 +65,6 @@ src/engine.rs	.expect("inserted just above if it was missing");
 src/engine.rs	.with_constraints(PoolConstraints::new(0, cfg.pool_size).expect("0 <= max"))
 src/engine.rs	format!("{:08x}", (h.finish() & 0xffff_ffff) as u32)
 src/engine.rs	info!(rule = %d.rule, "reset step {}: {} stray keys", run.step + 1, per_ep.iter().map(|s| s.len() as u64).sum::<u64>());
-src/engine.rs	let (Some(b), Some(a)) = (images[0], images[1]) else {
-src/engine.rs	let Some(img) = images[ii] else {
 src/engine.rs	let chunk = pending.clone().expect("set above");	2
 src/engine.rs	let moved_away = pairs[..k].iter().any(|(f, _)| f == to);
 src/engine.rs	let obj = objs[hex as usize][ii]
@@ -80,7 +78,6 @@ src/engine.rs	let st = self.rules.remove(&name).expect("present");
 src/engine.rs	let step = &rule.def.reset_steps[i];
 src/engine.rs	let t = &rule.triggers[*i].def.on;
 src/engine.rs	let t = &rule.triggers[*ti];	2
-src/engine.rs	let t = &rule.triggers[ti];
 src/engine.rs	let taken = per_ep[*ep].take(batch);
 src/engine.rs	let total = keys.len() as u64;
 src/engine.rs	m.set_pending(st.buffer.pending_keys() as u64);

@@ -135,6 +135,49 @@ pub struct Layout {
     /// paths), which [`Layout::key_unsafe`] treats as safe.
     types: Vec<String>,
     by_name: HashMap<String, usize>,
+    /// The table's generated columns, when `information_schema` was read for them (`None` on a
+    /// layout derived from an event's own names whose table read named none, and on a hand-built
+    /// layout). They are what a row image that comes up short is short OF: see [`ImageMap`].
+    generated: Option<Arc<GenCols>>,
+}
+
+/// The generated columns of one table, in column order (see [`Layout::generated`]).
+///
+/// A server that does not write generated columns into its UPDATE and DELETE row images leaves
+/// out both kinds, so VIRTUAL and STORED count alike; `DEFAULT_GENERATED`, which MySQL writes for
+/// a column with an expression `DEFAULT`, marks a default and not a column an image skips.
+#[derive(Debug, Clone, PartialEq)]
+pub struct GenCols {
+    /// The name of the table's first generated column, which is where an image that runs short
+    /// begins to.
+    pub first: String,
+    /// Every generated column's name, in column order: what a short image is missing, and the
+    /// only thing a short image is allowed to be missing for its values to be paired (see
+    /// [`ImageMap`]).
+    pub names: Vec<String>,
+}
+
+impl GenCols {
+    /// The generated columns of `rows`, which are the table's columns in `information_schema`
+    /// order as (name, EXTRA). `None` when the table has none.
+    pub(crate) fn of(rows: &[(String, String)]) -> Option<GenCols> {
+        Self::from_names(
+            rows.iter()
+                .filter(|(_, extra)| {
+                    let e = extra.to_ascii_uppercase();
+                    e.contains("VIRTUAL GENERATED") || e.contains("STORED GENERATED")
+                })
+                .map(|(name, _)| name.clone())
+                .collect(),
+        )
+    }
+
+    /// The generated columns named by `names`, in the order given: `None` when there are none,
+    /// since a table with no generated column has no gap for an image to come up short of.
+    fn from_names(names: Vec<String>) -> Option<GenCols> {
+        let first = names.first()?.clone();
+        Some(GenCols { first, names })
+    }
 }
 
 impl Layout {
@@ -163,7 +206,21 @@ impl Layout {
             charsets,
             types,
             by_name,
+            generated: None,
         }
+    }
+
+    /// The same layout with the table's generated columns named: what the catalog read from
+    /// `information_schema`, or nothing for a layout nobody read them for.
+    pub(crate) fn with_generated(mut self, generated: Option<Arc<GenCols>>) -> Layout {
+        self.generated = generated;
+        self
+    }
+
+    /// The table's generated columns, when they were read (`None` = unknown, which makes a short
+    /// image unreadable rather than guessed at: see [`ImageMap::of`]).
+    pub(crate) fn generated(&self) -> Option<&GenCols> {
+        self.generated.as_deref()
     }
 
     pub fn index(&self, name: &str) -> Option<usize> {
@@ -251,13 +308,18 @@ impl Layout {
     /// Only keys read this way. A binary column that appears in a document keeps today's
     /// rendering (lossy text through [`crate::docs::to_json_ref`]) — that value is the row's
     /// payload, not its name, and changing it would change every document that holds one.
-    pub fn key_value(&self, row: &BinlogRow, i: usize) -> Value {
+    pub(crate) fn key_value_at(&self, row: &BinlogRow, i: usize, at: usize) -> Value {
         if self.key_is_hex(i) {
-            if let Some(BinlogValue::Value(My::Bytes(b))) = row.as_ref(i) {
+            if let Some(BinlogValue::Value(My::Bytes(b))) = row.as_ref(at) {
                 return Value::String(hex_text(b));
             }
         }
-        self.value(row, i)
+        self.value_at(row, i, at)
+    }
+
+    /// One column of a row image as JSON, as a key reads it, read positionally.
+    pub fn key_value(&self, row: &BinlogRow, i: usize) -> Value {
+        self.key_value_at(row, i, i)
     }
 
     /// The whole image as an object, as a Full (Handlebars) key reads it: every column through
@@ -292,7 +354,7 @@ impl Layout {
     /// Cheapest test first, because a key column asks this on every row: the kinds and the
     /// charsets are array reads, and the two scans of the bytes run only for a plain column in
     /// an unknown charset, which is the only one that can need them.
-    pub fn key_is_lossy(&self, row: &BinlogRow, i: usize, v: &Value) -> bool {
+    pub(crate) fn key_is_lossy_at(&self, row: &BinlogRow, i: usize, at: usize, v: &Value) -> bool {
         if !matches!(v, Value::String(_)) {
             return false;
         }
@@ -312,23 +374,37 @@ impl Layout {
             return false;
         }
         matches!(
-            row.as_ref(i),
+            row.as_ref(at),
             Some(BinlogValue::Value(My::Bytes(b))) if std::str::from_utf8(b).is_err()
         )
     }
 
-    /// One column of a row image as JSON.
-    pub fn value(&self, row: &BinlogRow, i: usize) -> Value {
+    /// Whether `v`, read positionally out of `row`, is that text.
+    pub fn key_is_lossy(&self, row: &BinlogRow, i: usize, v: &Value) -> bool {
+        self.key_is_lossy_at(row, i, i, v)
+    }
+
+    /// One column of a row image as JSON, its value taken from the image's slot `at`.
+    ///
+    /// `at` is `i` for every image that carries the table's columns in order — which is what
+    /// [`Image`] does for the whole engine, so this is called directly only where a caller already
+    /// holds the slot.
+    pub(crate) fn value_at(&self, row: &BinlogRow, i: usize, at: usize) -> Value {
         convert(
-            row.as_ref(i),
+            row.as_ref(at),
             self.kinds.get(i).unwrap_or(&ColKind::Plain),
             self.charsets.get(i).copied().unwrap_or(Charset::Utf8),
         )
     }
 
-    /// Whether the two images of a row differ in column `i`: the same answer as
-    /// `self.value(b, i) != self.value(a, i)`, without building either value when the two can be
-    /// shown to be equal.
+    /// One column of a row image as JSON.
+    pub fn value(&self, row: &BinlogRow, i: usize) -> Value {
+        self.value_at(row, i, i)
+    }
+
+    /// Whether the two images of a row differ in column `i`, each image's value of it taken from
+    /// its own slot: the same answer as `self.value(b, i) != self.value(a, i)`, without building
+    /// either value when the two can be shown to be equal.
     ///
     /// Only the equal case is skipped, and only where it is certain: `convert` is a function of the
     /// value and the column's kind and charset, so identical input cannot give a different output.
@@ -336,14 +412,28 @@ impl Layout {
     /// missing — is converted and compared exactly as before. Inferring *difference* from the
     /// payloads would be a different matter (two `i64` can share an `Unsigned` mask, two byte
     /// strings can lose to the same `from_utf8_lossy` text), so it is not tried.
-    pub fn changed(&self, b: &BinlogRow, a: &BinlogRow, i: usize) -> bool {
+    pub(crate) fn changed_at(
+        &self,
+        b: &BinlogRow,
+        b_at: usize,
+        a: &BinlogRow,
+        a_at: usize,
+        i: usize,
+    ) -> bool {
         let kind = self.kinds.get(i).unwrap_or(&ColKind::Plain);
         let charset = self.charsets.get(i).copied().unwrap_or(Charset::Utf8);
-        let (b, a) = (b.as_ref(i), a.as_ref(i));
+        let (b, a) = (b.as_ref(b_at), a.as_ref(a_at));
         if same_value(b, a) {
             return false;
         }
         convert(b, kind, charset) != convert(a, kind, charset)
+    }
+
+    /// Whether the two images of a row differ in column `i`, both read positionally: the answer a
+    /// caller that has nothing to pair against gets, and the one the tests state the pair's oracle
+    /// with (the row path asks [`Image::changed`], which takes each value from its own slot).
+    pub(crate) fn changed(&self, b: &BinlogRow, a: &BinlogRow, i: usize) -> bool {
+        self.changed_at(b, i, a, i, i)
     }
 
     /// The whole image as an object.
@@ -351,6 +441,221 @@ impl Layout {
         let mut m = Map::with_capacity(self.names.len());
         for (i, n) in self.names.iter().enumerate() {
             m.insert(n.clone(), self.value(row, i));
+        }
+        Value::Object(m)
+    }
+}
+
+/// How the values of one row image stand against the columns of its table.
+///
+/// A rows event carries, besides its values, the bitmap of the columns each image holds, and the
+/// reader decodes an image by that bitmap: the values it keeps are stored one after another, so
+/// `BinlogRow::as_ref(i)` answers the `i`-th value the image CARRIES, not the table's column `i`.
+/// On a server that writes every column that is the same thing, and every read has always been
+/// right. Where an image runs short — a MariaDB 11.4 patch line leaving generated columns out of
+/// its UPDATE and DELETE images (lazyview #7) is the case that was measured, not the only one
+/// such an image can come from — the two stop being the same, and reading positionally hands
+/// every column behind the gap its neighbour's value. This says which of the three situations an
+/// image is in, from the event itself; no version number is asked.
+#[derive(Clone, Debug, PartialEq)]
+pub enum ImageMap {
+    /// The image carries the table's every column, in order: column `i`'s value is its `i`-th
+    /// value. This is the case every server writes for an INSERT, and the case the servers whose
+    /// UPDATE and DELETE images are complete write for those too.
+    Full,
+    /// The image is short, and its own column names prove which columns it holds: `slot[i]` is the
+    /// image's own index of column `i`'s value, `None` for a column the image does not carry.
+    /// Only built for an image whose gap is exactly the table's generated columns (see
+    /// [`GenCols`]), which is what lets its values be read as the columns they are.
+    Paired(Arc<[Option<usize>]>),
+    /// The image is short and nothing says which columns its values are: no column of it may be
+    /// read as a named one. A short image whose gap is not the generated columns, a table whose
+    /// generated columns were never read, and an image whose values the reader could not name are
+    /// the three ways here, and all three are answered the same way — the row is refused, never
+    /// guessed.
+    Blind,
+}
+
+impl ImageMap {
+    /// Whether every column is where its index says it is.
+    pub(crate) fn is_full(&self) -> bool {
+        matches!(self, ImageMap::Full)
+    }
+
+    /// What the event says of `row`: the columns its values are, against `layout`.
+    ///
+    /// The count check is the whole cost of a full image — one comparison. Everything below it
+    /// runs only for a short one, and a short image is the exception the engine reports rather
+    /// than routes around: an allocation or two there buys the difference between a value that is
+    /// the row's own and one that is its neighbour's.
+    pub(crate) fn of(layout: &Layout, row: &BinlogRow) -> ImageMap {
+        let (n, p) = (layout.len(), row.len());
+        if p == n {
+            return ImageMap::Full;
+        }
+        // The image's own column names are the proof of what it holds: the reader gives every
+        // value the name of the table column it decoded it from (`@<ordinal>` when the server
+        // logs no names, the ordinal counting every column of the table — the ones the image skips
+        // included). Without names there is nothing to pair by.
+        let gen = match layout.generated() {
+            Some(g) => g,
+            None => return ImageMap::Blind,
+        };
+        let cols = row.columns_ref();
+        if cols.len() != p {
+            return ImageMap::Blind;
+        }
+        let mut present: Vec<usize> = Vec::with_capacity(p);
+        for c in cols {
+            let Some(i) = image_column(layout, c.name_ref()) else {
+                return ImageMap::Blind;
+            };
+            // The image's values follow the table's order, so a name that does not increase says
+            // these names are not the table's own positions and cannot be trusted.
+            if present.last().is_some_and(|&last| i <= last) {
+                return ImageMap::Blind;
+            }
+            present.push(i);
+        }
+        // The gap has to be exactly the generated columns, in order. Anything else the server left
+        // out — a MINIMAL image's subset, a partial update's changed columns, a table map that no
+        // longer matches the layout — is a gap nobody can account for, and its values are not the
+        // columns their positions would name.
+        let skip: Vec<usize> = gen.names.iter().filter_map(|g| layout.index(g)).collect();
+        let want: Vec<usize> = (0..n).filter(|i| !skip.contains(i)).collect();
+        if want != present {
+            return ImageMap::Blind;
+        }
+        // Column `i`'s value is the image's `j`-th value, `j` counting only the columns the image
+        // holds. `present` is the table's own order with the gap left out, so one pass over it
+        // fills the slots.
+        let mut slot: Vec<Option<usize>> = Vec::with_capacity(n);
+        let mut next = present.first().copied();
+        let mut j = 0usize;
+        for i in 0..n {
+            if next == Some(i) {
+                slot.push(Some(j));
+                j += 1;
+                next = present.get(j).copied();
+            } else {
+                slot.push(None);
+            }
+        }
+        ImageMap::Paired(slot.into())
+    }
+}
+
+/// The table column an image's value belongs to, from the name the reader gave it. `None` when the
+/// name says nothing: bytes that are not text, an ordinal outside the table, a name the layout does
+/// not have.
+fn image_column(layout: &Layout, name: &[u8]) -> Option<usize> {
+    let name = std::str::from_utf8(name).ok()?;
+    if let Some(ord) = name.strip_prefix('@') {
+        return ord.parse::<usize>().ok().filter(|&i| i < layout.len());
+    }
+    layout.index(name)
+}
+
+/// One row image, read through the layout it belongs to: the value of a column is taken from the
+/// slot of the image that actually holds it (see [`ImageMap`]), so a short image yields the row's
+/// own values or none, and never a neighbour's.
+///
+/// A full image — one comparison per image, decided once per event — costs the branch it is read
+/// through and nothing else: the same positional reads as always, no allocation.
+pub struct Image<'a> {
+    row: &'a BinlogRow,
+    map: &'a ImageMap,
+}
+
+impl<'a> Image<'a> {
+    /// The image `row` under the map the engine worked out for the event it came from.
+    pub(crate) fn new(row: &'a BinlogRow, map: &'a ImageMap) -> Image<'a> {
+        Image { row, map }
+    }
+
+    /// The image's own index of column `i`'s value, or `None` when the image does not carry `i`.
+    pub(crate) fn slot(&self, i: usize) -> Option<usize> {
+        match self.map {
+            ImageMap::Full => Some(i),
+            ImageMap::Paired(at) => at.get(i).copied().flatten(),
+            ImageMap::Blind => None,
+        }
+    }
+
+    /// Whether the image holds a value of column `i` at all.
+    pub(crate) fn carries(&self, i: usize) -> bool {
+        self.slot(i).is_some()
+    }
+
+    /// One column of the image as JSON (see `Layout::value_at`).
+    pub(crate) fn value(&self, layout: &Layout, i: usize) -> Value {
+        match self.slot(i) {
+            Some(at) => layout.value_at(self.row, i, at),
+            None => Value::Null,
+        }
+    }
+
+    /// One column of the image as JSON, as a key reads it (see `Layout::key_value_at`).
+    pub(crate) fn key_value(&self, layout: &Layout, i: usize) -> Value {
+        match self.slot(i) {
+            Some(at) => layout.key_value_at(self.row, i, at),
+            None => Value::Null,
+        }
+    }
+
+    /// Whether `v`, read out of this image as column `i`, is text the decoder invented (see
+    /// `Layout::key_is_lossy_at`).
+    pub(crate) fn key_is_lossy(&self, layout: &Layout, i: usize, v: &Value) -> bool {
+        match self.slot(i) {
+            Some(at) => layout.key_is_lossy_at(self.row, i, at, v),
+            None => false,
+        }
+    }
+
+    /// Whether this image and `other` differ in column `i`, each value taken from its own slot.
+    pub(crate) fn changed(&self, other: &Image<'_>, layout: &Layout, i: usize) -> bool {
+        // Two complete images: the positional comparison, which is what the servers that write
+        // them always answered (see [`Layout::changed`]).
+        if self.map.is_full() && other.map.is_full() {
+            return layout.changed(self.row, other.row, i);
+        }
+        match (self.slot(i), other.slot(i)) {
+            (Some(b), Some(a)) => layout.changed_at(self.row, b, other.row, a, i),
+            // Two images that both lack the column agree about it; one that has it and one that
+            // does not cannot be compared, which is answered as a change (the safe side of a
+            // `changed_columns` trigger) and refused as a read long before this by the engine's
+            // short-image guard.
+            _ => self.carries(i) != other.carries(i),
+        }
+    }
+
+    /// The whole image as an object, by the table's column names (see [`Layout::object`] and
+    /// [`Layout::key_object`]): a column the image does not carry is `null`, which no key is built
+    /// from — the engine refuses the row of a trigger that reads such a column.
+    pub(crate) fn object(&self, layout: &Layout, hex: bool) -> Value {
+        if !hex && self.map.is_full() {
+            return layout.object(self.row);
+        }
+        let mut m = Map::with_capacity(layout.names.len());
+        for (i, n) in layout.names.iter().enumerate() {
+            let v = if hex {
+                self.key_value(layout, i)
+            } else {
+                self.value(layout, i)
+            };
+            m.insert(n.clone(), v);
+        }
+        Value::Object(m)
+    }
+
+    /// The whole image as an object, as a key reads it (see [`Layout::key_object`]).
+    pub(crate) fn key_object(&self, layout: &Layout) -> Value {
+        if self.map.is_full() {
+            return layout.key_object(self.row);
+        }
+        let mut m = Map::with_capacity(layout.names.len());
+        for (i, n) in layout.names.iter().enumerate() {
+            m.insert(n.clone(), self.key_value(layout, i));
         }
         Value::Object(m)
     }
@@ -538,12 +843,26 @@ pub fn layout_from_names(info: &Layout, names: &[String]) -> Arc<Layout> {
             }
         }
     }
-    Arc::new(Layout::with_charsets(
-        names.to_vec(),
-        kinds,
-        charsets,
-        types,
-    ))
+    // The generated columns travel with the layout by name: the event's own names decide the
+    // order, and a generated column the event does not name is a table the read does not describe,
+    // so the derived layout claims nothing about what an image of it may be missing.
+    let generated = info.generated().and_then(|g| {
+        let names: Vec<String> = names
+            .iter()
+            .filter(|n| g.names.iter().any(|x| x.eq_ignore_ascii_case(n)))
+            .cloned()
+            .collect();
+        // Every generated column of the table has to be among the event's names: one the read does
+        // not name is a column the read cannot say the image is missing, so what it derives claims
+        // nothing about what an image of this table may leave out.
+        if names.len() != g.names.len() {
+            return None;
+        }
+        GenCols::from_names(names).map(Arc::new)
+    });
+    Arc::new(
+        Layout::with_charsets(names.to_vec(), kinds, charsets, types).with_generated(generated),
+    )
 }
 
 /// The `information_schema` layouts, cached per table — and, keyed by those names, the
@@ -720,10 +1039,12 @@ impl Catalog {
     async fn load(conn: &mut Conn, schema: &str, table: &str) -> Result<Arc<Layout>> {
         // The charset decides what the bytes of a bytes column mean as text (`Charset`);
         // `CHARACTER_SET_NAME` is NULL for the columns that have none — numbers, dates, and
-        // the `binary` of BLOB and BINARY, whose bytes are not text at all.
-        let rows: Vec<(String, String, String, Option<String>)> = conn
+        // the `binary` of BLOB and BINARY, whose bytes are not text at all. `EXTRA` names the
+        // generated columns, which is what an image that comes up short is short of (see
+        // [`ImageMap`]).
+        let rows: Vec<(String, String, String, Option<String>, String)> = conn
             .exec(
-                "SELECT CAST(COLUMN_NAME AS CHAR), CAST(DATA_TYPE AS CHAR), CAST(COLUMN_TYPE AS CHAR), CAST(CHARACTER_SET_NAME AS CHAR) \
+                "SELECT CAST(COLUMN_NAME AS CHAR), CAST(DATA_TYPE AS CHAR), CAST(COLUMN_TYPE AS CHAR), CAST(CHARACTER_SET_NAME AS CHAR), CAST(EXTRA AS CHAR) \
                  FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ? ORDER BY ORDINAL_POSITION",
                 (schema, table),
             )
@@ -733,15 +1054,25 @@ impl Catalog {
         let mut kinds = Vec::new();
         let mut charsets = Vec::new();
         let mut types = Vec::new();
-        for (n, d, c, cs) in rows {
+        let mut extras = Vec::new();
+        for (n, d, c, cs, e) in rows {
             names.push(n);
             kinds.push(col_kind(&d, &c));
             charsets.push(col_charset(cs.as_deref()));
             types.push(d.to_ascii_lowercase());
+            extras.push(e);
         }
-        Ok(Arc::new(Layout::with_charsets(
-            names, kinds, charsets, types,
-        )))
+        let generated = GenCols::of(
+            &names
+                .iter()
+                .cloned()
+                .zip(extras)
+                .collect::<Vec<(String, String)>>(),
+        )
+        .map(Arc::new);
+        Ok(Arc::new(
+            Layout::with_charsets(names, kinds, charsets, types).with_generated(generated),
+        ))
     }
 
     /// The layout for rows described by `tme`.
@@ -787,6 +1118,10 @@ impl Catalog {
 #[cfg(test)]
 #[path = "tests/rows_convert_tests.rs"]
 mod convert_tests;
+
+#[cfg(test)]
+#[path = "tests/rows_image_tests.rs"]
+mod image_tests;
 
 #[cfg(test)]
 mod tests {

@@ -156,6 +156,8 @@ struct Guard {
     invalid: Vec<(String, u64, String)>,
     lossy: Vec<(String, u64, String)>,
     lossy_refusals: HashSet<(String, u64)>,
+    short: Vec<(String, u64, String)>,
+    short_refusals: HashSet<(String, u64)>,
 }
 
 impl Guard {
@@ -171,6 +173,7 @@ impl Guard {
         rules.insert(RULE.to_string(), state(&rule));
         let triggers = vec![(RULE.to_string(), rule, 0)];
         let any_on = Engine::watched_kinds(&triggers);
+        let reads = Engine::reads_for(&layout, &triggers);
         Guard {
             w: Watched {
                 layout,
@@ -180,6 +183,7 @@ impl Guard {
                 any_on,
                 key_hexes: Vec::new(),
                 hex_keys_sql: Vec::new(),
+                reads,
             },
             marks: HashMap::new(),
             rules,
@@ -189,6 +193,8 @@ impl Guard {
             invalid: Vec::new(),
             lossy: Vec::new(),
             lossy_refusals: HashSet::new(),
+            short: Vec::new(),
+            short_refusals: HashSet::new(),
         }
     }
 
@@ -203,6 +209,8 @@ impl Guard {
             invalid,
             lossy,
             lossy_refusals,
+            short,
+            short_refusals,
         } = self;
         Engine::on_rows(
             w,
@@ -217,6 +225,8 @@ impl Guard {
                 invalid,
                 lossy,
                 lossy_refusals,
+                short,
+                short_refusals,
             },
         )
         .expect("the rows decode");
