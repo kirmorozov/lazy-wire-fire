@@ -13771,6 +13771,34 @@ async fn statement_format_dml_is_counted_and_warned() {
             .unwrap_or_else(|e| panic!("{q}: {e} (binlog_format=STATEMENT)"));
     }
     t.disconnect().await.ok();
+
+    // The barrier, because nothing above has proved the reader ever saw those three events. The
+    // counter they owe is the engine's, and `quiet` cannot wait for it: statement-format DML puts no
+    // key in any buffer (the rows are not in the stream), so the rules the status table reports as
+    // calm are calm *before* the reader has reached the events as much as after — the assert below
+    // would be racing the dump thread, which is how this test failed once on MariaDB 13.1.2 ("one
+    // count per statement-format DML event: left 2, right 3", mariadb131, 2026-12-02). What does
+    // prove the reader passed them is the stream's own order: the three statements were committed
+    // one after another before this one started, so their QUERY events sit ahead of this row event in
+    // the binlog, and the engine reads the binlog in order — a delivered doc for this row is proof
+    // that everything before its event, the three included, was read. It has to be a change the rule
+    // acts on, so the barrier restates the baseline's own values (`new` at 12.50), which leaves the
+    // target holding exactly what the assert below says it holds.
+    db.exec("UPDATE orders SET status = 'new', total = 12.50 WHERE id = 10")
+        .await;
+    wait_for(
+        Duration::from_secs(20),
+        "the row-format barrier on orders 10 to reach the target (proof the reader passed the three \
+         statement-format events)",
+        || async {
+            last_docs(&mock.requests())
+                .get("10")
+                .cloned()
+                .flatten()
+                .filter(|d| d["status"] == "new")
+        },
+    )
+    .await;
     inst.quiet().await;
 
     // Every one of the three events is counted, whatever the rate-limited lines do, on `/metrics`
