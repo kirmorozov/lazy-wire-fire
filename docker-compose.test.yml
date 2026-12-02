@@ -5,8 +5,7 @@
 #   make servers             # the default set: MySQL 8.4, MariaDB 10.11 and the targets
 #   make test-e2e-all        # the integration tests on both, and the unit tests that need a server
 #   make test-matrix         # every other required line (profile `matrix`), one at a time
-#   make test-prerelease     # the advisory pre-release legs (profile `prerelease`): none at the
-#                            # moment, the MariaDB 13.x lines are held (see the note there)
+#   make test-prerelease     # the advisory MariaDB pre-release, 13.2.1-rc (profile `prerelease`)
 #   docker compose -f docker-compose.test.yml --profile search up -d --wait    # + OpenSearch, Elasticsearch 8 / 7
 #   docker compose -f docker-compose.test.yml --profile varnish up -d --wait   # + Varnish (host network)
 #   docker compose -f docker-compose.test.yml --profile amqp up -d --wait      # + RabbitMQ (the amqp target tests)
@@ -314,11 +313,8 @@ services:
     ports: ["127.0.0.1:34106:3306"]
     healthcheck: { test: ["CMD", "healthcheck.sh", "--connect", "--innodb_initialized"], interval: 2s, retries: 60 }
 
-  # Held at 11.4.13: 11.4.14 waits for the generated-column probe fix — these patches write the
-  # full row images again, and `maria_skips_generated` (src/engine.rs) still reads the version, so
-  # the engine refuses the triggers three e2e tests expect to run.
   mariadb114:
-    image: mariadb:11.4.13
+    image: mariadb:11.4.14
     network_mode: bridge
     profiles: ["matrix"]
     command: ["--server-id=1", "--log-bin=mysql-bin", "--binlog-format=ROW", "--binlog-row-image=FULL",
@@ -327,9 +323,34 @@ services:
     ports: ["127.0.0.1:34114:3306"]
     healthcheck: { test: ["CMD", "healthcheck.sh", "--connect", "--innodb_initialized"], interval: 2s, retries: 60 }
 
-  # Held at 11.8.9: 11.8.10 waits for the same generated-column probe fix (full row images again).
+  # The short-row-image line (lazywf-only; lazyview has no twin for it). MariaDB left the STORED
+  # generated-column projection out of the UPDATE/DELETE row images up to 11.4.13, and 11.4.14
+  # writes it — so after the matrix moved to the full-image patches, this is the one server left
+  # that still runs images short. The engine decides a short image from the event itself, not the
+  # version (the row-image probe #264 landed), and three e2e tests prove the per-row path on both
+  # kinds of image (`a_rule_reading_past_a_stored_column_reads_what_the_image_carries`,
+  # `a_stored_hex_projection_carries_the_key`, `virtual_generated_column_between_real_columns`).
+  # This line keeps that path proven in CI, so its pin is the line's purpose — and Dependabot
+  # cannot guard a pin: the `docker-compose` block's patch proposals address the dependency name
+  # `mariadb`, shared with mariadb114, an ignore `versions` entry matches the PROPOSED version
+  # (11.4.14 — blocking it would freeze mariadb114 too), and a bare `mariadb@sha256:...` reference
+  # is no refuge: dependabot-core proposes `digest_of("latest")` for a tagless reference
+  # (docker/lib/dependabot/docker/update_checker.rb). The guard is therefore the canary: the
+  # matrix entry for this service sets LAZYWF_TEST_EXPECT_SHORT_IMAGES=1, and the first test above
+  # then fails with "the line no longer writes short images and its pin was moved" the moment this
+  # image writes full ones. Reviewers of a Dependabot bump here: expect that red.
+  mariadb114short:
+    image: mariadb:11.4.13
+    network_mode: bridge
+    profiles: ["matrix"]
+    command: ["--server-id=1", "--log-bin=mysql-bin", "--binlog-format=ROW", "--binlog-row-image=FULL",
+              "--max-connections=500", "--innodb-buffer-pool-size=128M"]
+    environment: { MARIADB_ROOT_PASSWORD: root }
+    ports: ["127.0.0.1:34113:3306"]
+    healthcheck: { test: ["CMD", "healthcheck.sh", "--connect", "--innodb_initialized"], interval: 2s, retries: 60 }
+
   mariadb118:
-    image: mariadb:11.8.9
+    image: mariadb:11.8.10
     network_mode: bridge
     profiles: ["matrix"]
     command: ["--server-id=1", "--log-bin=mysql-bin", "--binlog-format=ROW", "--binlog-row-image=FULL",
@@ -359,25 +380,36 @@ services:
     ports: ["127.0.0.1:34130:3306"]
     healthcheck: { test: ["CMD", "healthcheck.sh", "--connect", "--innodb_initialized"], interval: 2s, retries: 60 }
 
-  # ---- MariaDB 13.1 and the pre-release leg: held out until the row-image probe is fixed -------
-  # Both MariaDB 13.x lines wait for the same fix: `maria_skips_generated` (src/engine.rs) decides
-  # from the version string (`>= (11, 4)`, measured on 11.4.13 and 11.8.9), and these builds write
-  # the full row images again, so the engine refuses triggers that three e2e tests expect to run
-  # (`a_rule_reading_past_a_stored_column_is_refused_where_images_run_short`,
-  # `a_stored_hex_projection_carries_the_key`, `virtual_generated_column_between_real_columns`).
-  # The follow-up that lands the measurement puts them back, with the ports and profiles they had:
-  #
-  #   mariadb131:     mariadb:13.1.2, port 34131, profile `matrix` — the GA line since 2026-12 and
-  #                   the newest GA, so a blocking leg (lazyview moved it the same way, 6ae976a).
-  #   mariadb132-pre: mariadb:13.2.1-rc@sha256:7875e0274e26706550ed6de2e2571931bc517c237f1ff5c105a8a3c099d34f3f,
-  #                   port 34132, profile `prerelease` (advisory). The line has an official Docker
-  #                   Hub image now, so it leaves the Foundation's devel image
-  #                   quay.io/mariadb-foundation/mariadb-devel:13.2-preview; pinned by digest
-  #                   because an rc tag moves while a GA tag does not. Its command keeps
-  #                   `--socket=/run/mysqld/mysqld.sock`, `--pid-file=/run/mysqld/mysqld.pid` and
-  #                   `--datadir=/var/lib/mysql` (13.2 moves those defaults, and a pre-initialized
-  #                   data directory would skip the first-start setup), and its health check is the
-  #                   TCP one.
+  # ---- profile `prerelease`: advisory, never required (make test-prerelease) ----------------
+  # MySQL and Percona publish no pre-release image (MySQL early access ships as downloads only).
+  # MariaDB 13.1.2 GA is a blocking `matrix` line above; the 13.2 line is the only pre-release.
+  mariadb131:
+    image: mariadb:13.1.2
+    network_mode: bridge
+    profiles: ["matrix"]
+    command: ["--server-id=1", "--log-bin=mysql-bin", "--binlog-format=ROW", "--binlog-row-image=FULL",
+              "--max-connections=500", "--innodb-buffer-pool-size=128M"]
+    environment: { MARIADB_ROOT_PASSWORD: root }
+    ports: ["127.0.0.1:34131:3306"]
+    healthcheck: { test: ["CMD", "healthcheck.sh", "--connect", "--innodb_initialized"], interval: 2s, retries: 60 }
+
+  # MariaDB 13.2 Release Candidate: 13.2.1-rc has an official Docker Hub image now (it used to be
+  # the Foundation's devel image quay.io/mariadb-foundation/mariadb-devel:13.2-preview), pinned by
+  # digest because an rc tag moves while a GA tag does not. 13.2 moves the socket, pid file and
+  # data directory defaults (the data directory to /var/lib/mariadb), and a pre-initialized data
+  # directory would make the entrypoint skip the first-start setup (root password), so keep the
+  # paths every other flavor uses pinned explicitly. TCP health check (only the real server
+  # listens on TCP).
+  mariadb132-pre:
+    image: mariadb:13.2.1-rc@sha256:7875e0274e26706550ed6de2e2571931bc517c237f1ff5c105a8a3c099d34f3f
+    network_mode: bridge
+    profiles: ["prerelease"]
+    command: ["--server-id=1", "--socket=/run/mysqld/mysqld.sock", "--pid-file=/run/mysqld/mysqld.pid",
+              "--datadir=/var/lib/mysql", "--log-bin=mysql-bin", "--binlog-format=ROW", "--binlog-row-image=FULL",
+              "--max-connections=500", "--innodb-buffer-pool-size=128M"]
+    environment: { MARIADB_ROOT_PASSWORD: root }
+    ports: ["127.0.0.1:34132:3306"]
+    healthcheck: { test: ["CMD", "mariadb", "--protocol=TCP", "-h127.0.0.1", "-uroot", "-proot", "-e", "SELECT 1"], interval: 2s, retries: 60 }
 
   # ---- profile `fences`: servers started with the settings the visibility fence branches on --
   # The tests that need them (tests/e2e.rs, `fence_*`) skip when the port answers nothing;

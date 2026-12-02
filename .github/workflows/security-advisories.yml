@@ -94,7 +94,9 @@ jobs:
           # never ran", which are otherwise the same bytes.
           DENY="tmp/security/cargo-deny-${CARGO_DENY_VERSION}-x86_64-unknown-linux-musl/cargo-deny"
           status=0
-          "$DENY" -f json --color never check advisories 2> tmp/security/deny.json || status=$?
+          # `--locked`: scan the committed Cargo.lock, never re-resolve — the tree that gets shipped
+          # is the one whose dependencies get judged (backlog SEC-2).
+          "$DENY" -f json --color never --locked check advisories 2> tmp/security/deny.json || status=$?
           echo "status=$status" >> "$GITHUB_OUTPUT"
           cat tmp/security/deny.json
           exit "$status"
