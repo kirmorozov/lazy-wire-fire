@@ -20246,8 +20246,9 @@ async fn a_malformed_otel_config_warns_and_the_run_goes_on_without_telemetry() {
 ///   the collector is a batch that was closed, and the quiet branch cannot have closed it: during
 ///   the drain below the reader has an event ready on every turn, which is the one thing a quiet
 ///   turn excludes;
-/// - the flush window below (`max_delay_ms`) is far shorter than the time the backlog takes to read,
-///   so the flushes that start during the drain are the only remaining closer.
+/// - the rule below has its flush window at the floor the model allows (`debounce_ms` 0: a marked key
+///   is due at once), so a flush starts as soon as a lane is free — the flushes that start during the
+///   drain are the only remaining closer.
 ///
 /// With the flush-time close removed, the whole of this backlog is ONE batch span until the reader
 /// finally runs dry. `src/tests/engine_schedule_batch_tests.rs` pins the other side of it — that
@@ -20261,9 +20262,10 @@ async fn catching_up_on_a_backlog_ends_a_read_batch_at_every_flush() {
     hook.respond(|_| (200, "{}".into()));
     db.target("hook", "http", &hook.url(), None, "{}").await;
     // One rule, one watched table, one target: a run doing its job. The flush window is the point of
-    // the test — `max_delay_ms` is what makes a flush start while a batch is still being read, so it
-    // is set far below the time this backlog takes to read, and `debounce_ms` stays at 0 so no
-    // quieter cadence can be what produced the spans.
+    // the test: `debounce_ms` 0 makes the buffer due the moment a key is marked and `max_delay_ms`
+    // keeps a continuously-fed buffer due, so a flush starts as soon as a lane is free. That is what
+    // puts flush starts INSIDE the drain below, while the reader still has events ready — the batch
+    // closes several times over one backlog, not once when the reader finally runs dry.
     db.exec_params(
         "INSERT INTO lazy_wire_fire_rule (name, target, template, debounce_ms, max_delay_ms) \
          VALUES (?, ?, 'POST /hook HTTP/1.1\n\n{{join keys \",\"}}', 0, 5)",
