@@ -4,8 +4,13 @@
 //! The shape of every test here is the same — a piece of JSON, and the answer [`read_text`] gives
 //! for it — because that is the whole risk this module carries: an operator writes a file, and the
 //! worker either builds from it or starts without telemetry. Nothing in between.
+//!
+//! A `${…}` reference is resolved against the **process environment**, which libtest's parallel
+//! threads share, so every test here that reads, sets or removes a name holds the module's one
+//! [`env_lock`] for its whole window (#456).
 
 use super::*;
+use crate::otel::env_lock;
 
 /// The smallest file that turns telemetry on: a model version and a processor to export through.
 const MINIMAL: &str = r#"{"file_format":"1.2","tracer_provider":{"processors":[{"simple":{"exporter":{"console":{}}}}]}}"#;
@@ -81,6 +86,10 @@ fn a_minimal_file_names_one_exporter_and_nothing_else() {
 /// is the golden fixture, so a change that makes it warn or refuse shows up here first.
 #[test]
 fn the_starting_file_the_repository_ships_reads_cleanly() {
+    // Both halves are the environment: the two names the shipped file's `${…}` references read are
+    // cleared here and read by `read_file` below, and another test owns them the moment this
+    // window is not under the lock (#456: it read that test's endpoint).
+    let _g = env_lock();
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("deploy/helm/lazyview/files/otel-config.example.json");
     std::env::remove_var("OTEL_RESOURCE_ATTRIBUTES");
@@ -432,6 +441,7 @@ fn the_span_limits_the_model_names_are_the_limits_the_sdk_gets() {
 
 #[test]
 fn resource_attributes_come_from_both_spellings_in_the_files_order() {
+    let _g = env_lock();
     std::env::set_var(
         "OTEL_RESOURCE_ATTRIBUTES",
         "service.instance.id=pod-7,deployment.environment.name=prod",
@@ -609,6 +619,9 @@ fn an_invalid_header_name_or_value_costs_one_warn_and_never_its_value() {
 /// and a *key* is never substituted — the environment must not be able to rename a section.
 #[test]
 fn values_substitute_and_keys_never_do() {
+    // The names are this test's own, but the environment is one global: whoever writes a name does
+    // it under the lock, with no exception for a name that looks private (#456).
+    let _g = env_lock();
     std::env::set_var("LVS_OTEL_TEST_COLLECTOR", "https://otel.example:4317");
     std::env::remove_var("LVS_OTEL_TEST_ABSENT");
     let p = on(
@@ -656,6 +669,7 @@ fn values_substitute_and_keys_never_do() {
 /// data, not syntax, and `$$` is a literal dollar sign rather than a reference.
 #[test]
 fn a_substituted_value_stays_one_string() {
+    let _g = env_lock();
     std::env::set_var("LVS_OTEL_TEST_ODD", "a: b\nc: d\n$$not-a-reference");
     let p = on(
         r#"{"file_format":"1.2","resource":{"attributes":[{"name":"odd","value":"${LVS_OTEL_TEST_ODD}"}]},"tracer_provider":{}}"#,
@@ -708,6 +722,9 @@ fn the_gate_reads_only_the_one_variable_and_never_fails() {
 /// reason, and never an error the caller has to handle.
 #[test]
 fn a_file_that_cannot_be_read_is_off_with_the_reason() {
+    // An env read, though it looks like only a file test: the shipped file's `${…}` references are
+    // answered from the process environment by `read_file` (#456).
+    let _g = env_lock();
     let missing = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/otel/nope.json");
     match read_file(&missing) {
         Reading::Off { reason, warn } => {
@@ -731,6 +748,9 @@ fn a_file_that_cannot_be_read_is_off_with_the_reason() {
 /// the file and this module's own constants say, while the environment says something else.
 #[test]
 fn no_flat_otel_variable_reaches_the_plan() {
+    // Five names, set for the whole read below: without the lock this is the second thing that
+    // could hand another test an endpoint that is not the default (#456).
+    let _g = env_lock();
     std::env::set_var("OTEL_BSP_MAX_QUEUE_SIZE", "3");
     std::env::set_var("OTEL_BSP_MAX_EXPORT_BATCH_SIZE", "3");
     std::env::set_var("OTEL_BSP_SCHEDULE_DELAY", "1");

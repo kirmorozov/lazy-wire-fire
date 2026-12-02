@@ -115,6 +115,29 @@ fn is_keyword(s: &str) -> bool {
     sqlparser::keywords::ALL_KEYWORDS.iter().any(|k| *k == u)
 }
 
+/// The words the servers of the test matrix refuse as bare identifiers and `is_keyword` does not
+/// know: the legacy integer synonyms `INT1` = TINYINT, `INT2` = SMALLINT, `INT3` = MEDIUMINT,
+/// `INT4` = INT, `INT8` = BIGINT. `sqlparser`'s `ALL_KEYWORDS` (1139 words) has `INT2`, `INT4`,
+/// `INT8`, `FLOAT4`, `FLOAT8` and neither `INT1` nor `INT3`, which is how the alias `InT3` of
+/// issue #325 reached the server unquoted (ERROR 1064 on mariadb130, mariadb132-pre and mysql84
+/// alike — see the report at `tmp/out/lvsuper/325-quote/`). The list is the union of the reserved
+/// words of every tested server — the MariaDB KB "Reserved Words" (`INT1` … `INT8`, reserved in
+/// every supported release; the 13.2 preview parses them) and the MySQL 8.4 manual "Keywords and
+/// Reserved Words" (`INT1` … `INT8` and `FLOAT4`, `FLOAT8` are `(R)`; MySQL 8.0 and Percona 8.4
+/// share that grammar) — filtered to what [`Names::opaque`] can spell at all: letters and digits,
+/// at least one digit, no underscore. Every other reserved word of those grammars is spelled with
+/// letters or an underscore, so it can never be minted; a server that reserves a new word of this
+/// shape only needs it added here.
+const SERVER_RESERVED_WORDS: &[&str] =
+    &["INT1", "INT2", "INT3", "INT4", "INT8", "FLOAT4", "FLOAT8"];
+
+/// Whether `s` spells a word a tested server refuses as a bare identifier, whatever the parser
+/// library makes of it ([`SERVER_RESERVED_WORDS`]).
+pub fn is_server_reserved_word(s: &str) -> bool {
+    let u = s.to_ascii_uppercase();
+    SERVER_RESERVED_WORDS.contains(&u.as_str())
+}
+
 /// Whether `s` must be backtick-quoted to be read as an identifier.
 pub fn needs_quote(s: &str) -> bool {
     s.is_empty()
@@ -399,7 +422,8 @@ impl Names {
         self.opaque(role)
     }
 
-    /// A random name with a digit (never a word or a keyword), sometimes in mixed case.
+    /// A random name with a digit (never a word, never a keyword of the parser library or of a
+    /// server the suites run on), sometimes in mixed case.
     fn opaque(&mut self, role: Role) -> String {
         const LETTERS: &[u8] = b"abcdefghijklmnopqrstuvwxyz";
         const ALNUM: &[u8] = b"abcdefghijklmnopqrstuvwxyz0123456789";
@@ -428,7 +452,7 @@ impl Names {
                     })
                     .collect();
             }
-            if !is_keyword(&s) && self.free(&s) {
+            if !is_keyword(&s) && !is_server_reserved_word(&s) && self.free(&s) {
                 return s;
             }
         }

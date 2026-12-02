@@ -578,6 +578,16 @@ impl<E: SpanExporter + 'static> SpanExporter for RateLimited<E> {
     fn shutdown_with_timeout(&self, timeout: Duration) -> opentelemetry_sdk::error::OTelSdkResult {
         self.inner.shutdown_with_timeout(timeout)
     }
+
+    /// The provider's resource, handed to the exporter underneath. The SDK calls this on every
+    /// processor's exporter when the provider is built, and an OTLP exporter attaches a request's
+    /// resource from **this call alone** — the trait default is a silent no-op, so a wrapper that
+    /// does not forward it exports every span under an empty resource and every service looks
+    /// like one anonymous producer (#465). It forwards, and the test
+    /// `the_provider_resource_reaches_the_exporter_through_the_wrappers` keeps it true.
+    fn set_resource(&mut self, resource: &Resource) {
+        self.inner.set_resource(resource)
+    }
 }
 
 /// The exporter the file names, as one type so that the SDK's own processors can hold whichever
@@ -588,6 +598,21 @@ enum Built {
     // is held by every processor the file names.
     Otlp(Box<opentelemetry_otlp::SpanExporter>),
     Console,
+    /// Test-only (#465): the slot the module's tests read where the OTLP exporter sits, so the
+    /// whole stack a start builds — provider, SDK processors, `RateLimited`, `Built` — can be run
+    /// against what `set_resource` really forwards to the exporter that would send.
+    #[cfg(test)]
+    Probe(Arc<Mutex<ProbeSeen>>),
+}
+
+/// Test-only (#465): what [`Built::Probe`] was given — the resource the provider handed down at
+/// build time, and the batches that went out through it (proof the same stack still exports).
+#[cfg(test)]
+#[derive(Default, Debug, Clone)]
+pub(crate) struct ProbeSeen {
+    pub(crate) resource: Option<Resource>,
+    pub(crate) batches: usize,
+    pub(crate) spans: usize,
 }
 
 impl SpanExporter for Built {
@@ -612,6 +637,13 @@ impl SpanExporter for Built {
                 }
                 Ok(())
             }
+            #[cfg(test)]
+            Built::Probe(seen) => {
+                let mut seen = seen.lock().unwrap_or_else(|e| e.into_inner());
+                seen.batches += 1;
+                seen.spans += batch.len();
+                Ok(())
+            }
         }
     }
 
@@ -619,6 +651,8 @@ impl SpanExporter for Built {
         match self {
             Built::Otlp(e) => e.force_flush(),
             Built::Console => Ok(()),
+            #[cfg(test)]
+            Built::Probe(_) => Ok(()),
         }
     }
 
@@ -626,6 +660,8 @@ impl SpanExporter for Built {
         match self {
             Built::Otlp(e) => e.shutdown(),
             Built::Console => Ok(()),
+            #[cfg(test)]
+            Built::Probe(_) => Ok(()),
         }
     }
 
@@ -633,6 +669,23 @@ impl SpanExporter for Built {
         match self {
             Built::Otlp(e) => e.shutdown_with_timeout(timeout),
             Built::Console => Ok(()),
+            #[cfg(test)]
+            Built::Probe(_) => Ok(()),
+        }
+    }
+
+    /// The resource a request is sent with — see [`RateLimited::set_resource`] for why every
+    /// layer of this stack must forward it (#465). The OTLP exporter is the one that carries a
+    /// resource (it is the one with a request to carry it on); the console exporter prints
+    /// spans, not requests, so it has nothing to receive.
+    fn set_resource(&mut self, resource: &Resource) {
+        match self {
+            Built::Otlp(e) => e.set_resource(resource),
+            Built::Console => {}
+            #[cfg(test)]
+            Built::Probe(seen) => {
+                seen.lock().unwrap_or_else(|e| e.into_inner()).resource = Some(resource.clone());
+            }
         }
     }
 }
@@ -858,7 +911,7 @@ pub(crate) fn with_plan<R, E: SpanExporter + 'static>(
     processors: Vec<(E, Processor)>,
     f: impl FnOnce() -> R,
 ) -> R {
-    let _g = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _g = env_lock();
     reset();
     install_processors(host, plan, processors, Arc::new(Counters::default()));
     let out = f();
@@ -909,18 +962,82 @@ pub(crate) fn flush() {
 /// [`init`] holds), so the off-path tests do not depend on test order.
 #[cfg(test)]
 pub(crate) fn with_off<R>(f: impl FnOnce() -> R) -> R {
-    let _g = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _g = env_lock();
     reset();
     let out = f();
     reset();
     out
 }
 
+/// Test-only: takes the module's one test lock ([`test_lock`]), which every test in this module's
+/// tree holds around any access to the **process environment**: a flat `OTEL_*` name a test sets or
+/// removes, and the same name a file's `${…}` reference reads while [`config::read_file`]
+/// substitutes it.
+///
+/// libtest runs the tests on parallel threads and the environment is one global the whole process
+/// shares, so the test that writes a name and the test that reads one are only safe while they
+/// hold the *same* lock. That was #456: `otel::tests` set `OTEL_EXPORTER_OTLP_ENDPOINT` under this
+/// lock while `otel::config::tests` removed and read the same name with no lock at all, and so
+/// read the other test's endpoint. The audit is
+/// `git grep -nE 'set_var|remove_var|env::var' -- src/otel src/otel.rs`: every test that matches
+/// holds this guard, so a name is never in the air while another test reads it.
+///
+/// It is also the lock of the telemetry once-cell — one test holds telemetry at a time — which is
+/// why [`with_plan`], [`with_telemetry`] and [`with_off`] take it too. A test that holds it may
+/// still call those: the guard is re-entrant on its own thread, because the window in which a
+/// test's name is set has to cover the install that must ignore it.
 #[cfg(test)]
-static TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+#[must_use = "the lock is what makes the shared environment safe: hold it for the whole window"]
+pub(crate) fn env_lock() -> test_lock::EnvLock {
+    test_lock::take()
+}
 
 #[cfg(test)]
 fn reset() {
     STATE.store(UNSET, Ordering::Relaxed);
     *TELEMETRY.lock().unwrap_or_else(|e| e.into_inner()) = None;
+}
+
+/// The one lock of this module's test tree (#456): the process environment and the telemetry
+/// once-cell are both process-global, and libtest runs these tests on parallel threads. Last in the
+/// file because nothing may follow a test module (`clippy::items_after_test_module`).
+#[cfg(test)]
+mod test_lock {
+    use std::cell::Cell;
+    use std::sync::{Mutex, MutexGuard};
+
+    static LOCK: Mutex<()> = Mutex::new(());
+
+    thread_local! {
+        /// How many guards of [`LOCK`] this thread holds. The outermost one owns the mutex; the
+        /// rest are one test nesting inside its own window (through [`super::with_plan`]).
+        static HELD: Cell<u32> = const { Cell::new(0) };
+    }
+
+    /// The RAII guard of [`super::env_lock`]: the mutex goes back with the outermost guard.
+    pub(crate) struct EnvLock {
+        /// The mutex itself, held only by the outermost guard of this thread; `None` for a window
+        /// nested inside its own test's window.
+        guard: Option<MutexGuard<'static, ()>>,
+    }
+
+    pub(crate) fn take() -> EnvLock {
+        let nested = HELD.with(|h| {
+            let held = h.get();
+            h.set(held + 1);
+            held
+        });
+        // Only the outermost guard really locks. A poisoned mutex still yields its guard: a test
+        // that panicked while holding it is no reason to stop the rest of the run.
+        let guard = (nested == 0).then(|| LOCK.lock().unwrap_or_else(|e| e.into_inner()));
+        EnvLock { guard }
+    }
+
+    impl Drop for EnvLock {
+        fn drop(&mut self) {
+            HELD.with(|h| h.set(h.get() - 1));
+            // Taking the guard out is the release: the mutex goes back with it.
+            self.guard.take();
+        }
+    }
 }
