@@ -1345,7 +1345,7 @@ cannot exceed the target's entity message size, 262144 (256 KiB) by default, rai
 `vars.max_message_size` up to 104857600 ([Service Bus targets](#service-bus-targets)) |
 | `debounce_ms`, `max_delay_ms` | default 1000 and 5000: fire when nothing was marked for `debounce_ms`, at the latest `max_delay_ms` after the oldest pending change |
 | `reset_steps` | JSON array, [below](#reset-steps) |
-| `reset_requested` | set to 1 to run the reset steps; set back to 0 when they succeeded. A 1 raised while a reset that started on its own is still running starts it over from step 1; one raised while a finished reset waits to clear the flag runs them again instead of being cleared. Writing 1 over a leftover 1 is no request — [Reset steps](#reset-steps) |
+| `reset_requested` | the operator's **request stamp**: `DATETIME(6) NULL`, written by the operator and never by the engine. The `UPDATE` row event that changes its value is one request (`SET reset_requested = NOW(6)`); an insert or a delete of the rule row is not one, and neither is a write that leaves it exactly as it was. A stamp nobody touched asks for nothing — the change is the request, not the value. Excluded from the rule's fingerprint, so stamping a rule rebuilds nothing and does not restart a running reset. A pre-0.4.0 install still holds the old `TINYINT` flag: one `ERROR` names the `ALTER` to run, and requests are served on the old column meanwhile — [Reset steps](#reset-steps) |
 | `vars` | JSON object, `vars` in templates |
 
 `:keys` becomes a list of parameters (padded to a power of two with the last key, so use it
@@ -1416,8 +1416,10 @@ key:
   document, no delete — and is warned about once; the rule's `last_error` names rule, table, column
   and type, and the way out: a plain text column the application keeps, written as hex —
   `code_hex CHAR(64)` filled with `HEX(code)`, and a key over it. Where the server's images do carry
-  generated columns (MySQL, Percona, MariaDB before 11.4) a `STORED` `HEX` projection works too —
-  `code_hex CHAR(32) AS (HEX(code)) STORED`.
+  generated columns (MySQL, Percona, MariaDB before 11.4, and the MariaDB patch lines that write
+  them) a `STORED` `HEX` projection works too — `code_hex CHAR(32) AS (HEX(code)) STORED`; on a
+  server whose images run short, the rows that leave it out are refused as described below, so the
+  plain column the application keeps is the one read everywhere.
 - A key that is half such bytes and half text is refused the same way, and so is a trigger whose
   keys are of the other kind from another trigger of the SAME rule, on this table or another one:
   one flush hands a rule's whole batch of keys to one statement, which binds every `:keys` of it
@@ -1447,25 +1449,40 @@ asked (they only compare two images of the same row). Each refusal fires only on
 answered: a column whose charset or type was never read passes, rather than have a guess stop a
 working rule.
 
-On MariaDB 11.4 and newer an `UPDATE` or `DELETE` row image leaves generated columns out, `VIRTUAL`
-and `STORED` alike (the server's own behaviour) while the table map still names them, and the
-reader pairs an image's values with the columns by position: such a column and every column after
-it would read as its neighbour's value, so a trigger reading one would mark keys that do not
-describe the row. lazywf refuses those triggers instead — the ones reading a column at or after the
-table's first generated column, of either kind (in `changed_columns`, in the key or as a `keys_sql`
-parameter) and, on a table that has such a column, the ones whose key is a Handlebars template,
-since that key may name any column of the row. The other triggers of the table keep running; a
-refused one marks nothing, is warned about once, and the rule carries the reason as its
-`last_error` (so on `/status` and in `lazy_wire_fire_status`):
+A server can also hand over an `UPDATE` or `DELETE` image that holds **fewer values than the table
+has columns**: some MariaDB patch lines leave generated columns of either kind (`VIRTUAL` or
+`STORED`) out of those images while the table map still names them, and a session that sets its own
+`binlog_row_image=MINIMAL`, or a partial-JSON image, comes up short for reasons that have nothing to
+do with generated columns. Which of these an image is gets decided from the event, never from the
+server's version string — its value count against the layout, and its **own column names** for the
+pairing. Where those names prove the columns it omits are exactly the table's generated ones, in
+column order, every value the image holds is read as the column it belongs to and the trigger marks
+its keys as usual, including a plain column standing behind the first generated one, whose value the
+image does carry. Any other short image says nothing about what it left out, and none of its values
+is read as a named column.
 
-- a column at or after the first generated column: `trigger <id>: \`<schema>\`.\`<table>\` reads \`<column>\`; this MariaDB leaves the generated column \`<generated>\` (VIRTUAL or STORED) out of its UPDATE and DELETE row images, and every column after it moves up a place, so lazywf cannot read \`<column>\` and refuses the trigger (move \`<generated>\` after every column this trigger reads, or read a plain column the application keeps)`
-- a Handlebars key template on a table that has such a column, where the whole row is unreadable: `trigger <id>: \`<schema>\`.\`<table>\` uses a Handlebars key template, which can read any column of the row, including the generated column \`<generated>\` and the columns after it that this MariaDB's UPDATE and DELETE row images shift; lazywf refuses the trigger (move \`<generated>\` after every column the template reads, or use a plain {{new.col}} key over columns before it)`
+What a short image cannot answer is refused **per row**, not at load: a trigger that reads one of
+the columns the image does not carry — in `changed_columns`, in the key or as a `keys_sql`
+parameter — or whose Handlebars key can render the whole row has that row refused for that trigger
+before anything is counted: no key, no `keys_sql` lookup and no delete. The rows the server did
+describe go on untouched; the refusal is warned about once per rule and trigger, the way an
+unreadable key's bytes
+are, and the rule carries the reason as its `last_error` (so on `/status` and in
+`lazy_wire_fire_status`):
 
-Both name what is read and the two ways out: stand the generated column after every column the rule
-reads, or read a plain column the application keeps — making it `STORED` is not one of them, since
-this MariaDB leaves it out of those images like a `VIRTUAL` one. MySQL, Percona and MariaDB before
-11.4 write the generated columns into their images and refuse nothing; there a `STORED` generated
-column, and every column standing before the first generated one, are read as usual.
+- a column the image leaves out, where its own names say the gap is the generated columns: `trigger <id>: \`<schema>\`.\`<table>\` reads \`<column>\`; this server's row images of this table came up short — they hold fewer values than the table has columns, and the generated column \`<generated>\` (VIRTUAL or STORED) is what they leave out — so lazy-wire-fire cannot read that column of this row and marks nothing for it: no key, no \`keys_sql\` lookup and no delete goes out (move \`<generated>\` after every column this trigger reads, and the row is readable again)`
+- the same sentence for a key that reaches for the row as a whole, which says `renders the whole row, so it may read any of its columns` where the one above says `reads \`<column>\`` — a bare `this`, `new`, `old` or `row` can name any column, so the whole row is what it cannot be given;
+- an image that cannot be accounted for at all — a `MINIMAL` image's subset, a partial update's changed columns, a table map that no longer matches the layout — which blames no generated column it was never told about: `… and their own column names do not say which ones they leave out — so lazy-wire-fire reads nothing of this row and marks nothing for it: no key, no \`keys_sql\` lookup and no delete goes out (write the whole row in its images, and the row is readable again)`
+
+The two ways out are the ones those sentences name: stand the generated column after every column the
+rule reads, or write the whole row in its images. Making it `STORED` is not one of them, since a
+server that omits generated columns omits both kinds. A short image is never read by position: behind
+the gap the values are dense, so reading positionally hands every column after it its neighbour's
+value — a key built from the wrong column, and a `DELETE` that removes another row's document, which
+is exactly what this guard replaced. Measured on 2026-12-01: MariaDB 11.4.13, 11.8.9 and 12.3.3 leave
+those columns out of their `UPDATE` and `DELETE` images, while 11.4.14, 11.8.10, 12.3.4, 13.1.2 and
+13.2.1-rc write them; so do MySQL, Percona and MariaDB before 11.4, whose images are complete and
+whose rules are therefore refused nothing.
 
 ### Foreign key cascades
 
@@ -1622,8 +1639,9 @@ What a template renders:
 ## Reset steps
 
 A JSON array, run in order; a failed step is retried, and the next one never starts before it
-succeeded. They run when continuity is lost (first start, purged binlog, another server, a new
-rule, a watched table replaced without row events) or on `reset_requested = 1`, in the background
+succeeded. They run when continuity is lost (first start, purged binlog, another server whose GTID
+state does not cover what the instance consumed, a new rule, a watched table replaced without row
+events) or when the operator changes `reset_requested`, in the background
 while streaming continues. A rule enabled again replays the binlog from where it stopped instead,
 and resets only when that part of the binlog was purged. A server 1236 on the binlog dump resets
 only when its own message says the requested position cannot be served: a purged or missing
@@ -1644,12 +1662,16 @@ position (see below), and a reset interrupted by disabling the rule is not dropp
 when the rule is enabled again, and its steps run from the first one — only a fresh process takes
 a run up at a later one.
 
-The requested reset is not the only run a restart continues. When the process dies in the steps of
-a `reset_requested` run and the flag still stands at boot, the new process takes that walk up at
-the step the rule's `reset_state` line shows: the steps before it finished — every batch of each
-came back answered, so the target confirmed their keys — are not sent again, and the step it died
-in runs again from its own beginning, at-least-once like every step (the keys still to send lived
-in memory and died with the process). What vouches for the two runs being the same reset is the
+One thing decides both resumes, and it is the rule's `running:` line rather than the reason the run
+started. A process that dies mid-steps comes back at the step that line records, whether the walk
+served the operator's request or started on its own (continuity lost, a new rule, triggers working
+again after an error), on a boot where the rule kept its binlog position: the steps before the
+interrupted one had every batch come back answered, so the target confirmed their keys and they are
+not sent again, and the step it died in runs again from its own beginning, at-least-once like every
+step (the keys still to send lived in memory and died with the process). Nothing after that step is
+lost by skipping the earlier ones either: a rule's saved position never runs ahead of what the target
+has not yet seen (`rule_pos` is floored at the oldest unflushed mark), so the boot's own replay
+covers everything above the resumed step. What vouches for the two runs being the same reset is the
 `fp<8 hex>` token a `running:` line carries beside the step counter: a short digest of the rule's
 fingerprint — the fixed string the built rule keeps, made of its definition and its target's and of
 nothing else (its steps and their listing SQL, the templates, the selects, the batch sizes and the
@@ -1659,31 +1681,38 @@ and its `enabled` and `reset_requested` are not in that string, and neither are 
 editing the rule while the process was down — any part of what that string holds — starts the walk
 over from step 1, and so do a line an older version wrote without the token, a line whose token
 digests a different definition, and a run that never reached a step (`pending:`). A target var's
-value is not among those parts (a var can hold a credential, and rotating one must not re-walk
-the table),
-so changing one neither restarts a running reset nor stops a restart from resuming one: when the
-new value changes what is sent, raise `reset_requested`. A run that started on its own —
-continuity lost, a new rule, triggers working again after an error, any reason but the request's
-own — is continued at its saved step too, on a boot where the rule kept its binlog position: the
-steps before the interrupted one had every batch answered, so the target confirmed their keys, and
-the rule's saved position never runs ahead of what the target has not yet seen, so the boot's own
-replay covers everything after it. A rule that starts the boot without a usable position re-syncs
-from step 1, as it does for any lost position, and a rule enabled again still runs its steps from
-the first one.
-The new process logs `reset steps resume at step N` for both resumes.
+value is not among those parts (a var can hold a credential, and rotating one must not re-walk the
+table), so changing one neither restarts a running reset nor stops a restart from resuming one: when
+the new value changes what is sent, stamp `reset_requested` again. A rule that starts the boot
+without a
+usable position re-syncs from step 1, as it does for any lost position, and a rule enabled again
+still runs its steps from the first one. The new process logs
+`reset steps resume at step N: the saved run was this def's and the rule kept its position`.
 
-A `reset_requested` raised under a reset that is already running is not folded into it: a run
-that started on its own (continuity lost, a new rule) starts over from step 1 as the requested
-run, and the keys of the step it stood in go out again — at-least-once, as every step is, so
-nothing is lost. A run that already serves the flag is left to finish: the flag stays 1 until the
-steps succeed, so restarting on every reload would be a reset that never ends. A request raised
-while a finished reset waits to write the flag back to 0 is honoured too — the engine saw the
-write of that rule's row (every write that leaves the flag at 1 makes a row event), so it runs the
-steps again for that rule alone rather than erasing the ask. Two things this does not cover: a
-write whose row event has not arrived by the time the engine's own clear lands is still erased, and
-a 1 written over a leftover 1 changes nothing, so it makes no row event and is no request. An
-operator who raised the flag during a run raises it again once the rule's `reset_state` says
-`done`.
+The request rides the binlog, not the config poll: what asks is the `UPDATE` row event that changes
+`reset_requested`, applied when its transaction commits through the same gate as the keys, so one
+request is served once per binlog position. The engine never writes that column, or either of the
+other configuration tables — nothing clears a stamp, so nothing can erase a second ask, and a write
+to a configuration table by the engine is a bug to report
+([the account](server-setup.md#account)). Four answers, none of them fatal:
+
+* **nothing is running** — the rule walks its steps from the first one;
+* **the run being resumed is the one this request started** — the event is the replay of the write
+  that began it, so it joins that run at its recorded step instead of buying a second walk: one
+  request is one walk, and the line says
+  `reset steps resume at step N: this request's run is the one the crash interrupted`. A request the
+  saved position has already passed is not replayed at all, and the run carries on either way;
+* **another run is in flight** — the request is not folded into it: it waits in memory only, and the
+  steps run once more when that run is gone, which the log says as
+  `reset requested while a reset is running: the steps run once more when it finishes`. A run that
+  already serves this request is left to finish;
+* **the rule has no `reset_steps`, cannot build its actions, or is gone from the config** — the
+  request asks for nothing; the first two say so in a WARN naming the rule, the third in silence.
+
+Two writes ask for nothing: an insert or a delete of the rule's row (a rule coming in runs its own
+first walk, and one going away has nothing left to reset), and a write that leaves the value exactly
+as it stood, which makes no row event at all in `ROW` format. An operator who stamped a rule during a
+run and wants a further walk stamps it again once the rule's `reset_state` says `done`.
 
 ```json
 [
@@ -1737,10 +1766,11 @@ operator who raised the flag during a run raises it again once the rule's `reset
 | column | meaning |
 |---|---|
 | `binlog_file`, `binlog_pos` | every action for changes before this point met `expect`. `*`: where the stream resumes. The position is a transaction boundary: the end of the last event that closed a transaction (`Xid`, `XA PREPARE`, `COMMIT` / `ROLLBACK`, a statement on its own), never the position of a statement inside one — the events that open a group differ per server, the ones that close it do not, so the boundary is the same rule whether GTIDs are on or off |
+| `binlog_cursor` | `*` only, and `NULL` on every rule row: the instance's cursor — the saved position and the set of transactions the instance consumed through it, as one value `file:pos[g=…]`, in the source's own grammar (`uuid:1-5,…` on MySQL and Percona, `domain-server-seq,…` on MariaDB). A start on a **different** server resumes by that set when the new server holds every transaction in it and no rule stands behind that position, instead of every rule losing continuity; `NULL` reads "no set" and resumes by file and position, as it did before the set existed. It is written only where the position the set describes is the position being saved, so a row never carries a set belonging to another point, and a cursor too long for the column is refused, naming the column, rather than stored shortened. `lazywf` adds the column at start; where the account cannot run the `ALTER` it runs with that column named in no statement at all — [Resuming on another server](#resuming-on-another-server) |
 | `lag_ms` | age of the oldest change not yet confirmed (or how far the stream is behind) |
-| `reset_state` | `none`, `pending: <reason>`, `running: step i/n fp<digest> <step>: …`, `done: <time>`, `missing: <reason>` (continuity lost, the rule has no reset steps). The `fp…` token beside the step counter digests the rule's definition and its target: only a line whose token matches the rule as it is loaded now lets a restart take a requested reset up at that step — [Reset steps](#reset-steps) |
+| `reset_state` | `none`, `pending: <reason>`, `running: step i/n fp<digest> <step>: …`, `done: <time>`, `missing: <reason>` (continuity lost, the rule has no reset steps). The `fp…` token beside the step counter digests the rule's definition and its target: only a line whose token matches the rule as it is loaded now lets a restart take that run up at that step, asked for or not — [Reset steps](#reset-steps) |
 | `last_error`, `last_error_at` | the last failure |
-| `server_identity` | `*` only: the server the positions belong to |
+| `server_identity` | `*` only: the server the positions belong to. It moves with the first position this server itself read, so a position inherited from another server is never claimed as this one's — [Resuming on another server](#resuming-on-another-server) |
 | `updated_at` | written when the position moves, and at least every 30 s |
 
 `/status` is the same per rule (its `rules` map), plus what the table does not hold; with
@@ -1756,6 +1786,7 @@ matches (constant-time compare, 401 with `WWW-Authenticate: Bearer` otherwise), 
 | `select_ms` | the time of the rule's selects in its last flush |
 | `events` | the row changes that matched one of the rule's triggers since start (a row matching two triggers counts twice) |
 | `actions_ok`, `actions_failed` | the actions sent since start: one action may carry a batch of keys, so they are not key counts |
+| `gtid` | instance only, not per rule: the set this instance has consumed, as its saved cursor carries it — the text whole (`uuid:1-5,…`, or `domain-server-seq,…` on MariaDB) when it is short enough to read, and `{"bytes": …, "sources": …, "intervals": …}` when a long-lived writer has fragmented it into thousands of intervals. `null` before the stream has proved anything, and on an install whose status table has no `binlog_cursor` column. Beside it, `position` reads `null` rather than a placeholder while a dump opened by the set on a server this node's saved files do not belong to: the set, not the file names, says where the stream actually started — [Resuming on another server](#resuming-on-another-server) |
 | `stream_error` | instance only, not per rule: the error the stream is currently kept through — a binlog dump 1236 whose message says nothing about the requested position (the server's message with the position it failed at), or a binlog event this build cannot decode (the decoder's own words with the position it sits at) — shown while the dump is retried with that position kept, until the stream delivers events again; [Reset steps](#reset-steps) |
 | `statement_events_ignored` | instance only, not per rule: the DML that reached this build as a **statement-format** `QUERY` event since the start — an `INSERT` / `REPLACE` / `UPDATE` / `DELETE` logged by a session that set its own `binlog_format` away from `ROW`, so its rows are not in the binlog at all and the rules on that table missed those changes until the target is rebuilt. Nothing is marked and no reset starts: the engine cannot see the rows. One WARN per table per minute names it (`DML logged in statement format: its rows are not in the binlog, the rules on this table missed this change`, with the kind, schema, table and position and never the statement text, which in this format carries the row values) and counts the events folded into it; past 1000 such tables the lines stop and only the count goes on |
 | `undecodable` | instance only, not per rule: the binlog events this build could not decode since the start, counted at both sites — the refused event a round backs off from (a reader that comes back to the same bytes counts it again each round), and the refused rows of a watched table, which exit the process. Non-zero with the stream's `position` not moving and a non-null `stream_error` is a reader stuck on bytes this build cannot read: it waits for a new build, not for the source; the number standing back at 0 after every restart, next to that ERROR line, is the crash loop itself; [Reset steps](#reset-steps) |
@@ -1776,6 +1807,86 @@ misconfiguration on the user's end. Setting either variable to `off` (or empty) 
 all — as leaving `LAZYWF_METRICS_ADDR` unset does — and the INFO line naming an endpoint's URL
 comes only after a bind that worked. `LAZYWF_METRICS_ADDR` is bound the same way, before the engine
 reads anything ([Prometheus metrics](#prometheus-metrics)).
+
+### Resuming on another server
+
+The instance row carries one consumed GTID set — the instance's **one** set, never one per rule or
+per target — of the transactions the stream has committed through, merged once per transaction when
+the transaction closes and never on the event path. It travels with the position it describes, in
+`binlog_cursor`, so a row cannot hold a position without its set or a set without its position. Only
+one kind of start asks about it: the one whose saved `server_identity` is not this server's. A start
+on the same server, a first start, and a position the binlog no longer has take exactly the path they
+took before the set existed.
+
+The verdict comes from this server's own answers, never from a guess. On MySQL and Percona:
+`gtid_mode` is `ON` (any other mode reports an empty or partial `gtid_executed`, and an empty set
+covers anything, which is the one outcome a resume must never produce); `@@GLOBAL.gtid_executed`
+covers the consumed set; and `@@GLOBAL.gtid_purged` holds nothing the instance never consumed — the
+clean stop before the server's own 1236 for a purged dump point. On MariaDB:
+`@@GLOBAL.gtid_binlog_state` covers the list, **and** it names no `domain-server` pair the set never
+named, since such a pair sends the dump hunting for a binlog that begins that domain and it dies
+mid-file. A set that names no transaction is refused. Then the rules: every one of them at or above
+the instance position, no row missing, no reset still running — the set is the set of that position
+only if nothing stood behind it. Any miss rebuilds every rule as it always did, with the reason in
+the log line and the rules' `missing:` rows exactly as before.
+
+| line | meaning |
+|---|---|
+| `resuming by GTID: this server holds every transaction the instance consumed, and no rule is behind the saved position` (INFO, fields `saved`, `this`) | the verdict: no rule is rebuilt, the positions stand, and what was written while the node was down is read rather than skipped |
+| `starting from the consumed GTID set` (INFO, field `position`) | the dump was asked for the set and the server chose where to open it |
+| `cannot resume by GTID after the server changed (<reason>); every rule loses continuity and runs its reset steps, as before` (WARN, field `schema`) | the fallback: the behaviour this page described before the set existed, with the reason in the parenthesis |
+
+The reasons that parenthesis names are the gates above, said plainly (each is the whole line's
+parenthesis, `<set>` and `<pair>` standing for what the server answered):
+
+* `the saved position carries no GTID set, so no other server can be verified against it (GTIDs off
+  at the source, or a position saved before lazywf tracked what it consumed)`, `the saved position
+  <cursor> is no cursor this source speaks`, and `the saved GTID set "uuid:6-9" names no
+  transaction` — nothing to check;
+* `gtid_mode is "OFF", so what this server says it has executed means nothing`,
+  `this server reports no executed GTIDs at all: nothing here was ever written under a number the
+  consumed set could name`, and on MariaDB `this server reports no GTID binlog state
+  (gtid_binlog_state empty or unreadable), so a dump here could not be anchored on a set` — the
+  server cannot answer;
+* `this server has not executed <set>, a transaction the instance consumed`,
+  `this server's gtid_binlog_state does not include <set>` — the new server is missing history;
+* `this server has purged <set>, which the instance never consumed: its binlog begins after the
+  consumed set`, and on MariaDB `this server's gtid_binlog_state names the source id <pair>, which
+  the consumed set never named: the dump would anchor on a file and position this server never wrote`
+  — the new server's history does not start where the set does;
+* `the rules <names> are behind the instance position, so the set is not the set of that position`
+  — the set is only the set of a position everything had caught up to;
+* and, on an install that could not add the column, `the status table has no ` `` `binlog_cursor` ``
+  `column, so this instance keeps no consumed set to verify another server against (the one ERROR at
+  startup names the ALTER statement and the ALTER grant it needs)`.
+
+What may be trusted is what the stream proved, four gates deep: a number joins the set only when its
+transaction **committed**, so one cut off by a restart is not in it and the dump is asked for it
+again; a run that seeds from the server's own `gtid_executed` / `gtid_binlog_state` holds that seed
+back until its stream has consumed through the position read with it, so the server's claim is proven
+by the stream; a run that starts **above** that point is unproven for its whole life, since nothing
+later can say what it never read, and only the next restart resumes by GTID; and an `XA COMMIT` whose
+prepared body was never read this run leaves the set not fully known, which no save carries.
+
+A save that cannot describe its position exactly saves no set: the row keeps the last pair a
+successful save wrote. That is why **a stop in the middle of a transaction no longer wipes the saved
+set** — the shutdown's forced write rewrites the pair the engine last believed rather than `NULL`.
+Only the transactions consumed *after* that saved pair go unattested, which is the design: a set
+claiming more than its own position had consumed is the wrong resume this whole path exists to
+forbid.
+
+Two degradations, both reported rather than fatal. Where the account cannot run the `ALTER` that
+adds `binlog_cursor` — the grants
+[the setup page documents](server-setup.md#account) include no `ALTER` —
+start logs **one** `ERROR` naming the statement in full, the server's own reason, and the fix
+(`GRANT ALTER ON \`<schema>\`.* TO the tool's account`, the schema from the server's own
+`SELECT DATABASE()`), and the instance then runs the shape it had before the column existed: nothing
+is tracked, `/status` shows `gtid: null`, the column is named in no statement, and the only thing
+missing is the resume across a moved source. Someone runs the statement, the next start finds the
+column on its own, and the resume is there. And a cursor longer than the column holds whole fails its
+write with a refusal naming the column rather than being stored truncated: an instance whose
+`gtid_executed` has fragmented into tens of thousands of intervals stops advancing there, because a
+partial set would disable the very resume it is saved for.
 
 ### The control connection
 
@@ -2263,11 +2374,12 @@ the keys are retried after backoff, and the error is in `last_error`.
   otherwise names come from `information_schema` and a column-count mismatch resets the rules of
   that table.
 * A DDL that changes values without row events (`ALTER TABLE … ADD COLUMN … DEFAULT …` read by a
-  select) is not detected: request a reset (`reset_requested = 1`).
+  select) is not detected: request a reset
+  (`UPDATE lazy_wire_fire_rule SET reset_requested = NOW(6) WHERE name = …`).
 * Tables replaced by a swap (`RENAME TABLE new TO watched`) reset the rules watching them, since
   their rows changed without row events; avoid watching tables that are rebuilt this way often.
   The exception is an online schema change (gh-ost, pt-online-schema-change): when the table
   swapped in was created `LIKE` the watched one while lazywf was streaming, and the same `RENAME`
   moves the watched one away, it holds the same rows (filled through row events), so the rules
   keep their continuity. If you rebuild a table with other rows that way, set
-  `reset_requested = 1`. After a lazywf restart during the copy, the swap resets as before.
+  `SET reset_requested = NOW(6)`. After a lazywf restart during the copy, the swap resets as before.

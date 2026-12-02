@@ -377,7 +377,8 @@ Content-Length: 92
 * **`JSON_CONTAINS(body, 'true', '$.success')`** is the form that behaves identically on MySQL and
   MariaDB; a `JSON_VALUE(… ) = 'true'` comparison does not.
 * **Purge everything** is the same target with a different template, and it belongs on a rule no
-  trigger can reach (`reset_requested = 1` and a `once` reset step, or a rule you start by hand):
+  trigger can reach (`SET reset_requested = NOW(6)` and a `once` reset step, or a rule you start
+  by hand):
   `POST /client/v4/zones/{{url_encode vars.zone}}/purge_cache HTTP/1.1` with
   `{"purge_everything": true}`.
 * **A 429 is transient** here, so exceeding the plan's request rate waits and retries instead of
