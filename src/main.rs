@@ -30,6 +30,21 @@ COMMON SETTINGS:
   LAZYWF_METRICS_ADDR=127.0.0.1:8082 (opt-in Prometheus /metrics; off unless set)
   LAZYWF_LOG_FORMAT=text|json   RUST_LOG=info
 
+ TELEMETRY (off until you turn it on):
+   OTEL_CONFIG_FILE=/etc/lazywf/otel/config.json
+                         the standard OpenTelemetry declarative-configuration variable: the switch
+                         and the whole config, in that one JSON file (traces over OTLP/gRPC today).
+                         Unset = off. A path that is not an existing readable file = off, with one
+                         WARN and a normal start. No other OTEL_* variable is read: the file names
+                         the standard ones itself, through ${...} substitution —
+                           resource: { attributes_list: ${OTEL_RESOURCE_ATTRIBUTES} }
+                           endpoint: ${OTEL_EXPORTER_OTLP_ENDPOINT:-http://localhost:4317}
+                         so an operator carries service.name and service.instance.id the standard
+                         way; when the file sets no service.name of its own, the host gives the
+                         resource lazy-wire-fire. The spans are the binlog
+                         reader's (one per read batch and one per source transaction); the
+                         Prometheus /metrics endpoint is unchanged.
+
 Rules, triggers and targets are rows in lazy_wire_fire_rule, lazy_wire_fire_trigger and
 lazy_wire_fire_target (created on start). See README.md.
 ";

@@ -1,7 +1,8 @@
 # Files copied byte for byte from lazyview (https://github.com/kirmorozov/lazyview, MIT,
 # Copyright (c) 2026 Kirill Morozov). Written by scripts/sync-lazyview.sh: never edit the files
 # it lists, change lazyview and sync instead.
-commit ef10af834f0dc22efa70003d86476ef9aca3bcdd
+commit 34bf8ef1e95d8abf76a421e6e640f9cdb513e0ed
+glob deploy/helm/lazyview/files/otel-config.example.json
 glob src/access.rs
 glob src/access/**
 glob src/analyze.rs
@@ -17,9 +18,12 @@ glob src/dedup/**
 glob src/dialect/**
 glob src/fence.rs
 glob src/intset.rs
+glob src/otel.rs
+glob src/otel/**
 glob src/pgoutput.rs
 glob src/pgoutput/**
 glob src/source/**
+file deploy/helm/lazyview/files/otel-config.example.json 0c9434f1ccfc4a789589b0f82cba40a9b0ee4529d411189c6f0a0a2f24f756d7
 file src/access.rs 0641b8d05703ae8b8bf616893a6eea8b8a79663e9173ce22bf2baf7be0e85e39
 file src/access/tests.rs 1bb3b9537ff85db33482be0cc6712098e6b484894acd0d2c4e006914c65e5101
 file src/analyze.rs d95df69a7d315575a29caf59e38d88184a753424498a01a0f3035b96d3fcaf34
@@ -60,7 +64,7 @@ file src/binlog.rs 0bbe47b5dde41cba0f33428034a597d0a9c66033e2bcfd00f5d846a24726e
 file src/binlog/ca_tests.rs a43dc08bf0403326ea035549161ae743d53221c4ed3cd7839ff0e7167eb63ad3
 file src/binlog/connect.rs efa6519cd0d00193c7a78e8d56aae31e696a8cbf236617840803167b271c83f2
 file src/binlog/probe.rs cddd8e488ca4ef7a8c622c591e1eba286bd3641092cb70b09aedeb1d39bc6a07
-file src/binlog/stream.rs 354199cf8bca605088d20e565a795eab86ebca0c53ea8d7c974454e898ae7f25
+file src/binlog/stream.rs 7c862b9b0e95781563a2a392c1e7a8f21b5d87af0f82050968e7d39a2f377758
 file src/binlog/tests.rs 66962693fbfad38bb911c37cb8066610b543df7b18f4cbef20afa20dda9ec57f
 file src/cascade.rs b79537910934f291bce2cf454a482729b1d24a2d71fb78df1f0d0d70ca6de9ac
 file src/catalog.rs 5edd1278eeebe1d41a08244435ac9fdbd5007b127d287c30f5f78c3bee79e0e1
@@ -81,6 +85,11 @@ file src/dialect/mysql.rs da8d757d6e324f4aceca72953f1cd5f456ebd0066d7b27cc140cf1
 file src/dialect/postgres.rs d9c5088e750ad939d8f890f83d4838bd1e3ee3d5df9a1e75bec03bfc36d762b6
 file src/fence.rs 28d5b0db4ff1d41d839d833037b07e0e60efaba64498b00dd2513a02afc81f85
 file src/intset.rs 74132f56dd0e628df8be2f3b31430702f58a4cd4b90405aee5714037b9193bb1
+file src/otel.rs 39dd2c2035073f9cd28d6c333d8c39ea15796fc6b791b731e395f746e89939e5
+file src/otel/config.rs f8969c3c24f6f7a2e36eb8958ced313015f667ea55d9d18c3bfe50ba53e31bee
+file src/otel/config/tests.rs 532a79659a1ff0c759bfb363b130ce869ad8e5408ecfa0a723acdbef398bbe7d
+file src/otel/prop.rs 87979f804f9b514ff31fc0e2f65b1fc875ae1e3bf56ccfada72709e75bdbaf06
+file src/otel/tests.rs a0566602682873c69dabe7fdaa92072c5806615fd9f1c1fea8ac1e2136fe2847
 file src/pgoutput.rs 3ba4b836391ddf5dcc1d364e53aa633a9aa2d4ac8b6bc8e4b78371c600109ebd
 file src/pgoutput/tests.rs de670286a3c1519b38cbc453baf9ecc31f079e59cc7ccd47dfa79ff6951f5882
 file src/source/maria.rs c4145328191ff14a13c65f3a0d76fd0752afdf5e952dd65865fad29b62dd656b

@@ -46,6 +46,14 @@ pub struct Config {
     /// `WWW-Authenticate: Bearer` otherwise). `/livez`, `/readyz`, the index and
     /// `lazywf healthcheck` never need it.
     pub health_token: Option<String>,
+    /// `OTEL_CONFIG_FILE` (the standard declarative-configuration variable) resolved by
+    /// `crate::otel::gate` to the file to build telemetry from: `None` is off, which is the
+    /// default. Unset, empty or whitespace-only is off silently; a path that is not an existing
+    /// readable regular file is off with one `WARN` naming the variable and the path — telemetry
+    /// must never be able to stop a pipeline. That one JSON carries everything, and `crate::otel`
+    /// is its only reader: no other `OTEL_*` name is consulted here, and there is no `LAZYWF_*`
+    /// setting for telemetry (owner ruling: standard OTel environment only).
+    pub otel_config_file: Option<std::path::PathBuf>,
 }
 
 /// The DSNs are shown without their passwords (`mysql://***@host/...`): a `{:?}` of the
@@ -77,6 +85,7 @@ impl std::fmt::Debug for Config {
             )
             // The token itself never appears: only whether it is set.
             .field("health_token", &self.health_token.as_ref().map(|_| "set"))
+            .field("otel_config_file", &self.otel_config_file)
             .finish()
     }
 }
@@ -171,6 +180,27 @@ impl Config {
         if instance.len() > 64 || instance == "*" {
             bail!("LAZYWF_INSTANCE must be at most 64 characters and not `*`");
         }
+        // The telemetry gate, read once and here only: `crate::otel` is copy-set code and takes the
+        // resolved file as a parameter of `init`, so the same module serves lazyview's host too. The
+        // gate opens and parses nothing — it only decides whether the path is a readable regular
+        // file — and anything that is not one is off with the one `WARN` that names both the
+        // variable and the path: a typo in a path that quietly disabled telemetry is worse than a
+        // loud start, and a telemetry problem that failed the start would be worse still.
+        let otel_gate = crate::otel::gate(
+            crate::otel::CONFIG_FILE_ENV,
+            get(crate::otel::CONFIG_FILE_ENV).as_deref(),
+        );
+        if let Some(w) = &otel_gate.warning {
+            tracing::warn!("OpenTelemetry: {w}");
+        }
+        // Only a gate that said *yes* leaves a file here: that is what makes a switched-off start
+        // free, because `otel::init` is then handed `None` and neither opens a file nor builds an
+        // exporter, and the off reasons have already been said once, here.
+        let otel_config_file = if otel_gate.is_on() {
+            otel_gate.file.clone()
+        } else {
+            None
+        };
         let ms = |k: &str, d: u64| num(k, d).map(Duration::from_millis);
         let cfg = Config {
             dsn,
@@ -201,6 +231,7 @@ impl Config {
                     .unwrap_or_else(HostList::deny_all),
             ),
             health_token: token_from_var(&get, "LAZYWF_HEALTH_TOKEN")?,
+            otel_config_file,
         };
         if plain_remote {
             // One loud line, at startup, for the explicit opt-out: it must not scroll by
@@ -683,6 +714,11 @@ mod query_tests {
 #[cfg(test)]
 #[path = "tests/config_secret_refusals_tests.rs"]
 mod secret_refusals_tests;
+
+/// The host's half of the telemetry seam: the `OTEL_CONFIG_FILE` gate of the vendored copy.
+#[cfg(test)]
+#[path = "tests/config_otel_tests.rs"]
+mod otel_config_tests;
 
 /// The TLS that 0.3.0 requires by default, connection by connection.
 #[cfg(test)]

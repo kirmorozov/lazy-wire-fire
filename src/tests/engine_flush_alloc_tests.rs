@@ -65,7 +65,11 @@ fn rule() -> Arc<Rule> {
 ///
 /// The gate is called here rather than in each test so the three of them cannot drift apart; the
 /// `who` is what names these tests when a run that promised a server has no DSN.
-async fn engine_with_flush_ready(
+///
+/// `pub(super)` because [`mod@super::schedule_batch_tests`] drives `schedule` with it too: an engine
+/// built any other way has no buffer that is due, and a second copy of this harness would be a
+/// second thing to keep true.
+pub(super) async fn engine_with_flush_ready(
     n_keys: usize,
     n_queries: usize,
 ) -> Option<(Engine, mpsc::UnboundedReceiver<Done>)> {
@@ -103,6 +107,9 @@ async fn engine_with_flush_ready(
         stop_grace: std::time::Duration::from_secs(5),
         allowed_hosts: None,
         health_token: None,
+        // The flush's allocation budget is measured with telemetry off (the off path is what
+        // `tests/otel_off_free.rs` proves free); this engine names no telemetry file either.
+        otel_config_file: None,
     };
     let (tx, rx) = mpsc::unbounded_channel();
 

@@ -92,8 +92,12 @@ fe2o3-amqp = { version = "0.18", default-features = false, features = ["rustls"]
 # through a connector on src/tls.rs (so lazywf's CA, verify mode and server name apply, and
 # ring stays the only libcrypto here): tonic's own tls-* stay unneeded. `gzip` and `zstd`
 # are for reading a server that compresses its answers; lazywf's own compression is applied
-# per message above the size threshold (see stream.rs).
-tonic = { version = "0.14", default-features = false, features = [
+# per message above the size threshold (see stream.rs). The pin is lazyview's (0.14.9): the
+# vendored `src/otel.rs` names `tonic::metadata` directly (`WithTonicConfig::with_metadata`),
+# and 0.14.9 is what `opentelemetry-otlp`'s `grpc-tonic` already resolves here, so the lock
+# graph does not move; `channel`/`gzip`/`zstd` are lazywf's own, and feature unification
+# builds the one tonic the whole tree uses.
+tonic = { version = "0.14.9", default-features = false, features = [
     "channel",
     "gzip",
     "zstd",
@@ -125,6 +129,20 @@ aws-credential-types = "1"
 aws-sigv4 = { version = "1", default-features = false, features = ["sign-http"] }
 aws-smithy-http-client = { version = "1", default-features = false, features = ["rustls-ring"] }
 aws-smithy-runtime-api = "1"
+# OpenTelemetry (src/otel.rs, src/otel/): opt-in traces, off until `OTEL_CONFIG_FILE` names a
+# declarative-config file. The official SDK, the versions and features pinned verbatim as lazyview
+# pins them (the otel files are copy-set code, built against lazyview's own pins): `default-features
+# = false` everywhere, the OTLP http/* transports (reqwest + prost) are not taken on — a file that
+# asks for `otlp_http` is refused with one WARN — and `metrics` / `logs` arrive with their own
+# change. `rt-tokio` is not needed: the SDK's batch processor runs on its own thread
+# (`futures_executor::block_on`) and the provider is built inside the engine's runtime, as tonic
+# requires. There is no `otel` cargo feature: the switch is the runtime `OTEL_CONFIG_FILE`, so these
+# crates compile in every build (lazyview's owner ruling of 2026-11-25 for the same copy set). The
+# gRPC export rides the tonic and prost below, so no second HTTP/2 stack enters the tree.
+opentelemetry = { version = "0.33.1", default-features = false, features = ["trace"] }
+opentelemetry_sdk = { version = "0.33.1", default-features = false, features = ["trace"] }
+opentelemetry-otlp = { version = "0.33.1", default-features = false, features = ["trace", "grpc-tonic"] }
+opentelemetry-semantic-conventions = { version = "0.33.1", default-features = false }
 
 [dev-dependencies]
 rcgen = { version = "0.14.10", default-features = false, features = ["ring", "pem"] }

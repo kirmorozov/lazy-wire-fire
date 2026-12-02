@@ -110,6 +110,35 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: make test
         run: make test 2>&1 | tee unit.log
+      - name: otel off is free (the allocation-counting proof, by name, no database)
+        # The claim `src/otel.rs`'s header makes — that an instance with `OTEL_CONFIG_FILE` unset
+        # pays one relaxed atomic load and builds no provider and no exporter — is proved by ONE
+        # suite, tests/otel_off_free.rs, so the suite gets a step of its own rather than a share of
+        # the `make test` above (lazyview's practice for the same suite, its PR #315): a suite no
+        # step names is the "runs nowhere" class, and proof by accident is proof nobody can point
+        # to. Strict the way lazyview's step is: every test named, each seen `ok`, and the summary
+        # line reporting exactly that list — a test renamed, deleted or filtered out fails here
+        # instead of quietly shrinking the proof, so a fifth test means adding its name below.
+        # --test-threads=1: the suite writes to its own process environment (`OTEL_CONFIG_FILE`)
+        # and counts its own allocator, so one test at a time is the only number that means
+        # anything. No database: this job sets no `LAZYWF_TEST_DSN`, which the assertion below
+        # holds this job to — the counting allocator is this process's own, so the zero is the cost
+        # of the hot path and nothing else's.
+        run: |
+          set -o pipefail
+          [ -z "${LAZYWF_TEST_DSN:-}" ] \
+            || { echo "::error::otel_off_free must run with no database: this job sets LAZYWF_TEST_DSN, so the suite is no longer the off-is-free proof"; exit 1; }
+          log=otel-off-free.log
+          cargo test --locked --test otel_off_free -- --test-threads=1 --color never 2>&1 | tee "$log"
+          tests=(off_leaves_no_provider_and_no_exporter a_path_that_is_not_a_file_is_off_and_free
+                 a_file_that_says_off_is_off_and_free a_stamped_parent_is_inline_and_copy)
+          for t in "${tests[@]}"; do
+            grep -q "^test ${t} \.\.\. ok$" "$log" \
+              || { echo "::error::otel_off_free::${t} did not run and pass: the off-is-free proof must run here"; exit 1; }
+          done
+          grep -qE "^test result: ok\. ${#tests[@]} passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in " "$log" \
+            || { echo "::error::otel_off_free: this step must run exactly these ${#tests[@]} tests, nothing failing, ignored or filtered out (a new test means a new name in the list above)"; exit 1; }
+          echo "otel off is free: ${#tests[@]} tests ran and passed in this job, with no server and no DSN" | tee -a "$GITHUB_STEP_SUMMARY"
       - name: summary
         if: always()
         run: |

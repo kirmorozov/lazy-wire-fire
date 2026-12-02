@@ -1002,6 +1002,8 @@ async fn xa_engine(fence_flavor: Option<crate::source::Flavor>) -> Option<XaEngi
         stop_grace: std::time::Duration::from_secs(5),
         allowed_hosts: None,
         health_token: None,
+        // A unit test's engine never names a telemetry file: the off path is what it runs on.
+        otel_config_file: None,
     };
     let (tx, rx) = mpsc::unbounded_channel();
     let def = crate::model::RuleDef::placeholder(&crate::model::RawRule {

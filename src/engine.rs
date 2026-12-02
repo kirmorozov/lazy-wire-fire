@@ -39,6 +39,7 @@ use crate::keyspace::{op_text, text_set, IdSets, KeySpaces};
 use crate::lock;
 use crate::metrics::{FlushOutcome, Metrics, PairHandle, RuleHandle};
 use crate::model::{self, On, RuleDef, StepKind, TargetDef, TriggerDef};
+use crate::otel;
 use crate::rows::{table_map_names, Catalog, Image, ImageMap, Layout, LayoutMismatch};
 use crate::rule::{self, KeyTemplate, Rule};
 use crate::source::{self, Flavor, Item, Position, RowsKind};
@@ -2068,7 +2069,22 @@ pub async fn run(
     // The consumed set's seed, unless the start above already came with one (a resume on the
     // saved set). Asked of the server, never assumed.
     e.seed_consumed(&start).await;
+    // Telemetry is opt-in (`OTEL_CONFIG_FILE`, default off) and starts here, once the source's
+    // identity is known: the resource carries it, and everything the copy-set module may not read
+    // for itself arrives as a parameter of `init` (see `src/otel.rs`'s header). Off — no file
+    // named, or a path that is not one — this builds no provider and no exporter at all. The
+    // instance name is deliberately not offered: it names the tool's lock and cursor rows, and
+    // telemetry must not use it (lazyview's ruling of 2026-11-22 for this same module).
+    otel::init(&otel::Host {
+        config_file: e.cfg.otel_config_file.as_deref(),
+        service_name: "lazy-wire-fire",
+        service_version: env!("CARGO_PKG_VERSION"),
+        source: (!e.identity.is_empty()).then_some(e.identity.as_str()),
+    });
     let r = e.stream(start, rx, &mut shutdown).await;
+    // The last spans go out on the exit path, bounded by a timeout inside the module so a collector
+    // that has gone cannot hold a shutdown open. A no-op with telemetry off.
+    otel::shutdown();
     pool.disconnect().await.ok();
     if query_account {
         query.disconnect().await.ok();
@@ -3456,12 +3472,33 @@ impl Engine {
                 }
                 if quiet && !self.in_txn {
                     self.caught_up = true;
+                    // The read batch ends here: everything the reader had is read and handed to the
+                    // flush scheduler below, which is lazywf's "between two flushes" (the flush of a
+                    // rule runs as its own job, so the copy's call cannot sit in it). The vendored
+                    // reader opens one `lazyview.binlog.read_batch` span per batch and one
+                    // `lazyview.binlog.transaction` span per source transaction inside it, and ends
+                    // them on this call or when the reader is dropped — nothing here opens a span of
+                    // its own, and with telemetry off this is one relaxed load.
+                    reader.end_read_batch();
                 }
                 if failed_at.as_ref().is_some_and(|p| self.boundary > *p) {
                     item_failures = 0;
                     failed_at = None;
                 }
-                self.schedule();
+                // A flush started here applies what the reader has already handed over, so this is
+                // the other half of the copy's contract (`src/binlog/stream.rs`: the consumer ends
+                // the read batch when it flushes, because the batch is the unit a flush applies).
+                // The quiet branch above cannot be the only one: the select is biased and polls the
+                // reader before the wake timer, so while an event is always ready — a backlog being
+                // caught up, steady heavy writes — it never goes quiet, and one batch span would
+                // stay open across the whole catch-up with every transaction of it born under a
+                // parent that has not ended. Outside a transaction only, because ending the batch
+                // ends the transaction inside it and a transaction is ONE source transaction, not a
+                // flush's worth of them. Telemetry off, each of these two calls is the reader's one
+                // relaxed load (`otel::enabled`) and nothing else.
+                if self.schedule() && !self.in_txn {
+                    reader.end_read_batch();
+                }
                 if !self.in_txn {
                     self.housekeeping().await?;
                     if !self.rewinds.is_empty() {
@@ -4892,7 +4929,13 @@ impl Engine {
         t.max(now + Duration::from_millis(5))
     }
 
-    fn schedule(&mut self) {
+    /// Starts what is due this turn — the flush of each rule whose lane is free and whose buffer is
+    /// due, and the one re-run each requested reset still owes — and reports whether it started at
+    /// least one of them. The caller ends the reader's batch on a `true` (see the read loop): a run
+    /// that starts now is what the events read so far are waiting for, which is the unit the
+    /// vendored reader's batch span means. `false` is the common turn: nothing started, nothing to
+    /// close.
+    fn schedule(&mut self) -> bool {
         let now = Instant::now();
         // Borrowed as pieces: the reset of one rule is driven with its own state, so iterating
         // the rules needs no clone of a name. A rule can fire a flush instead, which takes the
@@ -4910,6 +4953,7 @@ impl Engine {
             .filter(|(_, st)| st.reset_again && st.reset.is_none())
             .map(|(n, _)| n.clone())
             .collect();
+        let again_started = !again.is_empty();
         for (name, st) in rules.iter_mut() {
             if st.reset_again && st.reset.is_none() {
                 // The one run this request buys (see `serve_request`): taken here, so the walk
@@ -4939,9 +4983,11 @@ impl Engine {
         }
         // No rule driven above can have taken the lane of one of these: a reset touches its own
         // rule only, so each of these is still free and due, as checked just now.
+        let started = again_started || !due.is_empty();
         for name in due {
             self.spawn_flush(&name);
         }
+        started
     }
 
     fn spawn_flush(&mut self, name: &str) {
@@ -6693,6 +6739,10 @@ mod hotpath_alloc_tests;
 #[cfg(test)]
 #[path = "tests/engine_flush_alloc_tests.rs"]
 mod flush_alloc_tests;
+
+#[cfg(test)]
+#[path = "tests/engine_schedule_batch_tests.rs"]
+mod schedule_batch_tests;
 
 #[cfg(test)]
 #[path = "tests/engine_binary_key_tests.rs"]

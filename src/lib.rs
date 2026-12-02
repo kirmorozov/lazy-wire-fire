@@ -37,6 +37,12 @@ pub mod logging;
 pub mod metrics;
 pub mod model;
 pub mod oauth;
+// The OpenTelemetry copy set: `src/otel.rs` and `src/otel/**`, copied verbatim (the vendor lock
+// lists them). It reads no host module and no `LAZYWF_*` name: the resolved `OTEL_CONFIG_FILE`, the
+// service name and version and the source's identity arrive as parameters of `otel::init`, which is
+// what `src/config.rs` and `src/engine.rs` feed it (see `src/otel.rs`'s header for the rules).
+// `src/binlog/stream.rs` emits its spans through this module.
+pub mod otel;
 pub mod path;
 pub mod pgoutput;
 pub mod response;
