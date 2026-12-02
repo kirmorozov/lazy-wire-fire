@@ -21,11 +21,14 @@
 //! `target_down_while_source_flaps` is the combined outage that proves "outage ≠ data loss"
 //! end to end, and E1 `control_stall_keeps_the_stream` holds the CONTROL role (backlog E-1:
 //! every control-connection statement carries the per-statement bound, so a held connection
-//! costs a once-logged transient heal and never the loop). `h1` and `h2`
-//! are harness self-tests, and they are the reason two of the sampler's invariants can be trusted:
-//! each forges a row that *should* be refused — a position below a declared XA floor, and a position
-//! at the checkpoint of a phase whose keys never arrived — and requires the refusal. An invariant
-//! nobody has seen fail is not an invariant.
+//! costs a once-logged transient heal and never the loop). `h1`, `h2` and `h4`
+//! are harness self-tests, and they are the reason three of the sampler's checks can be trusted:
+//! each forges a row that *should* be refused — a position below a declared XA floor, a position
+//! at the checkpoint of a phase whose keys never arrived, and that same checkpoint once the reset
+//! that owed the keys stands finished — and requires the refusal. `h4` forges the other side as
+//! well: the same row while the reset says `running:`, which the sampler must accept *out loud*
+//! (a line in `Sampler::reset_exemptions`, not silence). An
+//! invariant nobody has seen fail is not an invariant.
 //!
 //! `make test-chaos`, or through the shared runner: `BIN=<chaos binary> TESTS_DIR=<tests>
 //! tmp/e2e-shared.sh` (schema names stay literal `chaos_*` so its cleanup finds them).
@@ -2986,6 +2989,33 @@ async fn forge_row(db: &Db, rule: &str, pos: &(String, u64)) {
     .await;
 }
 
+/// `forge_row` with the `reset_state` column too. P2's one exemption reads exactly that column (the
+/// engine's own `pending:` / `running:` words), so the seed that tests the exemption has to be able
+/// to put words in the row — and to take them back out, which is the half of the test that proves
+/// the exemption is not a way out of P2.
+async fn forge_reset_state(db: &Db, rule: &str, state: &str) {
+    db.exec_params(
+        "UPDATE lazy_wire_fire_status SET reset_state = ? WHERE rule = ?",
+        (state.to_string(), rule),
+    )
+    .await;
+}
+
+/// `forge_row` and `forge_reset_state` in ONE statement, which is what forging P2's exemption
+/// requires: two statements leave a window where the row stands at the checkpoint with the walk's
+/// words not in it yet, and the sampler reads exactly that window as the case it must refuse — a
+/// self-test failing because of how it wrote the row, not because of what it tests (seen on the
+/// box: `h4` timed out waiting for three samples of its forged row because the sampler had already
+/// stopped, having been right to refuse the half-written row).
+async fn forge_reset_row(db: &Db, rule: &str, pos: &(String, u64), state: &str) {
+    db.exec_params(
+        "UPDATE lazy_wire_fire_status SET binlog_file = ?, binlog_pos = ?, reset_state = ? \
+         WHERE rule = ?",
+        (pos.0.clone(), pos.1, state.to_string(), rule),
+    )
+    .await;
+}
+
 /// The sampler is a test of the *tests*: an invariant nobody has seen fail is not an invariant. Its
 /// one soft spot is P6's XA exemption — a rule that says "the position may fall back to this
 /// floor" can quietly become "the position may go anywhere". `h1_sampler_pin_floor_still_bites`
@@ -3352,6 +3382,214 @@ async fn h2_sampler_checkpoint_check_still_bites() {
     // P5 while the engine still owed nothing: the child was terminated after the hold, so a real
     // undelivered line at this point would be a finding. (`sp.check()` is NOT called: the violation
     // above is the outcome this seed asks for.)
+    assert_no_undelivered(&lazy);
+    mock.heal();
+    sp.stop();
+}
+
+// -------------------------------------------------------------------- h4 harness self-test
+
+/// P2 has exactly one exemption and it belongs to the engine: while a rule's row says a reset is in
+/// flight (`pending:` / `running:`), the keys an open phase still misses are owed by that walk and
+/// not by the binlog position — `drive_reset` sends the snapshot's batches while the reader keeps
+/// reading, and what a restart resumes the step from is the row itself ("the `running:` line is what
+/// says a reset is in flight ... each resumes at the step its line vouches for", src/engine.rs). So
+/// the stream standing ahead of a walking reset is not lost work, and holding the position
+/// responsible for those keys is what made `p2_sigkill_during_reset` fail on a loaded box (CI run
+/// 46707783268: the row read `running: step 2/2 ... 2000/5000 keys` at a position 511 bytes past the
+/// checkpoint of the phase whose first-start snapshot was still walking).
+///
+/// An exemption nobody has seen fail is not an exemption either: it is a free way out of P2 for any
+/// rule that ever says `running:`. So this seed forges both sides of it, with the child terminated
+/// first (a row nobody rewrites), as h1 and h2 do:
+///
+/// 1. The honest control: 10 orders drain, then 10 more into a `hold_after(0)` mock, and the row is
+///    verified to sit *below* the checkpoint with the phase open and its reset column saying nothing
+///    of a walk — the state where P2 must keep silent because there is nothing to accept.
+/// 2. The row forged to the checkpoint **with** `running:` in `reset_state`: the sampler must accept
+///    it, and the acceptance must be an *observed* event — a line in [`Sampler::reset_exemptions`],
+///    the way h1 waits for a line in [`Sampler::backslides`] rather than for silence. A P2 that
+///    never looked would also say nothing, and passing on that is the whole trap.
+/// 3. The same row with the walk's words taken away (`done:`), the same position, the same 10 keys
+///    missing: P2 must refuse. That is the case the exemption could hide — a reset that finished
+///    with rows never delivered — and if `reset_in_flight` matched `done:`, or an exemption outlived
+///    the row that earned it, this seed fails.
+///
+/// `check()` is deliberately never called: the violation in step 3 is the outcome this seed asks
+/// for, so it is read through [`Sampler::violation`] and quoted in the summary.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn h4_sampler_reset_exempt_still_bites() {
+    let root = need_db!();
+    let db = Db::fresh(&root, "chaos_h4").await;
+    chaos_shop(&db).await;
+    let log = FaultLog::new();
+    let mock = Mock::start().await;
+    mock.set_fault_log(log.clone());
+    mock.tag("h4-hook");
+    db.target("hook", "http", &mock.url(), None, "{}").await;
+    join_rule(&db, "h", "hook", "orders").await;
+    // No proxies: like h1 and h2, this seed injects a row and no fault at the wire.
+    let mut lazy = Lazy::start(
+        "h4_sampler_reset_exempt_still_bites",
+        &db,
+        &[],
+        Some(log.clone()),
+    );
+    ready_or_skip!(lazy, 60);
+    let sp = Sampler::start(&db, log.clone());
+    sp.add_log(&lazy.log_path);
+
+    // A delivered phase first, for the reason h2 learned the hard way: the row this seed reads and
+    // forges exists only once the engine has confirmed something, so its existence has to be a
+    // consequence of the seed and not luck.
+    bulk_orders(&db, 1, 10).await;
+    let cp0 = binlog_end(&db).await;
+    db.tick().await;
+    sp.add_phase(
+        "h",
+        "the 10 delivered orders",
+        cp0.clone(),
+        keyset(1, 10),
+        &mock,
+    );
+    drain(&sp, &lazy, &db, "h", cp0.clone(), 60).await;
+
+    // The hold, then the write: nothing this phase produces can be answered, so its keys stay
+    // undelivered and its phase stays open — the state P2 exists for.
+    mock.hold_after(0);
+    bulk_orders(&db, 401, 410).await;
+    let cp = binlog_end(&db).await;
+    db.tick().await;
+    sp.add_phase(
+        "h",
+        "the 10 held orders",
+        cp.clone(),
+        keyset(401, 410),
+        &mock,
+    );
+    wait_for(
+        Duration::from_secs(60),
+        "the held flush to reach the target and be frozen",
+        || async { log.has("hold_after fired").then_some(()) },
+    )
+    .await;
+    wait_for(
+        Duration::from_secs(30),
+        "the sampler to have sampled the open phase a few times",
+        || async { (sp.samples() >= 3 || sp.violation().is_some()).then_some(()) },
+    )
+    .await;
+
+    // The control, and it has to be an honest one: the row below the checkpoint, nothing said about
+    // a reset, the phase open with all 10 keys missing, and nothing accepted yet. Each of those four
+    // is a way for step 2 to pass for the wrong reason.
+    let (before_f, before_p, before_state, _) = wait_for(
+        Duration::from_secs(30),
+        "the rule row the drained warm-up left behind",
+        || async { db.status("h").await },
+    )
+    .await;
+    assert!(
+        (before_f.clone(), before_p) < cp,
+        "the engine confirmed {}:{} at or past the checkpoint {}:{} of a phase whose keys were \
+         never delivered: P2 would be reporting a real violation in a seed that expects none",
+        before_f,
+        before_p,
+        cp.0,
+        cp.1
+    );
+    assert!(
+        !(before_state.starts_with("pending:") || before_state.starts_with("running:")),
+        "the control's row must not already claim a reset is in flight, or step 2 would prove \
+         nothing about the exemption: reset_state = {before_state:?}"
+    );
+    assert!(
+        sp.violation().is_none(),
+        "the sampler called the honest state a violation before anything was forged: {}",
+        sp.violation().expect("just checked")
+    );
+    assert!(
+        sp.open_phases()
+            .iter()
+            .any(|(r, _, _, missing)| r == "h" && *missing == 10),
+        "the phase must be open with all 10 keys missing for the forgery to test P2: {:?}",
+        sp.open_phases()
+    );
+    assert!(
+        sp.reset_exemptions().is_empty(),
+        "nothing may be accepted before the forgery (an exemption that accepts everything reaches \
+         step 3 by accident): {:?}",
+        sp.reset_exemptions()
+    );
+
+    // Forge to exactly the checkpoint with the walk's words in the row, with the child gone so
+    // nobody writes it back. Same rule as in h1: an environment kill is announced and the self-test
+    // returns, never reported as a product failure.
+    if lazy.term().await.is_environment_kill() {
+        eprintln!("H4: SKIPPED BY ENVIRONMENT — the harness's child was taken; see tmp/out/chaos/env-aborts.log");
+        return;
+    }
+    log.add(format!(
+        "h4: forging the rule row up to the checkpoint {cp:?} with reset_state `running:` and its \
+         10 keys still missing"
+    ));
+    forge_reset_row(
+        &db,
+        "h",
+        &cp,
+        "running: step 1/1 fph4 snapshot: 0/10 keys: forged by h4",
+    )
+    .await;
+    let seen = sp.samples();
+    wait_for(
+        Duration::from_secs(30),
+        "the sampler to sample the forged row at least three times",
+        || async { (sp.samples() >= seen + 3 || sp.violation().is_some()).then_some(()) },
+    )
+    .await;
+    assert!(
+        sp.violation().is_none(),
+        "the sampler refused the row a walking reset writes, so the exemption does not exempt what \
+         it is for: {}",
+        sp.violation().expect("just checked")
+    );
+    let accepted = sp.reset_exemptions();
+    assert!(
+        accepted.iter().any(|l| l.contains("rule h") && l.contains("running")),
+        "the acceptance has to be an observed event and not a silent pass — a P2 that never looked \
+         at the row also says nothing: {accepted:?}"
+    );
+
+    // The mutation: the same row, the same missing keys, the walk over. Now it is lost work, and
+    // P2 has to name it.
+    log.add("h4: the same row with reset_state `done:` — the walk over, its 10 keys still missing");
+    forge_reset_state(&db, "h", "done: forged by h4").await;
+    let v = wait_for(
+        Duration::from_secs(30),
+        "the sampler to call the checkpoint of an undelivered phase a violation once the reset \
+         stood finished",
+        || async { sp.violation() },
+    )
+    .await;
+    assert!(
+        v.contains("P2:") && v.contains("rule h") && v.contains("is open"),
+        "the refusal must be P2 naming the rule and the open phase whose keys are missing, got {v}"
+    );
+
+    eprintln!(
+        "H4: {} samples with the honest row at {before_f}:{before_p} and the checkpoint at {}:{} \
+         (10 keys held at the mock, phase open), then forged to the checkpoint with `running:` ({} \
+         accepted, e.g. {}) and the sampler silent, then to `done:` and the sampler refused: {}",
+        sp.samples(),
+        cp.0,
+        cp.1,
+        accepted.len(),
+        accepted.first().map(String::as_str).unwrap_or("<none>"),
+        v.lines().next().unwrap_or_default(),
+    );
+    // P5 while the engine still owed nothing of its own: the child was terminated after the hold,
+    // so a real undelivered line at this point would be a finding. (`sp.check()` is NOT called: the
+    // violation above is the outcome this seed asks for.)
     assert_no_undelivered(&lazy);
     mock.heal();
     sp.stop();
@@ -3877,6 +4115,14 @@ async fn p2_sigkill_during_reset() {
          deliveries={delivered} with {repeated} keys repeated across the kill window, \
          200 live keys delivered through the crash"
     );
+    // Every check P2 accepted on this seed's word is named, the way h1 names the pins it accepted.
+    // A rule whose row says a reset is walking is not held to the stream's head for the batches
+    // behind the walk's front — the row is what the second child re-walks them from, which is what
+    // the `/snap` count above proves — and `h4_sampler_reset_exempt_still_bites` is the seed that
+    // keeps that exemption from becoming a way out of P2.
+    for line in sp.reset_exemptions() {
+        eprintln!("P2: {line}");
+    }
     assert_no_undelivered(&lazy);
     assert_no_undelivered(&lazy2);
     lazy2.kill();

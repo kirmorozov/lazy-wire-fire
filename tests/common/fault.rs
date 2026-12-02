@@ -1657,6 +1657,11 @@ struct Shared {
     /// The P6 regressions the sampler let through because a declared pin explained them, so a run
     /// reports them instead of silently passing (and a seed can name them in its own summary).
     backslides: Mutex<Vec<String>>,
+    /// The P2 checks the sampler let through because the rule's own row said a reset was in
+    /// flight (`pending:` / `running:`) and the phase's missing keys are what that reset still
+    /// owes — see [`sample`]'s P2. An accepted check is something that happened, not a non-event,
+    /// so it is listed here: `h4_sampler_reset_exempt_still_bites` reads it.
+    reset_exemptions: Mutex<BTreeSet<String>>,
     logs: Mutex<Vec<PathBuf>>,
     proxies: Mutex<Vec<FaultProxy>>,
     last_pos: Mutex<BTreeMap<String, (String, u64)>>,
@@ -1671,10 +1676,12 @@ struct Shared {
 /// (`rule, binlog_file, binlog_pos, reset_state, last_error`), (b) the mocks' delivered keys,
 /// (c) the child logs — checking P2 (the position stays below every open checkpoint, and never
 /// regresses), P4 (no second delivery of a write-once key without a fault-log event in
-/// between) and P5 (zero `lazywf::undelivered` events). A violation is recorded once, with the
-/// whole context (phase table, fault-log tail, status rows, child-log tails, proxy state), and
-/// `check()` surfaces it in the test task — a panic inside the sampler task alone would not
-/// fail the test.
+/// between) and P5 (zero `lazywf::undelivered` events). P2 has one exemption, and it belongs to
+/// the engine: a rule whose own row says a reset is in flight is not held to that position for
+/// the keys the reset still owes (`h4_sampler_reset_exempt_still_bites` is its self-test). A
+/// violation is recorded once, with the whole context (phase table, fault-log tail, status rows,
+/// child-log tails, proxy state), and `check()` surfaces it in the test task — a panic inside the
+/// sampler task alone would not fail the test.
 pub struct Sampler {
     shared: Arc<Shared>,
     stop: Arc<AtomicBool>,
@@ -1689,6 +1696,7 @@ impl Sampler {
             phases: Mutex::new(Vec::new()),
             pins: Mutex::new(Vec::new()),
             backslides: Mutex::new(Vec::new()),
+            reset_exemptions: Mutex::new(BTreeSet::new()),
             logs: Mutex::new(Vec::new()),
             proxies: Mutex::new(Vec::new()),
             last_pos: Mutex::new(BTreeMap::new()),
@@ -1788,6 +1796,19 @@ impl Sampler {
         self.shared.backslides.lock().unwrap().clone()
     }
 
+    /// The P2 checks the sampler accepted because the rule's row said a reset was in flight (see
+    /// [`Sampler`]'s description). Listed and not silently passed: a seed that wants to know
+    /// whether P2 looked and let something through asks here.
+    pub fn reset_exemptions(&self) -> Vec<String> {
+        self.shared
+            .reset_exemptions
+            .lock()
+            .unwrap()
+            .iter()
+            .cloned()
+            .collect()
+    }
+
     /// The violation the sampler recorded, if it recorded one. `check` panics, which is right for a
     /// seed; a seed that is *testing the sampler* (h1) needs to read the verdict and say what it
     /// was waiting for, so this is the non-panicking view of the same field.
@@ -1870,7 +1891,7 @@ impl Sampler {
 async fn status_rows(
     dsn: &str,
     conn: &mut Option<mysql_async::Conn>,
-) -> Vec<(String, String, u64)> {
+) -> Vec<(String, String, u64, String)> {
     for attempt in 0..2 {
         if conn.is_none() {
             let opened = tokio::time::timeout(
@@ -1897,7 +1918,7 @@ async fn status_rows(
         let r = tokio::time::timeout(
             Duration::from_secs(5),
             c.query::<mysql_async::Row, _>(
-                "SELECT rule, binlog_file, binlog_pos FROM lazy_wire_fire_status",
+                "SELECT rule, binlog_file, binlog_pos, reset_state FROM lazy_wire_fire_status",
             ),
         )
         .await;
@@ -1909,11 +1930,17 @@ async fn status_rows(
                         // `get_opt`, never `get`: a rule that has not streamed yet has a NULL
                         // position, and `Row::get` *panics* on that — which used to kill the
                         // sampler task in silence, switching every invariant off.
-                        Some((
-                            row.get_opt::<String, _>(0)?.ok()?,
-                            row.get_opt::<String, _>(1)?.ok()?,
-                            row.get_opt::<u64, _>(2)?.ok()?,
-                        ))
+                        let rule = row.get_opt::<String, _>(0)?.ok()?;
+                        let file = row.get_opt::<String, _>(1)?.ok()?;
+                        let pos = row.get_opt::<u64, _>(2)?.ok()?;
+                        // P2 reads the engine's own words about a reset it is walking. A rule that
+                        // never reset has an empty (or NULL) column, which is the same as no reset
+                        // in flight — not a reason to drop the row.
+                        let state = row
+                            .get_opt::<String, _>(3)
+                            .and_then(|r| r.ok())
+                            .unwrap_or_default();
+                        Some((rule, file, pos, state))
                     })
                     .collect();
             }
@@ -1933,14 +1960,35 @@ async fn status_rows(
     Vec::new()
 }
 
+/// What the engine's `reset_state` column says about a reset: `Some("pending")` / `Some("running")`
+/// while one is in flight (the two lines `start_reset` and `drive_reset` write, and the only two
+/// a restart resumes a step from), `None` for anything else — `done:`, `missing:` (continuity lost
+/// on a rule with no `reset_steps`, which owes no keys), or the empty column of a rule that never
+/// reset. P2's exemption reads this and nothing else, so the engine's own words are the only thing
+/// that can excuse a position.
+fn reset_in_flight(state: &str) -> Option<&'static str> {
+    if state.starts_with("pending:") {
+        Some("pending")
+    } else if state.starts_with("running:") {
+        Some("running")
+    } else {
+        None
+    }
+}
+
 /// One open or closed phase as the sampler reads it: index, rule, name, checkpoint, the keys
 /// it must deliver, and the mock that sees them.
 type SampledPhase = (usize, String, String, (String, u64), BTreeSet<String>, Mock);
 
 async fn sample(sp: &Arc<Shared>, conn: &mut Option<mysql_async::Conn>) {
-    // Keys are read *before* the status rows: a mock answers 2xx before the engine confirms
-    // and persists, so "pos past an open checkpoint" can never be a read-order race — if the
-    // row is already past the checkpoint, the delivery is certainly visible to us already.
+    // Keys are read *before* the status rows. Reading them after would turn a *stale* row into an
+    // accusation: the row behind, the keys ahead, and a phase whose deliveries all landed would
+    // read as one where nothing landed. The reverse skew exists too, and is worth naming: the mock
+    // records a delivery after its answer has left (`Mock`'s accept task), so a batch the engine
+    // has already confirmed can be in front of that bookkeeping by one hop. That hop is one
+    // uncontended mutex acquisition, and the position P2 weighs is a *persisted* one — a status
+    // tick behind the confirmation that moved it — so it has never decided a run; the exemption P2
+    // does carry is the engine's own, below.
     let snapshot: Vec<SampledPhase> = {
         let ph = sp.phases.lock().unwrap();
         ph.iter()
@@ -1986,8 +2034,43 @@ async fn sample(sp: &Arc<Shared>, conn: &mut Option<mysql_async::Conn>) {
         snapshot.iter().filter(|(i, ..)| still_open.contains(i))
     {
         let got = delivered.get(rule).cloned().unwrap_or_default();
-        if let Some((_, f, p)) = rows.iter().find(|(r, ..)| r == rule) {
+        if let Some((_, f, p, state)) = rows.iter().find(|(r, ..)| r == rule) {
             if (f.clone(), *p) >= *cp {
+                // The one exemption, and it is the engine's own. While the rule's row says a reset
+                // is in flight, the keys this phase still misses are owed by that walk and not by
+                // the stream: `drive_reset` sends the snapshot's batches on the rule's lane while
+                // the reader keeps reading, so the position a resetting rule publishes is the
+                // stream's head, which was never a claim about keys the walk has not sent yet. What
+                // covers them is the row itself — `src/engine.rs`: "the `running:` line is what says
+                // a reset is in flight, asked for or not, so each resumes at the step its line
+                // vouches for". A process that dies mid-step re-walks it, so nothing is lost by the
+                // position having run ahead; holding the position responsible instead is what made
+                // `p2_sigkill_during_reset` fail on a loaded box (CI run 46707783268: the row read
+                // `running: step 2/2 ... 2000/5000 keys` at a position 511 bytes past the checkpoint
+                // of the phase whose first-start snapshot was still walking, with the missing keys
+                // exactly the batches behind the walk's confirmed front).
+                //
+                // The exemption is the row's own words, so it ends by itself: at the first sample
+                // whose row no longer says `pending:`/`running:` the position is accountable again,
+                // and keys missing then are the lost-work case P2 exists for. `drive_reset` sets the
+                // dirty flag as it writes `done:`, so that line is on its way to the row the moment
+                // the walk confirms its last batch; a `missing:` row (continuity lost on a rule with
+                // no reset_steps) owes nothing and exempts nothing. The mutation this comment
+                // describes is `h4_sampler_reset_exempt_still_bites`.
+                if let Some(kind) = reset_in_flight(state) {
+                    let missing_n = expected
+                        .iter()
+                        .filter(|k| !got.contains(k.as_str()))
+                        .count();
+                    // An accepted check is an event, not a non-event: listed for the seed to read
+                    // (and for `h4` to insist on), the same way P6 lists the pins it accepted.
+                    sp.reset_exemptions.lock().unwrap().insert(format!(
+                        "P2 accepted: rule {rule} phase {name} at {f}:{p} (checkpoint {}:{}) \
+                         owes {missing_n} keys to the {kind} reset in flight",
+                        cp.0, cp.1
+                    ));
+                    continue;
+                }
                 let missing_n = expected
                     .iter()
                     .filter(|k| !got.contains(k.as_str()))
@@ -2015,7 +2098,7 @@ async fn sample(sp: &Arc<Shared>, conn: &mut Option<mysql_async::Conn>) {
     let regressed = {
         let mut last = sp.last_pos.lock().unwrap();
         let mut bad = None;
-        for (rule, f, p) in &rows {
+        for (rule, f, p, _) in &rows {
             let cur = (f.clone(), *p);
             if let Some(prev) = last.get(rule) {
                 if cur < *prev {
