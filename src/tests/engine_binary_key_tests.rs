@@ -1,6 +1,6 @@
 //! The pure half of the [A] refusal (backlog B-1): which columns a trigger builds its keys
 //! from (`key_column_reads`, and `key_marked_columns` for the ones that NAME a document) and
-//! what a Handlebars key names inside its tags (`hb_refs`), plus the one answer each route
+//! what a Handlebars key names inside its tags (`hb_scan`), plus the one answer each route
 //! gives for them (`key_hex_of`). The refusal's effect — the warning, the rule's `last_error`,
 //! the trigger out of the route so no delete reaches the target — is pinned by the e2e cases
 //! (`geometry_key_is_refused_at_load`, `a_plain_hex_column_carries_the_key`,
@@ -161,12 +161,27 @@ fn handlebars_key_reads_the_columns_its_tags_name() {
     assert_eq!(key_column_reads(&t, &l), vec![1, 2]);
     // the roots are not reads; helper names are (the scan finds names, it does not parse:
     // a column named `upper` and a helper `upper` are refused together, erring towards safe)
-    assert!(!hb_refs(raw).contains(&"new"));
-    assert!(hb_refs(raw).contains(&"upper"));
+    let (names, whole_row) = hb_scan(raw);
+    assert!(!names.contains(&"new"));
+    assert!(names.contains(&"upper"));
     assert!(
-        hb_refs(raw).contains(&"flag"),
-        "the scan is not layout-bound"
+        !whole_row,
+        "every tag of this key says which column it reads: `this.code` is the column `code`, \
+         reached through the implicit root, not the row handed over whole"
     );
+    assert!(names.contains(&"flag"), "the scan is not layout-bound");
+    // The templates no list of columns covers are the ones that take a root itself: whatever the
+    // rule wrote down, these can render any column of the row.
+    assert!(hb_scan("{{json this}}").1, "the row as an object");
+    assert!(
+        hb_scan("{{#with new}}{{note}}{{/with}}").1,
+        "an image in a block"
+    );
+    assert!(
+        hb_scan("i-{{new.id}}\nw-{{json this}}").1,
+        "one line names its column, the next takes the row: the key as a whole cannot be judged"
+    );
+    assert!(!hb_scan("{{new.note}}").1, "a key that names all it reads");
 }
 
 /// Literal text, comments and raw-block content name nothing: a table with a binary column

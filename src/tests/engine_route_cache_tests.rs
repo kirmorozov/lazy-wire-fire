@@ -35,6 +35,7 @@ fn watched(layout: Arc<Layout>) -> Arc<Watched> {
         },
         key_hexes: Vec::new(),
         hex_keys_sql: Vec::new(),
+        reads: Vec::new(),
     })
 }
 
