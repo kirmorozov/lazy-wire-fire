@@ -40,7 +40,8 @@ COMMON SETTINGS:
                            resource: { attributes_list: ${OTEL_RESOURCE_ATTRIBUTES} }
                            endpoint: ${OTEL_EXPORTER_OTLP_ENDPOINT:-http://localhost:4317}
                          so an operator carries service.name and service.instance.id the standard
-                         way. service.name defaults to lazy-wire-fire. The spans are the binlog
+                         way; when the file sets no service.name of its own, the host gives the
+                         resource lazy-wire-fire. The spans are the binlog
                          reader's (one per read batch and one per source transaction); the
                          Prometheus /metrics endpoint is unchanged.
 
