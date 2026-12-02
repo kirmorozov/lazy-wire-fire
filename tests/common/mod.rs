@@ -1310,3 +1310,66 @@ where
 pub async fn sleep_ms(ms: u64) {
     tokio::time::sleep(Duration::from_millis(ms)).await;
 }
+
+/// Signals a pid from outside this process, through `/bin/sh`'s builtin so a box without procps can
+/// still run it (`tests/chaos.rs` signals a foreign pid the same way, for the same reason).
+fn signal_outside(pid: u32, sig: &str) {
+    let cmd = format!("kill -{sig} {pid}");
+    match std::process::Command::new("/bin/sh")
+        .args(["-c", &cmd])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+    {
+        Ok(st) if st.success() => {}
+        Ok(st) => panic!(
+            "`{cmd}` exited {st:?}: the test cannot assert about a backlog it failed to write"
+        ),
+        Err(e) => panic!("nothing here could signal a pid: {e}"),
+    }
+}
+
+/// Writes a backlog for the reader to catch up on — `batches` single-statement transactions of
+/// `rows_each` rows into `orders`, all of it while the child sits `SIGSTOP`ped — and resumes the
+/// child at the end. Nothing is read while it sleeps, so the whole backlog is already in the dump's
+/// socket when the reader wakes: every turn of the read loop's biased `select!` finds an event
+/// ready and the loop does not go quiet until the backlog is through. That is the state the otel
+/// e2e counts `lazyview.binlog.read_batch` spans in, because during such a drain the only thing
+/// that closes a batch is the engine starting a flush (the copy's contract: the batch is the unit
+/// a flush applies).
+///
+/// One statement is one source transaction, so the drain is `batches`
+/// `lazyview.binlog.transaction` spans. `id_from` keeps one test's ids clear of another's (the id
+/// is the key the action carries) and the ids written come back, so the test waits for exactly
+/// those.
+pub async fn write_backlog_while_stopped(
+    inst: &fault::Lazy,
+    db: &Db,
+    batches: usize,
+    rows_each: usize,
+    id_from: i64,
+) -> Vec<i64> {
+    assert!(
+        batches > 0 && rows_each > 0,
+        "a backlog with no rows tests nothing"
+    );
+    let pid = inst.pid();
+    signal_outside(pid, "STOP");
+    let mut ids = Vec::with_capacity(batches * rows_each);
+    for b in 0..batches {
+        let mut values = String::new();
+        for r in 0..rows_each {
+            let id = id_from + (b * rows_each + r) as i64;
+            ids.push(id);
+            if !values.is_empty() {
+                values.push(',');
+            }
+            values.push_str(&format!("({id}, 7, 'new', 1)"));
+        }
+        db.exec(&format!("INSERT INTO orders VALUES {values}"))
+            .await;
+    }
+    signal_outside(pid, "CONT");
+    ids
+}
