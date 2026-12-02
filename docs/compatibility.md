@@ -73,13 +73,19 @@ cannot get exactly — a value no charset or the binlog lets it read, or a key w
 flush cannot bind: each leaves what it cannot use unmarked, is warned about once, and leaves the
 reason as the rule's `last_error`:
 
-* **a MariaDB 11.4 or newer, for a trigger reading a generated column or any column standing after
-  one** (and, on a table that has such a column, a trigger whose key is a Handlebars template,
-  which may name any column): that server leaves generated columns of either kind out of its
-  `UPDATE` and `DELETE` images while the table map still names them, and the reader pairs an image's
-  values with the columns by position, so such a trigger would key the row on its neighbour's value
-  (`refuse_generated_reads`; [Triggers](reference.md#triggers)). It is the reader's limit, not the
-  configuration's fault, and it lifts when the reader learns those short images;
+* **a row image that comes up short, for a trigger reading a column of it that the image does not
+  carry** (or rendering the whole row, which may name any column): some MariaDB patch lines leave
+  generated columns of either kind out of their `UPDATE` and `DELETE` images while the table map still
+  names them, and a session running `binlog_row_image=MINIMAL`, or a partial-JSON image, comes up
+  short for reasons that have nothing to do with generated columns. It is decided per row from the
+  event itself — the value count against the layout, and the image's own column names for the pairing
+  — never from the server's version: where those names prove the gap is exactly the table's generated
+  columns, the values the image holds are read as the columns they belong to and the trigger marks;
+  what cannot be paired is refused rather than read by position, which is what used to key a row on
+  its neighbour's value and let a delete carry another row's key (`rows::ImageMap` with
+  `Engine::row_keys`, the twin of `Layout::key_is_lossy`; [Triggers](reference.md#triggers)). It is
+  the reader's limit, not the configuration's fault, and one build reads both the servers that write
+  those columns and the ones that omit them;
 * **a key column whose bytes no charset lazywf decodes can turn into text** — `latin2`, `gbk`,
   `ujis`, or none named at all: the decode invents a replacement character the row never held, so
   that key marks nothing and its delete can carry another row's key. Such a row is refused at its
@@ -128,27 +134,53 @@ The versioning rule the surface list feeds:
 |---|---|
 | at start, on the control connection, under the same 10 s bound as every other control statement | `CREATE TABLE IF NOT EXISTS` for the four, in that order, in the DSN's schema |
 | on the first flush that needs the commit fence, when its probe finds commits are in binlog order | `CREATE TABLE IF NOT EXISTS lazy_wire_fire_fence` (`id VARCHAR(64) NOT NULL PRIMARY KEY`, `n BIGINT UNSIGNED NOT NULL`); with commits unordered, nothing is created |
+| at start, after the four, on the same connection under the same bound, and **only when `information_schema` says the column is missing** | `ALTER TABLE \`lazy_wire_fire_status\` ADD COLUMN \`binlog_cursor\` MEDIUMTEXT NULL AFTER \`binlog_pos\`` |
 | afterwards, for a table that already exists | nothing at all |
 
-That is the whole policy. The tool never alters a table it did not just create: no `ALTER TABLE` runs in
-any path of it, and there is no version stamp, no migration table, no backfill and no data conversion.
-`ensure` runs the four statements and treats a
-failure as a failure only when the table is genuinely absent (it asks `SHOW TABLES LIKE`), which is
-what lets an account without `CREATE`, or a schema whose tables an administrator made once, start
-normally.
+That is the whole policy. Start runs **additive, idempotent** migrations and nothing else:
+`CREATE TABLE IF NOT EXISTS` for the tables, plus one `ADD COLUMN … NULL` per column a release added
+to the tool's own status table, every one of them guarded by a question to `information_schema`
+first — a question that needs no grant, so a table the tool created itself never sees the statement
+and a start after the first costs one lookup. Nothing but `ADD COLUMN … NULL` is ever issued: the tool
+never changes a type, renames or moves a column, and never touches a table outside its own four.
+There is still no version stamp, no migration table, no backfill and no data conversion. And every
+one of those statements is **non-fatal**: a migration the server refuses costs the one feature it
+carries, and is reported once at `error!` — the statement in full, the server's own reason, and the
+grant that lets it run. `ensure` treats a failure as a failure only when a table is genuinely absent
+(it asks `SHOW TABLES LIKE`), which is what lets an account without `CREATE`, or a schema whose tables
+an administrator made once, start normally. A column it could not add is a degraded feature, never a
+failed start.
 
-Stated plainly, because the absence of a path is the thing an operator needs to know:
+Stated plainly, because what an operator has to do themselves is the thing they need to know:
 
-* **a new column has no path.** A build that reads a column an existing table does not have cannot
-  start: the configuration load is a startup requirement, so it fails naming the table it could not
+* **a column the tool adds to its own status table asks nothing of the operator.** The release names
+  it, the tool runs it, and a rollback needs nothing, because every status statement names the
+  columns it uses and an older binary simply ignores the extra one. What the operator can lose is
+  that column's feature and nothing else: without the `ALTER` privilege — the account
+  [the setup page documents](server-setup.md#account) has none — the start logs one `ERROR` naming
+  the statement and `GRANT ALTER ON \`<schema>\`.* TO the tool's account`, and the instance runs the
+  shape it had before the column existed, with that column named in no statement at all
+  ([reference → Resuming on another server](reference.md#resuming-on-another-server)). The next start
+  after someone runs it finds the column on its own.
+* **a column the tool only reads has no path.** A build that reads a column an existing table does
+  not have cannot start: the configuration load is a startup requirement, so it fails naming the
+  table it could not
   read (`reading lazy_wire_fire_rule: …`, with the server's own "Unknown column" text) behind
-  `fatal: …` and exit 1. The tool will not add the column, and there is no `lazywf migrate` to run.
+  `fatal: …` and exit 1. The tool will not add that column, and there is no `lazywf migrate` to run.
   The step belongs to the operator: add the column the release names, with the DDL it gives, or stay
   on the version the tables were made for. Recreating the tables from the reference's DDL — or
   dropping them and letting the tool make them again — is the same step done wholesale, and dropping
   `lazy_wire_fire_status` loses the positions, so every rule re-syncs through its reset steps.
-* **so has a changed type, a renamed column or a moved column.** Same absence, same operator step.
-  This is why adding a column is on the breaking list rather than the additive one.
+* **a changed type, a renamed column or a moved column has no path either.** `CREATE TABLE IF NOT
+  EXISTS` never touches what exists, and no migration changes one, so the step belongs to the
+  operator: the tool names the statement and carries on. The 0.4.0 `reset_requested` is exactly that
+  case — one row of `information_schema`
+  answers its type, a `TINYINT` still standing earns one `ERROR` naming
+  `ALTER TABLE \`lazy_wire_fire_rule\` MODIFY \`reset_requested\` DATETIME(6) NULL`, and the instance
+  starts and serves reset requests on the old column until the operator runs it
+  ([reference → Reset steps](reference.md#reset-steps)). This is why a release that changes a type, a
+  name or an order is a breaking release with its own upgrade section, while a column the tool adds to
+  its own status table asks nothing of anyone.
 * **nothing migrates data either.** Rows are read as they are, so a rollback is a configuration
   decision too — and an unreadable row is not fatal, where an unreadable table is. A rule this build
   cannot read keeps its triggers, so its keys go on being marked and none is lost; it fires nothing
@@ -171,8 +203,10 @@ Stated plainly, because the absence of a path is the thing an operator needs to 
   planner refuses them as view sources, and the engine reads `lazy_wire_fire_rule`'s row image by
   column **position** — the `name` and `reset_requested` of a written row, at the positions its own
   `CREATE TABLE` gave them — and does not read an image of any other column count at all. A
-  hand-added column therefore costs one thing in silence: a `reset_requested` raised again while a
-  finished reset waits to clear its flag is not remembered, and the clear erases that second ask. Ask
+  hand-added column therefore costs one thing in silence: the engine reads a written rule row only
+  when its image holds exactly the fourteen columns its own `CREATE TABLE` made, so in a table with
+  one column more the writes that change `reset_requested` are read as nothing at all — no reset
+  starts, and nothing complains. Ask
   for what you need instead of changing them.
 
 A release that needs a schema this policy cannot supply is a breaking release and says so in the

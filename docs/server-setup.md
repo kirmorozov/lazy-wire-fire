@@ -107,6 +107,43 @@ Nothing else, and no admin right (`SUPER`, `SYSTEM_VARIABLES_ADMIN`, …): the i
 runs an account with exactly these grants on every tested server. The replication grants can
 live on a separate account (`LAZYWF_BINLOG_USER`, `LAZYWF_BINLOG_PASSWORD`).
 
+One grant is optional, and the tool says out loud when it is missing. `lazywf` adds
+`lazy_wire_fire_status.binlog_cursor` at start on an install that predates it, and adding a column is
+an `ALTER` on the tool's own schema (`app.*` above, `app_state.*` below):
+
+```sql
+GRANT ALTER ON app.* TO 'lazywf'@'%';
+```
+
+Without it everything else works as it always did — the instance streams, fires, and saves its
+position by file and offset, with that column named in no statement — and the one thing it cannot do
+is resume across a source whose identity changed (a promoted replica, a restore from its backup).
+Start then logs one `ERROR` naming the statement and this grant, and the next start after an
+administrator runs it has the resume
+([reference → Resuming on another server](reference.md#resuming-on-another-server)). The suite's own
+least-privilege account is the block above, without `ALTER`, so the degraded shape is a shape CI
+actually runs on every server.
+
+The three configuration tables are read, never written: no statement of the engine inserts into,
+updates, deletes from or alters `lazy_wire_fire_target`, `lazy_wire_fire_rule` or
+`lazy_wire_fire_trigger`. What it writes is `lazy_wire_fire_status` and the commit fence, and a reset
+request is the operator's own `UPDATE` of `lazy_wire_fire_rule.reset_requested`, read off the binlog
+like any other row change — so `SELECT` alone on those three is enough, and the integration suite
+runs that shape too, table by table:
+
+```sql
+GRANT CREATE ON app.* TO 'lazywf'@'%';
+GRANT SELECT, INSERT, UPDATE, DELETE ON app.lazy_wire_fire_status TO 'lazywf'@'%';
+GRANT SELECT ON app.lazy_wire_fire_target TO 'lazywf'@'%';
+GRANT SELECT ON app.lazy_wire_fire_rule TO 'lazywf'@'%';
+GRANT SELECT ON app.lazy_wire_fire_trigger TO 'lazywf'@'%';
+```
+
+(`lazy_wire_fire_fence` is created on the first flush that needs it, so grant its write rights after
+it exists, or leave it under a schema-wide right.) A write to a configuration table by the engine is a
+bug to report, not a configuration to allow: the request column is the operator's, and a tool that
+wrote it could answer an ask by erasing it.
+
 To keep the account's write rights off the source, put the tool's tables in a schema of their
 own: the DSN points at that schema (`app_state` here), and the source gets `SELECT` only.
 
@@ -114,6 +151,9 @@ own: the DSN points at that schema (`app_state` here), and the source gets `SELE
 GRANT SELECT, INSERT, UPDATE, DELETE, CREATE ON app_state.* TO 'lazywf'@'%';
 GRANT SELECT ON app.* TO 'lazywf'@'%';
 ```
+
+(The optional `GRANT ALTER ON app_state.*` from above belongs to this schema too: it is the tool's own
+state schema, and it is where `lazy_wire_fire_status.binlog_cursor` is added.)
 
 The rules' queries then name the source's tables qualified (`FROM app.orders o`), since
 unqualified names resolve in the DSN's schema ([reference](reference.md#rules)).
@@ -188,7 +228,10 @@ admin rights), and the startup checks below are unit-tested.
   * a reader endpoint: status writes and the lock need the writer.
 * **Failover.** lazywf compares the server identity (MySQL `@@server_uuid`, MariaDB
   `@@server_id` and `@@gtid_domain_id`) with the one it saved. If a failover changes it, that
-  counts as another server: continuity is lost, and rules with reset steps re-sync.
+  counts as another server: continuity is lost, and rules with reset steps re-sync — unless the
+  instance's consumed GTID set proves the new server holds every transaction it consumed, which is
+  what keeps the positions
+  ([Resuming on another server](reference.md#resuming-on-another-server)).
 * **TLS.** Since 0.3.0 the connection to a remote host is encrypted by default (unset
   `LAZYWF_TLS` means `required`). For RDS and Aurora make it full verification: their
   certificates come from Amazon's own CA, so set `LAZYWF_TLS=verify-full` and `LAZYWF_TLS_CA`

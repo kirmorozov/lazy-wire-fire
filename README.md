@@ -126,7 +126,7 @@ Example: `LAZYWF_DSN=mysql://lazywf:secret@host.docker.internal:3306/app`.
 | latest state wins | selects run at flush time. A key marked again while its action is in flight fires again afterwards. Each rule has one lane (one flush or reset batch at a time), so the last read is the last sent |
 | at least once | a rule's position in `lazy_wire_fire_status` only passes changes whose actions met `expect` on every endpoint. After a restart the stream resumes from the lowest position; rules ahead skip what they confirmed |
 | failure | retry with backoff (0.5 s doubling, up to `LAZYWF_MAX_BACKOFF_MS`), the keys stay pending. Other rules and targets keep going |
-| lost continuity | first start, a purged binlog, another server, a new rule (a rule enabled again replays what it missed while the binlog still has it), a watched table replaced without row events (`TRUNCATE`, `RENAME` onto it, `DROP`; an online schema change's swap keeps continuity): the rule's `reset_steps` run once in the background while streaming continues. Rules without them are reported in `reset_state` |
+| lost continuity | first start, a purged binlog, another server whose GTID state does not cover what the instance consumed (a replica promoted into the old source's place, or a restore from its backup, keeps the positions instead — [Resuming on another server](docs/reference.md#resuming-on-another-server)), a new rule (a rule enabled again replays what it missed while the binlog still has it), a watched table replaced without row events (`TRUNCATE`, `RENAME` onto it, `DROP`; an online schema change's swap keeps continuity): the rule's `reset_steps` run once in the background while streaming continues. Rules without them are reported in `reset_state` |
 
 The status table holds only what a restart needs: per rule (and `*` for the instance) the
 confirmed binlog position, lag, reset state and the last error, written every few seconds when it
@@ -240,6 +240,57 @@ one key and leave the rest of the row alone.
 The engine's own load is the check: it names the field and the spelling to write, and once a row
 reads as a URL the next config reload delivers that target's pending keys with no restart.
 
+* **`lazy_wire_fire_rule.reset_requested` is the operator's request stamp, not a flag the tool
+  clears:** a `DATETIME(6) NULL` column whose **request is the `UPDATE` row event that changes its
+  value**, so the way to ask is
+
+      UPDATE lazy_wire_fire_rule SET reset_requested = NOW(6) WHERE name = 'orders_sync';
+
+  An insert or a delete of the rule row is no request, and neither is a write that leaves the value
+  as it stood: what asks is the change, not the value, which is why a stamp nobody touched names
+  nothing and one written again is a fresh request. The engine never writes this column, or either of
+  the other configuration tables — what it writes is `lazy_wire_fire_status` and the commit fence —
+  so `SELECT` is all the configuration tables need from the tool's account, and a write to them by
+  the engine is a bug to report ([server setup → Account](docs/server-setup.md#account)). An install
+  older than 0.4.0 still holds the `TINYINT` flag, and `CREATE TABLE IF NOT EXISTS` never changes a
+  column that exists, so this one statement is the operator's to run:
+
+      ALTER TABLE `lazy_wire_fire_rule` MODIFY `reset_requested` DATETIME(6) NULL;
+
+  Doing nothing costs the type and nothing else: the engine logs one `ERROR` naming that exact
+  statement at start and keeps serving requests on the old column, because a `0`→`1` flip is a change
+  of the column's value like any other ([reference → Reset steps](docs/reference.md#reset-steps)).
+* **the instance now saves the set of transactions it consumed, and a start on another server can
+  use it.** One column did that, and there is nothing for the operator to run: `lazywf` adds it at
+  start, on the same path that creates the tables, guarded by a check of `information_schema` so the
+  statement is additive and idempotent and a table the tool created itself never sees it:
+
+      ALTER TABLE `lazy_wire_fire_status` ADD COLUMN `binlog_cursor` MEDIUMTEXT NULL AFTER `binlog_pos`;
+
+  The column carries the position and the set that describes it as one value (`file:pos[g=…]`),
+  which is what lets a start on a **different** server — a promoted replica, a restore — continue
+  where the instance left off instead of every rule losing continuity. If that `ALTER` cannot run
+  — no `ALTER` privilege, which is what the documented account holds, or the table locked by
+  another node — the
+  start does **not** fail: one `ERROR` names the statement and the grant it needs, and the instance
+  runs exactly as it ran before the column existed, by file and position, with `binlog_cursor` named
+  in no statement at all. Such an install keeps the resume across a moved source until someone runs
+  the statement, and the next start finds the column on its own. Old binaries name their own columns
+  in every status statement, so they ignore it: a rollback needs nothing
+  ([reference → Status](docs/reference.md#status),
+  [deployment](docs/deployment.md#how-a-standby-takes-over)).
+* **row images are read by their own column names, and a row that cannot be paired is refused instead
+  of read by position.** Where an event's image holds fewer values than the table has columns — a
+  server that leaves generated columns out of its `UPDATE` and `DELETE` images, or a session running
+  `binlog_row_image=MINIMAL` or a partial-JSON image — lazywf pairs the values it holds with the
+  columns they belong to and reads those. Rows it cannot pair get **no key, no `keys_sql` lookup and
+  no delete**, and the reason appears once on the rule's `last_error` and in the log. An installation
+  that ran a short-image server before may therefore see refusals where it previously saw keys built
+  from a neighbouring column — and the refusals are the correct outcome, since a row read by position
+  could key a document on its neighbour's value and a `DELETE` could carry another row's key. The fix
+  is the one the message names: write the whole row in its images, or move the generated column after
+  the columns the trigger reads ([reference → Triggers](docs/reference.md#triggers)).
+
 ## Undelivered keys
 
 A key is dropped only when the target refuses it for good: it is refused five times while other
@@ -292,12 +343,13 @@ triggers. To filter for dropped keys in a log pipeline, match the top-level `tar
   token). `lazywf healthcheck` probes `/livez` for container health checks, so a health token
   never breaks container health.
 * `SELECT * FROM lazy_wire_fire_status`: positions, lag, `reset_state`, `last_error`.
-* `UPDATE lazy_wire_fire_rule SET reset_requested = 1 WHERE name = …` re-runs a rule's reset
-  steps; the tool sets it back to 0 when they succeeded. A 1 raised while a reset that started on
-  its own is still running starts those steps over from the first one, and the keys of the step it
-  stood in go out again (at-least-once, like every step); a 1 raised while a finished reset waits
-  to clear the flag runs them again instead of being erased. Writing 1 over a leftover 1 makes no
-  row event, so it is not a request: raise the flag again once `reset_state` says `done`
+* `UPDATE lazy_wire_fire_rule SET reset_requested = NOW(6) WHERE name = …` re-runs a rule's reset
+  steps. The column is the operator's request stamp and the tool never writes it: the row event that
+  **changes** its value is the request, so an insert or a delete of the rule row is not one, a write
+  that leaves the value as it was is not one, and a stamp nobody touched asks for nothing. A stamp
+  raised while a reset that started on its own is still running buys one more walk of the steps when
+  that run finishes (at-least-once, like every step); one whose run the process died in is taken up
+  at its saved step, requested or not
   ([Reset steps](docs/reference.md#reset-steps)).
 * A new rule's first reset runs its reset steps in the background; a `for_each: snapshot` step
   reads every key of `snapshot_keys_sql`, so on a large source the destination matches only as
@@ -384,17 +436,24 @@ RDS for MySQL's default parameter group, so it also tests the commit fence.
 On a MySQL-family server without GTIDs (Oracle MySQL and Percona Server) the visibility fence is
 the commit fence — one write to lazywf's own table, exact when commits are in binlog order, with a
 `LAZYWF_VISIBILITY_DELAY_MS` fallback ([server setup](docs/server-setup.md#binlog-settings)).
-MariaDB 11.4 and newer leave generated columns of either kind (`VIRTUAL` or `STORED`) out of their
-`UPDATE` and `DELETE` row images — the server's own behaviour — while the table map still names
-them, and the reader pairs an image's values with the columns by position, so such a column and
-every column after it would read as its neighbour's value. A trigger that reads one of them
-(`changed_columns`, the key or a `keys_sql` parameter) is therefore refused, and so is one whose
-key is a Handlebars template, which may name any column; the rule carries the reason as its
-`last_error`. Columns standing before the first generated column are unaffected on every server;
-on MariaDB 11.4 and newer a `STORED` column is left out like a `VIRTUAL` one, so a rule cannot key
-on it there either. MySQL, Percona and MariaDB before 11.4 are unaffected: their images carry
-those columns. The restriction lifts when the reader learns to decode the short images
-([reference → Triggers](docs/reference.md#triggers)).
+Some MariaDB patch lines leave generated columns of either kind (`VIRTUAL` or `STORED`) out of
+their `UPDATE` and `DELETE` row images — the server's own behaviour — while the table map still
+names them,
+so such an image holds fewer values than the table has columns. What lazywf does with one is decided
+from the event, never from the server's version: the values are paired with the columns by the image's
+**own column names**, so where they say the omitted columns are exactly the table's generated ones,
+every value is read as its own column and the trigger marks as usual — including a column standing
+behind the first generated one. A trigger that reads one of the omitted columns, or whose key is a
+Handlebars template that can render the whole row, has that **row** refused for that trigger — no key,
+no `keys_sql` lookup and no delete — warned about once per rule and trigger and carried as the rule's
+`last_error`; the rows the server did describe are untouched. Any other short image (a session running
+`binlog_row_image=MINIMAL`, a partial-JSON image) says nothing about what it left out, and its rows are
+refused the same way rather than read by position, which is what used to key a row on its neighbour's
+value. Measured on 2026-12-01: MariaDB 11.4.13, 11.8.9 and 12.3.3 omit those columns, and 11.4.14,
+11.8.10, 12.3.4, 13.1.2 and 13.2.1-rc write them; MySQL, Percona and MariaDB before 11.4 write them
+too, so their images are complete and nothing is refused. Nothing is refused at load any more, and a
+`STORED` column is left out like a `VIRTUAL` one where they are omitted, so a rule cannot key on it
+there either ([reference → Triggers](docs/reference.md#triggers)).
 Dropped as end of life: Percona Server 8.0 (no RDS edition). MariaDB 10.6 leaves the matrix after
 2026-12-31.
 

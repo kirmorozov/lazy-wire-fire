@@ -65,6 +65,20 @@ starts streaming. `/readyz` turns 200 at that point.
 * A takeover is **at-least-once**, like every other delivery: the new active resumes from the
   positions that were written, so an action the old one had sent but not yet written goes out
   again.
+* A takeover usually means the **same** source: the saved positions belong to the server
+  `server_identity` names, and a standby on the same DSN reaches it. What the instance's consumed
+  GTID set adds is the case where the **source** moved — a replica promoted into its place, a
+  restore from its backup, a node swapped for another host. If the new server holds every
+  transaction the instance consumed, which a replica of the old one does and a restore from its
+  backup does, the node continues where it left off: no rule is rebuilt, the saved positions stand,
+  and what was written while the node was down is read rather than skipped. If it does not — GTIDs
+  off, a node that never replicated that writer, or a rule that had not caught up when the old node
+  stopped — it says so at WARN and does what it always did: every rule loses continuity and runs its
+  reset steps (or reports `missing:` with none), which for a rule with a `for_each: snapshot` step
+  means the whole table goes out again. That is the difference worth having: a lost position re-sends
+  what the destination already has, a resume reads the binlog. `gtid_mode=ON` is what makes the
+  covered case possible, and `ALTER` on the tool's own schema what makes the column exist
+  ([Resuming on another server](reference.md#resuming-on-another-server)).
 * A copy that *had* the lock and loses it does not keep working. The heal path exits as soon as the
   server names another holder —
   `the instance lock \`<lock>\` was taken by another instance while the control connection was
@@ -82,9 +96,9 @@ The full list, with what is checked at start and the RDS and Aurora lines, is in
 |---|---|---|
 | `log_bin` | on | lazywf reads the binlog; without it the start is refused |
 | `binlog_format` | `ROW` | refused at start otherwise, with a line naming the variable and the fix. A session may still set its **own** format: that DML reaches the binlog without rows, and it is counted — see [`statement_events_ignored`](#what-to-alert-on) |
-| `binlog_row_image` | `FULL` | refused at start otherwise. An image's values are paired with the table map's columns **by position**, so anything the server leaves out shifts every column after it — a key or a `changed_columns` test would read its neighbour's value |
-| `binlog_row_metadata` | `FULL` (recommended) | the table map then carries the column names, so a DDL of a watched table does not disturb decoding, and the engine can check its own `reset_requested` write by name. Without it the names come from `information_schema` and a column-count mismatch between the binlog and the catalog stops the rules of that table: `table \`s\`.\`t\` has N columns in the binlog but M in information_schema (a DDL changed it; set binlog_row_metadata=FULL to decode across DDL)` — [reference → Notes](reference.md#notes) |
-| `gtid_mode`, `enforce_gtid_consistency` (MySQL, Percona) | `ON` | the exact visibility fence; without them a flush rides the [commit fence](server-setup.md#commit-fence) or waits `LAZYWF_VISIBILITY_DELAY_MS` |
+| `binlog_row_image` | `FULL` | refused at start otherwise. The check is on the **global** value: a session that sets its own `binlog_row_image`, or a partial-JSON image, still reaches the engine with fewer values than the table has columns. Those images are decided per row from the event, and their values are paired with the columns by the image's **own column names**; what cannot be paired has its rows refused and reported rather than read by position, which is what used to key a document on a neighbour's column and let a delete carry another row's key ([Triggers](reference.md#triggers)) |
+| `binlog_row_metadata` | `FULL` (recommended) | the table map then carries the column names, so a DDL of a watched table does not disturb decoding, and the engine can check the written rule row whose `reset_requested` changed by name rather than by position alone. Without it the names come from `information_schema` and a column-count mismatch between the binlog and the catalog stops the rules of that table: `table \`s\`.\`t\` has N columns in the binlog but M in information_schema (a DDL changed it; set binlog_row_metadata=FULL to decode across DDL)` — [reference → Notes](reference.md#notes) |
+| `gtid_mode`, `enforce_gtid_consistency` (MySQL, Percona) | `ON` | the exact visibility fence; without them a flush rides the [commit fence](server-setup.md#commit-fence) or waits `LAZYWF_VISIBILITY_DELAY_MS`. Nothing else requires them: a source with GTIDs off streams, saves positions and resets exactly as it always did. What only they make possible is continuing on a **different** server — a promoted replica, a restore — where the saved set proves the new server holds every transaction the instance consumed ([Resuming on another server](reference.md#resuming-on-another-server)) |
 | binlog retention (`binlog_expire_logs_seconds`; RDS: `binlog retention hours`) | longer than the longest outage to ride out | a restart that finds its position purged runs every rule's reset steps |
 
 The account, with the grants to run once as an admin: [server setup → Account](server-setup.md#account).
@@ -92,9 +106,10 @@ The account, with the grants to run once as an admin: [server setup → Account]
 | what | needs |
 |---|---|
 | reading the binlog | `REPLICATION SLAVE, REPLICATION CLIENT` on `*.*` (MariaDB: `BINLOG MONITOR` too); may live on the separate `LAZYWF_BINLOG_*` account |
-| its own tables | `SELECT, INSERT, UPDATE, DELETE, CREATE` on the DSN's schema — `CREATE` only matters while the tables are missing, since they are created at start and `lazy_wire_fire_fence` on the first flush; an administrator can create them once and drop the right again |
+| its own tables | `SELECT, INSERT, UPDATE, DELETE, CREATE` on the DSN's schema — `CREATE` only matters while the tables are missing, since they are created at start, `lazy_wire_fire_fence` on the first flush, and `lazy_wire_fire_status.binlog_cursor` by an idempotent `ALTER` on an install that predates it; an administrator can create them once and drop the right again |
+| the resume across a moved source | `ALTER` on the DSN's schema, **optional**: without it the instance runs by file and position exactly as before, and one startup `ERROR` names the statement and this grant ([Resuming on another server](reference.md#resuming-on-another-server)) |
 | what the rules read | `SELECT` on the source tables — best on the separate `LAZYWF_QUERY_*` account, which then needs nothing more ([query account](server-setup.md#query-account)) |
-| anything else | nothing: no admin rights, no trigger privilege |
+| anything else | nothing: no admin rights, no trigger privilege, and no write of any kind on the three configuration tables — the engine reads them and writes only its status row and the fence ([the account](server-setup.md#account)) |
 
 ### Timeouts, and what a half-open session costs
 
@@ -163,24 +178,29 @@ how far behind your readers may be.
 ## Upgrades and restarts
 
 **What survives a restart** is exactly what `lazy_wire_fire_status` holds: each rule's confirmed
-binlog position, the instance row (`rule = '*'`) with where the stream resumes and the server those
-positions belong to, `lag_ms`, `reset_state` and the last error and when. The configuration is rows
+binlog position, the instance row (`rule = '*'`) with where the stream resumes, the set of
+transactions it consumed through that point (`binlog_cursor`) and the server those positions belong
+to, `lag_ms`, `reset_state` and the last error and when. The configuration is rows
 in the tool's tables, so it survives too. What does **not** survive: the keys still waiting for a
 delivery (memory only), the strikes of a target's refusals (memory only), and the counters `/status`
 and `/metrics` report since start. A restart is therefore at-least-once, never at-most-once: the
 stream resumes from the lowest saved position, rules ahead skip what they confirmed, and a rule
-whose position is gone (purged binlog, another server, a new rule) runs its reset steps
-([How it behaves](../README.md#how-it-behaves), [Reset steps](reference.md#reset-steps)).
+whose position is gone (purged binlog, a new rule, another server whose GTID state does not cover the
+saved set) runs its reset steps
+([How it behaves](../README.md#how-it-behaves), [Reset steps](reference.md#reset-steps),
+[Resuming on another server](reference.md#resuming-on-another-server)).
 
-**A reset that was interrupted comes back.** If the process dies in the steps of a
-`reset_requested` run and the flag still stands, the new process takes that walk up at the step the
-rule's `reset_state` line shows; a run that started on its own (continuity lost, a new rule) is
-continued at its saved step too, on a boot where the rule kept its binlog position. What vouches
-for the two runs being the same reset is the `fp<8 hex>` token in the `running:` line — a digest of
-the rule's definition and its target — so editing the rule while the process was down, or a line an
-older version wrote without the token, starts the walk at step 1. The new process says
-`reset steps resume at step N` for either case
-([Reset steps](reference.md#reset-steps)).
+**A reset that was interrupted comes back.** A process that dies mid-steps takes that walk up at the
+step the rule's `reset_state` line shows: the `running:` line is what says a reset was in flight,
+whether it served the operator's `reset_requested` or started on its own (continuity lost, a new
+rule), so there is one rule for both — resume at the saved step, on a boot where the rule kept its
+binlog position. Nothing clears the request column, so a stamp nobody touched asks for nothing. What
+vouches for the two runs being the same reset is the `fp<8 hex>` token in the `running:` line — a
+digest of the rule's definition and its target — so editing the rule while the process was down, or a
+line an older version wrote without the token, starts the walk at step 1. The new process says
+`reset steps resume at step N: the saved run was this def's and the rule kept its position`, and when
+the request's own row event replays up behind that run it joins it at that step rather than buying a
+second walk ([Reset steps](reference.md#reset-steps)).
 
 **The stop grace.** SIGTERM (or Ctrl-C) logs `shutdown requested`, stops claiming to be ready, lets
 the running flushes and reset batches finish up to `LAZYWF_STOP_GRACE_MS` (10 s by default), writes
