@@ -3052,13 +3052,21 @@ impl Engine {
                 ("cannot mark keys", &rule.trigger_error),
             ] {
                 if let Some(e) = e {
+                    // The arm says ONE slot, so the stored rule is asked about that slot alone.
+                    // Asking it about the other slot as well swallowed the first `cannot mark
+                    // keys` of a rule whose own row was fine: `old` was the stored `None` and the
+                    // new `error` was `None` too, so neither comparison held and a rule frozen by
+                    // its triggers was never said out loud (FLAKE-16). The WARN
+                    // `a_broken_rule_freezes_where_it_stands_and_heals_by_its_reset` waits for is
+                    // that line, and it reached the log only when a commit landed between the two
+                    // reads of `model::load` — the one state that shows the trigger error without
+                    // the rule error.
                     let changed = self.rules.get(&name).is_none_or(|s| {
-                        let old = if what == "cannot fire" {
-                            &s.rule.error
+                        if what == "cannot fire" {
+                            s.rule.error != rule.error
                         } else {
-                            &s.rule.trigger_error
-                        };
-                        old != &rule.error && old != &rule.trigger_error
+                            s.rule.trigger_error != rule.trigger_error
+                        }
                     });
                     if changed {
                         warn!(rule = %name, "rule {what}: {e}");
@@ -3255,7 +3263,14 @@ impl Engine {
             }
         }
         let st = self.rules.get_mut(name).expect("present");
-        let changed = st.rule.fingerprint != rule.fingerprint || st.rule.error != rule.error;
+        // What makes this reload a change worth reporting: the def, or either of the two reasons
+        // the rule cannot work. `trigger_error` belongs here beside `error` — a rule whose triggers
+        // break while it runs is frozen a few lines below, and without this its status row went on
+        // saying nothing: the operator saw a rule that stopped marking keys with no reason in the
+        // only table the tool writes, and the WARN above was the whole report.
+        let changed = st.rule.fingerprint != rule.fingerprint
+            || st.rule.error != rule.error
+            || st.rule.trigger_error != rule.trigger_error;
         st.rule = rule.clone();
         st.mpair = new_pair;
         if changed {
