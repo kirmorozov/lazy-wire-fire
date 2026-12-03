@@ -40,7 +40,7 @@ use crate::lock;
 use crate::metrics::{FlushOutcome, Metrics, PairHandle, RuleHandle};
 use crate::model::{self, On, RuleDef, StepKind, TargetDef, TriggerDef};
 use crate::otel;
-use crate::rows::{table_map_names, Catalog, Image, ImageMap, Layout, LayoutMismatch};
+use crate::rows::{table_map_names, Catalog, Image, ImageMap, Layout, LayoutMismatch, MapFacts};
 use crate::rule::{self, KeyTemplate, Rule};
 use crate::source::{self, Flavor, Item, Position, RowsKind};
 use crate::status::{self, Saved, INSTANCE_ROW};
@@ -827,6 +827,31 @@ enum Route {
         rules: bool,
     },
     Watched(Arc<Watched>),
+}
+
+/// What one synchronous [`Engine::on_item`] decided: the item is fully applied (`Done`), or the
+/// stream loop still owes a [`Item::TableMap`] its route lookup — the async half of the TABLE_MAP
+/// arm ([`Engine::on_table_map`]).
+///
+/// The split exists because of one rustc rule: an `async fn`'s future captures its parameters
+/// and holds them across EVERY await of the body, so handing `&BinlogReader` into an async call
+/// makes `&reader` — and with it the whole run loop's future — not `Send` while the reader is
+/// not `Sync` (the copy's `Tracker` image-map memo is a `RefCell`, lazyview #353; upstream #492
+/// restores the bound). lazywf spawns `engine::run` on the multithreaded runtime (tests/common),
+/// where lazyview's own engine keeps its stream on the main task. So the loop takes everything it
+/// needs of the reader synchronously — here the TABLE_MAP's two facts — and the async half runs
+/// without the reader in hand. The glue stays harmless after #492: prefetching two numbers the
+/// event already holds costs nothing on the cold path, and `on_item` being synchronous is a
+/// property, not a workaround.
+enum OnItem {
+    Done,
+    /// The TABLE_MAP's async half: route this table and insert the answer into `table_ids`.
+    Route {
+        table_id: u64,
+        schema: String,
+        table: String,
+        tme: Option<MapFacts>,
+    },
 }
 
 struct Watched {
@@ -3299,6 +3324,7 @@ impl Engine {
     ) -> Result<()> {
         let mut backoff = STREAM_BACKOFF_FIRST;
         let mut pos = start;
+        // The two counters the item-failure arm accounts for; the arm itself is `on_fail` below.
         let mut item_failures = 0u32;
         let mut failed_at: Option<Position> = None;
         // The last reconnect ended on a 1236 that keeps the position (`binlog_unusable`): the
@@ -3415,25 +3441,72 @@ impl Engine {
                                     }
                                 }
                                 self.caught_up = matches!(item, Item::Heartbeat);
-                                if let Err(e) = self.on_item(&reader, item).await {
+                                // One failure arm for both halves (the single awaited
+                                // `on_item` had one): decide from the error and account for it;
+                                // `break`, `return` and the healing await stay here, where the
+                                // loop owns them. The closure takes the engine as a parameter and
+                                // captures nothing of `self`, so it stays an `Fn` and the caller
+                                // keeps `self` free to move. `Err(Some(e))` gives up with `e`,
+                                // `Err(None)` asks for the reconnect, `Ok(())` carries on.
+                                let mut on_fail = |e: anyhow::Error,
+                                                   engine: &mut Self|
+                                 -> Result<(), Option<anyhow::Error>> {
                                     match on_item_failure(&e) {
                                         ItemFailure::GiveUp => {
                                             // The rows of a watched table, refused by the decoder:
                                             // the ruling the copy carries keeps this fatal, and the
                                             // ten re-reads that used to precede the same exit each
                                             // failed on the same bytes.
-                                            self.on_undecodable_rows(&e);
-                                            return Err(e);
+                                            engine.on_undecodable_rows(&e);
+                                            Err(Some(e))
                                         }
                                         ItemFailure::Retry => {
                                             item_failures += 1;
-                                            failed_at = Some(self.boundary.clone());
+                                            failed_at = Some(engine.boundary.clone());
                                             if item_failures >= 10 {
-                                                return Err(e.context("processing binlog events keeps failing"));
+                                                return Err(Some(e.context(
+                                                    "processing binlog events keeps failing",
+                                                )));
                                             }
-                                            warn!("processing a binlog event: {e:#}; re-reading from {}", self.boundary);
-                                            self.heal_control().await?;
-                                            break;
+                                            warn!("processing a binlog event: {e:#}; re-reading from {}", engine.boundary);
+                                            Ok(())
+                                        }
+                                    }
+                                };
+                                // The item, applied synchronously; the TABLE_MAP's route lookup
+                                // is the one async step and runs here, without the reader
+                                // (see [`OnItem`]).
+                                let plan = match self.on_item(&reader, item) {
+                                    Ok(OnItem::Done) => None,
+                                    Ok(OnItem::Route {
+                                        table_id,
+                                        schema,
+                                        table,
+                                        tme,
+                                    }) => Some((table_id, schema, table, tme)),
+                                    Err(e) => {
+                                        match on_fail(e, &mut *self) {
+                                            Err(Some(e)) => return Err(e),
+                                            Err(None) => {
+                                                self.heal_control().await?;
+                                                break;
+                                            }
+                                            Ok(()) => {}
+                                        }
+                                        None
+                                    }
+                                };
+                                if let Some((table_id, schema, table, tme)) = plan {
+                                    if let Err(e) =
+                                        self.on_table_map(table_id, schema, table, tme).await
+                                    {
+                                        match on_fail(e, &mut *self) {
+                                            Err(Some(e)) => return Err(e),
+                                            Err(None) => {
+                                                self.heal_control().await?;
+                                                break;
+                                            }
+                                            Ok(()) => {}
                                         }
                                     }
                                 }
@@ -3643,7 +3716,11 @@ impl Engine {
         std::mem::replace(&mut self.boundary, pos)
     }
 
-    async fn on_item(&mut self, reader: &BinlogReader, item: Item) -> Result<()> {
+    /// One event of the stream, applied synchronously (see [`OnItem`] for why nothing here — and
+    /// nothing the item's handling needs of the reader — may reach into an `await`). The
+    /// TABLE_MAP's route lookup is the one async step, and the loop runs it after this returns,
+    /// from the [`OnItem::Route`] plan (see [`Engine::on_table_map`]).
+    fn on_item(&mut self, reader: &BinlogReader, item: Item) -> Result<OnItem> {
         match item {
             Item::Gtid { gtid } => {
                 self.txn_gtid = Some(gtid);
@@ -3662,8 +3739,16 @@ impl Engine {
                 if !own {
                     self.txn_foreign = true;
                 }
-                let route = self.route(reader, table_id, schema, table).await?;
-                self.table_ids.insert(table_id, route);
+                // The TABLE_MAP's two facts, taken while the event (and with it the reader's
+                // borrow) is still in hand: the async half cannot ask the reader again (see
+                // [`OnItem`]). The route itself is the loop's next step.
+                let tme = reader.table_map(table_id).map(MapFacts::of);
+                return Ok(OnItem::Route {
+                    table_id,
+                    schema,
+                    table,
+                    tme,
+                });
             }
             Item::Rows {
                 table_id,
@@ -3840,52 +3925,60 @@ impl Engine {
             }
             Item::Other => {}
         }
-        Ok(())
+        Ok(OnItem::Done)
     }
 
-    /// The `Watched` route for `schema`.`table`, or `Ignored`.
+    /// The async half of the TABLE_MAP arm (see [`OnItem::Route`]): resolve the route for
+    /// `schema`.`table` and record it for the table id. `tme` carries what the event said of its
+    /// own columns, taken from the reader while the event was in hand.
     ///
     /// `schema` and `table` are the event's own `String`s, moved into the route key, so a
     /// repeat of a table the cache still answers allocates nothing of its own; the hit check
     /// is [`RouteCache::probe`]. The tables of the engine's own schema are answered by name
     /// alone, before either cache is touched.
-    async fn route(
+    async fn on_table_map(
         &mut self,
-        reader: &BinlogReader,
         table_id: u64,
         schema: String,
         table: String,
-    ) -> Result<Route> {
+        tme: Option<MapFacts>,
+    ) -> Result<()> {
         if schema == self.cfg.schema && model::is_own_table(table.as_str()) {
-            return Ok(if model::is_config_table(&table) {
-                Route::Config {
-                    rules: table == model::RULE,
-                }
-            } else {
-                Route::Ignore
-            });
+            self.table_ids.insert(
+                table_id,
+                if model::is_config_table(&table) {
+                    Route::Config {
+                        rules: table == model::RULE,
+                    }
+                } else {
+                    Route::Ignore
+                },
+            );
+            return Ok(());
         }
-        let tme = reader.table_map(table_id);
         // What the event says about its own columns: `None` on a server with
         // `binlog_row_metadata=MINIMAL`, the event's names on a FULL one. A cached route may
         // only answer an event whose own names match what it was built from (see `RouteCache`).
-        let names = tme.and_then(table_map_names);
+        let names = tme.as_ref().and_then(|t| t.names.clone());
         let key = (schema, table);
         if let Some(route) =
             self.route_cache
                 .probe(&self.catalog, self.lower_names, &key, names.as_deref())
         {
-            return Ok(route);
+            self.table_ids.insert(table_id, route);
+            return Ok(());
         }
         let nkey = self.norm(&key.0, &key.1);
         let Some(list) = self.routes.get(&nkey).cloned() else {
-            return Ok(Route::Ignore);
+            self.table_ids.insert(table_id, Route::Ignore);
+            return Ok(());
         };
         match ctl(
             &self.gate.control_stalled,
             "reading the columns of the watched table",
             CONTROL_STATEMENT_TIMEOUT,
-            self.catalog.layout(&mut self.control, &key.0, &key.1, tme),
+            self.catalog
+                .layout(&mut self.control, &key.0, &key.1, tme.as_ref()),
         )
         .await
         {
@@ -3956,7 +4049,8 @@ impl Engine {
                 // The probe's identity check is what a stale entry must still fail on its own.
                 self.route_cache
                     .insert(nkey, w.clone(), self.catalog.generation());
-                Ok(Route::Watched(w))
+                self.table_ids.insert(table_id, Route::Watched(w));
+                Ok(())
             }
             Err(e) if e.downcast_ref::<LayoutMismatch>().is_some() => {
                 self.forget_columns(&key.0, &key.1);
@@ -3967,7 +4061,8 @@ impl Engine {
                         self.lose_continuity(n, format!("{e}"));
                     }
                 }
-                Ok(Route::Ignore)
+                self.table_ids.insert(table_id, Route::Ignore);
+                Ok(())
             }
             Err(e) => Err(e),
         }

@@ -2,9 +2,10 @@
 //! OFF path builds nothing, and that a collector which is not there changes nothing about a run.
 //!
 //! The exporter is a capturing one (`Capture`), so these tests assert what a collector would have
-//! been sent without needing a collector. The environment of a collector setup is set only while
-//! the module's test lock is held: `OTEL_*` is process-wide, and this is the one place in the
-//! crate that writes it.
+//! been sent without needing a collector. The environment of a collector setup is process-wide and
+//! libtest runs these tests on parallel threads, so a test that reads, sets or removes an `OTEL_*`
+//! name — directly or through a file's `${…}` reference — holds [`env_lock`] for its whole window
+//! (#456). This is the one place in the crate that writes it.
 
 use super::*;
 use opentelemetry::Value;
@@ -12,15 +13,20 @@ use opentelemetry_sdk::error::{OTelSdkError, OTelSdkResult};
 use opentelemetry_sdk::trace::SpanData;
 use std::sync::{Arc, Mutex};
 
-/// Spans as the SDK produced them: what an OTLP collector would have received.
+/// Spans as the SDK produced them, and the resource the provider handed this exporter at build
+/// time: what an OTLP collector would have received.
 #[derive(Clone, Default, Debug)]
-struct Capture(Arc<Mutex<Vec<SpanData>>>);
+struct Capture(Arc<Mutex<Vec<SpanData>>>, Arc<Mutex<Option<Resource>>>);
 
 impl SpanExporter for Capture {
     async fn export(&self, batch: Vec<SpanData>) -> OTelSdkResult {
         let me = self.0.clone();
         me.lock().unwrap_or_else(|e| e.into_inner()).extend(batch);
         Ok(())
+    }
+
+    fn set_resource(&mut self, resource: &Resource) {
+        *self.1.lock().unwrap_or_else(|e| e.into_inner()) = Some(resource.clone());
     }
 }
 
@@ -29,6 +35,13 @@ impl Capture {
     /// `shutdown` is what flushes the batch processor's queue.
     fn taken(&self) -> Vec<SpanData> {
         self.0.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    /// The resource the SDK's provider handed this exporter, if it ever did — the claim #465
+    /// broke: a processor wrapper that does not forward `set_resource` leaves this `None` and
+    /// every request goes out without a resource.
+    fn resource(&self) -> Option<Resource> {
+        self.1.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
     fn one(&self, name: &str) -> SpanData {
@@ -174,7 +187,7 @@ fn the_file_named_by_the_environment_is_the_switch() {
 /// never an error, never a panic, and never a half-built provider.
 #[test]
 fn a_start_is_never_failed_by_a_telemetry_setup_it_cannot_carry() {
-    let _g = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _g = env_lock();
     reset();
     let manifest = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let missing = manifest.join("deploy/k8s/base/not-mounted.json");
@@ -213,7 +226,7 @@ fn a_start_is_never_failed_by_a_telemetry_setup_it_cannot_carry() {
 /// shutdown afterwards proves a collector that never answers cannot wedge a start.
 #[test]
 fn the_starting_file_the_repository_ships_is_accepted() {
-    let _g = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _g = env_lock();
     reset();
     let named = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("deploy/helm/lazyview/files/otel-config.example.json");
@@ -280,7 +293,7 @@ fn captured_logs<R>(run: impl FnOnce() -> R) -> (R, String) {
 /// no other test names, so the once-per-run WARN cache cannot mask a regression.
 #[test]
 fn the_files_headers_are_sent_and_no_value_reaches_the_log() {
-    let _g = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _g = env_lock();
     reset();
     let file = write_scratch(
         "headers-sent.json",
@@ -647,6 +660,9 @@ fn on_spans_carry_the_agreed_names_and_values() {
 /// said — no flat `OTEL_TRACES_SAMPLER` is consulted, which is what the second half checks.
 #[test]
 fn an_unsampled_span_stamps_nothing() {
+    // The whole window is under the lock: the name is set before the install and removed after it,
+    // and `with_plan` takes the same lock to put the provider in (#456).
+    let _g = env_lock();
     let cap = Capture::default();
     let plan = Plan {
         traces: Some(config::Traces {
@@ -657,8 +673,8 @@ fn an_unsampled_span_stamps_nothing() {
         ..Plan::default()
     };
     // The flat name says the opposite of the file: whatever the plan says is what runs, so the
-    // span below must still be unsampled. (`with_plan` holds the module's test lock; taking it
-    // here as well would be a self-deadlock, and the name is one nothing here reads anyway.)
+    // span below must still be unsampled. It is set while the provider is built, which is the
+    // moment a flat name could still be picked up.
     std::env::set_var("OTEL_TRACES_SAMPLER", "always_on");
     with_plan(
         &host(),
@@ -801,7 +817,7 @@ fn the_resource_names_the_producer_and_the_file_wins() {
 
     // And the flat names the SDK used to read for itself change nothing: with the file in charge,
     // it is the only source of a resource attribute.
-    let _g = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _g = env_lock();
     std::env::set_var("OTEL_SERVICE_NAME", "collector-side-name");
     std::env::set_var(
         "OTEL_RESOURCE_ATTRIBUTES",
@@ -819,6 +835,155 @@ fn the_resource_names_the_producer_and_the_file_wins() {
         res(&r, "deployment.environment.name"),
         None,
         "OTEL_RESOURCE_ATTRIBUTES is not consulted"
+    );
+}
+
+/// What `the_resource_names_the_producer_and_the_file_wins` builds is only worth what *reaches
+/// the exporter*: the SDK hands the provider's resource to every processor's exporter at build
+/// time, and the OTLP exporter puts it on each request **only** from `set_resource` — the trait
+/// default is a silent no-op, so a wrapper that does not forward it exports every span under an
+/// empty resource and every service looks like one anonymous producer (#465: the report had no
+/// `service.name`, no `service.version`, no `OTEL_RESOURCE_ATTRIBUTES` key and no
+/// `telemetry.sdk.*` on the wire). Both layers of the stack a start builds are driven here —
+/// `RateLimited` over the test's own exporter, and `RateLimited<Built>` with the probe where the
+/// OTLP exporter sits — in both processor shapes a file can name, because the simple processor
+/// takes the resource inline at build time while the batch processor takes it on its worker
+/// thread. Fails on the head that dropped the forwards; green with them.
+#[test]
+fn the_provider_resource_reaches_the_exporter_through_the_wrappers() {
+    // The whole window is under the one test lock (#456): `OTEL_*` is process-wide, the `${…}`
+    // reference below reads it, and the two installs that follow take the same lock to put the
+    // provider in — holding it once here keeps a name another test owns out of all of it.
+    let _g = env_lock();
+    // The operator's key by the operator's route: the flat `OTEL_RESOURCE_ATTRIBUTES` name
+    // reaches the file the documented way, through `${…}` substitution into
+    // `resource.attributes_list`, so the assertions below chase a real operator value rather
+    // than a hand-assembled plan.
+    let plan = {
+        std::env::set_var(
+            "OTEL_RESOURCE_ATTRIBUTES",
+            "deployment.environment.name=from-the-attributes-list",
+        );
+        let file = write_scratch(
+            "resource-to-the-exporter.json",
+            r#"{"file_format":"1.2","resource":{"attributes_list":"${OTEL_RESOURCE_ATTRIBUTES}"},"tracer_provider":{"processors":[{"batch":{"exporter":{"otlp_grpc":{"endpoint":"http://127.0.0.1:4321"}}}}]}}"#,
+        );
+        let read = match config::read_file(&file) {
+            config::Reading::On(p) => *p,
+            config::Reading::Off { reason, warn } => {
+                panic!("the file must read on, got off ({reason}, warn={warn})")
+            }
+        };
+        std::env::remove_var("OTEL_RESOURCE_ATTRIBUTES");
+        read
+    };
+    assert_eq!(
+        plan.traces
+            .as_ref()
+            .expect("the file names a tracer provider")
+            .processors
+            .len(),
+        1,
+        "one batch processor; the stacks below reproduce it in both shapes"
+    );
+    let simple = || Processor::Simple {
+        exporter: Exporter::Console,
+    };
+    let batch = || Processor::Batch {
+        exporter: Exporter::Console,
+        batch: config::Batch {
+            schedule_delay: config::BATCH_SCHEDULE_DELAY,
+            export_timeout: config::BATCH_EXPORT_TIMEOUT,
+            max_queue_size: config::BATCH_MAX_QUEUE_SIZE,
+            max_export_batch_size: config::BATCH_MAX_EXPORT_BATCH_SIZE,
+        },
+    };
+
+    // Layer 1: the rate-limiting wrapper over the capturing exporter — the same `RateLimited`
+    // every processor the file names holds.
+    let cap = Capture::default();
+    with_plan(
+        &host(),
+        &plan,
+        vec![(cap.clone(), simple()), (cap.clone(), batch())],
+        || {
+            let mut s = span(span::VIEW_FLUSH, |a| a.u64(attr::EPOCH, 1));
+            s.ok();
+        },
+    );
+
+    // Layer 2: the full stack a start builds — `RateLimited<Built>`, the probe where the OTLP
+    // exporter sits.
+    let seen = Arc::new(Mutex::new(ProbeSeen::default()));
+    with_plan(
+        &host(),
+        &plan,
+        vec![
+            (Built::Probe(seen.clone()), simple()),
+            (Built::Probe(seen.clone()), batch()),
+        ],
+        || {
+            let mut s = span(span::VIEW_FLUSH, |a| a.u64(attr::EPOCH, 2));
+            s.ok();
+        },
+    );
+    // The batch processor takes the resource on its worker thread; `with_plan`'s shutdown
+    // drains that queue (FIFO, and the resource was queued first), so this only confirms the
+    // drain happened — a bounded wait on the condition itself, not an observation window.
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while seen
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .resource
+        .is_none()
+        && std::time::Instant::now() < deadline
+    {
+        std::thread::sleep(Duration::from_millis(10)); // poll of the bounded wait, not a window
+    }
+    let seen = seen.lock().unwrap_or_else(|e| e.into_inner()).clone();
+
+    for (layer, r) in [
+        ("RateLimited", cap.resource()),
+        ("RateLimited<Built>", seen.resource.clone()),
+    ] {
+        let r = r.unwrap_or_else(|| {
+            panic!(
+                "the {layer} stack never received the provider's resource: a processor wrapper \
+                 that drops SpanExporter::set_resource exports every span under an empty \
+                 resource (#465)"
+            )
+        });
+        assert_eq!(
+            res(&r, SERVICE_NAME).as_deref(),
+            Some("lazyview-test"),
+            "service.name must reach the exporter through {layer}"
+        );
+        assert_eq!(
+            res(&r, SERVICE_VERSION).as_deref(),
+            Some("0.0.0-test"),
+            "service.version must reach the exporter through {layer}"
+        );
+        assert_eq!(
+            res(&r, "deployment.environment.name").as_deref(),
+            Some("from-the-attributes-list"),
+            "the operator's OTEL_RESOURCE_ATTRIBUTES key must reach the exporter through {layer}"
+        );
+        assert_eq!(
+            res(&r, "telemetry.sdk.name").as_deref(),
+            Some("opentelemetry"),
+            "telemetry.sdk.* (the SDK's own detector) must reach the exporter through {layer}"
+        );
+    }
+    // And the stack that forwards is still a pipeline: spans go out through both layers.
+    assert!(
+        cap.taken()
+            .iter()
+            .any(|s| s.name.as_ref() == span::VIEW_FLUSH),
+        "spans still reach the exporter behind RateLimited"
+    );
+    assert!(
+        seen.batches > 0 && seen.spans > 0,
+        "spans still go out through the Built stack: {seen:?}"
     );
 }
 

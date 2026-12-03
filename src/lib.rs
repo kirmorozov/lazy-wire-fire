@@ -10,6 +10,15 @@ pub mod allow;
 pub mod analyze;
 pub mod analyzer;
 pub mod aws;
+// The copy set of lazyview's binlog reader (`src/binlog.rs`, `src/binlog/**`), copied byte for
+// byte. Since lazyview #353 its `ImageMap`/`ImageRead` slot-map machinery has no lazywf caller —
+// the host reads short images through the map each row's own names prove (`crate::rows::ImageMap`,
+// #264), which needs no version table and no TABLE_MAP reconciliation; the copy's reconciled maps
+// would be a second authority deciding from `source::MEASURED_BASE_ONLY`. rustc lints an unused
+// re-export as `unused_imports`, not `dead_code`, so the allow carries that too (the re-export in
+// the copy's header stays byte for byte). Same arrangement as the `source` and `dialect` seams
+// below; lazyview #492 restores the `Sync` the copy lost, after which a lazywf caller may appear.
+#[allow(dead_code, unused_imports)]
 pub mod binlog;
 pub mod cascade;
 pub mod catalog;

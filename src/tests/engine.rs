@@ -852,12 +852,23 @@ struct XaEngine {
 }
 
 impl XaEngine {
-    /// One item through the real `on_item`.
+    /// One item through the real `on_item` (and, for a TABLE_MAP, its async route half —
+    /// these tests drive the XA arms, which answer `Done`).
     async fn drive(&mut self, item: Item) {
-        self.e
-            .on_item(&self.reader, item)
-            .await
-            .expect("the arm runs without error");
+        match self.e.on_item(&self.reader, item) {
+            Ok(OnItem::Done) => {}
+            Ok(OnItem::Route {
+                table_id,
+                schema,
+                table,
+                tme,
+            }) => self
+                .e
+                .on_table_map(table_id, schema, table, tme)
+                .await
+                .expect("the arm runs without error"),
+            Err(e) => panic!("the arm runs without error: {e:#}"),
+        }
     }
 
     /// A position past the server's head: `head + off`, in the server's own file. `off` beyond

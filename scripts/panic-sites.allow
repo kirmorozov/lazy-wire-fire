@@ -131,7 +131,7 @@ src/response.rs	Some((i, _)) => format!("{}…", &s[..i]),
 src/response.rs	let c = self.cond.as_ref().expect("a condition");
 src/rows.rs	Ok(i) if i <= labels.len() => Value::String(labels[i - 1].clone()),
 src/rows.rs	Value::from((*i as u64) & mask)
-src/rows.rs	let have = tme.map(|t| t.columns_count() as usize);
+src/rows.rs	count: tme.columns_count() as usize,
 src/rows.rs	s.push(DIGITS[usize::from(x & 0x0F)] as char);
 src/rows.rs	s.push(DIGITS[usize::from(x >> 4)] as char);
 src/secrets.rs	Some(at) => format!("{head}***@{}", &rest[at + 1..]),

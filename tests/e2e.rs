@@ -2541,9 +2541,10 @@ where
         let (before, after) = rows[0].clone();
         let image = after.as_ref().or(before.as_ref());
         let names = lazy_wire_fire::rows::table_map_names(tme);
+        let facts = lazy_wire_fire::rows::MapFacts::of(tme);
         let mut control = db.conn().await;
         let layout = catalog
-            .layout(&mut control, &db.schema, table, Some(tme))
+            .layout(&mut control, &db.schema, table, Some(&facts))
             .await;
         control.disconnect().await.ok();
         out.push(format!(
@@ -20127,14 +20128,17 @@ async fn otel_shop(db: &Db, rule: &str) -> Mock {
 /// SDK environment detector, so an export reaching this collector at all is the file having been the
 /// config source).
 ///
-/// The resource is deliberately not asserted. [`lazy_wire_fire::otel::Host`] carries lazywf's
-/// `service.name`, and `otel::init` does put it in the resource along with the file's own
-/// attributes, but the copies' exporter wrappers (`RateLimited` and `Built` in `src/otel.rs`) do not
-/// forward `SpanExporter::set_resource`, so the SDK's no-op default runs and no resource — neither
-/// `service.name` nor `telemetry.sdk.*` — reaches a collector. That is a fault in the vendored code,
-/// reported upstream rather than patched here or frozen into an assertion; the host's own half of
-/// the seam (the file is the gate and the source, and the name given to `init` is lazywf's) is
-/// proven by `src/tests/config_otel_tests.rs` and the copy's tests.
+/// The resource is asserted now, on both sides of its one rule. The copies' exporter wrappers
+/// (`RateLimited` and `Built` in `src/otel.rs`) did not forward `SpanExporter::set_resource`, so
+/// the SDK's no-op default ran and no resource — neither `service.name` nor `telemetry.sdk.*` —
+/// ever reached a collector (lazyview #465, fixed upstream in e927495 and re-synced here). What
+/// goes out from this run is therefore the resource `otel::init` built: the host's
+/// `service.name` (`lazy-wire-fire`) under the file's own attributes, and the file wins where it
+/// names one of those keys itself. The first child here sets no `service.name` and the exported
+/// resource must carry the host's; the second child's file sets one and it must be what goes
+/// out, with the host's name nowhere in the request. The host's own half of the seam (the file
+/// is the gate and the source, and the name given to `init` is lazywf's) is likewise proven by
+/// `src/tests/config_otel_tests.rs` and the copy's tests.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn otel_config_file_exports_the_binlog_spans_of_a_run() {
     let root = need_db!();
@@ -20236,6 +20240,26 @@ async fn otel_config_file_exports_the_binlog_spans_of_a_run() {
             body.chars().take(4000).collect::<String>()
         );
     }
+    // The resource reaches the wire (lazyview #465): this file sets no `service.name`, so the
+    // one the host handed `otel::init` goes out with every request, beside the SDK detector's
+    // own keys. An OTLP request carries its resource as length-prefixed UTF-8, so the names
+    // read back out of the bytes the collector kept.
+    for (needle, what) in [
+        (
+            "lazy-wire-fire",
+            "the host's service.name, handed to init by src/engine.rs",
+        ),
+        (
+            "telemetry.sdk.name",
+            "the SDK detector's key, which rides only on a resource that reached the exporter",
+        ),
+    ] {
+        assert!(
+            body.contains(needle),
+            "{what} ({needle}) is not in what the collector was given:\n{}",
+            body.chars().take(4000).collect::<String>()
+        );
+    }
     // The one RPC it makes is the OTLP one, over gRPC.
     assert!(
         collector.calls() > 0,
@@ -20255,6 +20279,71 @@ async fn otel_config_file_exports_the_binlog_spans_of_a_run() {
         "the exporter did not speak gRPC: {:?}",
         collector.header("content-type")
     );
+
+    // The file's own `service.name` wins (the one priority `resource()` in `src/otel.rs`
+    // keeps): a second child whose file names the service itself must export THAT name, and
+    // the host's default appears nowhere in its request — the resource's `service.name` is
+    // the only place either name could ride (the span attributes this run produces name
+    // neither), so its absence is the file having overridden the host, not an empty resource
+    // (the run above just proved the resource itself gets through).
+    let collector2 = common::otlp::Collector::start().await;
+    let file2 = write_otel_config(
+        "on_named.json",
+        r#"{
+  "file_format": "1.2",
+  "resource": { "attributes": [{ "name": "service.name", "value": "orders-relay" }] },
+  "propagator": ["tracecontext", "baggage"],
+  "tracer_provider": {
+    "sampler": "always_on",
+    "processors": [
+      { "simple": { "exporter": { "otlp_grpc": {
+          "endpoint": "${OTEL_EXPORTER_OTLP_ENDPOINT:-http://localhost:4317}",
+          "timeout": "5s" } } } }
+    ],
+    "limits": { "attribute_count_limit": 128, "event_count_limit": 128, "link_count_limit": 128 }
+  }
+}"#,
+    );
+    let endpoint2 = collector2.endpoint();
+    let mut inst2 = common::fault::Lazy::start(
+        "otel_export_named",
+        &db,
+        &[
+            ("OTEL_CONFIG_FILE", file2.to_str().expect("a utf-8 path")),
+            ("OTEL_EXPORTER_OTLP_ENDPOINT", endpoint2.as_str()),
+        ],
+        None,
+    );
+    assert!(
+        inst2.ready(60).await,
+        "the second child (the file naming its own service) never became ready"
+    );
+    db.exec("INSERT INTO orders VALUES (4103, 7, 'named', 3)")
+        .await;
+    let sent2 = || collector2.body_text();
+    wait_for(
+        Duration::from_secs(30),
+        "the second collector to see a read batch span",
+        || async { sent2().contains("lazyview.binlog.read_batch").then_some(()) },
+    )
+    .await;
+    let body2 = sent2();
+    assert!(
+        body2.contains("orders-relay"),
+        "the file's own service.name is not in what the second collector was given:\n{}",
+        body2.chars().take(4000).collect::<String>()
+    );
+    assert!(
+        !body2.contains("lazy-wire-fire"),
+        "the host's default service.name went out although the file named one of its own:\n{}",
+        body2.chars().take(4000).collect::<String>()
+    );
+    let stop2 = inst2.term().await;
+    assert!(
+        !stop2.is_environment_kill(),
+        "the environment took the second child before its resource could be checked"
+    );
+    collector2.stop();
 
     // The exit path flushes: SIGTERM (the harness's own child, whose pid it recorded) runs
     // `otel::shutdown`, which must not hang on a collector that has stopped answering.

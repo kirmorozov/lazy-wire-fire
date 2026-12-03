@@ -471,6 +471,111 @@ pub(crate) fn plan_refusal(
     }
 }
 
+/// Where a server's row-event images put each catalog column, as the binlog
+/// reader's [`crate::binlog::ImageMap`] needs it (issue #7 / C-01).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Skip {
+    /// Identity: every catalog column is in the image.
+    None,
+    /// Columns with `generated.is_some() && !stored` are missing.
+    NonVirtual,
+    /// Every generated column is missing, stored included.
+    Base,
+}
+
+impl Skip {
+    /// Whether this layout leaves catalog column `c` out of a row image.
+    pub(crate) fn omits(self, c: &crate::catalog::Column) -> bool {
+        match self {
+            Skip::None => false,
+            Skip::NonVirtual => c.generated.as_ref().is_some_and(|g| !g.stored),
+            Skip::Base => c.generated.is_some(),
+        }
+    }
+}
+
+/// C-01 (#7), a known server quirk, MEASURED per release: whether a MariaDB release writes its
+/// FULL UPDATE and DELETE row images base-only — every generated column left out, STORED
+/// included, and the present-bits of those columns cleared (INSERT images keep the full
+/// catalog). One row per measured release: `(major, minor, patch)`, base-only. Measured with
+/// the repository's `tests/generated_facts.rs` on the pinned images (`binlog_row_image=FULL`):
+/// - 11.4.13: `tmp/out/lvs-virtual/pr1/facts.md` (PR-1, `facts-mariadb114/`), 2026-11-20;
+/// - 11.4.14: `tmp/out/lv-worker-virtual-image-map/r3b/facts114/`, 2026-12-01;
+/// - 11.8.10, 12.3.4, 13.0.2, 13.1.2: `tmp/out/lv-worker-virtual-image-map/r3b/facts-more/`;
+/// - 13.2.1 (release candidate): `tmp/out/lv-worker-virtual-image-map/r3b/facts-pre/`.
+///
+/// Under MINIMAL, every measured release from 11.4 on writes its INSERT images without the
+/// VIRTUAL columns only; main's short-image guards answer those, as before #7. The MySQL family
+/// writes the full catalog in every FULL image (PR-1, `facts-mysql84/`): it has no row here.
+/// A release that is not here is treated as not base-only; one that sends a base-only image
+/// anyway is refused at the event ([`refused_layout`]), never read by position.
+const MEASURED_BASE_ONLY: [((u32, u32, u32), bool); 7] = [
+    ((11, 4, 13), true),
+    ((11, 4, 14), false),
+    ((11, 8, 10), false),
+    ((12, 3, 4), false),
+    ((13, 0, 2), true),
+    ((13, 1, 2), false),
+    ((13, 2, 1), false),
+];
+
+/// Whether `version` (`VERSION()`, e.g. `13.0.2-MariaDB-ubu2604-log`; the `5.5.5-` replication
+/// prefix is skipped) is a release [`MEASURED_BASE_ONLY`] measured to write base-only images.
+fn measured_base_only(version: &str) -> bool {
+    let v = version.strip_prefix("5.5.5-").unwrap_or(version);
+    let mut parts = v
+        .split(|c: char| !c.is_ascii_digit())
+        .filter(|s| !s.is_empty())
+        .map(|s| s.parse::<u32>().unwrap_or(0));
+    let release = (
+        parts.next().unwrap_or(0),
+        parts.next().unwrap_or(0),
+        parts.next().unwrap_or(0),
+    );
+    MEASURED_BASE_ONLY
+        .iter()
+        .any(|&(r, base_only)| base_only && r == release)
+}
+
+/// The releases [`MEASURED_BASE_ONLY`] measured to write base-only images, in table order, as
+/// `"11.4.13"`: so the setup refusal of a STORED generated column names them without a second
+/// copy of the versions in its text (accumulate's `derive_refusal`, the known limitation of
+/// issue #462). std only (the copy-set rule).
+pub(crate) fn measured_base_only_releases() -> Vec<String> {
+    MEASURED_BASE_ONLY
+        .iter()
+        .filter(|&&(_, base_only)| base_only)
+        .map(|&(r, _)| format!("{}.{}.{}", r.0, r.1, r.2))
+        .collect()
+}
+
+/// The layouts this server puts a row image into — one entry per layout a TABLE_MAP-reconciled
+/// candidate may take — from the measured table above: the base-only layout (and with it the
+/// non-virtual one, which those releases write too) only for a MariaDB release measured to
+/// write it; the full catalog for every other server, so nothing about a view changes there
+/// (no reconciliation, no setup refusal). The MySQL family never leaves generated columns out of
+/// a FULL image, whatever a stale `binlog_row_virtual_table_info` claim on the connection says.
+pub(crate) fn image_layouts(flavor: Flavor, version: &str) -> &'static [Skip] {
+    match flavor {
+        Flavor::MariaDb if measured_base_only(version) => {
+            &[Skip::None, Skip::NonVirtual, Skip::Base]
+        }
+        Flavor::MySql | Flavor::Percona | Flavor::MariaDb => &[Skip::None],
+    }
+}
+
+/// The layout a server of this family can write but this release is not measured to: the
+/// base-only one on every MariaDB release outside the measured set (`None` elsewhere). An image
+/// side in it — its absent columns exactly the generated ones, a STORED one among them — is
+/// refused when it arrives (the engine's image-refusal latch: one ERROR per table and shape, the
+/// readers re-read once), never read by position and never answered per event.
+pub(crate) fn refused_layout(flavor: Flavor, version: &str) -> Option<Skip> {
+    match flavor {
+        Flavor::MariaDb if !measured_base_only(version) => Some(Skip::Base),
+        Flavor::MySql | Flavor::Percona | Flavor::MariaDb => None,
+    }
+}
+
 /// The one place the per-flavor `log_pos = 0` position rule lives: `Tracker::advance` calls
 /// this for such an event, after excluding the FORMAT_DESCRIPTION re-send and ROTATE (whose
 /// zero `log_pos` never means "inside a transaction"). The MySQL family's arm is trivial — its
