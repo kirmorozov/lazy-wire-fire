@@ -35,6 +35,47 @@ use crate::source::SourceCaps;
 /// flavor-side caller.
 pub use crate::fence::{commit, ordered, probe, table};
 
+/// The MySQL family's capabilities, as the MySQL server's own code answers them (issue #57).
+/// [`crate::source::Flavor::detect`] asks each flavor's module for its own answers, so no server
+/// name reaches a behaviour branch; a difference Percona starts is a `caps` here that stops
+/// forwarding, the same rule [`crate::source::percona::is_this`] follows for the product name.
+/// Every value below is what this server does with its binlog today, so a flag names a branch the
+/// engine already takes; its `false` arm is what a source that does not do it answers, never what
+/// this one does.
+pub(crate) fn caps() -> SourceCaps {
+    SourceCaps {
+        // MariaDB's prepared-statement cache is the only one that answers from the old plan
+        // after a DDL; this family's reads may come from the cache.
+        fresh_snapshot: false,
+        // `CAST(? AS JSON)` is a parameter cast this family accepts.
+        json_cast: true,
+        // `GENERATION_EXPRESSION` comes back string-escaped, not as the plain SQL MariaDB prints.
+        sql_generation_expressions: false,
+        // Binlog files are purged, so a cursor the server no longer has is an expected event.
+        cursor_purgeable: true,
+        // `binlog_row_image=FULL` is what [`preflight`] demands of a source, and FULL is what the
+        // reader measures: both images of an UPDATE carry every column the event names.
+        old_image: true,
+        // InnoDB applies a cascade in the storage engine and writes no rows for the parent, so
+        // the parent's change has to be traced from the child's (issue #321's cascade cache).
+        cascades_logged: false,
+        // `TRUNCATE TABLE` is DDL: it arrives as a QUERY event like every other statement
+        // ([`classify_query`]), where the engine finds the emptied table.
+        truncate_logged: true,
+        // Every DDL is a QUERY event in the binlog, so a layout is reconciled at the statement.
+        ddl_in_stream: true,
+        // XA transactions are logged prepared, and an unresolved one holds the saved position
+        // back ([`xa_prepare_event`] names the event that opens it).
+        two_phase: true,
+        // A generated column of a FULL image is not to be trusted as the image's own: the
+        // releases [`crate::source::MEASURED_BASE_ONLY`] measures leave them out, and the reader
+        // reads such an image through its map.
+        generated_in_image: false,
+        // Set by the connect probe, never here.
+        gtid: false,
+    }
+}
+
 /// The MySQL family's answer to `Flavor::snapshot_position_is_watermark`: `false`. What its
 /// `binlog_snapshot_%` status variables report is the raw binlog write position, and events are
 /// written before the transaction commits, so the position has already passed transactions still

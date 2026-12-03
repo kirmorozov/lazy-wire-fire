@@ -31,6 +31,11 @@ pub(crate) fn is_this(version_comment: &str) -> bool {
     version_comment.to_ascii_lowercase().contains("percona")
 }
 
+/// Percona Server's capabilities: MySQL's line for line, through the same forwarding rule as
+/// every other answer in this file (it runs the MySQL server's code), so the six flags of #57 are
+/// MySQL's answers. A Percona-only difference is a `caps` here that stops forwarding.
+pub(crate) use crate::source::mysql::caps;
+
 /// Percona Server's answer to `Flavor::snapshot_position_is_watermark`: MySQL's, `false` — and
 /// this is the flavor the question was asked for, because unlike Oracle Community it *does* report
 /// a pair. Measured on Percona Server 8.4 with GTIDs off (`tmp/out/lvs-skips/h3/probe2/`): with a

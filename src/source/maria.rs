@@ -196,46 +196,17 @@ pub(crate) fn position_rule(header: BinlogEventHeader) -> Step {
     }
 }
 
-/// The MariaDB arm of [`crate::source::plan_refusal`] (issue #7): from MariaDB 11.4 on, the
-/// UPDATE and DELETE row images leave VIRTUAL generated columns out and the row reader finds
-/// columns by table position, so a REAL column positioned after a VIRTUAL one would be read
-/// from the wrong place: a plan that reads one is refused until #7 is fixed. The two cases
-/// the row images do carry are not refused: the VIRTUAL column itself (the planner treats it
-/// as an expression over real columns) and STORED columns (the server writes them into the
-/// images).
-pub(crate) fn plan_refusal(
-    version: &str,
-    table: &TableInfo,
-    referenced: &[bool],
-) -> Option<String> {
-    if !at_least_11_4(version) {
-        return None;
-    }
-    let first_virtual = table
-        .columns
-        .iter()
-        .position(|c| c.generated.as_ref().is_some_and(|g| !g.stored))?;
-    let read = (first_virtual + 1..table.columns.len()).find(|&i| {
-        table.columns[i].generated.is_none() && referenced.get(i).copied().unwrap_or(false)
-    })?;
-    Some(format!(
-        "view reads column `{}` of `{}`.`{}`, a real column after its VIRTUAL generated column `{}`, which MariaDB {version} leaves out of the row images (issue #7): the view is refused until #7 is fixed",
-        table.columns[read].name, table.schema, table.name, table.columns[first_virtual].name
-    ))
-}
-
-/// Whether a `VERSION()` string is MariaDB 11.4 or later (`11.4.2-MariaDB`, `10.11.14-MariaDB`;
-/// the `5.5.5-` replication prefix is skipped).
-fn at_least_11_4(version: &str) -> bool {
-    let v = version.strip_prefix("5.5.5-").unwrap_or(version);
-    let mut parts = v
-        .split(|c: char| !c.is_ascii_digit())
-        .filter(|s| !s.is_empty())
-        .map(|s| s.parse::<u32>().unwrap_or(0));
-    let major = parts.next().unwrap_or(0);
-    let minor = parts.next().unwrap_or(0);
-    (major, minor) >= (11, 4)
-}
+// Issue #7 is fixed: MariaDB >= 11.4 leaves VIRTUAL generated columns out of the UPDATE and
+// DELETE row images (and STORED ones too on the releases in [`crate::source::MEASURED_BASE_ONLY`]),
+// and this family used to find columns by table position, so a REAL column after a VIRTUAL one
+// was read from the wrong place and such plans were refused. They are not refused any more: the
+// row reader maps an image of any logged width by name ([`crate::binlog::ImageMap`], C-01), and
+// the planner inlines a VIRTUAL column to the exact CAST/CONVERT/COLLATE form of its declared
+// type (`crate::analyze::columns::virtual_conversion`), so the inlined expression and the value
+// the server itself reports agree. What is still refused is only what no image of any layout this
+// server logs can answer — named at the places that decide it: [`crate::exec::Dedup::map_refusal`]
+// (a cascade map keyed or valued on a column no layout carries) and
+// [`crate::accumulate::derive_refusal`] (a STORED column no image carries and no refresh computes).
 
 // ---- The catalog loader (F6): MariaDB's answer to the five `information_schema` reads. The
 // reads themselves are shared with `mysql.rs` (called into, never copied); MariaDB's own are
@@ -258,6 +229,46 @@ pub(crate) fn snapshot_position_is_watermark() -> bool {
 /// The position the source session's consistent snapshot includes: one transaction read at
 /// REPEATABLE READ, committed whatever the status read did. `fail_first`/`try_no` are the
 /// engine's snapshot-failure test hook (decision 4): a transient, non-connection failure.
+/// MariaDB's capabilities, as its own server code answers them (issue #57), stated here the way
+/// [`mysql::caps`] states the MySQL family's. Most answers are MySQL's — the same binlog layout,
+/// the same storage-engine behaviour for a cascade, the same DDL and `TRUNCATE` statements — and
+/// each one is repeated rather than read from there because it is this server's code that does
+/// it: an answer that stops being MySQL's changes this function alone.
+pub(crate) fn caps() -> SourceCaps {
+    SourceCaps {
+        // Its prepared-statement cache keeps answering from the old plan after a DDL, so a read
+        // is prepared for this execution instead.
+        fresh_snapshot: true,
+        // No JSON cast type to cast a parameter to.
+        json_cast: false,
+        // `GENERATION_EXPRESSION` comes back as the plain SQL it stands for.
+        sql_generation_expressions: true,
+        // Binlog files are purged here too.
+        cursor_purgeable: true,
+        // FULL is what its preflight demands, and a FULL UPDATE or DELETE image carries the
+        // whole old row (the generated columns of some releases aside, which is
+        // `generated_in_image`'s question, not this one).
+        old_image: true,
+        // Same storage engine, same answer: a cascade writes no rows for the parent.
+        cascades_logged: false,
+        // `TRUNCATE TABLE` is a DDL statement in its binlog as well.
+        truncate_logged: true,
+        // Every DDL is a QUERY event.
+        ddl_in_stream: true,
+        // Its binlog logs a transaction as prepared too: `Item::XaStart` comes from its GTID event
+        // flagged as a prepared XA (stream.rs's `MARIA_GTID` arm) and [`crate::source::mysql`]
+        // reads the `XA_PREPARE_LOG_EVENT` MariaDB writes for `XA PREPARE`, so an unresolved
+        // prepared transaction holds the saved position back here exactly as it does on MySQL.
+        two_phase: true,
+        // Its FULL images are not a guarantee for the table's generated columns: the releases
+        // [`crate::source::MEASURED_BASE_ONLY`] measures leave every one of them out, STORED
+        // included, and a VIRTUAL column is never in an image at all.
+        generated_in_image: false,
+        // Set by the connect probe, never here.
+        gtid: false,
+    }
+}
+
 /// The fence of the flavors whose `Flavor::snapshot_position_is_watermark` answers `true`
 /// (MariaDB, [`snapshot_position_is_watermark`] below); `Ok(None)`: the server reports no
 /// position, so it rules itself out (e.g. MySQL Community).
