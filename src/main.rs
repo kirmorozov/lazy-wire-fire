@@ -35,16 +35,21 @@ COMMON SETTINGS:
                          the standard OpenTelemetry declarative-configuration variable: the switch
                          and the whole config, in that one JSON file (traces over OTLP/gRPC today).
                          Unset = off. A path that is not an existing readable file = off, with one
-                         WARN and a normal start. No other OTEL_* variable is read: the file names
-                         the standard ones itself, through ${...} substitution —
+                         WARN naming the path, and a normal start. No other OTEL_* variable is
+                         read: the file names the standard ones itself, through ${...}
+                         substitution —
                            resource: { attributes_list: ${OTEL_RESOURCE_ATTRIBUTES} }
                            endpoint: ${OTEL_EXPORTER_OTLP_ENDPOINT:-http://localhost:4317}
                          so an operator carries service.name and service.instance.id the standard
                          way. The exported resource is the file's own attributes over the host's
                          defaults: no service.name in the file and the resource carries
                          lazy-wire-fire; a file that names one of its own wins. The spans are the
-                         binlog reader's (one per read batch and one per source transaction); the
-                         Prometheus /metrics endpoint is unchanged.
+                         binlog reader's — one per read batch and one per source transaction —
+                         under this host's own instrumentation scope:
+                         lazy-wire-fire.binlog.read_batch and lazy-wire-fire.binlog.transaction.
+                         A processor the file names is installed as a batch one, so a collector
+                         that is slow or down cannot hold up the binlog reader. The Prometheus
+                         /metrics endpoint is unchanged.
 
 Rules, triggers and targets are rows in lazy_wire_fire_rule, lazy_wire_fire_trigger and
 lazy_wire_fire_target (created on start). See README.md.

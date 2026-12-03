@@ -101,6 +101,7 @@ fn host<'a>(config_file: Option<&'a std::path::Path>) -> otel::Host<'a> {
         config_file,
         service_name: "lazy-wire-fire",
         service_version: "0.0.0-test",
+        scope: "lazy-wire-fire",
         source: Some("src-1"),
     }
 }
@@ -158,13 +159,13 @@ fn assert_off_is_free(why: &str, before_init: usize) {
     );
     // The `init` call the start makes for this reason, counted on its own: an off instance's whole
     // telemetry work at startup is this one call, and it must cost nothing at all.
+    // The per-entry half of the agreement is proved through `host()` too — the same helper the two
+    // other off tests use — so the three off reasons differ only in how the gate was answered, never
+    // in what `init` was handed. The scope is part of what a start hands `init` (lazyview #466: a
+    // host must name its own), so building one host here, once, is also what keeps that argument
+    // from drifting out of sync between the three cases.
     let ((), n) = count(|| {
-        black_box(otel::init(&otel::Host {
-            config_file: None,
-            service_name: "lazy-wire-fire",
-            service_version: "0.0.0-test",
-            source: Some("src-1"),
-        }));
+        black_box(otel::init(&host(None)));
     });
     assert_eq!(
         n, 0,

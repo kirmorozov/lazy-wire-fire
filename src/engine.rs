@@ -2104,6 +2104,11 @@ pub async fn run(
         config_file: e.cfg.otel_config_file.as_deref(),
         service_name: "lazy-wire-fire",
         service_version: env!("CARGO_PKG_VERSION"),
+        // lazywf's own namespace (lazyview #466): the instrumentation scope of every span the copy
+        // opens and the prefix of its name, so a run exports `lazy-wire-fire.binlog.read_batch`
+        // and not a span named after the project the code was copied from. The `lazyview.*`
+        // attribute keys are the shared half of the vocabulary and stay as they are.
+        scope: "lazy-wire-fire",
         source: (!e.identity.is_empty()).then_some(e.identity.as_str()),
     });
     let r = e.stream(start, rx, &mut shutdown).await;
@@ -3546,12 +3551,12 @@ impl Engine {
                 if quiet && !self.in_txn {
                     self.caught_up = true;
                     // The read batch ends here: everything the reader had is read and handed to the
-                    // flush scheduler below, which is lazywf's "between two flushes" (the flush of a
-                    // rule runs as its own job, so the copy's call cannot sit in it). The vendored
-                    // reader opens one `lazyview.binlog.read_batch` span per batch and one
-                    // `lazyview.binlog.transaction` span per source transaction inside it, and ends
-                    // them on this call or when the reader is dropped — nothing here opens a span of
-                    // its own, and with telemetry off this is one relaxed load.
+                    // flush scheduler below, which is lazywf's "between two flushes" (the flush of
+                    // a rule runs as its own job, so the copy's call cannot sit in it). The vendored
+                    // reader opens one `lazy-wire-fire.binlog.read_batch` span per batch and one
+                    // `lazy-wire-fire.binlog.transaction` span per source transaction inside it, and
+                    // ends them on this call or when the reader is dropped — nothing here opens a
+                    // span of its own, and with telemetry off this is one relaxed load.
                     reader.end_read_batch();
                 }
                 if failed_at.as_ref().is_some_and(|p| self.boundary > *p) {

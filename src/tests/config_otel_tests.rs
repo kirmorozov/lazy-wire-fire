@@ -13,7 +13,8 @@ fn otel_config_file_gates_telemetry_and_never_fails_a_start() {
     let manifest = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     // The file the copy set carries is the fixture for "on": it exists, it is regular and
     // readable, and the copy's reader accepts it, so the gate says yes and `init` is handed it.
-    let real = manifest.join("deploy/helm/lazyview/files/otel-config.example.json");
+    // (It moved to `src/otel/testdata/` with lazyview #466, so the `src/otel/**` glob carries it.)
+    let real = manifest.join("src/otel/testdata/otel-config.example.json");
     let with = |v: &str| cfg(&[("LAZYWF_DSN", dsn), ("OTEL_CONFIG_FILE", v)]);
 
     assert_eq!(
