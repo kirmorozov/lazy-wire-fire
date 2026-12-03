@@ -1139,24 +1139,6 @@ impl Mock {
         self.state.lock().unwrap().deliveries.clone()
     }
 
-    /// Was this key carried by a request the mock answered 2xx in full? The one-key form of
-    /// [`Mock::keys_received`], for a loop that asks about a set of tens of thousands of keys many
-    /// times a second: [`Mock::keys_received`] rebuilds and re-sorts the whole record on every call,
-    /// which at 240 000 keys costs more than the round trip it is waiting for (measured: it held a
-    /// drain's own feed to 36 statements a second). The scan goes NEWEST FIRST because that is the
-    /// shape of the question: the key a waiting loop hopes to find has just arrived, and once the
-    /// record has a few thousand requests in it, scanning from the front turns a search that ends on
-    /// the first entry into a search over all of them.
-    pub fn has_key(&self, key: &str) -> bool {
-        self.state
-            .lock()
-            .unwrap()
-            .deliveries
-            .iter()
-            .rev()
-            .any(|(_, keys)| keys.contains(key))
-    }
-
     /// Exact delivery counts are *reported*, never asserted (dedupe/debounce are timing-
     /// sensitive by design); this is the reporting input.
     pub fn delivery_count(&self) -> usize {
@@ -1327,59 +1309,4 @@ where
 
 pub async fn sleep_ms(ms: u64) {
     tokio::time::sleep(Duration::from_millis(ms)).await;
-}
-
-/// Writes a backlog for the reader to catch up on: `batches` single `INSERT` statements of
-/// `rows_each` rows into `orders`, each issued on a connection of its own (`Db::exec`) and
-/// autocommitted, which makes each of them one source transaction. The ids written come back (the id is
-/// the key an action carries) so a test waits for exactly those, and `id_from` keeps one test's ids
-/// clear of another's. The caller stops the run before calling it and starts a new one after
-/// (`common::fault::Lazy::start` twice, the harness's restart path), so none of it is read as
-/// it is written and the whole backlog is already in the dump's socket when the reader comes back:
-/// every turn of the read loop's biased `select!` then finds an event ready, and the loop does not
-/// go quiet until the backlog is through. That is the state the otel e2e counts
-/// `lazyview.binlog.read_batch` spans in, because during such a drain the only thing that closes a
-/// batch is the engine starting a flush (the copy's contract: the batch is the unit a flush applies).
-///
-/// A stopped process, not a `SIGSTOP`ped one: a freeze of the length this write takes leaves the
-/// child waiting on a connection the server stopped answering, and the run then measures the
-/// injection instead of the reader (seen as a drain that stops mid-backlog, repeats one frozen
-/// `/status` snapshot, and logs nothing).
-///
-/// That one autocommitted statement is one source transaction is the server's rule, not this function's
-/// claim, and it was checked rather than assumed: with the console exporter (which prints every span the
-/// copies END, to the child's stdout) a run of this exact shape printed 247 `lazyview.binlog.transaction`
-/// spans — the 240 statements plus the run's own status-row transactions. The otel e2e counts the
-/// transaction spans its log holds against `batches`, and the batch spans against them.
-pub async fn write_backlog(db: &Db, batches: usize, rows_each: usize, id_from: i64) -> Vec<i64> {
-    assert!(
-        batches > 0 && rows_each > 0,
-        "a backlog with no rows tests nothing"
-    );
-    let mut ids = Vec::with_capacity(batches * rows_each);
-    for b in 0..batches {
-        let mut values = String::new();
-        for r in 0..rows_each {
-            let id = id_from + (b * rows_each + r) as i64;
-            ids.push(id);
-            if !values.is_empty() {
-                values.push(',');
-            }
-            values.push_str(&format!("({id}, 7, 'new', 1)"));
-        }
-        db.exec(&format!("INSERT INTO orders VALUES {values}"))
-            .await;
-    }
-    ids
-}
-
-/// One statement on a connection the CALLER holds, for a test that keeps the source fed while it
-/// waits (the otel drain test): a feed of these is a feed of transactions — the server makes one
-/// autocommitted statement one source transaction whatever connection it arrives on — and the
-/// connection of [`Db::exec`] would put the harness's own connection churn on a shared server for
-/// every row of a feed that runs for minutes.
-pub async fn exec_on(c: &mut Conn, sql: &str) {
-    c.query_drop(sql)
-        .await
-        .unwrap_or_else(|e| panic!("{sql}: {e}"));
 }

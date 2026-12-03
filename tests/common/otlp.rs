@@ -27,11 +27,6 @@ use tokio::task::JoinHandle;
 /// exporter pointed at the wrong service is a test that sees nothing, and the test says so.
 pub const TRACE_EXPORT_PATH: &str = "/opentelemetry.proto.collector.trace.v1.TraceService/Export";
 
-/// The h2 flow-control windows this collector advertises, per stream and for the connection. h2's own
-/// default is 65 535 for both, which is smaller than one full OTLP batch, so a batch that size cannot
-/// get through a default server at all (see `accept_loop`).
-const WINDOW: u32 = 16 * 1024 * 1024;
-
 #[derive(Default)]
 struct Seen {
     /// Every request body, concatenated: the OTLP messages as they arrived.
@@ -40,11 +35,6 @@ struct Seen {
     paths: Vec<String>,
     /// The request headers of the most recent call (lower-cased names).
     headers: Vec<(String, String)>,
-    /// One line per call, as it ended: the bytes it took and how. An exporter that is told "stream no
-    /// longer needed" DROPS that batch (`spans are dropped and the pipeline is unaffected`, the copies'
-    /// own rate-limited WARN), so a test that counts spans has to know whether a call was answered or
-    /// abandoned — a missing span is otherwise indistinguishable from a span the product never ended.
-    log: Vec<String>,
 }
 
 /// The collector: [`start`] gives one that is listening, [`Collector::endpoint`] the URL to put in
@@ -110,22 +100,9 @@ impl Collector {
         String::from_utf8_lossy(&g.bodies).into_owned()
     }
 
-    /// One line per call, as it ended (newest last).
-    pub fn log(&self) -> Vec<String> {
-        self.seen.lock().expect("the collector's state").log.clone()
-    }
-
     pub fn stop(self) {
         self.accept.abort();
     }
-}
-
-/// One line for [`Seen::log`], from the call that just ended.
-fn note(seen: &Arc<Mutex<Seen>>, call: usize, path: &str, bytes: usize, how: &str) {
-    seen.lock()
-        .expect("the collector's state")
-        .log
-        .push(format!("call {call} {path}: {bytes} byte(s), {how}"));
 }
 
 async fn accept_loop(listener: TcpListener, seen: Arc<Mutex<Seen>>, calls: Arc<AtomicUsize>) {
@@ -138,19 +115,7 @@ async fn accept_loop(listener: TcpListener, seen: Arc<Mutex<Seen>>, calls: Arc<A
         let seen = seen.clone();
         let calls = calls.clone();
         tokio::spawn(async move {
-            // The windows matter. h2's defaults are 65 535 bytes for a stream and for the connection,
-            // and an exporter that is asked to send a whole batch — `max_export_batch_size` 512 spans is
-            // well past 64 KiB of protobuf — fills the window, stops, and is reset by its own timeout:
-            // seen as `65535 byte(s), the body stream failed: … BrokenPipe` in this collector's log and
-            // `stream error received: stream no longer needed` in the exporter's, and the SDK's answer to
-            // either is to DROP the batch it was exporting (`spans are dropped and the pipeline is
-            // unaffected`, the copies' rate-limited WARN). A collector that cannot take a full batch is a
-            // test that quietly measures nothing, so the windows here are wide.
-            let mut builder = h2::server::Builder::new();
-            builder
-                .initial_window_size(WINDOW)
-                .initial_connection_window_size(WINDOW);
-            let mut conn = match builder.handshake(io).await {
+            let mut conn = match h2::server::handshake(io).await {
                 Ok(c) => c,
                 Err(_) => return,
             };
@@ -171,8 +136,7 @@ async fn accept_loop(listener: TcpListener, seen: Arc<Mutex<Seen>>, calls: Arc<A
     }
 }
 
-/// One export call: keep what it carried, answer the way a collector does, and say in [`Seen::log`]
-/// how it ended.
+/// One export call: keep what it carried, answer the way a collector does.
 async fn serve(
     req: http::Request<h2::RecvStream>,
     mut respond: h2::server::SendResponse<Bytes>,
@@ -190,10 +154,10 @@ async fn serve(
             )
         })
         .collect();
-    let call = calls.fetch_add(1, Ordering::Relaxed) + 1;
+    calls.fetch_add(1, Ordering::Relaxed);
     {
         let mut g = seen.lock().expect("the collector's state");
-        g.paths.push(path.clone());
+        g.paths.push(path);
         g.headers = headers;
     }
 
@@ -205,39 +169,16 @@ async fn serve(
         "content-type",
         http::HeaderValue::from_static("application/grpc+proto"),
     );
-    let mut send = match respond.send_response(head, false) {
-        Ok(s) => s,
-        Err(e) => {
-            note(
-                &seen,
-                call,
-                &path,
-                0,
-                &format!("the answer's headers were refused: {e:#}"),
-            );
-            return Ok(());
-        }
-    };
+    let mut send = respond.send_response(head, false)?;
 
     // The body may come in pieces; every byte of it is the OTLP message the test reads back.
     let mut body = req.into_body();
-    let mut got = 0usize;
-    let mut how = "end of stream";
     loop {
         let next = tokio::time::timeout(Duration::from_secs(30), body.data()).await;
         match next {
-            Err(_) => {
-                how = "no body data for 30 s (the exporter gave up on this call)";
-                break;
-            }
-            Ok(None) => break,
-            Ok(Some(Err(e))) => {
-                how = "the body stream failed";
-                note(&seen, call, &path, got, &format!("{how}: {e:?}"));
-                return Ok(());
-            }
+            Err(_) => return Ok(()),
+            Ok(None) | Ok(Some(Err(_))) => break,
             Ok(Some(Ok(d))) => {
-                got += d.len();
                 seen.lock()
                     .expect("the collector's state")
                     .bodies
@@ -247,20 +188,10 @@ async fn serve(
     }
 
     // The answer: an empty `ExportTraceServiceResponse` in one gRPC frame (compressed flag 0, a
-    // 4-byte length of 0), then the status trailer the client is waiting for. A failure here is the
-    // collector's own — the client is gone, so whatever it sent is a batch the SDK is about to drop.
-    let answered = async {
-        send.send_data(Bytes::from_static(&[0u8; 5]), false)?;
-        let mut trailers = HeaderMap::new();
-        trailers.insert("grpc-status", http::HeaderValue::from_static("0"));
-        send.send_trailers(trailers)?;
-        anyhow::Ok(())
-    }
-    .await;
-    let how = match answered {
-        Ok(()) => how.to_string(),
-        Err(e) => format!("{how}, and the answer failed: {e:#}"),
-    };
-    note(&seen, call, &path, got, &how);
+    // 4-byte length of 0), then the status trailer the client is waiting for.
+    send.send_data(Bytes::from_static(&[0u8; 5]), false)?;
+    let mut trailers = HeaderMap::new();
+    trailers.insert("grpc-status", http::HeaderValue::from_static("0"));
+    send.send_trailers(trailers)?;
     Ok(())
 }
