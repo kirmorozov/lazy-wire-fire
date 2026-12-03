@@ -20399,18 +20399,18 @@ fn log_tail(text: &str, n: usize) -> String {
 ///   `batch_max_keys`, so 48 000 rows cost their rows-per-thousand actions and not one per row.
 ///
 /// What the closes that have nothing to do with a flush can account for, measured: a trickle. The
-/// negative control is this same test with the flush-time close taken out of `src/engine.rs` — one block
-/// of the read loop, a source edit that is never committed; `dbg-negative-control.sh` in this test's
-/// evidence directory builds it into a PRIVATE target dir, so the child binary every other worktree's
-/// e2e spawns keeps the source it already had. Same backlog, same feed, the same 1 198 flushes to action
-/// every row: its log held **20** `read_batch` spans while the run was up, where the product holds
-/// 1 140 to 1 205 over ten runs on MySQL 8.4 and 797 to 1 165 over ten on MariaDB 10.11. So the quiet
-/// branch does fire on its own — between the feed's rows the dump does empty now and then — and any
-/// absolute floor of a few dozen would be a smoke test that passes with the mechanism removed. What
-/// separates the two shapes is the closes PER FLUSH: 0.955 to 0.989 on MySQL, 0.725 to 0.975 on MariaDB,
-/// 0.017 to 0.031 without the close. An eighth is the line, four times above the worst measured absence
-/// and five times below the worst measured presence. `src/tests/engine_schedule_batch_tests.rs` pins the
-/// other side of it: that `schedule` really reports the flush it started.
+/// negative control is this same test with the flush-time `end_read_batch` call taken out of the
+/// engine's read loop — one block of it, a source edit that is never committed, built into a target dir
+/// of its own so the child binary every other worktree's e2e spawns keeps the source it already had.
+/// Same backlog, same feed, the same ~1 200 flushes to action every row: its log held **20** `read_batch`
+/// spans while the run was up (38 in an earlier run), where the product holds 939 to 1 219 over 22 runs
+/// on MySQL 8.4 and 797 to 1 165 over 22 on MariaDB 10.11. So the quiet branch does fire on its own —
+/// between the feed's rows the dump does empty now and then — and any absolute floor of a few dozen would
+/// be a smoke test that passes with the mechanism removed. What separates the two shapes is the closes PER
+/// FLUSH: 0.78 to 1.00 on MySQL, 0.72 to 0.98 on MariaDB, 0.017 to 0.031 without the close. An eighth
+/// is the line, four times above the worst measured absence and five times below the worst measured
+/// presence. `src/tests/engine_schedule_batch_tests.rs` pins the other side of it: that `schedule` really
+/// reports the flush it started.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn catching_up_on_a_backlog_ends_a_read_batch_at_every_flush() {
     let root = need_db!();
@@ -20697,20 +20697,20 @@ async fn catching_up_on_a_backlog_ends_a_read_batch_at_every_flush() {
     );
     // More than a handful of batches closed WHILE THE RUN WAS DRAINING, and closed by the flush and not
     // by the reader going quiet. This is the assertion the review change is about, and its line is
-    // measured, not argued. The negative control takes the flush-time close out of `src/engine.rs` —
-    // this test with that one block of the read loop removed, a source edit that is never committed;
-    // `dbg-negative-control.sh` in this test's evidence directory builds it into a PRIVATE target dir,
-    // so the child binary every other worktree's e2e spawns is never touched. Same backlog, same feed,
-    // the same 1 198 flushes to action every row, and the child's log holds **20** `read_batch` spans
-    // while the run is up (38 in an earlier run): the quiet branch is real and contributes a trickle of
-    // its own, so an absolute floor of a few dozen would be a smoke test that passes with the mechanism
-    // REMOVED — the first version of this assertion, `mid_batches >= 10`, did exactly that.
+    // measured, not argued. The negative control is this test with the flush-time `end_read_batch` call
+    // removed from the engine's read loop — one block of it, a source edit that is never committed, built
+    // into a target dir of its own so the child binary every other worktree's e2e spawns is never touched.
+    // Same backlog, same feed, the same 1 198 flushes to action every row, and the child's log holds
+    // **20** `read_batch` spans while the run is up (38 in an earlier run): the quiet branch is real and
+    // contributes a trickle of its own, so an absolute floor of a few dozen would be a smoke test that
+    // passes with the mechanism REMOVED — the first version of this assertion, `mid_batches >= 10`, did
+    // exactly that.
     //
-    // What separates the two shapes is the count PER FLUSH of the drain, measured over ten runs on each
-    // of the suite's own servers (tmp/out/lwf-worker-resync-9bfb/backlog-*.log):
+    // What separates the two shapes is the count PER FLUSH of the drain, measured over 22 runs on each of
+    // the suite's own servers:
     //
-    //   MySQL 8.4.13   1 140 … 1 205 closed batches over 1 194 … 1 219 flushes   0.955 … 0.989
-    //   MariaDB 10.11    797 … 1 165 closed batches over 1 085 … 1 195 flushes   0.725 … 0.975
+    //   MySQL 8.4.13     939 … 1 219 closed batches over 1 194 … 1 224 flushes   0.784 … 0.998
+    //   MariaDB 10.11    797 … 1 165 closed batches over 1 085 … 1 195 flushes   0.717 … 0.975
     //   control           20   …    38 closed batches over 1 198 … 1 221 flushes  0.017 … 0.031
     //
     // An eighth of the drain's flushes is the line: four times above the worst measured absence, five
@@ -20725,9 +20725,10 @@ async fn catching_up_on_a_backlog_ends_a_read_batch_at_every_flush() {
         "the backlog was {BACKLOG_TXS} transactions of {BACKLOG_ROWS} rows, the feed added {fed} \
          transactions of one row, and it took {actions} flushes {drained:?} to action every row of it \
          while the child's log came to hold {mid_batches} read_batch span(s): one closed batch per \
-         {:.2} flushes. The negative control (the flush-time close of `src/engine.rs` taken out, same \
-         write and same feed) measures 0.02, and ten runs on each server measure 0.96 to 0.99 on MySQL \
-         8.4 and 0.73 to 0.98 on MariaDB 10.11: a batch has to end when the engine starts a flush over \
+         {:.2} flushes. The negative control (the flush-time `end_read_batch` of the engine's read \
+         loop taken out, same write and same feed) measures 0.02, and 22 runs on each server measure \
+         0.78 to 1.00 on MySQL 8.4 and 0.72 to 0.98 on MariaDB 10.11: a batch has to end when the \
+         engine starts a flush over \
          it (the copy's `end_read_batch` contract), not only when the reader goes quiet — and the quiet \
          branch on its own is the 0.02, not the 0.9",
         mid_batches as f64 / actions.max(1) as f64
