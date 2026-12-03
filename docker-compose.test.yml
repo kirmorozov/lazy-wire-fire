@@ -385,9 +385,8 @@ services:
     ports: ["127.0.0.1:34118:3306"]
     healthcheck: { test: ["CMD", "healthcheck.sh", "--connect", "--innodb_initialized"], interval: 2s, retries: 200 }
 
-  # Held at 12.3.3: 12.3.4 waits for the same generated-column probe fix (full row images again).
   mariadb123:
-    image: mariadb:12.3.3
+    image: mariadb:12.3.4
     network_mode: bridge
     profiles: ["matrix"]
     command: ["--server-id=1", "--log-bin=mysql-bin", "--binlog-format=ROW", "--binlog-row-image=FULL",
