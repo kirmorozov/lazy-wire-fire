@@ -1990,6 +1990,108 @@ it answers only to a request whose `Authorization: Bearer <token>` header matche
 compare, 401 with `WWW-Authenticate: Bearer` otherwise, the index open either way), and unset it
 answers anyone, as it always did. Neither listener has **TLS**: expose them internally.
 
+### Telemetry
+
+Tracing is opt-in and has **one switch**: the standard OpenTelemetry `OTEL_CONFIG_FILE`.
+Unset is off, and off is free. A value naming an existing readable regular file turns
+tracing on, and that **one file is the whole configuration** — an OpenTelemetry
+declarative-configuration file, read by the vendored telemetry module (`src/otel.rs`,
+`src/otel/`: lazyview's bytes, unmodified). Anything the file wants from the environment
+it names itself, through its own `${…}` substitution, which is how an operator carries
+`service.name` and `service.instance.id` the standard way. There is no `LAZYWF_*`
+telemetry setting, and this tool reads no other `OTEL_*` name at all. `lazywf --help`
+prints the same rule.
+
+| `OTEL_CONFIG_FILE` | telemetry | what the log says |
+|---|---|---|
+| unset, empty, or whitespace only | off | nothing: unset is the documented default, not a mistake |
+| the path of an existing readable regular file | on, built from that file | nothing: a start that turns tracing on has nothing to report |
+| anything else — a missing path, a directory, a file the account cannot read | off | one `WARN` naming the variable and the path: `OpenTelemetry: OTEL_CONFIG_FILE=<path> cannot be read (<os error>); telemetry stays off`, or `… is not a regular file; telemetry stays off` |
+
+Telemetry must never stop a pipeline, so each of those off answers, and every problem
+**inside** a file, is one `WARN` and a normal start — never a failed start, never a panic:
+the text is not JSON, the `file_format` is not a `1.x` version, the file asks for
+something this build cannot carry. A typo in a path costs spans, not the run. `"disabled":
+true` at the top of the file is off as well, and says nothing: that one the operator asked
+for, in the file they pointed us at.
+
+**What is traced** is the binlog reader: two spans, and nothing else, because the tool
+opens no span of its own anywhere.
+
+| span | one of | attributes |
+|---|---|---|
+| `lazyview.binlog.read_batch` | the events read between two flushes | `lazyview.source.position` (where the batch opened), `lazyview.source.flavor` |
+| `lazyview.binlog.transaction` | one source transaction, a child of the batch it was read in | `lazyview.source.position` (where it opened, then, at its end, where replay would restart), `lazyview.events`, `lazyview.rows`, and `lazyview.source.gtid` where the transaction carried one |
+
+A read batch ends when the dump has nothing left to send **and when a flush starts** while
+the engine is outside a transaction — so catching up on a backlog closes a batch at every
+flush instead of hanging hundreds of transactions under one parent that never ends.
+Dropping the reader ends what is open; a heartbeat, or an event carrying nothing the
+reader reads, opens no span and joins no count. Both names and the instrumentation scope
+carry lazyview's prefix, because the reader and its spans are vendored bytes rather than
+this tool's ([the copy set](../README.md#development)). An attribute is a name, a count or
+a coordinate: **no key value, payload, statement or DSN reaches a span**, and the one way
+a span records a failure (`Span::fail`) takes a `&'static str` class name rather than an
+error's text, so nothing of the sort can arrive that way either. With telemetry off, each
+of these calls is one relaxed atomic load and no allocation, counted by a suite of its own
+(`tests/otel_off_free.rs`, which CI runs as its own step with no server and no DSN).
+
+**Traces only, over OTLP/gRPC.** `meter_provider` and `logger_provider` are read, named in
+one `WARN` and ignored, and a section outside the model is named once and ignored rather
+than refusing the start. Metrics stay where they are: the `GET /metrics` endpoint above is
+untouched by any of this. Of the exporters the model names, this build carries `otlp_grpc`
+and `console`; a file asking for `otlp_http` (or `"protocol": "http"`) is refused with the
+one `WARN` and traces stay off, as are the TLS options `certificate`, `client_key` and
+`client_certificate` — terminate TLS at the collector, or export to a local endpoint with
+`insecure: true`. The file's `headers` are sent, as gRPC request metadata, and a pair this
+transport cannot carry is named once and never with its value. `console` prints each span
+on stdout, which is how to see spans with no collector at all. `tracer_provider.sampler`
+defaults to `always_on`; `{"trace_id_ratio_based": {"ratio": 0.05}}` and `parent_based`
+are read, and a sampler this build does not have costs one `WARN` and the SDK's own
+default, not the run.
+
+**Name `batch`, not `simple`.** A batch processor hands each finished span to a queue and
+exports on its own thread, where a failed export costs one batch. A `simple` one exports
+on the thread that **ended** the span — here, the reader's own task — and on a busy rule
+that is how a run stops making progress. lazyview's own module has the change open that
+turns a `simple` section into a batch with a `WARN`; until that copy lands here, `batch`
+is the only processor to name. Every batch knob the file gives, and every one it leaves
+out (at the specification's defaults), is passed to the SDK explicitly, so the flat
+`OTEL_BSP_*` names change nothing — with one exception the log states once: this SDK build
+cannot set `batch.export_timeout`, so that one knob stays the SDK's own door
+(`OTEL_BSP_MAX_EXPORT_TIMEOUT`, the specification's 30 s unless the environment says
+otherwise).
+
+The shape is the specification's, and the example that travels with the copies shows it:
+`deploy/helm/lazyview/files/otel-config.example.json` — `file_format` `1.2`, a `resource`
+section, `propagator`, and a `tracer_provider` with one batch `otlp_grpc` processor.
+`${NAME}`, `${env:NAME}` and `${NAME:-default}` substitute there and nowhere else (`$$`
+for a literal `$`, an unset name with no default becoming empty); `file_format` is
+required and must name a `1.x` model. That example is also how to carry the standard
+resource names, as `"attributes_list": "${OTEL_RESOURCE_ATTRIBUTES}"`: the SDK's own
+environment detector is deliberately not installed here, so those names reach the resource
+only through the file's substitution. `propagator` is validated — `tracecontext` and
+`baggage` are the names this build knows, another is skipped with a `WARN`, and
+`tracecontext` stays whatever the file says, because the shared-core seam carries a
+transaction's parent through it inside the process. No request lazywf makes today carries
+a `traceparent`.
+
+**Until the next lazyview re-sync, no resource attribute reaches a collector.** What the
+file's `resource` section says, what `attributes_list` brings in, and the defaults
+installed under them — `service.name`, `service.version`, the source's server identity
+(`lazyview.source.server`), `telemetry.sdk.*` — are all read and put on the provider, but
+the exporter wrapper in front of the OTLP exporter never receives them, so the spans and
+their attributes arrive while the attribution does not. Until then, group a dashboard on
+the spans' own attributes rather than on a service name.
+
+An unreachable collector is never an incident of its own. Failed exports are counted and
+reach the log as at most one `WARN` a minute — `OpenTelemetry export failed: <reason>;
+spans are dropped and the pipeline is unaffected (next such WARN in 60s)` — the spans of
+the export that failed go with it, no series appears on `/metrics`, and the exit path
+gives the last flush **3 s**, so a collector that has gone cannot hold a stop open. The
+absence of telemetry is therefore not itself a signal to alert on; the delivery signals in
+the table above are.
+
 ## Security
 
 Templates are not escaped for you (there is no context the tool could know), so **values from

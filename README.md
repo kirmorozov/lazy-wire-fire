@@ -148,6 +148,7 @@ Environment variables:
 | `LAZYWF_HEALTH_ADDR` | `127.0.0.1:8081` | `/livez`, `/readyz`, `/status`; `off` disables |
 | `LAZYWF_HEALTH_TOKEN` (or `LAZYWF_HEALTH_TOKEN_FILE`) | — | the one token for both listeners: when set, `/status` on the health listener and `GET /metrics` on the metrics one answer only to `Authorization: Bearer <token>` (compared in constant time), a miss being 401 with `WWW-Authenticate: Bearer`; `_FILE` holds the **path** of a file whose trimmed contents are the token, so both set at once, an unreadable file, and a file with no token in it are startup errors naming the variable and never the value; unlike a target's `vars`, the value is literal and the path plain — no `env://` / `file://` grammar. Unset or blank leaves both endpoints open, as before. `/livez`, `/readyz`, the two index pages and `lazywf healthcheck` never ask for it, so container health never needs it. It replaces `LAZYWF_STATUS_TOKEN`, which is not read at all ([Upgrading to 0.3.0](#upgrading-to-030)) |
 | `LAZYWF_METRICS_ADDR` | — (off) | `host:port` to serve Prometheus `GET /metrics` on its own listener (separate from the health one); unset or `off`: off entirely, malformed: startup error; `LAZYWF_HEALTH_TOKEN` gates it the way it gates `/status`, and neither listener has TLS — expose them internally ([Prometheus metrics](docs/reference.md#prometheus-metrics)) |
+| `OTEL_CONFIG_FILE` | — (off) | the standard OpenTelemetry declarative-configuration variable, and the **only** telemetry setting: there is no `LAZYWF_*` name for it and no other `OTEL_*` variable is read. Unset or blank: off, silently; a path that is not an existing readable regular file: off with one WARN naming the variable and the path, and a normal start; a file: the whole config, and the standard `OTEL_*` names reach it only through its own `${…}` substitution. Traces only, over OTLP/gRPC: the binlog reader's spans (one per read batch, one per source transaction). `GET /metrics` above is untouched by any of it ([Telemetry](docs/reference.md#telemetry)) |
 | `LAZYWF_HEARTBEAT_MS` | `5000` | binlog heartbeat (a silent connection is dropped after 3×) |
 | `LAZYWF_VISIBILITY_DELAY_MS` | `20` | the last-resort visibility fence, when GTIDs, a consistent-snapshot position and the commit fence are all unavailable ([server setup](docs/server-setup.md#binlog-settings)) |
 | `LAZYWF_POOL_SIZE` | `16` | query connections (selects run concurrently) |
@@ -400,10 +401,11 @@ no migration, is the contract in [docs/compatibility.md](docs/compatibility.md).
 
 ## Supported servers
 
-Every vendor-supported LTS line at its latest build, each product's current GA, and the lines
-Amazon RDS / Aurora still run after their community end of life. The whole integration suite runs
-on each, one CI runner per server, and every tier blocks `edge` and releases. Builds are pinned
-exactly in [docker-compose.test.yml](docker-compose.test.yml).
+Every vendor-supported LTS line at its latest build, each product's current GA, the lines Amazon
+RDS / Aurora still run after their community end of life, and the newest MariaDB pre-release.
+The whole integration suite runs on each, one CI runner per server; every tier but `pre-release`
+blocks `edge` and releases. Builds are pinned exactly in
+[docker-compose.test.yml](docker-compose.test.yml) (the pre-release by digest).
 
 | product | line | tested build | tier | vendor support ends (as of 2026-10-25) |
 |---|---|---|---|---|
@@ -415,10 +417,13 @@ exactly in [docker-compose.test.yml](docker-compose.test.yml).
 | Percona Server | 9.7 LTS | 9.7.2-3 | LTS, blocking | end of life 2034-04-21 (its table also lists 2031-04-21 under "extended support") |
 | MariaDB | 10.6 | 10.6.28 (final) | AWS-only (RDS), blocking until 2026-12-31 | community: 2026-07-06; RDS standard support: 2026-12-31 |
 | MariaDB | 10.11 LTS | 10.11.20 | LTS, blocking | 2028-02-16 |
-| MariaDB | 11.4 LTS | 11.4.13 | LTS, blocking | 2029-05-29 |
-| MariaDB | 11.8 LTS | 11.8.9 | LTS, blocking | 2028-06-04 |
-| MariaDB | 12.3 LTS | 12.3.3 | LTS, blocking | 2029-06-12 |
+| MariaDB | 11.4 LTS | 11.4.14 | LTS, blocking | 2029-05-29 |
+| MariaDB | 11.4 (short row images) | 11.4.13 | LTS, blocking | 2029-05-29 |
+| MariaDB | 11.8 LTS | 11.8.10 | LTS, blocking | 2028-06-04 |
+| MariaDB | 12.3 LTS | 12.3.3 (held: its [compose note](docker-compose.test.yml) says 12.3.4 waits for the same generated-column probe fix) | LTS, blocking | 2029-06-12 |
 | MariaDB | 13.0 rolling | 13.0.2 | GA, blocking | Q4 2026 |
+| MariaDB | 13.1 | 13.1.2 | GA, blocking | Q1 2027 (policy page) |
+| MariaDB | 13.2 | 13.2.1-rc | pre-release, advisory | pre-release; GA date unknown |
 
 Also supported: Amazon RDS for MySQL and MariaDB, and Aurora MySQL, on the lines above; setup in [docs/server-setup.md](docs/server-setup.md#amazon-rds-and-aurora).
 AWS offers only some of them: RDS for MySQL 8.4 and 8.0, RDS for MariaDB 10.6 to 12.3, Aurora
@@ -430,8 +435,10 @@ MySQL 3 (8.0) and 8.4. Lifecycle pages: [MySQL](https://dev.mysql.com/doc/en/mys
 [Aurora MySQL](https://docs.aws.amazon.com/AmazonRDS/latest/AuroraMySQLReleaseNotes/AuroraMySQL.release-calendars.html).
 
 MySQL and Percona publish no pre-release in a registry (MySQL early access ships as downloads
-only), so they have no advisory job. An advisory job that fails shows as a warning in the run and
-its summary, and blocks nothing. MySQL and Percona run with GTIDs on, except MySQL 8.0: off, as in
+only), so they have no advisory job. The advisory line is MariaDB's newest pre-release, which
+`make test-prerelease` runs locally as the same run `make test-matrix` is
+([Development](#development)). An advisory job that fails shows as a warning in the run and its
+summary, and blocks nothing. MySQL and Percona run with GTIDs on, except MySQL 8.0: off, as in
 RDS for MySQL's default parameter group, so it also tests the commit fence.
 On a MySQL-family server without GTIDs (Oracle MySQL and Percona Server) the visibility fence is
 the commit fence — one write to lazywf's own table, exact when commits are in binlog order, with a
@@ -454,6 +461,17 @@ value. Measured on 2026-12-01: MariaDB 11.4.13, 11.8.9 and 12.3.3 omit those col
 too, so their images are complete and nothing is refused. Nothing is refused at load any more, and a
 `STORED` column is left out like a `VIRTUAL` one where they are omitted, so a rule cannot key on it
 there either ([reference → Triggers](docs/reference.md#triggers)).
+
+The 11.4 line runs twice, deliberately: once at the current patch, whose images are complete, and
+once pinned at **11.4.13** — the last 11.4 patch that leaves that projection out, so the per-row
+path above stays proven in CI rather than only on a build someone happens to keep. That pin is the
+line's purpose, not a version to age, and Dependabot cannot guard it: its patch proposals address
+the shared `mariadb` dependency name, which the full-image 11.4 line uses too. The guard is a
+canary instead: that one matrix entry sets `LAZYWF_TEST_EXPECT_SHORT_IMAGES=1`, and the suite then
+fails with `the line no longer writes short images and its pin was moved` the moment the pinned
+image writes full `UPDATE` images again — so a bump of that pin arrives red, by design
+([the compose note](docker-compose.test.yml), [Development](#development)).
+
 Dropped as end of life: Percona Server 8.0 (no RDS edition). MariaDB 10.6 leaves the matrix after
 2026-12-31.
 
@@ -498,6 +516,7 @@ make test-grpc                 # the grpc streaming suite alone (the kind's clie
 make servers                   # MySQL 8.4, MariaDB 10.11, Redis, Valkey, PostgreSQL, S3 (docker)
 make test-e2e                  # integration tests on MySQL 8.4; test-e2e-all: MySQL 8.4 and MariaDB 10.11, and on each the twelve unit tests that need a live server
 make test-matrix               # every other blocking line of "Supported servers", one at a time
+make test-prerelease           # the advisory pre-release line (MariaDB 13.2.1-rc, compose profile `prerelease`): `test-matrix` with that one server
 make test-e2e-search           # OpenSearch, Elasticsearch 7 and 8, one at a time
 make test-e2e-queues           # SQS, Kinesis, AMQP, Service Bus, RabbitMQ Streams, Pub/Sub, SMTP, Kafka, EventBridge and SNS against their emulators (the sqs, kinesis, amqp, pubsub, smtp, kafka, eventbridge and sns compose profiles; the servicebus flows ride the amqp profile's RabbitMQ, whose listener answers AMQP 1.0 too, and the rabbitmq-stream flows its stream plugin on port 5552)
 make test-e2e-pgsrc            # the pgoutput source tests (`pg_*`) against the opt-in `pgsrc` service: a PostgreSQL 17 with wal_level=logical, its own container (not started by `make servers`) — the engine cannot read a PostgreSQL source yet; CI's postgres-src job is advisory
@@ -529,10 +548,10 @@ Docker for the test servers.
 The compose project these targets bring up has fixed container names and fixed host ports, so it is
 one host's resource rather than a run's own: every target that brings it up or runs its tests
 against it — `servers`, `servers-down`, `test-e2e`, `test-e2e-all`, `test-e2e-search`,
-`test-e2e-queues`, `test-e2e-pgsrc`, `test-chaos`, `test-chaos-all`, `test-matrix`,
-`coverage-e2e`, `docker-e2e` — holds one **suite lock** for its whole body, `up`, tests and
-teardown alike, so two runs take turns instead of colliding on a port or recreating each other's
-containers. The lock is `tmp/out/lwf-heavy-suite.lock` of the main checkout
+`test-e2e-queues`, `test-e2e-pgsrc`, `test-chaos`, `test-chaos-all`, `test-matrix`
+(`test-prerelease` delegates to it), `coverage-e2e`, `docker-e2e` — holds one **suite lock** for its
+whole body, `up`, tests and teardown alike, so two runs take turns instead of colliding on a port or
+recreating each other's containers. The lock is `tmp/out/lwf-heavy-suite.lock` of the main checkout
 (`SUITE_LOCK=` moves it), which is why the worktrees of one repository queue behind each other;
 `make` prints what it is waiting for, and a caller that already holds the lock —
 `LWF_HEAVY_HELD=1`, or the file open on an inherited descriptor — is never made to wait for itself.
@@ -541,8 +560,9 @@ CI ([ci.yml](.github/workflows/ci.yml)) runs on every push and pull request, wee
 lint, unit tests (with the grpc streaming suite: `make test` runs `make test-grpc`), the integration
 suite on the default servers (Varnish included; the twelve unit tests that need a live server run
 there too, one run per server, so one that skipped fails CI), on every other server (one runner
-each), with the search engines, with the queue emulators (SQS, Kinesis, AMQP, Service Bus, RabbitMQ
-Streams, Pub/Sub, SMTP, Kafka (Redpanda), EventBridge (moto) and SNS (moto)), with the PostgreSQL
+each, the MariaDB pre-release advisory), with the search engines, with the queue emulators (SQS,
+Kinesis, AMQP, Service Bus, RabbitMQ Streams, Pub/Sub, SMTP, Kafka (Redpanda), EventBridge (moto)
+and SNS (moto)), with the PostgreSQL
 source tests (`make test-e2e-pgsrc` in the advisory `postgres-src` job: the pgoutput `pg_*` tests
 against a logical-decoding PostgreSQL 17 — the engine cannot read a PG source yet), and the image
 for both platforms. Two jobs run on narrower triggers: the `coverage (informational)` job (pull
@@ -570,12 +590,18 @@ servers' patch builds weekly.
 
 Every file `vendor/lazyview.lock` lists is an unmodified copy of
 [lazyview](https://github.com/kirmorozov/lazyview)'s, pinned in that lock and updated with
-`scripts/sync-lazyview.sh`. Four of its groups are used by the engine: the binlog reader
+`scripts/sync-lazyview.sh`. Five of its groups are used by the engine: the binlog reader
 (`src/binlog.rs`), the commit fence (`src/fence.rs`, used by `src/engine.rs`, `src/action.rs` and
 `src/main.rs`), the dedup core (`src/dedup/`: its `Buffer` is what the engine's per-rule flush
 buffer wraps, and its ids back the rule keys, which `src/keyspace.rs` maps from text onto the
-core's id spaces) and the integer key set (`src/intset.rs`, the set the core's integer spaces
-keep their numbers in); the core's tuple ids live on the copied tuple datum (`src/datum.rs`).
+core's id spaces), the integer key set (`src/intset.rs`, the set the core's integer spaces
+keep their numbers in) and the OpenTelemetry module (`src/otel.rs`, `src/otel/`), whose spans the
+reader opens and which reads nothing of this tool's itself: the host hands it the resolved
+`OTEL_CONFIG_FILE`, its service name and version, and the source's identity
+([Telemetry](docs/reference.md#telemetry)); the example declarative config
+(`deploy/helm/lazyview/files/otel-config.example.json`) travels in the same lock, because the
+copies' own tests read it as their fixture; the core's tuple ids live on the copied tuple datum
+(`src/datum.rs`).
 One is not used by the engine: the view planner (`src/analyze.rs`, `src/analyzer/`,
 `src/access.rs`, `src/catalog.rs`), which startup only asks to refuse lazywf's own tables as view
 sources (`analyze::set_reserved`, `src/engine.rs` and `src/main.rs`). The weekly `lazyview drift
