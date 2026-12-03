@@ -20273,6 +20273,487 @@ async fn otel_config_file_exports_the_binlog_spans_of_a_run() {
     collector.stop();
 }
 
+/// The shape of a run carrying real load, for the long-drain test: `batch` on **two** exporters —
+/// `console` and `otlp_grpc` — each with its own queue and worker thread, with the shipped
+/// `deploy/helm/lazyview/files/otel-config.example.json`'s values (a queue of 2 048, 512 per export)
+/// and a 1 s schedule so the ticks land inside the test.
+///
+/// `simple` is not usable at this load: `opentelemetry_sdk` 0.33's `SimpleSpanProcessor::on_end` ends
+/// a span by running `futures_executor::block_on(exporter.export(..))` ON THE CALLING TASK'S THREAD —
+/// a foreign executor driven from inside a tokio worker, on a future whose completion needs that
+/// worker's own reactor. A quiet run survives it (a test's dozen rows are few and the connection is
+/// warm); a run draining tens of thousands of rows has several tasks ending spans at once, and the
+/// read loop then stops mid-backlog with its health endpoint still answering. That is a finding about
+/// the copied `src/otel.rs`'s `install_processors`, reported rather than patched here. `batch` does
+/// not: its `on_end` only queues (`try_send`, drops when the queue is full).
+///
+/// The console processor is what the drain test COUNTS from and the OTLP one is the witness that the
+/// operator's path is exercised. The split is deliberate even though both are `batch`: the console
+/// worker's `export` is a `println!`, so a log line is a span the copies ENDED and nothing between the
+/// reader and the count can fail or block, while an OTLP count depends on the test's own gRPC server
+/// being able to take the bytes — which it could not, at first: with h2's default 65 535-byte windows
+/// a single 512-span batch never arrived (`65535 byte(s), … BrokenPipe` here, `stream error received:
+/// stream no longer needed` in the exporter's WARN), and the SDK does not requeue a batch whose export
+/// failed. `accept_loop` widened its windows and the collector now takes the run whole; the verdict is
+/// still read from the log, because a verdict should not rest on the reliability of the test's own
+/// transport. `tests/common/otlp.rs` says the same about itself.
+const OTEL_DRAIN_JSON: &str = r#"{
+  "file_format": "1.2",
+  "resource": { "attributes_list": "${OTEL_RESOURCE_ATTRIBUTES}" },
+  "propagator": ["tracecontext", "baggage"],
+  "tracer_provider": {
+    "sampler": "always_on",
+    "processors": [
+      { "batch": {
+          "schedule_delay": "1s",
+          "export_timeout": "30s",
+          "max_queue_size": 2048,
+          "max_export_batch_size": 512,
+          "exporter": { "console": {} } } },
+      { "batch": {
+          "schedule_delay": "1s",
+          "export_timeout": "30s",
+          "max_queue_size": 2048,
+          "max_export_batch_size": 512,
+          "exporter": { "otlp_grpc": {
+            "endpoint": "${OTEL_EXPORTER_OTLP_ENDPOINT:-http://localhost:4317}",
+            "timeout": "10s" } } } }
+    ],
+    "limits": { "attribute_count_limit": 128, "event_count_limit": 128, "link_count_limit": 128 }
+  }
+}"#;
+
+/// The console exporter's lines in a run's log: one `otel span name=<name> trace_id=… ` per span that
+/// processor EXPORTED, which for the console exporter is one per span it was ever handed — and a
+/// processor is handed a span only at its END (`Built::Console`'s `export` in `src/otel.rs` is a
+/// `println!` per span, so unlike a network exporter it cannot fail and drop the batch). Counting them
+/// is how the drain test counts closed spans without a protobuf decoder and without trusting a
+/// transport.
+fn console_spans(log: &str, name: &str) -> usize {
+    log.matches(&format!("otel span name={name}")).count()
+}
+
+/// The last `n` lines of a log, for a failure message that has to show what the run was doing.
+fn log_tail(text: &str, n: usize) -> String {
+    let lines: Vec<&str> = text.lines().collect();
+    lines[lines.len().saturating_sub(n)..].join("\n")
+}
+
+/// The other half of the copy's `end_read_batch` contract (`src/binlog/stream.rs`: the consumer ends
+/// the read batch **when it flushes**, because the batch is the unit a flush applies). The quiet
+/// branch of the read loop is not enough to keep it: that `select!` is biased and polls the reader
+/// before the wake timer, so while an event is always ready — a backlog being caught up, steady heavy
+/// writes — the loop never goes quiet, and one batch span would stay open across the whole catch-up
+/// with every transaction span of it born under a parent that has not ended. So [`Engine::schedule`]
+/// reports whether it started a flush, and the loop ends the batch when it did, outside a transaction.
+///
+/// The state that makes that visible is a run coming back to a backlog: lazywf is DOWN while 240
+/// autocommitted statements of 200 rows each are written — one source transaction apiece, the server's
+/// rule for a single statement on a connection of its own — and starts again to read all of them. That
+/// is a real stop and a real start (`Lazy::start` twice, the harness's restart path), not a `SIGSTOP`:
+/// a freeze of the length this write takes leaves the child waiting on a connection the server stopped
+/// answering, and what gets measured then is the injection, not the reader — observed as a run that
+/// stops mid-backlog, repeats one frozen `/status` snapshot for two minutes, and never logs a thing.
+///
+/// What is asserted is the count of CLOSED batch spans, and it is counted from the child's own log: the
+/// config (`OTEL_DRAIN_JSON`) puts the spans on TWO `batch` processors at once, `console` and
+/// `otlp_grpc`, and the console lines are the count. A processor is handed a span only at its END, and
+/// the console exporter's `export` is a `println!` — so a line in the log is a span the copies ended, and
+/// nothing between the reader and the count can block or fail. The OTLP count is printed beside it and
+/// asserted only to have happened: an OTLP number is also a statement about the test's own gRPC server,
+/// which at first could not take a full batch at all (h2's default 65 535-byte windows, `accept_loop` in
+/// `tests/common/otlp.rs`), and the SDK does not requeue a batch whose export failed. Five facts make
+/// the count carry the verdict:
+///
+/// - the instrument cannot lose a span on the way (see above), so a span the reader ended is a span the
+///   count sees — the config still exports OTLP and the test asserts at least one call with bytes
+///   arrived, so the operator's path is exercised without the verdict resting on it;
+/// - `simple` is not in this config at all: it exports on the calling task's thread and stopped a run
+///   mid-backlog under exactly this load (the finding above). `batch`'s `on_end` only queues;
+/// - the DECIDING count is snapshotted at the instant the last row of the backlog has been actioned,
+///   while the run is still up. A count taken then is a lower bound on the run's total, and none of it
+///   can be the close the reader does when it is dropped at the exit — precisely the close that would
+///   make this pass for the wrong reason — nor a quiet-branch close, which needs the dump to have found
+///   nothing left to send and so cannot happen while the backlog is still in front of the reader. It
+///   carries both halves: the batch count is the verdict about the flush-time close, and the transaction
+///   count against the transactions this test wrote is the proof that the reader spanned every one of
+///   them. What the log and the collector hold after the graceful stop is printed for the record;
+/// - the source keeps FEEDING for the whole drain, which is what makes the number a verdict and not a
+///   race. The first version of this test wrote the backlog and then let the run catch up on nothing
+///   else, and what it counted was the flushes that happened to start inside the ~240 gaps between the
+///   backlog's own transactions: 54 and 31 read_batch spans on two local runs of the identical write, 9
+///   on CI's MySQL 8.4.13 and 3 on its MySQL 8.0.46 — an 18× spread for the same 48 000 rows, so any
+///   floor in that range was a coin toss on a loaded runner. So a second writer runs from the test's own
+///   task while it waits: one autocommitted row per turn, unthrottled, on a connection of its own
+///   (`common::exec_on`) — the turn's await is the round trip, so the run is never left without an item
+///   to read and the flush lane keeps going free. The count is not taken until that feed has written
+///   `MIN_FEED` of them, because the same 48 000-row backlog on an idle box was through in 0.97 s — less
+///   than one tick of the console processor's 1 s schedule, so the earlier shape was counting a log the
+///   processor had not filled yet. `MAX_FEED` bounds what the harness writes to a shared server. The
+///   count then grows with the flushes of the drain rather than with the luck of one fixed backlog, and
+///   a floor means something;
+/// - the rule below has `debounce_ms` 0 and `max_delay_ms` 5, so its buffer is due on every turn it is
+///   non-empty and a flush starts wherever the lane is free — including the turns BETWEEN two source
+///   transactions, where the engine is outside a transaction and the close is allowed. A start takes the
+///   whole pending generation (`spawn_flush`, `take(usize::MAX, …)`) and the job chunks it at
+///   `batch_max_keys`, so 48 000 rows cost their rows-per-thousand actions and not one per row.
+///
+/// What the closes that have nothing to do with a flush can account for, measured: a trickle. The
+/// negative control is this same test with the flush-time close taken out of `src/engine.rs` — one block
+/// of the read loop, a source edit that is never committed; `dbg-negative-control.sh` in this test's
+/// evidence directory builds it into a PRIVATE target dir, so the child binary every other worktree's
+/// e2e spawns keeps the source it already had. Same backlog, same feed, the same 1 198 flushes to action
+/// every row: its log held **20** `read_batch` spans while the run was up, where the product holds
+/// 1 140 to 1 205 over ten runs on MySQL 8.4 and 797 to 1 165 over ten on MariaDB 10.11. So the quiet
+/// branch does fire on its own — between the feed's rows the dump does empty now and then — and any
+/// absolute floor of a few dozen would be a smoke test that passes with the mechanism removed. What
+/// separates the two shapes is the closes PER FLUSH: 0.955 to 0.989 on MySQL, 0.725 to 0.975 on MariaDB,
+/// 0.017 to 0.031 without the close. An eighth is the line, four times above the worst measured absence
+/// and five times below the worst measured presence. `src/tests/engine_schedule_batch_tests.rs` pins the
+/// other side of it: that `schedule` really reports the flush it started.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn catching_up_on_a_backlog_ends_a_read_batch_at_every_flush() {
+    let root = need_db!();
+    let db = Db::fresh(&root, "otel_backlog").await;
+    shop(&db).await;
+    let hook = Mock::start().await;
+    hook.respond(|_| (200, "{}".into()));
+    db.target("hook", "http", &hook.url(), None, "{}").await;
+    db.exec_params(
+        "INSERT INTO lazy_wire_fire_rule (name, target, template, debounce_ms, max_delay_ms) \
+         VALUES (?, ?, 'POST /hook HTTP/1.1\\n\\n{{join keys \\\",\\\"}}', 0, 5)",
+        ("otel_backlog", "hook"),
+    )
+    .await;
+    db.trigger("otel_backlog", "orders", Some("{{new.id}}"), None)
+        .await;
+
+    let collector = common::otlp::Collector::start().await;
+    let file = write_otel_config("backlog.json", OTEL_DRAIN_JSON);
+    let endpoint = collector.endpoint();
+
+    // Run one: it exists to put a confirmed position on the status row, because that is where a
+    // restarted run reads from — without it the second run would start at the server's current
+    // position and the backlog would never be an event to read. Telemetry off and the suite's own
+    // 200 ms status tick, so what it persists is fresh; it exports nothing, so everything the
+    // collector holds later belongs to the drain.
+    let mut first = common::fault::Lazy::start("otel_backlog", &db, &[], None);
+    assert!(
+        first.ready(60).await,
+        "the run that stages the position never became ready"
+    );
+    wait_for(
+        Duration::from_secs(60),
+        "run one to be streaming the binlog",
+        || async {
+            std::fs::read_to_string(&first.log_path)
+                .unwrap_or_default()
+                .contains("streaming the binlog")
+                .then_some(())
+        },
+    )
+    .await;
+    wait_for(
+        Duration::from_secs(30),
+        "run one to confirm a position",
+        || async {
+            let st = first.status().await;
+            st["rules"]["otel_backlog"]["position"]
+                .as_str()
+                .is_some_and(|p| !p.is_empty())
+                .then_some(())
+        },
+    )
+    .await;
+    let staged = first.status().await["rules"]["otel_backlog"]["position"]
+        .as_str()
+        .unwrap_or_default()
+        .to_string();
+    let stop = first.term().await;
+    assert!(
+        !stop.is_environment_kill(),
+        "the environment took run one before the position could be staged"
+    );
+
+    // 240 INSERTs of 200 rows each, all of it written to a stopped run: when it comes back the whole
+    // backlog sits in front of the reader, which has no idle turn until it is through. Every statement
+    // goes to the server on a connection of its own (`Db::exec`) and autocommits, which makes each of
+    // them ONE source transaction — the server's rule for a single autocommitted statement, not this
+    // test's guess about it. The ids start clear of the other otel tests' ranges.
+    const BACKLOG_TXS: usize = 240;
+    const BACKLOG_ROWS: usize = 200;
+    let ids = common::write_backlog(&db, BACKLOG_TXS, BACKLOG_ROWS, 500_000).await;
+    // What the run owes the console log: a transaction span of every one of the backlog's transactions
+    // (and the batch-span count of the same log is the verdict below).
+    let want_txs = BACKLOG_TXS;
+    let seen = collector.body_text();
+    let base_batches = seen.matches("lazyview.binlog.read_batch").count();
+    let base_txs = seen.matches("lazyview.binlog.transaction").count();
+
+    // Run two: the same instance, telemetry on, and the status row on a 60 s tick — the run's own
+    // status write is a row event of the schema and would otherwise be a second, periodic source of
+    // the very spans being counted. (Heartbeats open no span: the copy opens nothing for them.)
+    let mut inst = common::fault::Lazy::start(
+        "otel_backlog",
+        &db,
+        &[
+            ("OTEL_CONFIG_FILE", file.to_str().expect("a utf-8 path")),
+            ("OTEL_EXPORTER_OTLP_ENDPOINT", endpoint.as_str()),
+            ("LAZYWF_STATUS_MS", "60000"),
+        ],
+        None,
+    );
+    assert!(
+        inst.ready(60).await,
+        "the run that has to read the backlog never became ready"
+    );
+    wait_for(
+        Duration::from_secs(60),
+        "run two to be streaming the binlog",
+        || async {
+            std::fs::read_to_string(&inst.log_path)
+                .unwrap_or_default()
+                .contains("streaming the binlog")
+                .then_some(())
+        },
+    )
+    .await;
+    // Telemetry really is ON, checked before anything is claimed about spans: the copies accept a bad
+    // or unreadable config file with one `WARN` and a NORMAL START, so a config the child rejected
+    // would otherwise show up as "no spans arrived" — a reader verdict the test never earned. (This
+    // caught the run whose batch config had one `}` too many: 48 000 rows delivered, zero exports.)
+    // The wait above puts the read's start after this point, so the WARN, which init writes, is in the
+    // file by now whether or not it ever comes.
+    let early_log = std::fs::read_to_string(&inst.log_path).unwrap_or_default();
+    assert!(
+        !early_log.contains("OpenTelemetry:"),
+        "the child refused its telemetry config, so every count below would be a telemetry-off run: {}",
+        early_log
+            .lines()
+            .find(|l| l.contains("OpenTelemetry:"))
+            .unwrap_or_default()
+    );
+
+    // The drain, measured by what the run DID rather than by what the collector holds: every one of
+    // the backlog's keys has come back as an action. An action of a key is only ever sent for a row
+    // event the engine has read, so that is the proof the reader was through the whole backlog. It is
+    // also the only honest thing to wait on: a span that is still OPEN has not reached the exporter at
+    // all, so no amount of waiting on the collector settles a count of spans the reader has not ended
+    // yet.
+    //
+    // And while that wait runs, the source keeps FEEDING — the doc above says why the count is nothing
+    // without it. One autocommitted row per turn on a connection of this task's own, unthrottled: the
+    // turn's await IS the round trip, so the task yields to the server and comes back with the next
+    // row committed, and the run never has an idle turn to take its quiet branch on. `MIN_FEED` is the
+    // floor of that window — a backlog this size is through in under a second on an idle box, which is
+    // less than the console processor's 1 s schedule and would count an empty log. The feed's ids are
+    // clear of the backlog's, its rows are only ever extra keys, and its transactions only ever add
+    // spans: the wait is for the backlog's own ids.
+    const MIN_FEED: usize = 1_000;
+    const MAX_FEED: usize = 6_000;
+    let want: std::collections::BTreeSet<String> = ids.iter().map(|i| i.to_string()).collect();
+    // The backlog's own last key: a run actions a rule's keys in the order the reader read them, one
+    // lane per rule, so the moment THIS one comes back is the moment the reader was through the last
+    // transaction of the backlog — which is the instant the verdict is counted at. That is a question
+    // of one key rather than of the whole set, and the difference is not cosmetic: the set form
+    // (`keys_received`) rebuilds 48 000 keys on every turn and held this test's own feed to 36
+    // statements a second, which is a quarter of a tick of the console processor per turn.
+    let last_key = ids
+        .last()
+        .expect("the backlog has at least one row")
+        .to_string();
+    let mut feed = db.conn().await;
+    let since_backlog = std::time::Instant::now();
+    let mut reported = 0u64;
+    let mut fed = 0usize;
+    let (mid_txs, mid_batches, actions, drained, feed_capped) = loop {
+        if fed < MAX_FEED {
+            common::exec_on(
+                &mut feed,
+                &format!(
+                    "INSERT INTO orders VALUES ({}, 7, 'feed', 1)",
+                    900_000 + fed
+                ),
+            )
+            .await;
+            fed += 1;
+        }
+        if fed >= MIN_FEED && hook.has_key(&last_key) {
+            // The log is read ONCE, here. It is megabytes by now (every span the console processor
+            // printed, every status line), and reading it on every turn of a loop that turns thousands
+            // of times is what made the first version of this drain take 105 s of wall clock — the
+            // reader was through the backlog in the first second of it.
+            let text = std::fs::read_to_string(&inst.log_path).unwrap_or_default();
+            break (
+                console_spans(&text, "lazyview.binlog.transaction"),
+                console_spans(&text, "lazyview.binlog.read_batch"),
+                hook.delivery_count(),
+                since_backlog.elapsed(),
+                fed >= MAX_FEED,
+            );
+        }
+        let secs = since_backlog.elapsed().as_secs();
+        if secs >= reported + 20 {
+            reported = secs;
+            let text = std::fs::read_to_string(&inst.log_path).unwrap_or_default();
+            eprintln!(
+                "backlog drain at {secs}s: the backlog's last key ({last_key}) is not at the mock \
+                 yet, {} of {} backlog keys are, {} action(s) so far, {} transaction and {} \
+                 read_batch span(s) in the child's log, {fed} feed transaction(s) of the {MIN_FEED} \
+                 this test waits for, {} export call(s), staged from {staged}",
+                hook.keys_received().len(),
+                want.len(),
+                hook.delivery_count(),
+                console_spans(&text, "lazyview.binlog.transaction"),
+                console_spans(&text, "lazyview.binlog.read_batch"),
+                collector.calls(),
+            );
+        }
+        if since_backlog.elapsed() > common::deadline(Duration::from_secs(240)) {
+            panic!(
+                "the backlog's last key ({last_key}) was never actioned: {} of {} backlog keys are \
+                 at the mock, the feed wrote {fed} of its {MAX_FEED} transactions, the run staged \
+                 from {staged}. Its last lines:\n{}",
+                hook.keys_received().len(),
+                want.len(),
+                log_tail(
+                    &std::fs::read_to_string(&inst.log_path).unwrap_or_default(),
+                    12
+                ),
+            );
+        }
+    };
+    // The whole backlog came back as actions, not just its last key: every key of it, which is what
+    // makes "the reader spanned every transaction" a fact about delivery rather than about position.
+    let since_keys = std::time::Instant::now();
+    while !want.is_subset(&hook.keys_received()) {
+        if since_keys.elapsed() > common::deadline(Duration::from_secs(60)) {
+            panic!(
+                "{} of the {} backlog keys are at the mock {} s after the backlog's last key came \
+                 back, after {actions} flushes actioned the rest of it.",
+                hook.keys_received().len(),
+                want.len(),
+                since_keys.elapsed().as_secs(),
+            );
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    // The backlog is through: its last key came back as an action while the feed was still writing, and
+    // the two counts that decide the test were read at that instant. Nothing after this point is asserted
+    // on a count of spans — a span still open at that instant is closed by the quiet branch on one of the
+    // feed's gaps or by the reader's own close at the exit, and a verdict that could be bought by either
+    // is no verdict. The feed stops here; the run goes on reading its rows quietly until the stop below.
+    common::quit(feed).await;
+
+    // The graceful stop: `otel::shutdown` on the exit path, and the dropped reader ends whatever batch
+    // and transaction are still open. What the collector holds after it is printed for the record — the
+    // verdict above does not depend on it, and cannot: a close that happens because the reader was
+    // dropped is exactly the close that would make this pass for the wrong reason.
+    let calls_at_stop = collector.calls();
+    let stop = inst.term().await;
+    assert!(
+        !stop.is_environment_kill(),
+        "the environment took the child before the backlog verdict could be reached"
+    );
+    // The exit path's own export is a network call by a process that has already left, with nothing left
+    // to subscribe to — so this is the one bounded wait of the test rather than an event: eight seconds,
+    // after which whatever the collector was given is what the exit path delivered.
+    let after_stop = std::time::Instant::now();
+    while collector.calls() == calls_at_stop && after_stop.elapsed() < Duration::from_secs(8) {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+
+    let body = collector.body_text();
+    let got_batches = body.matches("lazyview.binlog.read_batch").count() - base_batches;
+    let got_txs = body.matches("lazyview.binlog.transaction").count() - base_txs;
+    // The log as the run left it: the counts above are from the drain, these are the run's totals, and
+    // the two together say how much of the closing the exit did.
+    let final_log = std::fs::read_to_string(&inst.log_path).unwrap_or_default();
+    eprintln!(
+        "a backlog of {BACKLOG_TXS} transactions of {BACKLOG_ROWS} rows each, with a steady feed of \
+         {fed} single-row transactions over the {drained:?} drain{}, actioned by {actions} \
+         flushes: the child's log held {mid_txs} transaction and {mid_batches} read_batch span(s) at \
+         the end of the drain and {} and {} after its stop; its collector was asked {} call(s) and \
+         holds {got_batches} and {got_txs} (baselines {base_batches} and {base_txs}): {}",
+        if feed_capped {
+            " (the feed reached its own cap before the drain ended)"
+        } else {
+            ""
+        },
+        console_spans(&final_log, "lazyview.binlog.transaction"),
+        console_spans(&final_log, "lazyview.binlog.read_batch"),
+        collector.calls(),
+        collector.log().join(" | "),
+    );
+    // The OTLP processor is in this config because it is the one an operator is handed, so the run has to
+    // actually have used it: at least one export call, and bytes in it. What it holds afterwards is not
+    // asserted — the block above says why (a failed export is a dropped batch), and the other otel tests
+    // each pin a delivery to this same collector on the `simple` shape.
+    assert!(
+        collector.calls() > 0 && !body.is_empty(),
+        "the run never exported over OTLP at all: {} call(s), collector log {}",
+        collector.calls(),
+        collector.log().join(" | "),
+    );
+    // More than a handful of batches closed WHILE THE RUN WAS DRAINING, and closed by the flush and not
+    // by the reader going quiet. This is the assertion the review change is about, and its line is
+    // measured, not argued. The negative control takes the flush-time close out of `src/engine.rs` —
+    // this test with that one block of the read loop removed, a source edit that is never committed;
+    // `dbg-negative-control.sh` in this test's evidence directory builds it into a PRIVATE target dir,
+    // so the child binary every other worktree's e2e spawns is never touched. Same backlog, same feed,
+    // the same 1 198 flushes to action every row, and the child's log holds **20** `read_batch` spans
+    // while the run is up (38 in an earlier run): the quiet branch is real and contributes a trickle of
+    // its own, so an absolute floor of a few dozen would be a smoke test that passes with the mechanism
+    // REMOVED — the first version of this assertion, `mid_batches >= 10`, did exactly that.
+    //
+    // What separates the two shapes is the count PER FLUSH of the drain, measured over ten runs on each
+    // of the suite's own servers (tmp/out/lwf-worker-resync-9bfb/backlog-*.log):
+    //
+    //   MySQL 8.4.13   1 140 … 1 205 closed batches over 1 194 … 1 219 flushes   0.955 … 0.989
+    //   MariaDB 10.11    797 … 1 165 closed batches over 1 085 … 1 195 flushes   0.725 … 0.975
+    //   control           20   …    38 closed batches over 1 198 … 1 221 flushes  0.017 … 0.031
+    //
+    // An eighth of the drain's flushes is the line: four times above the worst measured absence, five
+    // times below the worst measured presence. It is not closer to the presence because the backlog's
+    // transactions are 200 rows apiece — a flush that starts while the reader is inside one of them is
+    // NOT allowed to close the batch, or the transaction span would outlive its batch, and how long that
+    // read takes relative to the drain is the one thing about this test a loaded runner changes (MariaDB
+    // drains this backlog three times faster than MySQL, and its rate is the lower of the two for
+    // exactly that reason).
+    assert!(
+        mid_batches * 8 >= actions,
+        "the backlog was {BACKLOG_TXS} transactions of {BACKLOG_ROWS} rows, the feed added {fed} \
+         transactions of one row, and it took {actions} flushes {drained:?} to action every row of it \
+         while the child's log came to hold {mid_batches} read_batch span(s): one closed batch per \
+         {:.2} flushes. The negative control (the flush-time close of `src/engine.rs` taken out, same \
+         write and same feed) measures 0.02, and ten runs on each server measure 0.96 to 0.99 on MySQL \
+         8.4 and 0.73 to 0.98 on MariaDB 10.11: a batch has to end when the engine starts a flush over \
+         it (the copy's `end_read_batch` contract), not only when the reader goes quiet — and the quiet \
+         branch on its own is the 0.02, not the 0.9",
+        mid_batches as f64 / actions.max(1) as f64
+    );
+    // And every transaction of the backlog has a span of its own, counted at that same instant: each of
+    // those statements was one source transaction (above) and every row of them came back as an action, so
+    // the reader was through each of their boundaries. A transaction span missing here is a transaction read
+    // and never ended. The count is over the whole run, so the feed's transactions ride in it too: they can
+    // only ever ADD spans, which is why the assert is a floor against the backlog's own number.
+    assert!(
+        mid_txs >= want_txs,
+        "the write was {want_txs} autocommitted statements of {BACKLOG_ROWS} rows, every row of them \
+         actioned, and the child's log held {mid_txs} transaction span(s) at the end of the drain: a \
+         transaction the reader read to its boundary and never ended"
+    );
+    // The two families are coherent: the copy opens a transaction inside a batch, never a batch
+    // without one, and ends the transaction with the batch.
+    assert!(
+        mid_txs >= mid_batches,
+        "{mid_batches} batch span(s) for {mid_txs} transaction span(s): a batch that opened no \
+         transaction"
+    );
+
+    collector.stop();
+}
+
 /// A file that is there and readable but is not valid JSON is lazyview's answer, kept verbatim:
 /// one `WARN`, a normal start, the pipeline running, and no telemetry — never a failed start
 /// (`src/otel.rs`'s header: telemetry must not be able to stop a pipeline). So this asserts the
