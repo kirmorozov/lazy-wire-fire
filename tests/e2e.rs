@@ -19303,6 +19303,119 @@ async fn binary_columns_render_hex_in_documents() {
     inst.stop().await;
 }
 
+/// HEX-3: one rule whose triggers name their keys two ways — hex from a `binary`-family
+/// column on one table, text from a `VARCHAR` on another — is refused at LOAD: the refusal
+/// lands on `/status` without any row having to arrive, it names both triggers with their
+/// tables and both kinds, and the rule marks nothing (no key, no select, no delete) while a
+/// rule whose triggers agree loads and fires as before. One flush binds one buffer's `:keys`
+/// one way; the second trigger can be neither bound nor trusted.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn mixed_key_kinds_are_refused_at_load() {
+    let root = need_db!();
+    let db = Db::fresh(&root, "keymix").await;
+    db.exec("CREATE TABLE codes (id INT PRIMARY KEY, code BINARY(4) NOT NULL) ENGINE=InnoDB")
+        .await;
+    db.exec("CREATE TABLE tags (id INT PRIMARY KEY, tag VARCHAR(32) NOT NULL) ENGINE=InnoDB")
+        .await;
+    tables(&db).await;
+    let mock = Mock::start().await;
+    let agree_mock = Mock::start().await;
+    for m in [&mock, &agree_mock] {
+        m.respond(|_| (200, r#"{"errors":false,"items":[]}"#.into()));
+    }
+    for (name, url) in [("search", mock.url()), ("agree", agree_mock.url())] {
+        db.target(
+            name,
+            "http",
+            &url,
+            Some("JSON_CONTAINS(body, 'false', '$.errors')"),
+            "{}",
+        )
+        .await;
+    }
+    // The mixed rule: a hex trigger on `codes` and a text trigger on `tags`, no rows needed
+    // for the refusal — the load asks the catalog, not the stream.
+    db.exec_params(
+        "INSERT INTO lazy_wire_fire_rule (name, target, template, debounce_ms, max_delay_ms) \
+         VALUES ('mixed', 'search', ?, 500, 2000)",
+        (BULK,),
+    )
+    .await;
+    db.trigger("mixed", "codes", Some("{{new.code}}"), None)
+        .await;
+    db.trigger("mixed", "tags", Some("{{new.tag}}"), None).await;
+    // The agreeing rule: two triggers, both keys text, one table each — loads and fires.
+    db.exec_params(
+        "INSERT INTO lazy_wire_fire_rule (name, target, selects, template, debounce_ms, max_delay_ms) \
+         VALUES ('agree', 'agree', ?, ?, 500, 2000)",
+        (
+            json!([
+                "SELECT id AS _key, tag, IF(id < 0, 'delete', NULL) AS _op \
+                 FROM tags WHERE id IN (:keys)"
+            ])
+            .to_string(),
+            BULK,
+        ),
+    )
+    .await;
+    db.trigger("agree", "tags", Some("{{new.id}}"), None).await;
+    db.trigger("agree", "tags", Some("t-{{new.tag}}"), None)
+        .await;
+    let inst = Instance::ready(config(&db, &[])).await;
+
+    // The refusal is there before a single row of either table moves: a fact of the
+    // configuration, not of an event or of the order routes were built in.
+    let err = wait_for(
+        Duration::from_secs(15),
+        "the refusal of the mixed rule",
+        || async { db.status("mixed").await.and_then(|s| s.3) },
+    )
+    .await;
+    for want in [
+        "both kinds of key",
+        "trigger 1 (",
+        "`codes`",
+        "trigger 2 (",
+        "`tags`",
+        "hex text of bytes",
+        "text some charset decodes",
+    ] {
+        assert!(
+            err.to_lowercase().contains(&want.to_lowercase()),
+            "the refusal must name {want}: {err}"
+        );
+    }
+    // Rows arrive on both tables: the refused rule stays silent — no key, no select, no
+    // delete — while its position stands and the agreeing rule marks as it always did.
+    db.exec("INSERT INTO codes VALUES (1, X'DEADBEEF')").await;
+    db.exec("INSERT INTO tags VALUES (7, 'promo')").await;
+    db.tick().await;
+    let doc = wait_for(
+        Duration::from_secs(15),
+        "the agreeing rule's document",
+        || async {
+            last_docs(&agree_mock.requests())
+                .get("7")
+                .cloned()
+                .flatten()
+                .filter(|v| v["tag"] == json!("promo"))
+        },
+    )
+    .await;
+    assert_eq!(doc["tag"], json!("promo"), "the agreeing rule fires");
+    sleep_ms(1_000).await;
+    assert!(
+        mock.requests().is_empty(),
+        "the refused rule fired a request, keys {:?}",
+        mock.keys_received(),
+    );
+    assert!(
+        db.status("agree").await.and_then(|s| s.3).is_none(),
+        "the agreeing rule reports an error"
+    );
+    inst.stop().await;
+}
+
 /// The workaround the refusal message names, proven on a server that writes generated columns
 /// into its row images: a STORED generated column that projects the binary column as hex carries
 /// the key exactly — the bytes stay in `code`, the key is the utf8mb4 text of `code_hex`, and the

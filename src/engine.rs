@@ -1708,6 +1708,42 @@ fn key_hex_of(t: &crate::rule::Trigger, layout: &Layout) -> Result<Option<bool>,
     }
 }
 
+/// Why the triggers of one rule cannot name their keys two ways (HEX-3, the load-time half of
+/// [`Engine::refuse_binary_keys`]): one rule marks one buffer and one flush binds that
+/// buffer's `:keys` one way, so the keys named the other way match no row, and the bytes half
+/// rendered as text marks nothing at all while the DELETE of the row it stood for can remove
+/// another row's live document. `kinds` holds what each trigger that answered said: its id,
+/// its table fully qualified, and whether its keys are the hex text of bytes.
+///
+/// The message is deterministic — the hex side is named first and each side is ordered by
+/// trigger id — so it reads the same whatever order the triggers were read or written in. A
+/// trigger that marks nothing (`Ok(None)`) and one whose own key mixes kinds (`Err`, refused
+/// per trigger where the route is built) never join: the caller leaves them out.
+fn key_kind_clash(kinds: &[(u64, String, bool)]) -> Option<String> {
+    let side = |want: bool| {
+        let mut v: Vec<&(u64, String, bool)> = kinds.iter().filter(|k| k.2 == want).collect();
+        if v.is_empty() {
+            return None;
+        }
+        v.sort_by_key(|(id, _, _)| *id);
+        Some(
+            v.iter()
+                .map(|(id, fq, _)| format!("trigger {id} ({fq})"))
+                .collect::<Vec<_>>()
+                .join(", "),
+        )
+    };
+    let (hexes, texts) = (side(true)?, side(false)?);
+    Some(format!(
+        "the rule's triggers name both kinds of key: the hex text of bytes — {hexes}; text \
+         some charset decodes — {texts}: one rule marks one buffer and one flush binds that \
+         buffer's `:keys` one way, so the keys named the other way would match no row, and \
+         the bytes rendered as text would mark nothing at all while the DELETE of the row it \
+         stood for could remove another row's live document (key both triggers on one kind: \
+         the bytes alone, named by their hex text, or text alone)"
+    ))
+}
+
 async fn connect_wait(
     opts: &Opts,
     health: &Health,
@@ -2984,6 +3020,16 @@ impl Engine {
                 all.extend(rule.trigger_error.take());
                 rule.trigger_error = Some(all.join("; "));
             }
+            // HEX-3: triggers of one rule cannot name their keys two ways, and that is a fact
+            // of the configuration — the operator reads it on `/status` at load, without
+            // waiting for a row of one table or the other to arrive (see
+            // [`Engine::key_kind_refusal`]).
+            if let Some(why) = self.key_kind_refusal(&rule).await {
+                rule.trigger_error = Some(match rule.trigger_error.take() {
+                    Some(old) => format!("{old}; {why}"),
+                    None => why,
+                });
+            }
             compiled.insert(r.name.clone(), Arc::new(rule));
         }
         let existing: Vec<String> = self.rules.keys().cloned().collect();
@@ -3984,6 +4030,55 @@ impl Engine {
         self.route_cache.forget(&key);
     }
 
+    /// The load-time half of the mixed-kinds refusal (HEX-3): a rule whose triggers name
+    /// keys of both kinds cannot be served by one flush, and the refusal is a fact about the
+    /// configuration, not about an event — so it lands in `trigger_error` at load, the way an
+    /// uncompilable trigger does: the rule freezes with its position (see [`Engine::add_rule`]
+    /// and [`Engine::rebuild_routes`]), reports on `/status`, and marks nothing.
+    ///
+    /// The answers come from the same catalog read the route takes (cache-first, on the
+    /// control connection). A table the read cannot answer says nothing and cannot part in a
+    /// refusal — the engine refuses only where it can be correct, never on a guess (the rule
+    /// [`Layout::key_unsafe`] follows) — and [`Engine::refuse_binary_keys`] stays as the
+    /// backstop for those. A trigger that mixes the kinds inside its own key keeps its
+    /// per-trigger route refusal: that is one trigger's fault, not the rule's pairing.
+    /// Triggers on the engine's own tables never mark through a route (see [`Engine::route`]),
+    /// so they say nothing here either.
+    async fn key_kind_refusal(&mut self, rule: &Rule) -> Option<String> {
+        let mut kinds: Vec<(u64, String, bool)> = Vec::new();
+        let mut layouts: HashMap<(String, String), Option<Arc<Layout>>> = HashMap::new();
+        for t in &rule.triggers {
+            if t.def.schema == self.cfg.schema && model::is_own_table(&t.def.table) {
+                continue;
+            }
+            let key = (t.def.schema.clone(), t.def.table.clone());
+            if !layouts.contains_key(&key) {
+                let got = ctl(
+                    &self.gate.control_stalled,
+                    "reading the columns of a triggered table",
+                    CONTROL_STATEMENT_TIMEOUT,
+                    self.catalog.layout(&mut self.control, &key.0, &key.1, None),
+                )
+                .await
+                .ok();
+                layouts.insert(key.clone(), got);
+            }
+            let Some(Some(layout)) = layouts.get(&key) else {
+                continue;
+            };
+            // `Ok(None)` marks nothing and `Err` is the trigger's own mixing (refused per
+            // trigger at route build); neither joins the pairing.
+            if let Ok(Some(kind)) = key_hex_of(t, layout) {
+                kinds.push((
+                    t.def.id,
+                    format!("`{}`.`{}`", t.def.schema, t.def.table),
+                    kind,
+                ));
+            }
+        }
+        key_kind_clash(&kinds)
+    }
+
     /// Refuses the triggers that cannot name a document with their keys, and returns the ones
     /// that may keep running beside what each of them says its keys are (see [`key_hex_of`]).
     ///
@@ -4011,6 +4106,10 @@ impl Engine {
     /// [`TriggerReads::unread`]), and the rule carries the reason on `/status`. The
     /// columns a `keys_sql` BINDS are not asked: a `binary`-family parameter is bound as hex
     /// text instead (see [`Watched::hex_keys_sql`]).
+    ///
+    /// HEX-3 moves the cross-trigger part of this refusal to load time (see
+    /// [`Engine::key_kind_refusal`]), where the operator reads it without waiting for a row;
+    /// this stays as the backstop for what the load read could not answer.
     fn refuse_binary_keys(
         &mut self,
         layout: &Layout,

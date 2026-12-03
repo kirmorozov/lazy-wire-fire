@@ -77,7 +77,10 @@ pub struct Rule {
     pub target: Option<Arc<Target>>,
     /// Why the rule cannot fire (selects, templates, target).
     pub error: Option<String>,
-    /// Why some trigger cannot mark keys.
+    /// Why some trigger cannot mark keys: what [`compile`] found per trigger, extended at
+    /// load by the engine when the rule's triggers name both kinds of key (HEX-3, see
+    /// `Engine::key_kind_refusal`). A rule carrying it freezes, keeps its position, builds
+    /// no routes and reports it on `/status`.
     pub trigger_error: Option<String>,
 }
 

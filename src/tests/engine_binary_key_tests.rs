@@ -337,3 +337,52 @@ fn one_rule_never_marks_two_kinds_of_key() {
         None
     );
 }
+
+/// The load-time pairing (HEX-3): a rule whose triggers name both kinds of key is refused
+/// before it can mark anything, and the refusal names every trigger on both sides — the
+/// message is fixed by trigger id, so it reads the same whatever order the triggers were
+/// written or read in (the route-build refusal, by contrast, refuses the trigger asked last
+/// and can name only the table the first answer came from).
+#[test]
+fn a_rule_mixing_hex_and_text_triggers_is_refused_at_load() {
+    let hex = || (1, "`shop`.`items`".to_string(), true);
+    let text = || (2, "`shop`.`orders`".to_string(), false);
+    for kinds in [vec![hex(), text()], vec![text(), hex()]] {
+        let why = key_kind_clash(&kinds).expect("hex beside text");
+        assert!(why.contains("trigger 1 (`shop`.`items`)"), "{why}");
+        assert!(why.contains("trigger 2 (`shop`.`orders`)"), "{why}");
+        assert!(
+            why.contains("hex text of bytes") && why.contains("text some charset decodes"),
+            "the message does not name the two kinds: {why}"
+        );
+    }
+    // one trigger first, the other first: the very same words
+    assert_eq!(
+        key_kind_clash(&[(1, "`s`.`a`".into(), true), (2, "`s`.`b`".into(), false)]),
+        key_kind_clash(&[(2, "`s`.`b`".into(), false), (1, "`s`.`a`".into(), true)]),
+        "the refusal must not depend on the order the triggers were read in"
+    );
+    // one kind alone loads; nothing said, nothing refused
+    assert_eq!(
+        key_kind_clash(&[(1, "`s`.`a`".into(), true), (2, "`s`.`b`".into(), true)]),
+        None
+    );
+    assert_eq!(key_kind_clash(&[(1, "`s`.`a`".into(), false)]), None);
+    assert_eq!(
+        key_kind_clash(&[]),
+        None,
+        "no trigger answered: nothing to refuse"
+    );
+    // every trigger on both sides is named, ordered by id whatever the input order
+    let why = key_kind_clash(&[
+        (9, "`s`.`c`".into(), false),
+        (3, "`s`.`b`".into(), true),
+        (1, "`s`.`a`".into(), true),
+    ])
+    .expect("two hex, one text");
+    assert!(
+        why.contains("trigger 1 (`s`.`a`), trigger 3 (`s`.`b`)"),
+        "the hex side is not complete or not ordered: {why}"
+    );
+    assert!(why.contains("trigger 9 (`s`.`c`)"), "{why}");
+}
