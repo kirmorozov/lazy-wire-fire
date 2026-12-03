@@ -21,6 +21,32 @@
 # service is reached through its published 127.0.0.1 port only, no health check or setting resolves
 # a compose service name, so no project network is wanted and none is created.
 #
+# Healthcheck budgets (`interval` x `retries`) are sized from the COLD start each service really
+# takes, not from a guess: a too-small budget is itself a flake — `up --wait` reports "service is
+# unhealthy" and the run dies before its first test — and every one of these services initializes its
+# datadir on each `up`, because the data lives in the container's writable layer (no named volume).
+# Measured on this project's host, one service at a time with its own container removed first
+# (`tmp/out/lwf-worker-flakes/flake14-cold-up.sh`: the file's own interval and command, `retries`
+# raised out of the way so a too-small budget cannot truncate the measurement), and on the runners
+# (ci.yml starts a job's servers in one step and waits in a later one, so its own
+# `up -d --wait --wait-timeout 300` saw 167-248 s from the first compose call to every service
+# healthy, image pull included — main run 46891603692):
+#
+#   MySQL 8.4 35 s   MySQL 9.7 24 s   MySQL 26.10 25 s   MySQL 8.0 (no-order line) 57 s
+#   Percona 8.4 72 s   Percona 9.7 75 s
+#   MariaDB 10.6-13.2 16-26 s, and ~190 s once on a host busy with a suite (lwf-worker-pins-restore,
+#     flake-server-up-mariadb131-first.log)
+#   PostgreSQL 8-10 s alone, 25-70 s on that busy host (same report, finding 1)
+#   Redis 4 s   Redpanda 7 s   RabbitMQ 9 s   Elasticsearch 7 31 s, 8 46 s
+#
+# The rule is budget >= 2 x the worst measured, which is what the database lines (2 s x 200 = 400 s,
+# twice the ~190 s MariaDB init) and the two PostgreSQL lines (2 s x 80 = 160 s, twice 70 s) now
+# carry. The margin costs CI nothing — its real ceiling is that step's `--wait-timeout 300`, and the
+# init happens in the build gap between the two compose steps — and it buys the shared host, where
+# `make servers` and `make test-matrix` wait with no ceiling at all. The non-DB lines keep their
+# budgets because 2 x their measured cold start is already far below what they allow (Redis 8 s
+# against 60, Redpanda 14 s against 120, RabbitMQ 18 s against 180, Elasticsearch 92 s against 240).
+#
 # MySQL and Percona run with GTIDs on except MySQL 8.0 (off, as in RDS for MySQL's default
 # parameter group), MariaDB with its own (always on). Host ports: 341xx for
 # MySQL and MariaDB (34180 = 8.0, 34106 = 10.6, ...), 342xx for Percona and MySQL 26.x.
@@ -34,7 +60,7 @@ services:
               "--max-connections=500", "--innodb-buffer-pool-size=128M", "--performance-schema=OFF"]
     environment: { MYSQL_ROOT_PASSWORD: root }
     ports: ["127.0.0.1:34184:3306"]
-    healthcheck: { test: ["CMD", "mysqladmin", "ping", "-h127.0.0.1", "-uroot", "-proot", "--silent"], interval: 2s, retries: 60 }
+    healthcheck: { test: ["CMD", "mysqladmin", "ping", "-h127.0.0.1", "-uroot", "-proot", "--silent"], interval: 2s, retries: 200 }
 
   mariadb1011:
     image: mariadb:10.11.20
@@ -43,7 +69,7 @@ services:
               "--max-connections=500", "--innodb-buffer-pool-size=128M"]
     environment: { MARIADB_ROOT_PASSWORD: root }
     ports: ["127.0.0.1:34111:3306"]
-    healthcheck: { test: ["CMD", "healthcheck.sh", "--connect", "--innodb_initialized"], interval: 2s, retries: 60 }
+    healthcheck: { test: ["CMD", "healthcheck.sh", "--connect", "--innodb_initialized"], interval: 2s, retries: 200 }
 
   redis:
     image: redis:7.4.12-alpine
@@ -64,7 +90,7 @@ services:
     network_mode: bridge
     environment: { POSTGRES_PASSWORD: pgpw, POSTGRES_DB: sink }
     ports: ["127.0.0.1:34432:5432"]
-    healthcheck: { test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "postgres"], interval: 2s, retries: 30 }
+    healthcheck: { test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "postgres"], interval: 2s, retries: 80 }
 
   # The SOURCE PostgreSQL for the pgoutput tests (tests/e2e.rs, `pg_*`; issue #57: lazyview is
   # integrating PostgreSQL as a replication source, lazywf copies the reader when it lands).
@@ -86,7 +112,7 @@ services:
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U postgres && [ \"$(psql -U postgres -d lwfsrc -Atc 'SHOW wal_level')\" = logical ]"]
       interval: 2s
-      retries: 30
+      retries: 80
 
   s3:
     image: versity/versitygw:v1.10.0
@@ -259,7 +285,7 @@ services:
               "--innodb-buffer-pool-size=128M", "--performance-schema=OFF"]
     environment: { MYSQL_ROOT_PASSWORD: root }
     ports: ["127.0.0.1:34180:3306"]
-    healthcheck: { test: ["CMD", "mysqladmin", "ping", "-h127.0.0.1", "-uroot", "-proot", "--silent"], interval: 2s, retries: 60 }
+    healthcheck: { test: ["CMD", "mysqladmin", "ping", "-h127.0.0.1", "-uroot", "-proot", "--silent"], interval: 2s, retries: 200 }
 
   mysql97:
     image: mysql:9.7.4
@@ -269,7 +295,7 @@ services:
               "--max-connections=500", "--innodb-buffer-pool-size=128M", "--performance-schema=OFF"]
     environment: { MYSQL_ROOT_PASSWORD: root }
     ports: ["127.0.0.1:34197:3306"]
-    healthcheck: { test: ["CMD", "mysqladmin", "ping", "-h127.0.0.1", "-uroot", "-proot", "--silent"], interval: 2s, retries: 60 }
+    healthcheck: { test: ["CMD", "mysqladmin", "ping", "-h127.0.0.1", "-uroot", "-proot", "--silent"], interval: 2s, retries: 200 }
 
   mysql2610:
     image: mysql:26.10.0
@@ -279,7 +305,7 @@ services:
               "--max-connections=500", "--innodb-buffer-pool-size=128M", "--performance-schema=OFF"]
     environment: { MYSQL_ROOT_PASSWORD: root }
     ports: ["127.0.0.1:34210:3306"]
-    healthcheck: { test: ["CMD", "mysqladmin", "ping", "-h127.0.0.1", "-uroot", "-proot", "--silent"], interval: 2s, retries: 60 }
+    healthcheck: { test: ["CMD", "mysqladmin", "ping", "-h127.0.0.1", "-uroot", "-proot", "--silent"], interval: 2s, retries: 200 }
 
   percona84:
     image: percona/percona-server:8.4.11-12
@@ -289,7 +315,7 @@ services:
               "--max-connections=500", "--innodb-buffer-pool-size=128M", "--performance-schema=OFF"]
     environment: { MYSQL_ROOT_PASSWORD: root }
     ports: ["127.0.0.1:34284:3306"]
-    healthcheck: { test: ["CMD", "mysqladmin", "ping", "-h127.0.0.1", "-uroot", "-proot", "--silent"], interval: 2s, retries: 60 }
+    healthcheck: { test: ["CMD", "mysqladmin", "ping", "-h127.0.0.1", "-uroot", "-proot", "--silent"], interval: 2s, retries: 200 }
 
   percona97:
     image: percona/percona-server:9.7.2-3
@@ -299,7 +325,7 @@ services:
               "--max-connections=500", "--innodb-buffer-pool-size=128M", "--performance-schema=OFF"]
     environment: { MYSQL_ROOT_PASSWORD: root }
     ports: ["127.0.0.1:34297:3306"]
-    healthcheck: { test: ["CMD", "mysqladmin", "ping", "-h127.0.0.1", "-uroot", "-proot", "--silent"], interval: 2s, retries: 60 }
+    healthcheck: { test: ["CMD", "mysqladmin", "ping", "-h127.0.0.1", "-uroot", "-proot", "--silent"], interval: 2s, retries: 200 }
 
   # Community EOL (final 10.6.28); required while RDS for MariaDB 10.6 has standard support.
   # Drop it after 2026-12-31 (here, Makefile MATRIX, ci.yml, README).
@@ -311,7 +337,7 @@ services:
               "--max-connections=500", "--innodb-buffer-pool-size=128M"]
     environment: { MARIADB_ROOT_PASSWORD: root }
     ports: ["127.0.0.1:34106:3306"]
-    healthcheck: { test: ["CMD", "healthcheck.sh", "--connect", "--innodb_initialized"], interval: 2s, retries: 60 }
+    healthcheck: { test: ["CMD", "healthcheck.sh", "--connect", "--innodb_initialized"], interval: 2s, retries: 200 }
 
   mariadb114:
     image: mariadb:11.4.14
@@ -321,7 +347,7 @@ services:
               "--max-connections=500", "--innodb-buffer-pool-size=128M"]
     environment: { MARIADB_ROOT_PASSWORD: root }
     ports: ["127.0.0.1:34114:3306"]
-    healthcheck: { test: ["CMD", "healthcheck.sh", "--connect", "--innodb_initialized"], interval: 2s, retries: 60 }
+    healthcheck: { test: ["CMD", "healthcheck.sh", "--connect", "--innodb_initialized"], interval: 2s, retries: 200 }
 
   # The short-row-image line (lazywf-only; lazyview has no twin for it). MariaDB left the STORED
   # generated-column projection out of the UPDATE/DELETE row images up to 11.4.13, and 11.4.14
@@ -347,7 +373,7 @@ services:
               "--max-connections=500", "--innodb-buffer-pool-size=128M"]
     environment: { MARIADB_ROOT_PASSWORD: root }
     ports: ["127.0.0.1:34113:3306"]
-    healthcheck: { test: ["CMD", "healthcheck.sh", "--connect", "--innodb_initialized"], interval: 2s, retries: 60 }
+    healthcheck: { test: ["CMD", "healthcheck.sh", "--connect", "--innodb_initialized"], interval: 2s, retries: 200 }
 
   mariadb118:
     image: mariadb:11.8.10
@@ -357,7 +383,7 @@ services:
               "--max-connections=500", "--innodb-buffer-pool-size=128M"]
     environment: { MARIADB_ROOT_PASSWORD: root }
     ports: ["127.0.0.1:34118:3306"]
-    healthcheck: { test: ["CMD", "healthcheck.sh", "--connect", "--innodb_initialized"], interval: 2s, retries: 60 }
+    healthcheck: { test: ["CMD", "healthcheck.sh", "--connect", "--innodb_initialized"], interval: 2s, retries: 200 }
 
   # Held at 12.3.3: 12.3.4 waits for the same generated-column probe fix (full row images again).
   mariadb123:
@@ -368,7 +394,7 @@ services:
               "--max-connections=500", "--innodb-buffer-pool-size=128M"]
     environment: { MARIADB_ROOT_PASSWORD: root }
     ports: ["127.0.0.1:34123:3306"]
-    healthcheck: { test: ["CMD", "healthcheck.sh", "--connect", "--innodb_initialized"], interval: 2s, retries: 60 }
+    healthcheck: { test: ["CMD", "healthcheck.sh", "--connect", "--innodb_initialized"], interval: 2s, retries: 200 }
 
   mariadb130:
     image: mariadb:13.0.2
@@ -378,7 +404,7 @@ services:
               "--max-connections=500", "--innodb-buffer-pool-size=128M"]
     environment: { MARIADB_ROOT_PASSWORD: root }
     ports: ["127.0.0.1:34130:3306"]
-    healthcheck: { test: ["CMD", "healthcheck.sh", "--connect", "--innodb_initialized"], interval: 2s, retries: 60 }
+    healthcheck: { test: ["CMD", "healthcheck.sh", "--connect", "--innodb_initialized"], interval: 2s, retries: 200 }
 
   # ---- profile `prerelease`: advisory, never required (make test-prerelease) ----------------
   # MySQL and Percona publish no pre-release image (MySQL early access ships as downloads only).
@@ -391,7 +417,7 @@ services:
               "--max-connections=500", "--innodb-buffer-pool-size=128M"]
     environment: { MARIADB_ROOT_PASSWORD: root }
     ports: ["127.0.0.1:34131:3306"]
-    healthcheck: { test: ["CMD", "healthcheck.sh", "--connect", "--innodb_initialized"], interval: 2s, retries: 60 }
+    healthcheck: { test: ["CMD", "healthcheck.sh", "--connect", "--innodb_initialized"], interval: 2s, retries: 200 }
 
   # MariaDB 13.2 Release Candidate: 13.2.1-rc has an official Docker Hub image now (it used to be
   # the Foundation's devel image quay.io/mariadb-foundation/mariadb-devel:13.2-preview), pinned by
@@ -409,7 +435,7 @@ services:
               "--max-connections=500", "--innodb-buffer-pool-size=128M"]
     environment: { MARIADB_ROOT_PASSWORD: root }
     ports: ["127.0.0.1:34132:3306"]
-    healthcheck: { test: ["CMD", "mariadb", "--protocol=TCP", "-h127.0.0.1", "-uroot", "-proot", "-e", "SELECT 1"], interval: 2s, retries: 60 }
+    healthcheck: { test: ["CMD", "mariadb", "--protocol=TCP", "-h127.0.0.1", "-uroot", "-proot", "-e", "SELECT 1"], interval: 2s, retries: 200 }
 
   # ---- profile `fences`: servers started with the settings the visibility fence branches on --
   # The tests that need them (tests/e2e.rs, `fence_*`) skip when the port answers nothing;
@@ -429,7 +455,7 @@ services:
               "--innodb-buffer-pool-size=128M", "--performance-schema=OFF"]
     environment: { MYSQL_ROOT_PASSWORD: root }
     ports: ["127.0.0.1:34185:3306"]
-    healthcheck: { test: ["CMD", "mysqladmin", "ping", "-h127.0.0.1", "-uroot", "-proot", "--silent"], interval: 2s, retries: 60 }
+    healthcheck: { test: ["CMD", "mysqladmin", "ping", "-h127.0.0.1", "-uroot", "-proot", "--silent"], interval: 2s, retries: 200 }
 
   # MariaDB 10.11 with no binary log at all: it reports no `binlog_snapshot_%` pair (empty file),
   # so the watermark flavor rules the consistent-snapshot fence out and the fence memoizes that
@@ -442,4 +468,4 @@ services:
     command: ["--server-id=1", "--max-connections=500", "--innodb-buffer-pool-size=128M"]
     environment: { MARIADB_ROOT_PASSWORD: root }
     ports: ["127.0.0.1:34191:3306"]
-    healthcheck: { test: ["CMD", "healthcheck.sh", "--connect", "--innodb_initialized"], interval: 2s, retries: 60 }
+    healthcheck: { test: ["CMD", "healthcheck.sh", "--connect", "--innodb_initialized"], interval: 2s, retries: 200 }

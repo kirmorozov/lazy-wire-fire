@@ -13771,6 +13771,34 @@ async fn statement_format_dml_is_counted_and_warned() {
             .unwrap_or_else(|e| panic!("{q}: {e} (binlog_format=STATEMENT)"));
     }
     t.disconnect().await.ok();
+
+    // The barrier, because nothing above has proved the reader ever saw those three events. The
+    // counter they owe is the engine's, and `quiet` cannot wait for it: statement-format DML puts no
+    // key in any buffer (the rows are not in the stream), so the rules the status table reports as
+    // calm are calm *before* the reader has reached the events as much as after — the assert below
+    // would be racing the dump thread, which is how this test failed once on MariaDB 13.1.2 ("one
+    // count per statement-format DML event: left 2, right 3", mariadb131, 2026-12-02). What does
+    // prove the reader passed them is the stream's own order: the three statements were committed
+    // one after another before this one started, so their QUERY events sit ahead of this row event in
+    // the binlog, and the engine reads the binlog in order — a delivered doc for this row is proof
+    // that everything before its event, the three included, was read. It has to be a change the rule
+    // acts on, so the barrier restates the baseline's own values (`new` at 12.50), which leaves the
+    // target holding exactly what the assert below says it holds.
+    db.exec("UPDATE orders SET status = 'new', total = 12.50 WHERE id = 10")
+        .await;
+    wait_for(
+        Duration::from_secs(20),
+        "the row-format barrier on orders 10 to reach the target (proof the reader passed the three \
+         statement-format events)",
+        || async {
+            last_docs(&mock.requests())
+                .get("10")
+                .cloned()
+                .flatten()
+                .filter(|d| d["status"] == "new")
+        },
+    )
+    .await;
     inst.quiet().await;
 
     // Every one of the three events is counted, whatever the rate-limited lines do, on `/metrics`
@@ -18190,10 +18218,64 @@ async fn source_lag_ages_a_stuck_rule_and_reads_zero_when_caught_up() {
         db.exec(&format!("INSERT INTO items VALUES ({n}, 'unwatched')"))
             .await;
     }
-    assert_eq!(
-        rule_lag(),
-        0,
-        "{n} rows events of an unwatched table moved the rule's head"
+    // And then the reading is *waited for*, not read once — which is the same rule the wait above
+    // follows, and the reason this assert once reported the box instead of the product.
+    // `source_lag_seconds` is 0 only in a publish that could prove the stream stood at the source's
+    // head (`lag_with`: the rule settled, the reader reading, nothing left unread, the rule caught
+    // up with what it was fed, and the head — a heartbeat's position, or the second proof, a rows
+    // event of ANY table logged within the heartbeat period). One publish without that proof says
+    // `now − applied` truthfully, and after two and a half seconds of unwatched INSERTs that is the
+    // age of the last *watched* row: it read 4 on a runner whose dump thread was itself behind
+    // (MySQL 9.7.4, CI run 46891603692 attempt 1, one status tick after the last insert) — an honest
+    // number about the moment it was published, and nothing about the rule's head.
+    //
+    // So the unwatched table keeps being written until a publish answers 0: a source that never goes
+    // quiet is what the second head proof needs, and it is the state the claim speaks of. That is
+    // also what keeps the teeth — were a rows event of an unwatched table ever to move the head the
+    // rules chase, `fed_ts` would sit above what the rule applied for exactly as long as the table
+    // is being written, no publish in this window would read 0, and the wait would say so, instead
+    // of one read passing on a quiet moment bought after the traffic stopped.
+    //
+    // The budget is a minute because the head is the server's to give, not the test's to demand:
+    // the other tests of this file share this binlog, so a publish also needs no half-read
+    // transaction of ANY schema in the reader's hand (`pending_read`) and a rows event read inside
+    // the heartbeat period, and on a loaded runner the dump thread spends some seconds draining the
+    // traffic it fell behind. That is the same honest reading the assert used to take as a failure,
+    // so it is waited out rather than asserted through.
+    let worst = std::cell::Cell::new(0u64);
+    // Where the timed traffic above left the counter, so the summary can tell the two writes apart:
+    // what the part (1) traffic wrote and what this wait had to add to earn its zero.
+    let written = n;
+    let seen = wait_for(
+        Duration::from_secs(60),
+        "the caught-up rule to read zero on /status while the unwatched table keeps being written \
+         (the reading is 0 only in a publish that proves the stream's head, so a rule whose head an \
+         unwatched rows event moved never gets one)",
+        || {
+            // `n` moves in the closure body, not in the future: an `FnMut` cannot lend a captured
+            // `&mut` to a future that outlives one call.
+            n += 1;
+            let id = n;
+            let db = &db;
+            let worst = &worst;
+            async move {
+                db.exec(&format!("INSERT INTO items VALUES ({id}, 'unwatched')"))
+                    .await;
+                let l = rule_lag();
+                worst.set(worst.get().max(l));
+                (l == 0).then_some(id)
+            }
+        },
+    )
+    .await;
+    eprintln!(
+        "source lag: {seen} rows events of the unwatched table were written while the rule sat \
+         caught up — {extra} of them by this wait, which keeps the source moving because a source \
+         that goes quiet is a publish with no head proof — before one read 0; the highest reading \
+         any publish carried on the way was {high} (a publish that cannot prove the head reports \
+         the age of the last watched row, which is what this test once mistook for the rule's head)",
+        extra = seen - written,
+        high = worst.get(),
     );
 
     // (2) Stuck: the sink refuses, and one watched row arrives. The source is now ahead of
