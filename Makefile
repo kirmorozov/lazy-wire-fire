@@ -358,7 +358,20 @@ test-prerelease:
 # CI installs the published 0.9.1 prebuilt binary (checksum verified); locally:
 # cargo install cargo-llvm-cov --version 0.9.1. CARGO_PROFILE_*_DEBUG=0: an instrumented build
 # with debug info does not fit a shared host; the coverage data is unaffected.
-COV_ENV := CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_TEST_DEBUG=0
+# The private instrumented dir (COV-3, the #256 follow-up). cargo-llvm-cov 0.9.1 puts the whole
+# instrumented build and every `*.profraw` under `<cargo_target_dir>/llvm-cov-target` and merges
+# whatever `*.profraw` it finds there (src/report.rs `merge_profraw`; 0.9.1 has no reset — nothing
+# ever deletes them). On this host every worktree exports the same CARGO_TARGET_DIR, so one
+# checkout's report read every other worktree's instrumented builds too — other branches' files,
+# which scripts/coverage-summary.py then aborted on ("no source for …"), or silently counted as own
+# code when the same relative path exists in both trees. CI has one tree per runner and never saw
+# the collision, but its restored cache could carry another run's profile data the same way. The
+# tool's switch for this is CARGO_LLVM_COV_TARGET_DIR (0.9.1 reads it from the environment; its
+# --help has no flag for it, and `show-env` printing the plain target dir is a display quirk —
+# upstream issue #468), so runs and report now share this checkout's own tmp/: a report only ever
+# sees this tree's binaries. Override COV_TARGET_DIR to put it elsewhere.
+COV_TARGET_DIR ?= $(CURDIR)/tmp/llvm-cov-target
+COV_ENV := CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_TEST_DEBUG=0 CARGO_LLVM_COV_TARGET_DIR=$(COV_TARGET_DIR)
 # Two jobs for the instrumented build: it peaks in memory where the default 4 does not fit a
 # shared host (or a 16 GiB runner) with debug info; CARGO_PROFILE_*_DEBUG=0 is what lets it fit.
 # An explicit CARGO_BUILD_JOBS still wins over the 2, from the environment or the command line.

@@ -600,8 +600,11 @@ jobs:
           rustup default "$RUST_TOOLCHAIN"
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          # Shared with the integration and matrix jobs; the instrumented build lands in
-          # target/llvm-cov-target and is cached with the rest of target/.
+          # Shared with the integration and matrix jobs; the cache keys are the same as before
+          # COV-3. The instrumented build no longer lands there: `make coverage` keeps it under
+          # the checkout's own tmp/llvm-cov-target (a private dir per checkout — see the Makefile),
+          # so the coverage job builds it per run and no restored cache can mix another run's
+          # profile data into its report.
           shared-key: e2e
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: cargo-llvm-cov 0.9.1 (the published prebuilt binary, checksum verified)
