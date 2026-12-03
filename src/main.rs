@@ -40,9 +40,10 @@ COMMON SETTINGS:
                            resource: { attributes_list: ${OTEL_RESOURCE_ATTRIBUTES} }
                            endpoint: ${OTEL_EXPORTER_OTLP_ENDPOINT:-http://localhost:4317}
                          so an operator carries service.name and service.instance.id the standard
-                         way; when the file sets no service.name of its own, the host gives the
-                         resource lazy-wire-fire. The spans are the binlog
-                         reader's (one per read batch and one per source transaction); the
+                         way. The exported resource is the file's own attributes over the host's
+                         defaults: no service.name in the file and the resource carries
+                         lazy-wire-fire; a file that names one of its own wins. The spans are the
+                         binlog reader's (one per read batch and one per source transaction); the
                          Prometheus /metrics endpoint is unchanged.
 
 Rules, triggers and targets are rows in lazy_wire_fire_rule, lazy_wire_fire_trigger and
