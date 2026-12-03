@@ -19137,6 +19137,172 @@ async fn geometry_key_is_refused_at_load() {
     inst.stop().await;
 }
 
+/// HEX-2: the bytes of a `binary`-family column name themselves by the uppercase hex text of
+/// SQL's `HEX()` in the DOCUMENT too, not only in the key (#250 answered the key; before this
+/// follow-up one column had two spellings — the key was hex and the document was lossy UTF-8,
+/// so a document could not be read back as the row it came from and two rows whose bytes
+/// differed only in what no charset can read shared one document). The same rule proves the
+/// other half: the row object a Full key renders and a template's context reads carries the
+/// same hex, and a text column of the same row is untouched.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn binary_columns_render_hex_in_documents() {
+    let root = need_db!();
+    let db = Db::fresh(&root, "docbinhex").await;
+    db.exec(
+        "CREATE TABLE notes (id INT PRIMARY KEY, code BINARY(4) NOT NULL, \
+         tag VARBINARY(16) NOT NULL, body BLOB NOT NULL, note VARCHAR(32) NOT NULL) \
+         ENGINE=InnoDB",
+    )
+    .await;
+    tables(&db).await;
+    let mock = Mock::start().await;
+    mock.respond(|_| (200, r#"{"errors":false,"items":[]}"#.into()));
+    // one rule reads the columns through its select (the wire's own marks name the bytes);
+    db.target(
+        "search",
+        "http",
+        &mock.url(),
+        Some("JSON_CONTAINS(body, 'false', '$.errors')"),
+        "{}",
+    )
+    .await;
+    db.exec_params(
+        "INSERT INTO lazy_wire_fire_rule (name, target, selects, template, debounce_ms, max_delay_ms) \
+         VALUES ('docs_hex', 'search', ?, ?, 500, 2000)",
+        (
+            json!([
+                "SELECT id AS _key, code, tag, body, note, IF(id < 0, 'delete', NULL) AS _op \
+                 FROM notes WHERE id IN (:keys)"
+            ])
+            .to_string(),
+            BULK,
+        ),
+    )
+    .await;
+    db.trigger("docs_hex", "notes", Some("{{new.id}}"), None)
+        .await;
+    // and two on mocks of their own for the other half — the row's own object, which is what a
+    // Full (Handlebars) key renders and a template's `row`/`new` reads (`docs` is empty for a
+    // rule without selects, so the object reaches a template through its key, never as a doc).
+    // Their bodies are the keys themselves, not `_bulk` ndjson: `last_docs` and `bulk_keys`
+    // parse every request of the mock they are given, so each shape needs its own mock.
+    let full_mock = Mock::start().await;
+    full_mock.respond(|_| (200, "ok".into()));
+    db.target("full", "http", &full_mock.url(), None, "{}")
+        .await;
+    db.exec_params(
+        "INSERT INTO lazy_wire_fire_rule (name, target, template, debounce_ms, max_delay_ms) \
+         VALUES ('full_hex', 'full', 'POST /full HTTP/1.1\\n\\n{{join keys \",\"}}', 500, 2000)",
+        (),
+    )
+    .await;
+    // A Full template naming the binary column directly: the key IS its hex text.
+    db.trigger("full_hex", "notes", Some("c-{{row.code}}"), None)
+        .await;
+    let row_mock = Mock::start().await;
+    row_mock.respond(|_| (200, "ok".into()));
+    db.target("row", "http", &row_mock.url(), None, "{}").await;
+    db.exec_params(
+        "INSERT INTO lazy_wire_fire_rule (name, target, template, debounce_ms, max_delay_ms) \
+         VALUES ('row_hex', 'row', 'POST /row HTTP/1.1\\n\\n{{join keys \",\"}}', 500, 2000)",
+        (),
+    )
+    .await;
+    // The whole row object as the key: every column of the image, in its one rendering.
+    db.trigger("row_hex", "notes", Some("{{json this}}"), None)
+        .await;
+    let inst = Instance::ready(config(&db, &[])).await;
+
+    // The bytes of the row: a UUID's worth of them in `code`, bytes no charset can be read
+    // as text in `tag` and `body`, and plain text in `note`.
+    db.exec("INSERT INTO notes VALUES (1, X'DEADBEEF', X'FFFE', X'F09F988000', 'sku-1')")
+        .await;
+    db.tick().await;
+    // The server's own answer first: the document must say what `HEX()` says, not what this
+    // file happens to expect (the same proof style as `binary_key_keys_as_hex`).
+    let (srv_code, srv_tag, srv_body, srv_note): (String, String, String, String) = db
+        .query("SELECT HEX(code), HEX(tag), HEX(body), note FROM notes WHERE id = 1")
+        .await
+        .remove(0);
+    assert_eq!(
+        (
+            srv_code.as_str(),
+            srv_tag.as_str(),
+            srv_body.as_str(),
+            srv_note.as_str()
+        ),
+        ("DEADBEEF", "FFFE", "F09F988000", "sku-1"),
+        "the fixture bytes, as the server reads them"
+    );
+    let doc = wait_for(
+        Duration::from_secs(15),
+        "the document of the binary row",
+        || async {
+            last_docs(&mock.requests())
+                .get("1")
+                .cloned()
+                .flatten()
+                .filter(|v| v["note"] == json!("sku-1"))
+        },
+    )
+    .await;
+    assert_eq!(doc["code"], json!(srv_code), "the document is the hex text");
+    assert_eq!(doc["tag"], json!(srv_tag), "the document is the hex text");
+    assert_eq!(doc["body"], json!(srv_body), "the document is the hex text");
+    assert_eq!(doc["note"], json!("sku-1"), "a text column is untouched");
+
+    // The row's own object, which is what a Full key renders and a template's `row`/`new` reads
+    // (before HEX-2 this rendering was lossy UTF-8 — the replacement characters were the whole
+    // difference, and two rows whose bytes differed only where no charset can read them were the
+    // same key).
+    let row_key = wait_for(
+        Duration::from_secs(15),
+        "the row object a Full key renders, with the hex columns",
+        || async {
+            row_mock
+                .requests()
+                .iter()
+                .map(|r| r.body.clone())
+                .find(|b| b.contains(&format!("\"code\":\"{srv_code}\"")))
+        },
+    )
+    .await;
+    for want in [
+        &format!("\"code\":\"{srv_code}\""),
+        &format!("\"tag\":\"{srv_tag}\""),
+        &format!("\"body\":\"{srv_body}\""),
+        "\"note\":\"sku-1\"",
+    ] {
+        assert!(
+            row_key.contains(want),
+            "the row object does not hold {want}: {row_key}"
+        );
+    }
+    assert!(
+        !row_key.contains(char::REPLACEMENT_CHARACTER),
+        "the row object still renders the bytes lossily: {row_key}"
+    );
+
+    // A Full key template over the binary column renders its key from the very same object.
+    let full = wait_for(
+        Duration::from_secs(15),
+        "the Full-key render of the binary column",
+        || async {
+            full_mock
+                .requests()
+                .iter()
+                .map(|r| r.body.clone())
+                .find(|b| b.contains("c-DEADBEEF"))
+        },
+    )
+    .await;
+    assert!(
+        !full.contains(char::REPLACEMENT_CHARACTER),
+        "the Full key still renders the bytes lossily: {full}"
+    );
+    inst.stop().await;
+}
+
 /// The workaround the refusal message names, proven on a server that writes generated columns
 /// into its row images: a STORED generated column that projects the binary column as hex carries
 /// the key exactly — the bytes stay in `code`, the key is the utf8mb4 text of `code_hex`, and the

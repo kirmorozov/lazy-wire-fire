@@ -845,11 +845,12 @@ struct Watched {
     /// Per entry of [`Watched::triggers`], in the same order: how that trigger's keys name
     /// themselves (see [`key_hex_of`]) — `Some(true)` when every key is the hex text of the bytes
     /// of a `binary`-family column, `Some(false)` when every key is text some charset decodes,
-    /// `None` when the trigger marks no keys at all. A hex trigger reads its row image with
-    /// [`Layout::key_value`], so its key, its `keys_sql`'s bound bytes and the flush's `:keys`
-    /// all carry the same uppercase hex; any other trigger reads it with [`Layout::value`] as it
-    /// always has. Taken once per route, like `any_full` and for the same reason: a table whose
-    /// keys are text pays nothing. `refuse_binary_keys` leaves no two triggers of one rule
+    /// `None` when the trigger marks no keys at all. A row image renders the same for both kinds
+    /// (see [`Layout::value`]: one column, one spelling); what this decides is how the flush
+    /// binds the keys it collects — as hex text through `UNHEX(?)`, or as text — so a hex
+    /// trigger's key, its `keys_sql`'s bound bytes and the flush's `:keys` all carry the same
+    /// uppercase hex. Taken once per route, like `any_full` and for the same reason: a table
+    /// whose keys are text pays nothing. `refuse_binary_keys` leaves no two triggers of one rule
     /// disagreeing, so the keys a rule's buffer holds are always of one kind.
     key_hexes: Vec<Option<bool>>,
     /// Per entry of [`Watched::triggers`], in the same order: that trigger's `keys_sql` with the
@@ -4421,12 +4422,10 @@ impl Engine {
             ],
         };
         // The images as objects, which only a Full key reads: allocated for a table that has a
-        // Full-key trigger and never for one that has none (see `Watched::any_full`). Both
-        // renderings are cached beside each image, indexed by [`Watched::key_hexes`]: a table can
-        // hold a hex trigger of one rule and a text trigger of another, and each kind must read
-        // the row in its own way.
-        let mut objects: Option<[[Option<Value>; 2]; 2]> =
-            w.any_full.then(|| [[None, None], [None, None]]);
+        // Full-key trigger and never for one that has none (see `Watched::any_full`). One
+        // rendering per image (see [`Layout::value`]), cached beside it: a hex key and a text
+        // key of two rules now read the very same object.
+        let mut objects: Option<[Option<Value>; 2]> = w.any_full.then(|| [None, None]);
         let RowCtx {
             marks,
             rules,
@@ -4440,10 +4439,8 @@ impl Engine {
         for (pos, (name, rule, ti)) in w.triggers.iter().enumerate() {
             let t = &rule.triggers[*ti];
             // How this trigger's keys name themselves: the hex text of bytes, text, or nothing at
-            // all (see [`Watched::key_hexes`]). A trigger that says nothing reads its image the
-            // way a text key does, which is what it always did.
+            // all (see [`Watched::key_hexes`]). It decides only how the flush binds them.
             let key_kind = w.key_hexes.get(pos).copied().flatten();
-            let hex = key_kind.unwrap_or(false);
             let on = match kind {
                 RowsKind::Insert => t.def.on.insert,
                 RowsKind::Update => t.def.on.update,
@@ -4565,14 +4562,11 @@ impl Engine {
                                         let Some(i) = w.layout.index(c) else {
                                             continue 'line;
                                         };
-                                        // A `binary`-family key of a hex route is the hex text of
-                                        // its bytes; any other key is the value as it renders (see
-                                        // [`Layout::key_value`]).
-                                        let v = if hex {
-                                            img.key_value(&w.layout, i)
-                                        } else {
-                                            img.value(&w.layout, i)
-                                        };
+                                        // The column's one rendering: the bytes of a
+                                        // `binary`-family key arrive as the hex text of
+                                        // them, like everywhere else they surface (see
+                                        // [`Layout::value`]).
+                                        let v = img.value(&w.layout, i);
                                         if v.is_null() {
                                             continue 'line;
                                         }
@@ -4603,16 +4597,11 @@ impl Engine {
                         let objs = objects
                             .as_mut()
                             .expect("a Full-key trigger means the table has objects");
-                        // The key's own rendering: a `binary`-family column reaches the template
-                        // as the hex text of its bytes (see [`Layout::key_object`]).
-                        let obj = objs[hex as usize][ii]
-                            .get_or_insert_with(|| {
-                                if hex {
-                                    img.key_object(&w.layout)
-                                } else {
-                                    img.object(&w.layout, false)
-                                }
-                            })
+                        // The row's object: every column in its one rendering, so a
+                        // `binary`-family column reaches the template as the hex text of
+                        // its bytes, the same text its key carries (see [`Layout::value`]).
+                        let obj = objs[ii]
+                            .get_or_insert_with(|| img.object(&w.layout))
                             .clone();
                         // The row's context, built rather than serialised: `json!` of a
                         // `Value` deep-copies it, so this one object — owned once by the
@@ -4636,17 +4625,14 @@ impl Engine {
                                     // asked, but only now — a key without one is never looked
                                     // at (see [`Layout::key_is_lossy`]).
                                     if k.contains(char::REPLACEMENT_CHARACTER) {
-                                        // Asked of the rendering the key itself uses: a hex key
-                                        // holds the hex of the row's bytes and no decoder's
-                                        // character (see [`Layout::key_value`]).
+                                        // Asked of the rendering the key itself uses: a hex
+                                        // column holds the hex of the row's bytes and no
+                                        // decoder's character, so it is never the one at fault
+                                        // (see [`Layout::value`] and [`Layout::key_is_lossy`]).
                                         let bad = key_column_reads(t, &w.layout)
                                             .into_iter()
                                             .find(|&i| {
-                                                let v = if hex {
-                                                    img.key_value(&w.layout, i)
-                                                } else {
-                                                    img.value(&w.layout, i)
-                                                };
+                                                let v = img.value(&w.layout, i);
                                                 img.key_is_lossy(&w.layout, i, &v)
                                             })
                                             .and_then(|i| w.layout.column_name(i))
@@ -4700,11 +4686,10 @@ impl Engine {
                     for c in &ks.columns {
                         match w.layout.index(c) {
                             Some(i) => {
-                                let v = if w.layout.key_is_hex(i) {
-                                    img.key_value(&w.layout, i)
-                                } else {
-                                    img.value(&w.layout, i)
-                                };
+                                // The column's one rendering: a `binary`-family column's
+                                // param is its hex text, which is what the `UNHEX(?)`
+                                // above compares (see [`Layout::value`]).
+                                let v = img.value(&w.layout, i);
                                 if img.key_is_lossy(&w.layout, i, &v) {
                                     bad = Some(c.clone());
                                     break;
@@ -6747,6 +6732,9 @@ mod schedule_batch_tests;
 #[cfg(test)]
 #[path = "tests/engine_binary_key_tests.rs"]
 mod binary_key_tests;
+#[cfg(test)]
+#[path = "tests/engine_hex_render_tests.rs"]
+mod hex_render_tests;
 #[cfg(test)]
 #[path = "tests/engine_lossy_key_tests.rs"]
 mod lossy_key_tests;

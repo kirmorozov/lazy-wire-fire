@@ -495,7 +495,11 @@ fn frac(us: u32, decimals: u8) -> String {
     format!(".{}", &s[..d])
 }
 
-/// A query value as JSON, using the column's type.
+/// A query value as JSON, using the column's type. The bytes of a [`key_is_hex_column`] render
+/// as the uppercase hex text SQL's `HEX()` returns — the one spelling such bytes have in
+/// lazywf, shared with the binlog images (see [`crate::rows::Layout::value`]) so a value a
+/// select reads out of a `binary`-family column says the same thing as the row's key does
+/// (HEX-2).
 pub fn to_json(v: My, col: Option<&Column>) -> Value {
     to_json_ref(&v, col)
 }
@@ -538,6 +542,13 @@ pub(crate) fn to_json_ref(v: &My, col: Option<&Column>) -> Value {
             pad2(*s),
             frac(*us, decimals)
         )),
+        My::Bytes(b) if key_is_hex_column(col) => {
+            // The bytes of a `binary`-family column: their one text is their hex, here as in
+            // the binlog images (see [`crate::rows::Layout::value`]) and in the `_key` the
+            // statement returns, so a document and the key it travels under spell the column
+            // alike (HEX-2; before it only `_key` columns were read this way).
+            Value::String(crate::rows::hex_text(b))
+        }
         My::Bytes(b) => {
             let text = || String::from_utf8_lossy(b).into_owned();
             match ty {
@@ -617,18 +628,6 @@ pub fn key_is_hex_column(col: Option<&Column>) -> bool {
             | ColumnType::MYSQL_TYPE_STRING
             | ColumnType::MYSQL_TYPE_VAR_STRING
     )
-}
-
-/// [`to_json`] for a `_key` column: the bytes of a [`key_is_hex_column`] as the uppercase hex
-/// text SQL's `HEX()` returns, every other value exactly as [`to_json`] renders it. This is what
-/// makes `SELECT code AS _key … WHERE code IN (:keys)` name the row whose key the engine marked
-/// from the row's bytes — both sides are the same hex text, and the document arrives under the
-/// key that was fired rather than being read as a key no row has.
-pub fn to_json_key(v: My, col: Option<&Column>) -> Value {
-    if let (My::Bytes(b), true) = (&v, key_is_hex_column(col)) {
-        return Value::String(crate::rows::hex_text(b));
-    }
-    to_json(v, col)
 }
 
 /// The text of a `_key` value (`_key` columns, snapshot keys): integers in decimal, the bytes of

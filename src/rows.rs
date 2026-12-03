@@ -42,11 +42,13 @@ pub enum Charset {
     /// The `binary` charset: BINARY, VARBINARY and the BLOB family (a text column asked for
     /// `CHARACTER SET binary` becomes one of these on both servers, so this charset is how the
     /// bytes-only columns are named). Their bytes are not text at all — no charset defines them
-    /// — so `convert` renders them exactly as [`Charset::Utf8`] does (lossily) for a document,
-    /// and a key over them is their hex text instead (see [`Layout::key_is_hex`]): bytes no
-    /// charset defines cannot make an exact key, and a key that does not describe its row
-    /// deletes another row's document (backlog B-1, refusal [A]; #232 refused these columns,
-    /// lazyview #394 answered them as hex, and this is lazywf following it).
+    /// — so their one text is their hex (see [`Layout::key_is_hex`]): the key over them, the
+    /// value bound to the user's statement and the `_key` it returns, and their value in a row
+    /// image — a document and a template's context included — all render as it (HEX-2; before
+    /// it the document rendered lossily and one column had two spellings). Bytes no charset
+    /// defines cannot make an exact key through any other text, and a key that does not
+    /// describe its row deletes another row's document (backlog B-1, refusal [A]; #232 refused
+    /// these columns, lazyview #394 answered them as hex, and this is lazywf following it).
     Binary,
     /// No charset lazywf decodes, and no charset at all where the server named none: `latin2`,
     /// `gbk`, `ujis`, the geometry types' `NULL`, and any name added after this list. It
@@ -83,11 +85,12 @@ pub fn col_charset(name: Option<&str>) -> Charset {
 ///
 /// A mirror of `src/catalog.rs`'s private `hex_text` — that file is a vendored copy of lazyview
 /// and may not be edited, and the helper is not visible outside its module, so this is the one
-/// copy lazywf's own key sites share (both of them: [`Layout::key_value`] and
-/// [`crate::docs::key_text`]). It returns `String` rather than `Vec<u8>` because both want
-/// text and `Value::Bytes` takes this same buffer through `into_bytes`. One allocation per
-/// binary key value; a text key never calls it. Delete this when lazyview makes its helper
-/// `pub(crate)` (asked 2026-11-30) and use the copy's.
+/// copy lazywf's own sites share (all of them: [`convert`]'s hex arm and
+/// [`crate::docs::key_text`] and [`crate::docs::to_json_ref`]'s hex arm). It returns `String`
+/// rather than `Vec<u8>` because all three want text and `Value::String` takes this same buffer
+/// through `into_string`. One allocation per binary value rendered; a text column never calls
+/// it. Delete this when lazyview makes its helper `pub(crate)` (asked 2026-11-30) and use the
+/// copy's.
 pub(crate) fn hex_text(b: &[u8]) -> String {
     const DIGITS: &[u8; 16] = b"0123456789ABCDEF";
     let mut s = String::with_capacity(2 * b.len());
@@ -273,13 +276,14 @@ impl Layout {
         }
     }
 
-    /// Whether a key on column `i` is the column's bytes as the hex text of SQL's `HEX()`:
-    /// the `binary` family — BINARY, VARBINARY and the BLOB family — named by its `binary`
-    /// charset, and by its `DATA_TYPE` for a server that reports the charset as `NULL`. Their
-    /// bytes are not text in any charset, so the only text that says them exactly is their
-    /// hex: the key, the `?` of the user's statement (bound through [`hex_text`]'s counterpart
-    /// `UNHEX(?)`, see [`crate::catalog::HEX_PARAM`]) and the `_key` the statement returns all
-    /// carry the same uppercase hex.
+    /// Whether the bytes of column `i` spell themselves as the hex text of SQL's `HEX()`: the
+    /// `binary` family — BINARY, VARBINARY and the BLOB family — named by its `binary` charset,
+    /// and by its `DATA_TYPE` for a server that reports the charset as `NULL`. Their bytes are
+    /// not text in any charset, so the only text that says them exactly is their hex: asked
+    /// once per column, it is how the key over them, their value in a row image (see
+    /// [`Layout::value`]), the `?` of the user's statement (bound through [`hex_text`]'s
+    /// counterpart `UNHEX(?)`, see [`crate::catalog::HEX_PARAM`]) and the `_key` the statement
+    /// returns all spell themselves — one column, one spelling.
     ///
     /// A text column with the `BINARY` *attribute* is not one of them: on both servers
     /// `VARCHAR(32) BINARY` is utf8mb4 with a binary collation (measured 2026-11-30), so it has
@@ -299,39 +303,6 @@ impl Layout {
             self.column_type(i),
             Some("binary" | "varbinary" | "tinyblob" | "blob" | "mediumblob" | "longblob")
         )
-    }
-
-    /// One column of a row image as JSON, as a **key** reads it: the bytes of a `binary`-family
-    /// column as the uppercase hex text SQL's `HEX()` returns ([`Layout::key_is_hex`],
-    /// [`hex_text`]), every other column exactly as [`Layout::value`] renders it.
-    ///
-    /// Only keys read this way. A binary column that appears in a document keeps today's
-    /// rendering (lossy text through [`crate::docs::to_json_ref`]) — that value is the row's
-    /// payload, not its name, and changing it would change every document that holds one.
-    pub(crate) fn key_value_at(&self, row: &BinlogRow, i: usize, at: usize) -> Value {
-        if self.key_is_hex(i) {
-            if let Some(BinlogValue::Value(My::Bytes(b))) = row.as_ref(at) {
-                return Value::String(hex_text(b));
-            }
-        }
-        self.value_at(row, i, at)
-    }
-
-    /// One column of a row image as JSON, as a key reads it, read positionally.
-    pub fn key_value(&self, row: &BinlogRow, i: usize) -> Value {
-        self.key_value_at(row, i, i)
-    }
-
-    /// The whole image as an object, as a Full (Handlebars) key reads it: every column through
-    /// [`Layout::key_value`], so a binary column reaches the template as its hex text. Built
-    /// only for a table that has a Full-key trigger (see [`Layout::object`] for the document
-    /// form, which renders a binary column as it always has).
-    pub fn key_object(&self, row: &BinlogRow) -> Value {
-        let mut m = Map::with_capacity(self.names.len());
-        for (i, n) in self.names.iter().enumerate() {
-            m.insert(n.clone(), self.key_value(row, i));
-        }
-        Value::Object(m)
     }
 
     /// Whether `v` is text the decoder invented for column `i` rather than what the column's
@@ -384,7 +355,17 @@ impl Layout {
         self.key_is_lossy_at(row, i, i, v)
     }
 
-    /// One column of a row image as JSON, its value taken from the image's slot `at`.
+    /// One column of a row image as JSON, its value taken from the image's slot `at`: the
+    /// bytes of a `binary`-family column as the uppercase hex text SQL's `HEX()` returns
+    /// ([`Layout::key_is_hex`], [`hex_text`]), every other column as [`convert`] renders it.
+    ///
+    /// One column, one spelling (HEX-2, the follow-up of #250): these bytes are hex text
+    /// wherever they reach a text — as a key, as the `?` of the user's statement bound
+    /// through `UNHEX(?)`, as the `_key` that statement returns, and here, in the row image
+    /// that fills a document and a template's context. Before this they were lossy UTF-8
+    /// here and hex as a key: one column, two spellings, and a document could not be read
+    /// back as the row it came from. It is a breaking change for documents that held such a
+    /// column, and the price of the key half being right (the Upgrading note says so).
     ///
     /// `at` is `i` for every image that carries the table's columns in order — which is what
     /// [`Image`] does for the whole engine, so this is called directly only where a caller already
@@ -394,10 +375,13 @@ impl Layout {
             row.as_ref(at),
             self.kinds.get(i).unwrap_or(&ColKind::Plain),
             self.charsets.get(i).copied().unwrap_or(Charset::Utf8),
+            self.key_is_hex(i),
         )
     }
 
-    /// One column of a row image as JSON.
+    /// One column of a row image as JSON, read positionally (see [`Layout::value_at`]).
+    /// This is also how a key reads a column: keys and documents share the one rendering
+    /// (see [`Layout::value_at`]'s note).
     pub fn value(&self, row: &BinlogRow, i: usize) -> Value {
         self.value_at(row, i, i)
     }
@@ -407,11 +391,13 @@ impl Layout {
     /// either value when the two can be shown to be equal.
     ///
     /// Only the equal case is skipped, and only where it is certain: `convert` is a function of the
-    /// value and the column's kind and charset, so identical input cannot give a different output.
-    /// Anything the rule below does not cover — a `Jsonb`, two payloads that differ, one of the two
-    /// missing — is converted and compared exactly as before. Inferring *difference* from the
-    /// payloads would be a different matter (two `i64` can share an `Unsigned` mask, two byte
-    /// strings can lose to the same `from_utf8_lossy` text), so it is not tried.
+    /// value, the column's kind, charset and hex-spelling, so identical input cannot give a
+    /// different output. Anything the rule below does not cover — a `Jsonb`, two payloads that
+    /// differ, one of the two missing — is converted and compared exactly as before. Inferring
+    /// *difference* from the payloads would be a different matter (two `i64` can share an
+    /// `Unsigned` mask, two byte strings can lose to the same `from_utf8_lossy` text — which is
+    /// why a `binary`-family column compares as its hex text, the one spelling that loses
+    /// nothing), so it is not tried.
     pub(crate) fn changed_at(
         &self,
         b: &BinlogRow,
@@ -422,11 +408,12 @@ impl Layout {
     ) -> bool {
         let kind = self.kinds.get(i).unwrap_or(&ColKind::Plain);
         let charset = self.charsets.get(i).copied().unwrap_or(Charset::Utf8);
+        let hex = self.key_is_hex(i);
         let (b, a) = (b.as_ref(b_at), a.as_ref(a_at));
         if same_value(b, a) {
             return false;
         }
-        convert(b, kind, charset) != convert(a, kind, charset)
+        convert(b, kind, charset, hex) != convert(a, kind, charset, hex)
     }
 
     /// Whether the two images of a row differ in column `i`, both read positionally: the answer a
@@ -436,7 +423,9 @@ impl Layout {
         self.changed_at(b, i, a, i, i)
     }
 
-    /// The whole image as an object.
+    /// The whole image as an object: every column through [`Layout::value`], so it is the
+    /// one rendering a Full (Handlebars) key, a template's row context and a document all
+    /// read (built only for a table that has a Full-key trigger, see `Watched::any_full`).
     pub fn object(&self, row: &BinlogRow) -> Value {
         let mut m = Map::with_capacity(self.names.len());
         for (i, n) in self.names.iter().enumerate() {
@@ -595,14 +584,6 @@ impl<'a> Image<'a> {
         }
     }
 
-    /// One column of the image as JSON, as a key reads it (see `Layout::key_value_at`).
-    pub(crate) fn key_value(&self, layout: &Layout, i: usize) -> Value {
-        match self.slot(i) {
-            Some(at) => layout.key_value_at(self.row, i, at),
-            None => Value::Null,
-        }
-    }
-
     /// Whether `v`, read out of this image as column `i`, is text the decoder invented (see
     /// `Layout::key_is_lossy_at`).
     pub(crate) fn key_is_lossy(&self, layout: &Layout, i: usize, v: &Value) -> bool {
@@ -629,33 +610,18 @@ impl<'a> Image<'a> {
         }
     }
 
-    /// The whole image as an object, by the table's column names (see [`Layout::object`] and
-    /// [`Layout::key_object`]): a column the image does not carry is `null`, which no key is built
-    /// from — the engine refuses the row of a trigger that reads such a column.
-    pub(crate) fn object(&self, layout: &Layout, hex: bool) -> Value {
-        if !hex && self.map.is_full() {
+    /// The whole image as an object, by the table's column names (see [`Layout::object`]): a
+    /// column the image does not carry is `null`, which no key is built from — the engine
+    /// refuses the row of a trigger that reads such a column. One rendering for keys and
+    /// documents alike (see [`Layout::value`]): a binary column reaches the template as its
+    /// hex text, the same text its key carries.
+    pub(crate) fn object(&self, layout: &Layout) -> Value {
+        if self.map.is_full() {
             return layout.object(self.row);
         }
         let mut m = Map::with_capacity(layout.names.len());
         for (i, n) in layout.names.iter().enumerate() {
-            let v = if hex {
-                self.key_value(layout, i)
-            } else {
-                self.value(layout, i)
-            };
-            m.insert(n.clone(), v);
-        }
-        Value::Object(m)
-    }
-
-    /// The whole image as an object, as a key reads it (see [`Layout::key_object`]).
-    pub(crate) fn key_object(&self, layout: &Layout) -> Value {
-        if self.map.is_full() {
-            return layout.key_object(self.row);
-        }
-        let mut m = Map::with_capacity(layout.names.len());
-        for (i, n) in layout.names.iter().enumerate() {
-            m.insert(n.clone(), self.key_value(layout, i));
+            m.insert(n.clone(), self.value(layout, i));
         }
         Value::Object(m)
     }
@@ -712,7 +678,12 @@ fn parse_labels(column_type: &str) -> Vec<String> {
     out
 }
 
-fn convert(v: Option<&BinlogValue<'_>>, kind: &ColKind, charset: Charset) -> Value {
+/// One binlog value of one column as JSON: the column's kind picks the arm, its charset the
+/// text, and `hex` — [`Layout::key_is_hex`], asked once per column by the caller — says whether
+/// a plain bytes column's payload is the hex text of them (see [`hex_text`]) or text in that
+/// charset. `hex` is only ever true of a plain column; the other kinds render payloads that are
+/// not bytes of a charset at all (masks, label indexes, bitmaps) and no spelling applies.
+fn convert(v: Option<&BinlogValue<'_>>, kind: &ColKind, charset: Charset, hex: bool) -> Value {
     let v = match v {
         None => return Value::Null,
         Some(BinlogValue::Value(v)) => v,
@@ -724,6 +695,11 @@ fn convert(v: Option<&BinlogValue<'_>>, kind: &ColKind, charset: Charset) -> Val
     };
     match (kind, v) {
         (_, My::NULL) => Value::Null,
+        // The bytes of a `binary`-family column: no charset defines them, so their one text is
+        // their hex — the same one the key, the bound `?` and the `_key` carry (see
+        // [`Layout::key_is_hex`]). Before HEX-2 only keys took this arm and documents fell
+        // through to the lossy one below; one column now has one spelling everywhere.
+        (ColKind::Plain, My::Bytes(b)) if hex => Value::String(hex_text(b)),
         // A latin1 text column: the bytes are cp1252, one character each — never valid-or-
         // broken UTF-8, so this arm replaces the lossy one `to_json_ref` would take. Only the
         // plain kind: the masks and the label lists are not bytes of a text charset.
@@ -1136,7 +1112,7 @@ mod tests {
         );
         let u = BinlogValue::Value(My::Int(-1));
         assert_eq!(
-            convert(Some(&u), &ColKind::Unsigned(32), Charset::Utf8),
+            convert(Some(&u), &ColKind::Unsigned(32), Charset::Utf8, false),
             Value::from(4_294_967_295u64)
         );
         let e = BinlogValue::Value(My::Int(2));
@@ -1144,7 +1120,8 @@ mod tests {
             convert(
                 Some(&e),
                 &ColKind::Enum(vec!["x".into(), "y".into()]),
-                Charset::Utf8
+                Charset::Utf8,
+                false
             ),
             Value::from("y")
         );
@@ -1153,16 +1130,21 @@ mod tests {
             convert(
                 Some(&s),
                 &ColKind::Set(vec!["a".into(), "b".into(), "c".into()]),
-                Charset::Utf8
+                Charset::Utf8,
+                false
             ),
             Value::from("a,c")
         );
-        assert_eq!(convert(None, &ColKind::Plain, Charset::Utf8), Value::Null);
+        assert_eq!(
+            convert(None, &ColKind::Plain, Charset::Utf8, false),
+            Value::Null
+        );
         assert_eq!(
             convert(
                 Some(&BinlogValue::Value(My::Bytes(b"sku-1".to_vec()))),
                 &ColKind::Plain,
-                Charset::Utf8
+                Charset::Utf8,
+                false
             ),
             Value::from("sku-1")
         );

@@ -511,10 +511,6 @@ pub async fn load_docs(
                     let names: Vec<String> =
                         cols.iter().map(|c| c.name_str().into_owned()).collect();
                     let plan = Plan::new(&names).with_context(|| s.name.clone())?;
-                    // The `_key` column's own type decides how its value is named: the bytes of
-                    // a `binary`-family column come back as their hex text, which is the key the
-                    // flush holds (`HEX(col) AS _key` is text and stays text).
-                    let key_at = names.iter().position(|n| n == "_key");
                     let p = if slots.is_empty() {
                         Params::Empty
                     } else {
@@ -529,17 +525,15 @@ pub async fn load_docs(
                         .map(|r| {
                             // `mysql_common::Row::unwrap` panics only on a column that was
                             // `take()`n; nothing in lazywf takes values out of a row, so every
-                            // value is present.
+                            // value is present. Every column, `_key` included, goes through
+                            // `to_json`: the bytes of a `binary`-family one render as their hex
+                            // text by their own type ([`docs::key_is_hex_column`]), which is
+                            // the key the flush holds (`HEX(col) AS _key` is text and stays
+                            // text) — one column, one spelling, keys and documents alike.
                             r.unwrap()
                                 .into_iter()
                                 .enumerate()
-                                .map(|(i, v)| {
-                                    if Some(i) == key_at {
-                                        docs::to_json_key(v, cols.get(i))
-                                    } else {
-                                        docs::to_json(v, cols.get(i))
-                                    }
-                                })
+                                .map(|(i, v)| docs::to_json(v, cols.get(i)))
                                 .collect()
                         })
                         .collect();
