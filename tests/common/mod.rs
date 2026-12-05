@@ -514,6 +514,29 @@ impl Instance {
         }
     }
 
+    /// Asks the engine to shut down and returns at once. A test that has to see what the engine
+    /// stood in WHEN the shutdown was asked for — mid-transaction is the case that matters — reads
+    /// its witnesses between this and [`Instance::wait_stopped`]; reading them after the wait is
+    /// worthless, because the wait gives the engine seconds to finish the transaction it was
+    /// reading and deliver everything it held.
+    pub fn signal_stop(&self) {
+        let _ = self.stop.send(true);
+    }
+
+    /// Waits for an engine whose shutdown [`Instance::signal_stop`] already asked for.
+    pub async fn wait_stopped(self) {
+        let grace = deadline(Duration::from_secs(20));
+        match tokio::time::timeout(grace, self.task).await {
+            Ok(Ok(())) => {}
+            other => panic!("engine did not stop cleanly: {other:?} after {grace:?}"),
+        }
+        let engine = self.done.lock().unwrap().take();
+        match engine {
+            Some(Ok(())) => {}
+            other => panic!("engine did not stop cleanly: the engine answered {other:?}"),
+        }
+    }
+
     pub async fn stop(self) {
         let _ = self.stop.send(true);
         let grace = deadline(Duration::from_secs(20));
