@@ -163,6 +163,20 @@ protox = "0.10"
 # sees this feature (edition 2021, resolver 2), so the release binary is untouched.
 rskafka = { version = "0.6", default-features = false, features = ["unstable-fuzzing"] }
 
+[profile.dev]
+# Backtraces keep file:line, but no full type debug info: the lazy-wire-fire crate's own
+# rustc is the box's top process (1.8–2.1 GiB in infra's OOM log), and full debug info is
+# the single biggest slice of that peak (measured: 4.99 GiB `test --lib`, 4.17 GiB
+# `cargo build` at debug=2 vs 2.80 GiB at debug=0). box-queue's host-build already forces
+# debug=0 for admitted builds; this makes the leaner default apply to every other build
+# (CI, contributors, the coverage job's non-instrumented steps) without touching release.
+debug = "line-tables-only"
+
+[profile.test]
+# The same for the test profile: `cargo test --lib` compiles the crate with cfg(test) and
+# its own rustc peak; line tables are enough for a failing test's backtrace.
+debug = "line-tables-only"
+
 [profile.release]
 lto = true
 codegen-units = 1
