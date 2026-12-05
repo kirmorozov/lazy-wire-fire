@@ -15141,6 +15141,99 @@ async fn a_broken_rule_freezes_where_it_stands_and_heals_by_its_reset() {
     inst.stop().await;
 }
 
+/// The common break is in the triggers alone: `reload_config` reads a configuration in which the
+/// rule's own row is fine and only the trigger rows are broken, and then the `cannot mark keys`
+/// WARN and the status row's `last_error` are the whole report the operator gets. Both were
+/// missing in exactly that state: the WARN gate of `reload_config` and the `changed` gate of
+/// `update_rule` read the trigger slot against the stored rule's `error` as well, so with both
+/// sides `None` — a rule whose own row is healthy — neither fired and the rule froze in silence,
+/// in the log and in the only table the tool writes. That is also why
+/// `a_broken_rule_freezes_where_it_stands_and_heals_by_its_reset` flaked (FLAKE-16): its three
+/// causes go in one transaction, and when the commit landed between the two reads of
+/// `model::load` the engine read exactly this state — a healthy rule row with both trigger causes
+/// — and said nothing. It is deterministic here, because the broken trigger rows are the only
+/// change the reload sees.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_rule_whose_triggers_break_while_it_runs_says_why_it_froze() {
+    let root = need_db!();
+    let db = Db::fresh(&root, "trwarn").await;
+    shop(&db).await;
+    let mock = Mock::start().await;
+    db.target("hook", "http", &mock.url(), None, "{}").await;
+    db.exec("INSERT INTO lazy_wire_fire_rule (name, target, template, debounce_ms) VALUES ('twrul', 'hook', 'POST /twk HTTP/1.1\n\n{{join keys \",\"}}', 100)")
+        .await;
+    db.trigger("twrul", "orders", Some("{{new.id}}"), None)
+        .await;
+    let inst = Instance::ready(config(&db, &[])).await;
+    db.exec("INSERT INTO customers VALUES (1, 'Ann')").await;
+    db.exec("INSERT INTO orders VALUES (1, 1, 'new', 1)").await;
+    wait_for(
+        Duration::from_secs(15),
+        "the healthy rule firing",
+        || async { (fired(&mock.requests(), "/twk").contains(&"1".to_string())).then_some(()) },
+    )
+    .await;
+    inst.quiet().await;
+
+    // Only the triggers break, and both rows go in ONE transaction, exactly as in the freeze test
+    // above: the engine reads one configuration in which the rule's own row is fine and both
+    // trigger causes are present together. That single new value of `trigger_error` is what the
+    // swallowed WARN needs (an error whose text changes twice was said, a first appearance was
+    // not), so this is the flake's own shape made deterministic.
+    let base = warn_baselines(
+        &["twrul", "cannot mark keys"],
+        &[":bogus", "no `_key` column"],
+    );
+    let mut bad = db.conn().await;
+    bad.query_drop("START TRANSACTION").await.unwrap();
+    bad.query_drop("INSERT INTO lazy_wire_fire_trigger (rule, source_table, keys_sql) VALUES ('twrul','order_tags','SELECT tag FROM order_tags WHERE order_id = :bogus')")
+        .await
+        .unwrap();
+    bad.query_drop("INSERT INTO lazy_wire_fire_trigger (rule, source_table, keys_sql) VALUES ('twrul','order_tags','SELECT tag FROM order_tags WHERE order_id = :new.order_id')")
+        .await
+        .unwrap();
+    bad.query_drop("COMMIT").await.unwrap();
+    quit(bad).await;
+    let line = wait_for(
+        Duration::from_secs(20),
+        "the trigger WARN of a rule whose own row is fine",
+        || async {
+            warn_grew(
+                &["twrul", "cannot mark keys"],
+                &[":bogus", "no `_key` column"],
+                &base,
+            )
+        },
+    )
+    .await;
+    assert!(
+        line.contains(":bogus") && line.contains("no `_key` column"),
+        "the WARN did not name both trigger causes: {line}"
+    );
+
+    // What the WARN reports: the rule marks nothing, its position holds below what it missed, and
+    // the status row — which the swallowed WARN was meant to announce — names the triggers.
+    db.exec("INSERT INTO orders VALUES (7, 1, 'new', 7)").await;
+    let missed = binlog_end(&db).await;
+    db.tick().await;
+    sleep_ms(2000).await;
+    let keys = fired(&mock.requests(), "/twk");
+    assert!(
+        !keys.contains(&"7".to_string()),
+        "a frozen rule delivered what it was not supposed to mark: {keys:?}"
+    );
+    let (f, p, _, err) = db.status("twrul").await.unwrap();
+    assert!(
+        (&f, &p) < (&missed.0, &missed.1),
+        "the frozen rule's position passed what it missed: {f}:{p} vs {missed:?}"
+    );
+    assert!(
+        err.as_deref().is_some_and(|e| e.contains("keys_sql")),
+        "the status row did not name the broken triggers: {err:?}"
+    );
+    inst.stop().await;
+}
+
 /// A rule changed while its reset is in flight: `update_rule` notices the fingerprint of the
 /// running reset differs and starts it over, with the reason chain of both in the status row —
 /// and started over means step 1 runs a second time, not the old run's remainder.
