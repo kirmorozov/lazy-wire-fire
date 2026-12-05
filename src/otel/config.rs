@@ -268,9 +268,20 @@ pub fn read_text(text: &str) -> Reading {
 }
 
 /// Reads the file at `path`. An unreadable file is off with the reason, like every other problem.
+/// A problem found *inside* a file that was read is off with the reason **prefixed by the path**:
+/// "the file is not valid JSON" is no help when `OTEL_CONFIG_FILE` can name any path, so the one
+/// WARN a malformed config earns names the file the operator pointed us at (#466). The silent
+/// `disabled: true` off is left as it is — it is what the operator asked for, `warn` is false, and
+/// it is never logged.
 pub fn read_file(path: &Path) -> Reading {
     match std::fs::read_to_string(path) {
-        Ok(text) => read_text(&text),
+        Ok(text) => match read_text(&text) {
+            Reading::Off { reason, warn: true } => Reading::Off {
+                reason: format!("{}: {reason}", path.display()),
+                warn: true,
+            },
+            other => other,
+        },
         Err(e) => Reading::off(format!("{} cannot be read ({e})", path.display())),
     }
 }

@@ -10,6 +10,15 @@
 //! (its capturing exporter sees `SpanData` inside the crate), and duplicating it here would only
 //! prove the SDK's own encoding.
 //!
+//! The one structural thing it does read is *which message a string sits in*, because since
+//! lazyview #466 that is what a name's meaning is: the host's own namespace reaches the wire twice
+//! — as `service.name` in the resource, which the operator's file may override, and as the
+//! instrumentation scope of every span, which the file cannot touch. "the host's name is nowhere in
+//! these bytes" therefore proves nothing about the resource, and [`Collector::resource_attributes`]
+//! and [`Collector::scope_names`] answer it where the strings sit. They walk four message nests
+//! (`resource_spans` → `resource` → `attributes`, and `scope_spans` → `scope` → `name`) reading
+//! length-delimited fields only: no schema, no span body, no dependency.
+//!
 //! The answer is the one a working collector gives: HEADERS 200 with `application/grpc+proto`, one
 //! DATA frame holding a gRPC-length-prefixed empty `ExportTraceServiceResponse`, and a
 //! `grpc-status: 0` trailer. Anything less and the exporter's own failures would be what the test
@@ -19,7 +28,7 @@ use bytes::Bytes;
 use http::HeaderMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::net::TcpListener;
 use tokio::task::JoinHandle;
 
@@ -29,8 +38,17 @@ pub const TRACE_EXPORT_PATH: &str = "/opentelemetry.proto.collector.trace.v1.Tra
 
 #[derive(Default)]
 struct Seen {
-    /// Every request body, concatenated: the OTLP messages as they arrived.
-    bodies: Vec<u8>,
+    /// The bytes of each export call, **one buffer per call**, appended as its chunks arrive.
+    ///
+    /// Both halves of that sentence are load-bearing, and CI taught this the hard way
+    /// (2026-12-03). One buffer for the whole collector was wrong first: hyper reads each request
+    /// of a connection in its own task, so two calls' DATA frames arrive interleaved, and an OTLP
+    /// message is bigger than one frame — the pieces of two messages in one buffer make the length
+    /// prefixes lie, and the frame walk below loses its place. A second record filled when a stream
+    /// ended was wrong second: a test waiting on bytes could not see them until the client closed
+    /// the call. So each call gets its own buffer (its pieces can only come from that call, in
+    /// order) and every buffer grows as its chunks land.
+    bodies: Vec<Vec<u8>>,
     /// The paths it was called on, in order.
     paths: Vec<String>,
     /// The request headers of the most recent call (lower-cased names).
@@ -92,16 +110,151 @@ impl Collector {
             .map(|(_, v)| v.clone())
     }
 
+    /// The largest single export call it has been given, in bytes. A test that means to cross h2's
+    /// initial flow-control window (65 535 bytes, the point where a receiver must say the bytes are
+    /// spent — see [`serve`]'s `release_capacity`) asserts through this, so a fixture that quietly
+    /// shrank below one window stops covering the case loudly rather than silently.
+    pub fn largest_call_bytes(&self) -> usize {
+        let g = self.seen.lock().expect("the collector's state");
+        g.bodies.iter().map(Vec::len).max().unwrap_or(0)
+    }
+
     /// Everything it was asked to export, as text. An OTLP message is protobuf, whose strings are
     /// stored verbatim: a span name, a service name and an attribute name read back out of it
-    /// readable, which is what the e2e asserts on.
+    /// readable, which is what the e2e asserts on. Read out of the per-call buffers, which is the
+    /// same bytes: a substring does not care which call it came in on or in what order.
     pub fn body_text(&self) -> String {
         let g = self.seen.lock().expect("the collector's state");
-        String::from_utf8_lossy(&g.bodies).into_owned()
+        let mut out = String::new();
+        for call in &g.bodies {
+            out.push_str(&String::from_utf8_lossy(call));
+        }
+        out
+    }
+
+    /// The string-valued **resource** attributes of every whole message it was given, as
+    /// `(name, value)`. What `body_text` cannot tell apart is where a name sat: `service.name`
+    /// lives in the request's `resource`, and the host's namespace rides every span's
+    /// instrumentation scope too (lazyview #466), so a file that renames the service still ships the
+    /// host's name somewhere. This reader answers the question the resource test actually asks.
+    pub fn resource_attributes(&self) -> Vec<(String, String)> {
+        let g = self.seen.lock().expect("the collector's state");
+        resource_attributes_in(&g.bodies)
+    }
+
+    /// The instrumentation **scope** name of every scope it was given, in arrival order. The copy
+    /// stamps it from `otel::Host::scope`, so this is the assertion that a re-synced copy exports
+    /// spans under lazywf's namespace and not under the one it was copied from (#466).
+    pub fn scope_names(&self) -> Vec<String> {
+        let g = self.seen.lock().expect("the collector's state");
+        scope_names_in(&g.bodies)
+    }
+
+    /// What it holds, as one line: each call's byte count and whole frames, then what the two
+    /// readers make of them. A wait that times out says only what it waited for, and "the resource
+    /// was not there" is worth more when it also says what was — bytes that arrived and a frame that
+    /// did not close are different faults with different fixes.
+    pub fn debug_state(&self) -> String {
+        let g = self.seen.lock().expect("the collector's state");
+        let mut out = format!("{} export call(s): ", g.bodies.len());
+        for (i, call) in g.bodies.iter().enumerate() {
+            out.push_str(&format!(
+                "[{i}] {} bytes, {} whole frame(s)] ",
+                call.len(),
+                grpc_messages(call).len()
+            ));
+        }
+        out.push_str(&format!(
+            "resources {:?} scopes {:?}",
+            resource_attributes_in(&g.bodies),
+            scope_names_in(&g.bodies)
+        ));
+        out
     }
 
     pub fn stop(self) {
         self.accept.abort();
+    }
+}
+
+/// [`Collector::resource_attributes`] over the per-call buffers, under the caller's lock.
+fn resource_attributes_in(calls: &[Vec<u8>]) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    for msg in calls.iter().flat_map(|call| grpc_messages(call)) {
+        for (num, resource_spans) in fields(msg) {
+            if num != 1 {
+                continue; // schema_url and anything the exporter adds are not the resource
+            }
+            for (num, resource) in fields(resource_spans) {
+                if num != 1 {
+                    continue; // 2 is ScopeSpans, which the scope reader below walks
+                }
+                for (num, kv) in fields(resource) {
+                    if num == 1 {
+                        if let Some(pair) = key_value(kv) {
+                            out.push(pair);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// [`Collector::scope_names`] over the per-call buffers, under the caller's lock.
+fn scope_names_in(calls: &[Vec<u8>]) -> Vec<String> {
+    let mut out = Vec::new();
+    for msg in calls.iter().flat_map(|call| grpc_messages(call)) {
+        for (num, resource_spans) in fields(msg) {
+            if num != 1 {
+                continue;
+            }
+            for (num, scope_spans) in fields(resource_spans) {
+                if num != 2 {
+                    continue; // 1 is the Resource
+                }
+                for (num, scope) in fields(scope_spans) {
+                    if num == 1 {
+                        for (num, name) in fields(scope) {
+                            if num == 1 {
+                                if let Some(s) = utf8(name) {
+                                    out.push(s.to_string());
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Waits for `done` the way [`super::wait_for`] does — the host's load scales the allowance, polled
+/// every 50 ms — and on timeout panics with [`Collector::debug_state`] in the message. The two
+/// structural assertions of the otel e2e wait through this, so a run that fails on a loaded runner
+/// says whether the bytes never came or came in a frame that never closed.
+pub async fn wait_for_export(
+    collector: &Collector,
+    timeout: Duration,
+    what: &str,
+    mut done: impl FnMut(&Collector) -> bool,
+) {
+    let allowed = super::deadline(timeout);
+    let until = Instant::now() + allowed;
+    loop {
+        if done(collector) {
+            return;
+        }
+        if Instant::now() > until {
+            panic!(
+                "timed out waiting for {what} after {allowed:?} (an idle box allows {timeout:?}); \
+                 the collector holds {}",
+                collector.debug_state()
+            );
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
     }
 }
 
@@ -171,18 +324,33 @@ async fn serve(
     );
     let mut send = respond.send_response(head, false)?;
 
-    // The body may come in pieces; every byte of it is the OTLP message the test reads back.
+    // The body may come in pieces; every byte of it is the OTLP message the test reads back, and
+    // this call's own buffer takes them as they land — see [`Seen::bodies`] for why one buffer per
+    // call, and why not one filled when the stream ends.
     let mut body = req.into_body();
+    let mine = {
+        let mut g = seen.lock().expect("the collector's state");
+        g.bodies.push(Vec::new());
+        g.bodies.len() - 1
+    };
     loop {
         let next = tokio::time::timeout(Duration::from_secs(30), body.data()).await;
         match next {
             Err(_) => return Ok(()),
             Ok(None) | Ok(Some(Err(_))) => break,
             Ok(Some(Ok(d))) => {
-                seen.lock()
-                    .expect("the collector's state")
-                    .bodies
-                    .extend_from_slice(&d);
+                let taken = d.len();
+                seen.lock().expect("the collector's state").bodies[mine].extend_from_slice(&d);
+                // h2 counts flow control per stream and leaves it to the reader to say the bytes are
+                // spent, so a server that never releases capacity hears exactly one initial window
+                // and nothing after it. An export bigger than 65 535 bytes — the normal size once a
+                // run has spans to send, and the size a busy CI runner reaches first — then stops
+                // mid-frame forever. CI's own dump said it:
+                // `2 export call(s): [0] 65535 bytes, 0 whole frame(s)] [1] 65535 bytes, 0 whole
+                // frame(s)`, the two calls being the batch exporter's retries of one message.
+                if body.flow_control().release_capacity(taken).is_err() {
+                    return Ok(()); // the stream is gone; what arrived is already recorded
+                }
             }
         }
     }
@@ -194,4 +362,130 @@ async fn serve(
     trailers.insert("grpc-status", http::HeaderValue::from_static("0"));
     send.send_trailers(trailers)?;
     Ok(())
+}
+
+// ---------------------------------------------------------------------------------------------
+// The two nests of the OTLP envelope the resource and scope readers above walk. Field numbers are
+// from opentelemetry-proto (`ExportTraceServiceRequest.resource_spans` = 1,
+// `ResourceSpans.resource` = 1 / `.scope_spans` = 2, `Resource.attributes` = 1,
+// `ScopeSpans.scope` = 1, `InstrumentationScope.name` = 1, `KeyValue.key` = 1 / `.value` = 2,
+// `AnyValue.string_value` = 1). Nothing else is read, and nothing that cannot be read is guessed.
+// ---------------------------------------------------------------------------------------------
+
+/// One protobuf varint at `at`: its value and the offset after it, or `None` off the end.
+fn varint(b: &[u8], at: usize) -> Option<(u64, usize)> {
+    let mut out: u64 = 0;
+    let mut shift = 0;
+    let mut i = at;
+    loop {
+        let byte = *b.get(i)?;
+        out |= u64::from(byte & 0x7f) << shift;
+        i += 1;
+        if byte & 0x80 == 0 {
+            return Some((out, i));
+        }
+        shift += 7;
+        if shift > 63 {
+            return None; // not a varint anyone would send: stop rather than read on
+        }
+    }
+}
+
+/// The length-delimited fields of one protobuf message, as `(field number, bytes)`. Varint and
+/// fixed fields are stepped over — the readers above want strings only — and a message that does
+/// not parse stops the walk there, which is what a truncated export should cost: fewer answers,
+/// never a wrong one.
+fn fields(b: &[u8]) -> Vec<(u64, &[u8])> {
+    let mut out = Vec::new();
+    let mut at = 0;
+    while at < b.len() {
+        let Some((tag, next)) = varint(b, at) else {
+            return out;
+        };
+        at = next;
+        let (num, wire) = (tag >> 3, tag & 7);
+        let len = match wire {
+            2 => {
+                let Some((len, next)) = varint(b, at) else {
+                    return out;
+                };
+                at = next;
+                len as usize
+            }
+            0 => {
+                let Some((_, next)) = varint(b, at) else {
+                    return out;
+                };
+                at = next;
+                continue;
+            }
+            1 => 8,
+            5 => 4,
+            _ => return out, // groups (3, 4) are not in proto3 OTLP
+        };
+        let Some(end) = at.checked_add(len) else {
+            return out;
+        };
+        let Some(bytes) = b.get(at..end) else {
+            return out;
+        };
+        at = end;
+        out.push((num, bytes));
+    }
+    out
+}
+
+/// A protobuf string, if these bytes are UTF-8.
+fn utf8(b: &[u8]) -> Option<&str> {
+    std::str::from_utf8(b).ok()
+}
+
+/// The messages of a gRPC body: each is a 5-byte prefix — a compressed flag and a 4-byte length —
+/// over one protobuf message, and it is the message the readers above walk. One call's bytes are
+/// walked at once, which is what the framing allows: a message states its own length, so two
+/// messages in a row are two messages, not one, and a frame whose bytes have not all landed yet is
+/// left out rather than read as its neighbour's. A compressed frame is left out too: this exporter
+/// is never configured to compress, and walking compressed bytes as protobuf would be a wrong
+/// answer, not a missing one.
+fn grpc_messages(body: &[u8]) -> Vec<&[u8]> {
+    let mut out = Vec::new();
+    let mut at = 0;
+    while at + 5 <= body.len() {
+        let compressed = body[at];
+        let len =
+            u32::from_be_bytes([body[at + 1], body[at + 2], body[at + 3], body[at + 4]]) as usize;
+        at += 5;
+        let Some(end) = at.checked_add(len) else {
+            return out;
+        };
+        let Some(msg) = body.get(at..end) else {
+            return out; // the stream ended mid-message: nothing more to read
+        };
+        at = end;
+        if compressed == 0 {
+            out.push(msg);
+        }
+    }
+    out
+}
+
+/// One `KeyValue`, when its value is a string: `(key, value)`. Anything else — an int or bool
+/// attribute, a KeyValue missing either half — is not an answer this collector reports.
+fn key_value(kv: &[u8]) -> Option<(String, String)> {
+    let mut key: Option<String> = None;
+    let mut value: Option<String> = None;
+    for (num, bytes) in fields(kv) {
+        match num {
+            1 => key = utf8(bytes).map(str::to_string),
+            2 => {
+                for (n, v) in fields(bytes) {
+                    if n == 1 {
+                        value = utf8(v).map(str::to_string);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    Some((key?, value?))
 }

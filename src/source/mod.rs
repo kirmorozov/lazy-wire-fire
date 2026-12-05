@@ -381,18 +381,22 @@ impl Flavor {
 
     /// The capabilities of this flavor, detected once at connect: callers read a flag here
     /// instead of matching on the flavor or threading a `mariadb` bool through the call chain.
+    /// Each flavor states its own answers in its own module ([`mysql::caps`], [`maria::caps`],
+    /// [`percona::caps`]), which is where who-does-what belongs and what keeps a server name out
+    /// of a behaviour branch (issue #57); `source_caps_are_the_only_behaviour_switch` audits it.
     pub fn detect(self) -> SourceCaps {
-        SourceCaps {
-            fresh_snapshot: self == Flavor::MariaDb,
-            json_cast: self.is_mysql_family(),
-            sql_generation_expressions: self == Flavor::MariaDb,
-            cursor_purgeable: true,
-            // Never assumed from the flavor: a source has GTIDs only once the connect probe
-            // (`crate::binlog::gtid_state`) reports the server runs with them, at which point the
-            // caller sets this to `true`. Default `false` is the safe reading — nothing resumes by
-            // GTID on evidence the server never gave (the plan's safety bar).
-            gtid: false,
-        }
+        let mut caps = match self {
+            Flavor::MariaDb => maria::caps(),
+            Flavor::MySql => mysql::caps(),
+            Flavor::Percona => percona::caps(),
+        };
+        // Never assumed from the flavor: a source has GTIDs only once the connect probe
+        // (`crate::binlog::gtid_state`) reports the server runs with them, at which point the
+        // caller sets this to `true`. Default `false` is the safe reading — nothing resumes by
+        // GTID on evidence the server never gave (the plan's safety bar), and no flavor answers
+        // it for the server.
+        caps.gtid = false;
+        caps
     }
 
     /// The cursor of the text the metadata tables hold (`file:pos`), or `None` when it is not a
@@ -429,6 +433,44 @@ pub struct SourceCaps {
     /// reads `gtid_mode` on the MySQL family and `gtid_binlog_state` on MariaDB), not from the
     /// flavor: `gtid_mode=OFF` keeps the single-server file/pos mode (the plan's Q-O2 default).
     pub gtid: bool,
+    /// The source logs the whole old row of an UPDATE and a DELETE, so a rows event's
+    /// before-image carries every column the event names (`binlog_row_image=FULL`, which
+    /// [`mysql::preflight`] demands). Where this is `false` no route of a table reads an
+    /// `Alias` feed's unit keys from an image: the engine leaves the table's per-route unit
+    /// columns empty and answers such a change with the whole-view refresh instead. The
+    /// PostgreSQL answer arrives with the PR that checks the source table at connect, which
+    /// refuses anything below a `REPLICA IDENTITY FULL` table rather than degrade.
+    pub old_image: bool,
+    /// A foreign-key cascade reaches a child table as rows of its own in the stream, so nothing
+    /// has to know the parent's layout to follow the change. The MySQL family answers `false`:
+    /// InnoDB applies a cascade inside the storage engine and logs no rows for the parent, so
+    /// the engine pre-loads every cascade parent's catalog entry and traces the cascade itself.
+    pub cascades_logged: bool,
+    /// `TRUNCATE TABLE` reaches this source's stream as a statement the reader hands over, so
+    /// the emptying of a view's table is found where the statement is read. `false` means a
+    /// statement never says it — a source that reports an emptied table as a message of its own
+    /// is never asked, and routing that message is the only way the engine learns of it.
+    pub truncate_logged: bool,
+    /// DDL reaches this source's stream as statements, so a layout reconciled against the old
+    /// catalog is dropped at the statement that changed it (the engine's statement arm: its
+    /// image maps and its plan re-check hang on this flag). `false` means the only place a
+    /// change of shape is noticed is a re-read of the catalog, which is what the per-flush DDL
+    /// re-check of such a source is for.
+    pub ddl_in_stream: bool,
+    /// The source logs a transaction as prepared before it logs its commit, so a prepared body
+    /// the run is holding in memory holds the saved position back until it resolves (the
+    /// engine's save floor waits on it, for as long as its pin lasts). A source that logs no
+    /// transaction as prepared answers `false`: no prepared transaction can be open there, so the
+    /// saved position waits for nothing of the kind. Every MySQL-family flavor logs one (MariaDB's
+    /// GTID event carries the prepared-XA flag and it writes `XA_PREPARE_LOG_EVENT` too); a
+    /// PostgreSQL slot created without `two_phase` does not, which is its answer (D2.9).
+    pub two_phase: bool,
+    /// Generated columns come back inside the row image, so the full-catalog layout is the only
+    /// one a rows event of this source can arrive in: the reader's image map, the per-table
+    /// omittable mask and the refused-layout guard have nothing to reconcile. `false` is the
+    /// MySQL family, whose images leave generated columns out on the releases
+    /// [`MEASURED_BASE_ONLY`] measures.
+    pub generated_in_image: bool,
 }
 
 impl From<bool> for SourceCaps {
@@ -454,21 +496,6 @@ pub(crate) enum Step {
     /// the offset stops being trustworthy as a resume point inside a transaction from here on
     /// (an event with a real `log_pos` trusts it again).
     Advance { size: u64, exact: bool },
-}
-
-/// Why the source refuses an incremental plan that reads `referenced` columns of `table` (the
-/// per-flavor planning rule, asked once per plan by the engine), or `None`. `version` is the
-/// server's `VERSION()`. MariaDB's rule lives in [`maria::plan_refusal`].
-pub(crate) fn plan_refusal(
-    flavor: Flavor,
-    version: &str,
-    table: &crate::catalog::TableInfo,
-    referenced: &[bool],
-) -> Option<String> {
-    match flavor {
-        Flavor::MariaDb => maria::plan_refusal(version, table, referenced),
-        Flavor::MySql | Flavor::Percona => None,
-    }
 }
 
 /// Where a server's row-event images put each catalog column, as the binlog
@@ -922,6 +949,165 @@ mod tests {
     /// parse → cursor → `Display`: the text the metadata tables would hold again.
     fn round_trip(flavor: Flavor, text: &str) -> String {
         flavor.parse_cursor(text).expect("parses").to_string()
+    }
+
+    /// What a server may be called, lower-cased: the check runs against lower-cased text.
+    const SERVER_NAMES: [&str; 4] = ["mariadb", "mysql", "percona", "oracle"];
+
+    /// What makes a line decide behaviour rather than describe: a comparison or a name test
+    /// against something the server said.
+    const DECISIONS: [&str; 5] = ["==", "!=", ".contains(", "starts_with(", "ends_with("];
+
+    /// The one job allowed to read a server's own name: the detection that turns `VERSION()` and
+    /// `@@GLOBAL.version_comment` into a [`Flavor`]. The network edge hands it the server's words.
+    const NAME_READERS: [&str; 3] = ["fn from_version", "fn from_version_comment", "fn is_this"];
+
+    /// The six flags of #57, and the two flavor modules that must state them (Percona forwards
+    /// MySQL's answers, which is what `percona.rs` is for).
+    const CAP_FLAGS: [&str; 6] = [
+        "old_image",
+        "cascades_logged",
+        "truncate_logged",
+        "ddl_in_stream",
+        "two_phase",
+        "generated_in_image",
+    ];
+
+    /// The line with its `//` comment removed — prose, doc comments included, is not a behaviour
+    /// branch. A `//` inside a string literal is not a comment.
+    fn code_of(line: &str) -> String {
+        let b: Vec<char> = line.chars().collect();
+        let mut out = String::new();
+        let (mut in_str, mut esc, mut i) = (false, false, 0);
+        while i < b.len() {
+            let c = b[i];
+            if in_str {
+                out.push(c);
+                if esc {
+                    esc = false;
+                } else if c == '\\' {
+                    esc = true;
+                } else if c == '"' {
+                    in_str = false;
+                }
+            } else if c == '"' {
+                in_str = true;
+                out.push(c);
+            } else if c == '/' && b.get(i + 1) == Some(&'/') {
+                break;
+            } else {
+                out.push(c);
+            }
+            i += 1;
+        }
+        out
+    }
+
+    /// Splits a comment-free line into its code with the string literals blanked, and the
+    /// literals themselves: a name may sit in a message (the server's own protocol, or an error
+    /// that names what it is) and must not sit in a comparison.
+    fn split_strings(line: &str) -> (String, Vec<String>) {
+        let mut code = String::new();
+        let mut lits = Vec::new();
+        let mut cur = String::new();
+        let (mut in_str, mut esc) = (false, false);
+        for c in line.chars() {
+            if in_str {
+                if esc {
+                    cur.push(c);
+                    esc = false;
+                } else if c == '\\' {
+                    cur.push(c);
+                    esc = true;
+                } else if c == '"' {
+                    in_str = false;
+                    code.push(' ');
+                    lits.push(std::mem::take(&mut cur));
+                } else {
+                    cur.push(c);
+                }
+            } else if c == '"' {
+                in_str = true;
+                code.push(' ');
+            } else {
+                code.push(c);
+            }
+        }
+        (code, lits)
+    }
+
+    /// The name of the `fn` a line belongs to (`None` before the first one), found on code text so
+    /// a comment cannot name a function.
+    fn fn_of(code: &str) -> Option<String> {
+        let b = code.as_bytes();
+        let mut i = 0;
+        while i + 3 <= b.len() {
+            if &b[i..i + 3] == b"fn " {
+                let start = i + 3;
+                let mut j = start;
+                while j < b.len() && (b[j].is_ascii_alphanumeric() || b[j] == b'_') {
+                    j += 1;
+                }
+                return Some(format!("fn {}", &code[start..j]));
+            }
+            i += 1;
+        }
+        None
+    }
+
+    /// [`SourceCaps`] is the only behaviour switch of the source seam: none of these files chooses
+    /// what to do by a server's name. The copy-set rule (another embedder compiles a verbatim copy
+    /// of these files) makes that more than style: a product name in a behaviour position is a rule
+    /// about one server sitting inside code that has to hold for all of them, and the first thing a
+    /// new family would fall through. So a server name may appear in prose, in a message the
+    /// server's own protocol needs, in an error that names what it is, and in the flavor detection
+    /// that reads the server's `VERSION()` — never where a decision is made. The wider copy set has
+    /// its own audit PR; these are the files whose answers decide the stream.
+    #[test]
+    fn source_caps_are_the_only_behaviour_switch() {
+        let files = [
+            ("src/source/mod.rs", include_str!("mod.rs")),
+            ("src/source/mysql.rs", include_str!("mysql.rs")),
+            ("src/source/maria.rs", include_str!("maria.rs")),
+            ("src/source/percona.rs", include_str!("percona.rs")),
+        ];
+        let mut offenders = Vec::new();
+        for (file, text) in files {
+            let mut current = String::new();
+            for (no, raw) in text.lines().enumerate() {
+                let (code, lits) = split_strings(&code_of(raw));
+                if let Some(f) = fn_of(&code) {
+                    current = f;
+                }
+                if !DECISIONS.iter().any(|t| code.contains(t)) {
+                    continue;
+                }
+                for lit in lits {
+                    let low = lit.to_ascii_lowercase();
+                    let named = SERVER_NAMES.iter().any(|n| low.contains(n));
+                    let allowed = NAME_READERS.iter().any(|f| current.starts_with(f));
+                    if named && !allowed {
+                        offenders.push(format!("{file}:{} in `{current}`: {}", no + 1, raw.trim()));
+                    }
+                }
+            }
+        }
+        assert!(
+            offenders.is_empty(),
+            "a server name decides behaviour in the source copy set:\n{}",
+            offenders.join("\n")
+        );
+
+        // And the flags are the switch: `SourceCaps` carries every one of the six, and each of the
+        // two modules that answers for a flavor of its own states its answer to all six. The third
+        // is the one that forwards MySQL's whole `caps` — that forwarding is what its file is for.
+        let answers = [files[0], files[1], files[2]];
+        for flag in CAP_FLAGS {
+            let needle = format!("{flag}:");
+            for (file, text) in answers {
+                assert!(text.contains(&needle), "`{flag}` is not answered in {file}");
+            }
+        }
     }
 
     #[test]

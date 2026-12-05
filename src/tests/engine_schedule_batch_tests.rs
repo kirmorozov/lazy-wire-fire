@@ -1,5 +1,6 @@
 //! What [`Engine::schedule`] reports, because the read loop ends the vendored reader's
-//! `lazyview.binlog.read_batch` span on that answer. The copy states the contract at
+//! `lazy-wire-fire.binlog.read_batch` span on that answer (the prefix is lazywf's `otel::Host::scope`,
+//! lazyview #466; the suffix is the copy set's). The copy states the contract at
 //! `src/binlog/stream.rs` — the consumer calls `end_read_batch` when it flushes, because the batch
 //! is the unit a flush applies — and lazywf starts flushes here, every loop turn. The quiet branch
 //! of the read loop cannot be the only caller: its `select!` is biased and polls the reader before
@@ -30,8 +31,8 @@ async fn schedule_reports_the_flush_that_ends_a_read_batch() {
     assert!(
         e.schedule(),
         "a rule with keys due and its lane free starts a flush, and schedule has to report it: \
-         the read loop ends the reader's `lazyview.binlog.read_batch` span on this answer, which \
-         is the only thing that closes a batch while the reader keeps producing events"
+         the read loop ends the reader's `lazy-wire-fire.binlog.read_batch` span on this answer, \
+         which is the only thing that closes a batch while the reader keeps producing events"
     );
     assert!(
         matches!(

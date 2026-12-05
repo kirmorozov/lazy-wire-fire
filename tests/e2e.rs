@@ -20498,7 +20498,11 @@ async fn otel_shop(db: &Db, rule: &str) -> Mock {
 /// a batch, the position, event count and row count of a transaction — exported over gRPC to the
 /// endpoint *the file's* `${OTEL_EXPORTER_OTLP_ENDPOINT}` substitution names (the copy installs no
 /// SDK environment detector, so an export reaching this collector at all is the file having been the
-/// config source).
+/// config source). Since lazyview #466 the span names carry *this* host's prefix, `scope` of
+/// `otel::Host` (which `src/engine.rs` passes as `lazy-wire-fire`): the names here are
+/// `lazy-wire-fire.binlog.*`, and the `lazyview.*` names below are the attribute keys, which stay
+/// shared between the two hosts on purpose (the copy set's own
+/// `each_host_names_its_own_scope_and_spans` proves the foreign-host half).
 ///
 /// The resource is asserted now, on both sides of its one rule. The copies' exporter wrappers
 /// (`RateLimited` and `Built` in `src/otel.rs`) did not forward `SpanExporter::set_resource`, so
@@ -20508,9 +20512,31 @@ async fn otel_shop(db: &Db, rule: &str) -> Mock {
 /// `service.name` (`lazy-wire-fire`) under the file's own attributes, and the file wins where it
 /// names one of those keys itself. The first child here sets no `service.name` and the exported
 /// resource must carry the host's; the second child's file sets one and it must be what goes
-/// out, with the host's name nowhere in the request. The host's own half of the seam (the file
-/// is the gate and the source, and the name given to `init` is lazywf's) is likewise proven by
-/// `src/tests/config_otel_tests.rs` and the copy's tests.
+/// out. Both are read out of the resource itself (`Collector::resource_attributes`), which is what
+/// #466 made necessary: the host's name is also the instrumentation scope of every span, so "the
+/// host's name is nowhere in these bytes" stopped being a statement about the resource — and the
+/// scope of all three children is asserted to be `lazy-wire-fire` anyway, since that is the half
+/// the file cannot override. The host's own half of the seam (the file is the gate and the source,
+/// and the name given to `init` is lazywf's) is likewise proven by `src/tests/config_otel_tests.rs`
+/// and the copy's tests.
+///
+/// Three children, one job each, because the third's load would slow the two that only read a
+/// resource:
+///
+/// 1. a `simple` file with no `service.name`: the host's resource and both span names reach the
+///    wire, and the child's log carries #490's downgrade `WARN` exactly once, naming the file;
+/// 2. a `simple` file that names its own `service.name`: that name, not the host's default, is the
+///    resource, while the scope stays the host's;
+/// 3. a `batch` file and 300 single-row transactions: every span leaves in ONE export — the flush
+///    `otel::shutdown` makes on SIGTERM, which is why no timer tick is allowed to compete for them
+///    — and the test asserts that message was bigger than h2's initial flow-control window
+///    (`Collector::largest_call_bytes`). Two things rest on that. A real collector must release
+///    flow-control capacity as it reads, or an export over 64 KB never arrives at all (what CI hit;
+///    `serve` does release it, and removing it makes this test fail with `65535 bytes, 0 whole
+///    frame(s)`); and the exit path must flush, because nothing in that child is read until it has
+///    exited. It is a batch case, so it is the one child whose file says `batch`: a `simple`
+///    processor exports per span and could not make the message big at all, which is why children
+///    one and two keep `simple` and stay the proof of #490's downgrade from a live run.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn otel_config_file_exports_the_binlog_spans_of_a_run() {
     let root = need_db!();
@@ -20565,33 +20591,62 @@ async fn otel_config_file_exports_the_binlog_spans_of_a_run() {
     .await;
 
     // Condition-based, as everywhere in this suite: the spans arrive when the reader ends a
-    // transaction, and a batch's span when the read loop goes quiet outside one.
+    // transaction, and a batch's span when the read loop goes quiet outside one. With #490 the
+    // processors below (`simple`, which the copy installs as batch) export on their own thread on
+    // the batch schedule, so these waits are the export timer, not the span end: 30 s is several
+    // ticks of the copy's `BATCH_SCHEDULE_DELAY`.
     let sent = || collector.body_text();
     wait_for(
         Duration::from_secs(30),
         "the collector to see a read batch span",
-        || async { sent().contains("lazyview.binlog.read_batch").then_some(()) },
+        || async {
+            sent()
+                .contains("lazy-wire-fire.binlog.read_batch")
+                .then_some(())
+        },
     )
     .await;
     wait_for(
         Duration::from_secs(30),
         "the collector to see a source transaction span",
-        || async { sent().contains("lazyview.binlog.transaction").then_some(()) },
+        || async {
+            sent()
+                .contains("lazy-wire-fire.binlog.transaction")
+                .then_some(())
+        },
+    )
+    .await;
+    // The structural waits that go with the two above, and for their same reason: `body_text` shows
+    // bytes as they arrive, while the two readers below answer only from a gRPC frame they read
+    // whole. Waiting on the name alone let a run see the name in half a message and then read `[]`
+    // for the resource around it (2026-12-03, CI). What an assertion reads is what its wait waits
+    // for, so the answer cannot be taken from a different state than the one the wait proved.
+    common::otlp::wait_for_export(
+        &collector,
+        Duration::from_secs(30),
+        "the collector to read the host's resource out of an export",
+        |c| {
+            let r = c.resource_attributes();
+            r.iter()
+                .any(|(k, v)| k == "service.name" && v == "lazy-wire-fire")
+                && r.iter()
+                    .any(|(k, v)| k == "telemetry.sdk.name" && !v.is_empty())
+        },
     )
     .await;
     let body = sent();
     for (needle, what) in [
         (
-            "lazyview.binlog.read_batch",
-            "the span the read loop opens for one batch of events",
+            "lazy-wire-fire.binlog.read_batch",
+            "the span the read loop opens for one batch of events, under lazywf's own scope (#466)",
         ),
         (
-            "lazyview.binlog.transaction",
-            "the span the reader opens for one source transaction",
+            "lazy-wire-fire.binlog.transaction",
+            "the span the reader opens for one source transaction, under the same prefix",
         ),
         (
             "lazyview.source.position",
-            "the binlog position a batch and a transaction are at",
+            "the binlog position a batch and a transaction are at (the attribute keys stay shared)",
         ),
         (
             "lazyview.source.flavor",
@@ -20612,26 +20667,33 @@ async fn otel_config_file_exports_the_binlog_spans_of_a_run() {
             body.chars().take(4000).collect::<String>()
         );
     }
-    // The resource reaches the wire (lazyview #465): this file sets no `service.name`, so the
-    // one the host handed `otel::init` goes out with every request, beside the SDK detector's
-    // own keys. An OTLP request carries its resource as length-prefixed UTF-8, so the names
-    // read back out of the bytes the collector kept.
-    for (needle, what) in [
-        (
-            "lazy-wire-fire",
-            "the host's service.name, handed to init by src/engine.rs",
-        ),
-        (
-            "telemetry.sdk.name",
-            "the SDK detector's key, which rides only on a resource that reached the exporter",
-        ),
-    ] {
-        assert!(
-            body.contains(needle),
-            "{what} ({needle}) is not in what the collector was given:\n{}",
-            body.chars().take(4000).collect::<String>()
-        );
-    }
+    // The resource reaches the wire (lazyview #465): this file sets no `service.name`, so the one
+    // the host handed `otel::init` goes out with every request, beside the SDK detector's own keys.
+    // Both are read out of the *resource*, not out of the bytes anywhere in the request, because
+    // #466 made a bare `contains` worthless here: the host's name is also the instrumentation
+    // scope of every span, so it is in these bytes whatever the resource says.
+    let resource = collector.resource_attributes();
+    assert!(
+        resource
+            .iter()
+            .any(|(k, v)| k == "service.name" && v == "lazy-wire-fire"),
+        "the host's service.name, handed to init by src/engine.rs, is not the resource the \
+         collector was given: {resource:?}"
+    );
+    assert!(
+        resource
+            .iter()
+            .any(|(k, v)| k == "telemetry.sdk.name" && !v.is_empty()),
+        "the SDK detector's key, which rides only on a resource that reached the exporter, is \
+         not in it: {resource:?}"
+    );
+    // The namespace every span was opened under, which is the half of #466 an operator's file
+    // cannot move: the host's own, never the one the copy set came from.
+    let scopes = collector.scope_names();
+    assert!(
+        !scopes.is_empty() && scopes.iter().all(|s| s == "lazy-wire-fire"),
+        "the spans came under another instrumentation scope than lazywf's: {scopes:?}"
+    );
     // The one RPC it makes is the OTLP one, over gRPC.
     assert!(
         collector.calls() > 0,
@@ -20652,13 +20714,44 @@ async fn otel_config_file_exports_the_binlog_spans_of_a_run() {
         collector.header("content-type")
     );
 
+    // #490's promise, read where an operator reads it. This file names `simple`, and the copy
+    // installs it as a batch processor with exactly one `WARN` saying so. The in-process proof is
+    // the copy's own `a_files_simple_processor_becomes_a_batch_processor_with_one_warn`
+    // (src/otel/tests.rs), which asserts the note against `seen_notes()` — the module's record of
+    // what `warn_once` has said; what is asserted here is the same note surviving into a real run's
+    // log, once, because a per-span version of it would be a log flood and silence would leave an
+    // operator running a config that does not say what it does. `config_file_label` (src/otel.rs)
+    // is what puts the operator's own path in the line, the same as #466 did for the malformed-file
+    // WARN (whose in-process proof is the copy's `a_malformed_config_file_warns_naming_its_path`).
+    let log1 = std::fs::read_to_string(&inst.log_path)
+        .unwrap_or_else(|e| panic!("read {}: {e}", inst.log_path.display()));
+    let tail1 = || log1.lines().rev().take(30).collect::<Vec<_>>().join("\n");
+    let downgrade = "simple exports synchronously";
+    assert_eq!(
+        log1.matches(downgrade).count(),
+        1,
+        "the child must say once that its `simple` processor was installed as a batch one:\n{}",
+        tail1()
+    );
+    assert!(
+        log1.lines()
+            .any(|l| l.contains(downgrade) && l.contains(file.to_str().expect("a utf-8 path"))),
+        "that WARN must name the file the operator pointed the run at:\n{}",
+        tail1()
+    );
+
     // The file's own `service.name` wins (the one priority `resource()` in `src/otel.rs`
-    // keeps): a second child whose file names the service itself must export THAT name, and
-    // the host's default appears nowhere in its request — the resource's `service.name` is
-    // the only place either name could ride (the span attributes this run produces name
-    // neither), so its absence is the file having overridden the host, not an empty resource
-    // (the run above just proved the resource itself gets through).
+    // keeps): a second child whose file names the service itself must export THAT name in its
+    // resource, and the host's default must not be the service name of anything it sends. Since
+    // #466 the assertion is made *inside* the resource, because the host's name still reaches this
+    // collector too — as the instrumentation scope of every span, which no file can override — so
+    // "the name is nowhere in the request" would now fail for the wrong reason and "it is in the
+    // request" would pass for one.
     let collector2 = common::otlp::Collector::start().await;
+    // `simple`, like the first child's, and for the same reason as the first child's: what this
+    // child's job is stays one thing — the resource's priority. Nothing here needs a batch
+    // processor's accumulation; the run that carries a message across h2's flow-control window is
+    // the third child's job, below, where the file says `batch` because that case is a batch one.
     let file2 = write_otel_config(
         "on_named.json",
         r#"{
@@ -20696,19 +20789,48 @@ async fn otel_config_file_exports_the_binlog_spans_of_a_run() {
     wait_for(
         Duration::from_secs(30),
         "the second collector to see a read batch span",
-        || async { sent2().contains("lazyview.binlog.read_batch").then_some(()) },
+        || async {
+            sent2()
+                .contains("lazy-wire-fire.binlog.read_batch")
+                .then_some(())
+        },
     )
     .await;
-    let body2 = sent2();
+    // The structural wait that goes with the resource assertions below, for the reason the first
+    // child's comment gives: `body_text` shows bytes as they arrive, while the reader answers only
+    // from a gRPC frame it read whole.
+    common::otlp::wait_for_export(
+        &collector2,
+        Duration::from_secs(30),
+        "the second collector to read the file's service.name out of a resource",
+        |c| {
+            c.resource_attributes()
+                .iter()
+                .any(|(k, v)| k == "service.name" && v == "orders-relay")
+        },
+    )
+    .await;
+    let resource2 = collector2.resource_attributes();
     assert!(
-        body2.contains("orders-relay"),
-        "the file's own service.name is not in what the second collector was given:\n{}",
-        body2.chars().take(4000).collect::<String>()
+        resource2
+            .iter()
+            .any(|(k, v)| k == "service.name" && v == "orders-relay"),
+        "the file's own service.name is not the resource the second collector was given: \
+         {resource2:?}"
     );
     assert!(
-        !body2.contains("lazy-wire-fire"),
-        "the host's default service.name went out although the file named one of its own:\n{}",
-        body2.chars().take(4000).collect::<String>()
+        !resource2
+            .iter()
+            .any(|(k, v)| k == "service.name" && v == "lazy-wire-fire"),
+        "the host's default service.name went out although the file named one of its own: \
+         {resource2:?}"
+    );
+    // And the scope stayed the host's: the file renames the service, not the code that opened the
+    // span (#466 — `scope` is a parameter of `init`, never of the config file).
+    let scopes2 = collector2.scope_names();
+    assert!(
+        !scopes2.is_empty() && scopes2.iter().all(|s| s == "lazy-wire-fire"),
+        "the second run's spans came under another instrumentation scope: {scopes2:?}"
     );
     let stop2 = inst2.term().await;
     assert!(
@@ -20716,6 +20838,119 @@ async fn otel_config_file_exports_the_binlog_spans_of_a_run() {
         "the environment took the second child before its resource could be checked"
     );
     collector2.stop();
+
+    // A third child, with the one job no short run can do: put a single export over h2's initial
+    // flow-control window. The reader opens a transaction span per source transaction, so a few
+    // hundred single-row transactions is a few hundred spans, which at the ~600 bytes each of these
+    // spans cost (attributes, ids, and the resource every `ResourceSpans` repeats) is a message of
+    // 100 KB-plus — well past the 65 535 bytes h2 lets a sender write before the receiver must say
+    // the bytes are spent. That boundary is where CI stopped this test three rounds running, and
+    // what it printed there (`65535 bytes, 0 whole frame(s)`) is what named the fault: a collector
+    // that reads a body without calling `FlowControl::release_capacity` (tests/common/otlp.rs's
+    // `serve`) hears one window and nothing after it, so the message never closes and the
+    // structural readers have nothing to walk. A short run — either child above — stays inside one
+    // window and cannot see that, so the case lives here as data.
+    //
+    // The file says `batch` because this is a batch case and only a batch processor can make it:
+    // `schedule_delay` is pushed past the length of the test so no timer tick competes for the
+    // spans, and all of them leave in the ONE export `otel::shutdown` flushes on SIGTERM. That
+    // ordering does two more things. A `simple` processor exports per span and could never produce
+    // a big message; and because nothing is read until the child has exited, a shutdown that failed
+    // to flush would leave this collector empty and fail below rather than pass quietly.
+    //
+    // 300 is what this host's commit cost allows: one INSERT is one commit and one fsync, measured
+    // here at ~84 ms (concurrent sessions do not coalesce it on this box), so the load is ~25 s.
+    // Each is its own transaction on purpose — 300 rows in one statement is ONE transaction, and
+    // therefore one span.
+    let collector3 = common::otlp::Collector::start().await;
+    let file3 = write_otel_config(
+        "on_bulk.json",
+        r#"{
+  "file_format": "1.2",
+  "resource": { "attributes": [{ "name": "service.name", "value": "orders-bulk" }] },
+  "propagator": ["tracecontext", "baggage"],
+  "tracer_provider": {
+    "sampler": "always_on",
+    "processors": [
+      { "batch": { "exporter": { "otlp_grpc": {
+          "endpoint": "${OTEL_EXPORTER_OTLP_ENDPOINT:-http://localhost:4317}",
+          "timeout": "15s" } },
+        "schedule_delay": "300s", "export_timeout": "30s",
+        "max_queue_size": 16384, "max_export_batch_size": 8192 } }
+    ],
+    "limits": { "attribute_count_limit": 128, "event_count_limit": 128, "link_count_limit": 128 }
+  }
+}"#,
+    );
+    let endpoint3 = collector3.endpoint();
+    let mut inst3 = common::fault::Lazy::start(
+        "otel_export_bulk",
+        &db,
+        &[
+            ("OTEL_CONFIG_FILE", file3.to_str().expect("a utf-8 path")),
+            ("OTEL_EXPORTER_OTLP_ENDPOINT", endpoint3.as_str()),
+        ],
+        None,
+    );
+    assert!(
+        inst3.ready(60).await,
+        "the third child (the one that carries a big export) never became ready"
+    );
+    let mut bulk = db.conn().await;
+    for i in 0..300u32 {
+        bulk.query_drop(format!(
+            "INSERT INTO orders VALUES ({}, 7, 'bulk', {i})",
+            20_000 + i
+        ))
+        .await
+        .unwrap_or_else(|e| panic!("bulk insert {i}: {e}"));
+    }
+    drop(bulk);
+    let stop3 = inst3.term().await;
+    assert!(
+        !stop3.is_environment_kill(),
+        "the environment took the third child before its export could be checked"
+    );
+    let sent3 = || collector3.body_text();
+    wait_for(
+        Duration::from_secs(30),
+        "the third collector to see a read batch span",
+        || async {
+            sent3()
+                .contains("lazy-wire-fire.binlog.read_batch")
+                .then_some(())
+        },
+    )
+    .await;
+    common::otlp::wait_for_export(
+        &collector3,
+        Duration::from_secs(30),
+        "the third collector to read a resource out of the flushed export",
+        |c| {
+            c.resource_attributes()
+                .iter()
+                .any(|(k, v)| k == "service.name" && v == "orders-bulk")
+        },
+    )
+    .await;
+    // The scope is the host's here too: the load does not change who opened the spans.
+    let scopes3 = collector3.scope_names();
+    assert!(
+        !scopes3.is_empty() && scopes3.iter().all(|s| s == "lazy-wire-fire"),
+        "the third run's spans came under another instrumentation scope: {scopes3:?}"
+    );
+    // And the load did its job: the export the two readers just walked crossed the window CI found.
+    // Without this line every assertion above passes while the framing that broke there goes
+    // untested, so the fixture is checked, not trusted.
+    let largest = collector3.largest_call_bytes();
+    assert!(
+        largest > 65_535,
+        "the largest export was {largest} bytes, no bigger than h2's initial flow-control window, \
+         so this run never sent a message across the boundary the collector has to release \
+         capacity for; the collector holds {}",
+        collector3.debug_state()
+    );
+    collector3.stop();
 
     // The exit path flushes: SIGTERM (the harness's own child, whose pid it recorded) runs
     // `otel::shutdown`, which must not hang on a collector that has stopped answering.
@@ -20731,9 +20966,11 @@ async fn otel_config_file_exports_the_binlog_spans_of_a_run() {
 /// one `WARN`, a normal start, the pipeline running, and no telemetry — never a failed start
 /// (`src/otel.rs`'s header: telemetry must not be able to stop a pipeline). So this asserts the
 /// opposite of an error: the child becomes ready, its action fires, the collector is asked for
-/// nothing, and the log says once what went wrong. (That one sentence does not name the path —
-/// `read_text` has no path to name; the two cases that do, a file that cannot be read and a path
-/// that is not a file, are covered by `src/config.rs`'s gate test and the copy's own tests.)
+/// nothing, and the log says once what went wrong *and where*: since lazyview #466 `read_file`
+/// prefixes the reason with the path, which is what makes one WARN line actionable when
+/// `OTEL_CONFIG_FILE` can name any file (`config::read_file`'s own tests and the copy's
+/// `a_malformed_config_file_warns_naming_its_path` cover the module; this is the same line seen
+/// from a real run's log).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_malformed_otel_config_warns_and_the_run_goes_on_without_telemetry() {
     let root = need_db!();
@@ -20780,6 +21017,11 @@ async fn a_malformed_otel_config_warns_and_the_run_goes_on_without_telemetry() {
     assert!(
         log.contains("not valid JSON"),
         "the run said nothing about the file it refused:\n{}",
+        log.lines().rev().take(30).collect::<Vec<_>>().join("\n")
+    );
+    assert!(
+        log.contains(&file.display().to_string()),
+        "the WARN must name the file the operator pointed the run at (lazyview #466):\n{}",
         log.lines().rev().take(30).collect::<Vec<_>>().join("\n")
     );
     assert!(

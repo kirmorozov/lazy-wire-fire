@@ -1,8 +1,7 @@
 # Files copied byte for byte from lazyview (https://github.com/kirmorozov/lazyview, MIT,
 # Copyright (c) 2026 Kirill Morozov). Written by scripts/sync-lazyview.sh: never edit the files
 # it lists, change lazyview and sync instead.
-commit 9bfbddc2e65c902c0b8c2ad76631bbd074204fcb
-glob deploy/helm/lazyview/files/otel-config.example.json
+commit e17a49971f5e97f4568179083884725588f6f8e7
 glob src/access.rs
 glob src/access/**
 glob src/analyze.rs
@@ -23,7 +22,6 @@ glob src/otel/**
 glob src/pgoutput.rs
 glob src/pgoutput/**
 glob src/source/**
-file deploy/helm/lazyview/files/otel-config.example.json 0c9434f1ccfc4a789589b0f82cba40a9b0ee4529d411189c6f0a0a2f24f756d7
 file src/access.rs 0641b8d05703ae8b8bf616893a6eea8b8a79663e9173ce22bf2baf7be0e85e39
 file src/access/tests.rs 1bb3b9537ff85db33482be0cc6712098e6b484894acd0d2c4e006914c65e5101
 file src/analyze.rs d95df69a7d315575a29caf59e38d88184a753424498a01a0f3035b96d3fcaf34
@@ -85,14 +83,15 @@ file src/dialect/mysql.rs da8d757d6e324f4aceca72953f1cd5f456ebd0066d7b27cc140cf1
 file src/dialect/postgres.rs d9c5088e750ad939d8f890f83d4838bd1e3ee3d5df9a1e75bec03bfc36d762b6
 file src/fence.rs 28d5b0db4ff1d41d839d833037b07e0e60efaba64498b00dd2513a02afc81f85
 file src/intset.rs 74132f56dd0e628df8be2f3b31430702f58a4cd4b90405aee5714037b9193bb1
-file src/otel.rs 0953bfb0a9cf23129616a8fb2ec497d97c4423fb17070c4f1d0c481377c2e0b6
-file src/otel/config.rs f8969c3c24f6f7a2e36eb8958ced313015f667ea55d9d18c3bfe50ba53e31bee
-file src/otel/config/tests.rs fffe641d4c4520ece3c4b25f667c9efe2f3bb9f4f296a9b092724746bc18a2f0
+file src/otel.rs 6eb9edab31e539a6f45c3e1199b3dd63386b772632c6956f2e40757f6741f379
+file src/otel/config.rs 268724cb4c06f56952c8ec633257dd1704e4d147049cc3f55d9fb47f00c624dc
+file src/otel/config/tests.rs 61ddcf41fdf81da0a3c6a6c6018b0417a8fcdbc8f53324ebe9b4510e025be84f
 file src/otel/prop.rs 87979f804f9b514ff31fc0e2f65b1fc875ae1e3bf56ccfada72709e75bdbaf06
-file src/otel/tests.rs 9a8481f464f3b163f72170ee5dfa9fa810a1a5d1befb2351918cdc774b3bfb17
+file src/otel/testdata/otel-config.example.json 0c9434f1ccfc4a789589b0f82cba40a9b0ee4529d411189c6f0a0a2f24f756d7
+file src/otel/tests.rs 3a4a3f255f29bf5b711d56073dd1659a68de3f93b01c8e5f4f126ecf19b3472f
 file src/pgoutput.rs 3ba4b836391ddf5dcc1d364e53aa633a9aa2d4ac8b6bc8e4b78371c600109ebd
 file src/pgoutput/tests.rs de670286a3c1519b38cbc453baf9ecc31f079e59cc7ccd47dfa79ff6951f5882
-file src/source/maria.rs c4145328191ff14a13c65f3a0d76fd0752afdf5e952dd65865fad29b62dd656b
-file src/source/mod.rs 038614eba3d47dc4ab3cb3348a3c894faaaa98741fa132bac14188e2d8b1e695
-file src/source/mysql.rs d8664c9c22331987b4570c53839ed21290858b0182239f90d3c1e2fa6f274318
-file src/source/percona.rs 5980656454cf1ca43532694bf76ebc25121201b15efc66ca76051d39f8f3fc2d
+file src/source/maria.rs 3e24026e3d23d3441f611f62eb8d3d67b497848e78685974f7650a66e1ad84ec
+file src/source/mod.rs f2bc334d0af723507fb012e006c78cb1740c2dcb64c9ba905b10bca6f9157fbb
+file src/source/mysql.rs 6198f45ad7cebcce0e8a494a00cac1aa86fdf866a0edc96c420ea3df680bd472
+file src/source/percona.rs ca04d662a061158a0b040535c4b0ea156985c9524c046f19834d1886a23de157

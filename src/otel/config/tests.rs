@@ -82,8 +82,11 @@ fn a_minimal_file_names_one_exporter_and_nothing_else() {
     );
 }
 
-/// The file the repository points operators at must be the shape this reader accepts, silently: it
-/// is the golden fixture, so a change that makes it warn or refuse shows up here first.
+/// The golden fixture beside the reader's code (`src/otel/testdata/`) must be the shape this reader
+/// accepts, silently: it is byte-identical to the chart's `files/otel-config.example.json` that
+/// operators are pointed at (`scripts/helm-render-check.sh` keeps the two equal), so a change that
+/// makes it warn or refuse shows up here first. It lives here, not in the chart, so the copy set
+/// carries it under its `src/otel/**` glob (#466).
 #[test]
 fn the_starting_file_the_repository_ships_reads_cleanly() {
     // Both halves are the environment: the two names the shipped file's `${…}` references read are
@@ -91,7 +94,7 @@ fn the_starting_file_the_repository_ships_reads_cleanly() {
     // window is not under the lock (#456: it read that test's endpoint).
     let _g = env_lock();
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("deploy/helm/lazyview/files/otel-config.example.json");
+        .join("src/otel/testdata/otel-config.example.json");
     std::env::remove_var("OTEL_RESOURCE_ATTRIBUTES");
     std::env::remove_var("OTEL_EXPORTER_OTLP_ENDPOINT");
     match read_file(&path) {
@@ -693,7 +696,7 @@ fn a_substituted_value_stays_one_string() {
 
 #[test]
 fn the_gate_reads_only_the_one_variable_and_never_fails() {
-    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("deploy/helm/lazyview/files");
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/otel/testdata");
     let file = dir.join("otel-config.example.json");
 
     for v in [None, Some(""), Some("   "), Some("\t\n")] {
@@ -737,7 +740,7 @@ fn a_file_that_cannot_be_read_is_off_with_the_reason() {
     assert!(matches!(
         read_file(
             &std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-                .join("deploy/helm/lazyview/files/otel-config.example.json")
+                .join("src/otel/testdata/otel-config.example.json")
         ),
         Reading::On(_)
     ));
