@@ -382,6 +382,67 @@ fn to_json_follows_the_column_type() {
     assert_eq!(key_text(&My::Float(1.5), false).as_deref(), Some("1.5"));
 }
 
+/// The bytes of a `binary`-family column name themselves the same text in a document as they
+/// do as a key (HEX-2): with the wire's own marks — the binary flag, collation 63, one of the
+/// six byte types — `to_json` renders their hex, and what `key_is_hex_column` measured to keep
+/// out (utf8mb4 `VARCHAR(32) BINARY`, marked `JSON`, unmarked text) keeps the rendering it
+/// always had.
+#[test]
+fn binary_columns_render_as_hex_in_documents() {
+    use mysql_async::consts::ColumnFlags;
+    let bytes = || My::Bytes(vec![0xF0, 0x9F, 0x98, 0x80, 0x00, 0xFF]);
+    let bin = |ty: ColumnType| {
+        Column::new(ty)
+            .with_flags(ColumnFlags::BINARY_FLAG)
+            .with_character_set(63)
+    };
+    for ty in [
+        ColumnType::MYSQL_TYPE_TINY_BLOB,
+        ColumnType::MYSQL_TYPE_BLOB,
+        ColumnType::MYSQL_TYPE_MEDIUM_BLOB,
+        ColumnType::MYSQL_TYPE_LONG_BLOB,
+        ColumnType::MYSQL_TYPE_STRING,
+        ColumnType::MYSQL_TYPE_VAR_STRING,
+    ] {
+        assert_eq!(
+            to_json(bytes(), Some(&bin(ty))).as_str(),
+            Some("F09F988000FF"),
+            "{ty:?}: the document is the hex text, the very one the key carries"
+        );
+    }
+    // `VARCHAR(32) BINARY`: the binary flag but utf8mb4 (collation 45) — its bytes are text.
+    let utf8bin = Column::new(ColumnType::MYSQL_TYPE_VAR_STRING)
+        .with_flags(ColumnFlags::BINARY_FLAG)
+        .with_character_set(45);
+    assert_eq!(
+        to_json(My::Bytes(b"sku-1".to_vec()), Some(&utf8bin)),
+        json!("sku-1")
+    );
+    // marked but not one of the byte types: `JSON` keeps its parsed text (both marks on MySQL)
+    let marked_json = Column::new(ColumnType::MYSQL_TYPE_JSON)
+        .with_flags(ColumnFlags::BINARY_FLAG)
+        .with_character_set(63);
+    assert_eq!(
+        to_json(My::Bytes(br#"{"a":1}"#.to_vec()), Some(&marked_json)),
+        json!({"a": 1})
+    );
+    // an unmarked BLOB — a utf8mb4 `longtext` answers like this on MariaDB — is text, broken
+    // bytes and all: the marks decide, not the type name
+    let texty = Column::new(ColumnType::MYSQL_TYPE_BLOB).with_character_set(45);
+    assert_eq!(
+        to_json(My::Bytes(b"sku-1".to_vec()), Some(&texty)),
+        json!("sku-1")
+    );
+    assert_eq!(
+        to_json(My::Bytes(vec![0xff, 0x41]), Some(&texty)),
+        json!("\u{FFFD}A"),
+        "bytes no charset can be read as keep the lossy path they always had"
+    );
+    // the two sides agree on the one text: what a document shows and what `key_text` names a
+    // marked `_key` column by are the same hex
+    assert_eq!(key_text(&bytes(), true).as_deref(), Some("F09F988000FF"));
+}
+
 /// The `_path` columns a rule cannot mean: a path with `[]` in the middle, a blank one, an
 /// unparsable one. Each is a warning the operator sees, and the row still contributes nothing.
 #[test]

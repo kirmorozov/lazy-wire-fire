@@ -309,21 +309,17 @@ fn an_object_names_the_columns_the_image_holds() {
     let map = ImageMap::of(&layout, &row);
     let img = Image::new(&row, &map);
     assert_eq!(
-        img.object(&layout, false),
+        img.object(&layout),
         json!({"id": 11, "gadget": 22, "bolt": null, "widget": 44}),
-        "the whole image, with the column the server left out as the null it is"
-    );
-    assert_eq!(
-        img.key_object(&layout),
-        json!({"id": 11, "gadget": 22, "bolt": null, "widget": 44}),
-        "a key reads the same image"
+        "the whole image, with the column the server left out as the null it is — and keys \
+         read this same object (HEX-2)"
     );
     // The complete image keeps the object the layout has always built.
     let full = image(&["@0", "@1", "@2", "@3"], &[11, 22, 33, 44]);
     let map = ImageMap::of(&layout, &full);
     let img = Image::new(&full, &map);
     assert_eq!(
-        img.object(&layout, false),
+        img.object(&layout),
         layout.object(&full),
         "a full image costs the very read it cost before the pairing existed"
     );

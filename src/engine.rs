@@ -870,11 +870,12 @@ struct Watched {
     /// Per entry of [`Watched::triggers`], in the same order: how that trigger's keys name
     /// themselves (see [`key_hex_of`]) — `Some(true)` when every key is the hex text of the bytes
     /// of a `binary`-family column, `Some(false)` when every key is text some charset decodes,
-    /// `None` when the trigger marks no keys at all. A hex trigger reads its row image with
-    /// [`Layout::key_value`], so its key, its `keys_sql`'s bound bytes and the flush's `:keys`
-    /// all carry the same uppercase hex; any other trigger reads it with [`Layout::value`] as it
-    /// always has. Taken once per route, like `any_full` and for the same reason: a table whose
-    /// keys are text pays nothing. `refuse_binary_keys` leaves no two triggers of one rule
+    /// `None` when the trigger marks no keys at all. A row image renders the same for both kinds
+    /// (see [`Layout::value`]: one column, one spelling); what this decides is how the flush
+    /// binds the keys it collects — as hex text through `UNHEX(?)`, or as text — so a hex
+    /// trigger's key, its `keys_sql`'s bound bytes and the flush's `:keys` all carry the same
+    /// uppercase hex. Taken once per route, like `any_full` and for the same reason: a table
+    /// whose keys are text pays nothing. `refuse_binary_keys` leaves no two triggers of one rule
     /// disagreeing, so the keys a rule's buffer holds are always of one kind.
     key_hexes: Vec<Option<bool>>,
     /// Per entry of [`Watched::triggers`], in the same order: that trigger's `keys_sql` with the
@@ -1730,6 +1731,42 @@ fn key_hex_of(t: &crate::rule::Trigger, layout: &Layout) -> Result<Option<bool>,
             text_cols.join(", ")
         )),
     }
+}
+
+/// Why the triggers of one rule cannot name their keys two ways (HEX-3, the load-time half of
+/// [`Engine::refuse_binary_keys`]): one rule marks one buffer and one flush binds that
+/// buffer's `:keys` one way, so the keys named the other way match no row, and the bytes half
+/// rendered as text marks nothing at all while the DELETE of the row it stood for can remove
+/// another row's live document. `kinds` holds what each trigger that answered said: its id,
+/// its table fully qualified, and whether its keys are the hex text of bytes.
+///
+/// The message is deterministic — the hex side is named first and each side is ordered by
+/// trigger id — so it reads the same whatever order the triggers were read or written in. A
+/// trigger that marks nothing (`Ok(None)`) and one whose own key mixes kinds (`Err`, refused
+/// per trigger where the route is built) never join: the caller leaves them out.
+fn key_kind_clash(kinds: &[(u64, String, bool)]) -> Option<String> {
+    let side = |want: bool| {
+        let mut v: Vec<&(u64, String, bool)> = kinds.iter().filter(|k| k.2 == want).collect();
+        if v.is_empty() {
+            return None;
+        }
+        v.sort_by_key(|(id, _, _)| *id);
+        Some(
+            v.iter()
+                .map(|(id, fq, _)| format!("trigger {id} ({fq})"))
+                .collect::<Vec<_>>()
+                .join(", "),
+        )
+    };
+    let (hexes, texts) = (side(true)?, side(false)?);
+    Some(format!(
+        "the rule's triggers name both kinds of key: the hex text of bytes — {hexes}; text \
+         some charset decodes — {texts}: one rule marks one buffer and one flush binds that \
+         buffer's `:keys` one way, so the keys named the other way would match no row, and \
+         the bytes rendered as text would mark nothing at all while the DELETE of the row it \
+         stood for could remove another row's live document (key both triggers on one kind: \
+         the bytes alone, named by their hex text, or text alone)"
+    ))
 }
 
 async fn connect_wait(
@@ -3008,6 +3045,16 @@ impl Engine {
                 all.extend(rule.trigger_error.take());
                 rule.trigger_error = Some(all.join("; "));
             }
+            // HEX-3: triggers of one rule cannot name their keys two ways, and that is a fact
+            // of the configuration — the operator reads it on `/status` at load, without
+            // waiting for a row of one table or the other to arrive (see
+            // [`Engine::key_kind_refusal`]).
+            if let Some(why) = self.key_kind_refusal(&rule).await {
+                rule.trigger_error = Some(match rule.trigger_error.take() {
+                    Some(old) => format!("{old}; {why}"),
+                    None => why,
+                });
+            }
             compiled.insert(r.name.clone(), Arc::new(rule));
         }
         let existing: Vec<String> = self.rules.keys().cloned().collect();
@@ -4093,6 +4140,55 @@ impl Engine {
         self.route_cache.forget(&key);
     }
 
+    /// The load-time half of the mixed-kinds refusal (HEX-3): a rule whose triggers name
+    /// keys of both kinds cannot be served by one flush, and the refusal is a fact about the
+    /// configuration, not about an event — so it lands in `trigger_error` at load, the way an
+    /// uncompilable trigger does: the rule freezes with its position (see [`Engine::add_rule`]
+    /// and [`Engine::rebuild_routes`]), reports on `/status`, and marks nothing.
+    ///
+    /// The answers come from the same catalog read the route takes (cache-first, on the
+    /// control connection). A table the read cannot answer says nothing and cannot part in a
+    /// refusal — the engine refuses only where it can be correct, never on a guess (the rule
+    /// [`Layout::key_unsafe`] follows) — and [`Engine::refuse_binary_keys`] stays as the
+    /// backstop for those. A trigger that mixes the kinds inside its own key keeps its
+    /// per-trigger route refusal: that is one trigger's fault, not the rule's pairing.
+    /// Triggers on the engine's own tables never mark through a route (see [`Engine::route`]),
+    /// so they say nothing here either.
+    async fn key_kind_refusal(&mut self, rule: &Rule) -> Option<String> {
+        let mut kinds: Vec<(u64, String, bool)> = Vec::new();
+        let mut layouts: HashMap<(String, String), Option<Arc<Layout>>> = HashMap::new();
+        for t in &rule.triggers {
+            if t.def.schema == self.cfg.schema && model::is_own_table(&t.def.table) {
+                continue;
+            }
+            let key = (t.def.schema.clone(), t.def.table.clone());
+            if !layouts.contains_key(&key) {
+                let got = ctl(
+                    &self.gate.control_stalled,
+                    "reading the columns of a triggered table",
+                    CONTROL_STATEMENT_TIMEOUT,
+                    self.catalog.layout(&mut self.control, &key.0, &key.1, None),
+                )
+                .await
+                .ok();
+                layouts.insert(key.clone(), got);
+            }
+            let Some(Some(layout)) = layouts.get(&key) else {
+                continue;
+            };
+            // `Ok(None)` marks nothing and `Err` is the trigger's own mixing (refused per
+            // trigger at route build); neither joins the pairing.
+            if let Ok(Some(kind)) = key_hex_of(t, layout) {
+                kinds.push((
+                    t.def.id,
+                    format!("`{}`.`{}`", t.def.schema, t.def.table),
+                    kind,
+                ));
+            }
+        }
+        key_kind_clash(&kinds)
+    }
+
     /// Refuses the triggers that cannot name a document with their keys, and returns the ones
     /// that may keep running beside what each of them says its keys are (see [`key_hex_of`]).
     ///
@@ -4120,6 +4216,10 @@ impl Engine {
     /// [`TriggerReads::unread`]), and the rule carries the reason on `/status`. The
     /// columns a `keys_sql` BINDS are not asked: a `binary`-family parameter is bound as hex
     /// text instead (see [`Watched::hex_keys_sql`]).
+    ///
+    /// HEX-3 moves the cross-trigger part of this refusal to load time (see
+    /// [`Engine::key_kind_refusal`]), where the operator reads it without waiting for a row;
+    /// this stays as the backstop for what the load read could not answer.
     fn refuse_binary_keys(
         &mut self,
         layout: &Layout,
@@ -4531,12 +4631,10 @@ impl Engine {
             ],
         };
         // The images as objects, which only a Full key reads: allocated for a table that has a
-        // Full-key trigger and never for one that has none (see `Watched::any_full`). Both
-        // renderings are cached beside each image, indexed by [`Watched::key_hexes`]: a table can
-        // hold a hex trigger of one rule and a text trigger of another, and each kind must read
-        // the row in its own way.
-        let mut objects: Option<[[Option<Value>; 2]; 2]> =
-            w.any_full.then(|| [[None, None], [None, None]]);
+        // Full-key trigger and never for one that has none (see `Watched::any_full`). One
+        // rendering per image (see [`Layout::value`]), cached beside it: a hex key and a text
+        // key of two rules now read the very same object.
+        let mut objects: Option<[Option<Value>; 2]> = w.any_full.then(|| [None, None]);
         let RowCtx {
             marks,
             rules,
@@ -4550,10 +4648,8 @@ impl Engine {
         for (pos, (name, rule, ti)) in w.triggers.iter().enumerate() {
             let t = &rule.triggers[*ti];
             // How this trigger's keys name themselves: the hex text of bytes, text, or nothing at
-            // all (see [`Watched::key_hexes`]). A trigger that says nothing reads its image the
-            // way a text key does, which is what it always did.
+            // all (see [`Watched::key_hexes`]). It decides only how the flush binds them.
             let key_kind = w.key_hexes.get(pos).copied().flatten();
-            let hex = key_kind.unwrap_or(false);
             let on = match kind {
                 RowsKind::Insert => t.def.on.insert,
                 RowsKind::Update => t.def.on.update,
@@ -4675,14 +4771,11 @@ impl Engine {
                                         let Some(i) = w.layout.index(c) else {
                                             continue 'line;
                                         };
-                                        // A `binary`-family key of a hex route is the hex text of
-                                        // its bytes; any other key is the value as it renders (see
-                                        // [`Layout::key_value`]).
-                                        let v = if hex {
-                                            img.key_value(&w.layout, i)
-                                        } else {
-                                            img.value(&w.layout, i)
-                                        };
+                                        // The column's one rendering: the bytes of a
+                                        // `binary`-family key arrive as the hex text of
+                                        // them, like everywhere else they surface (see
+                                        // [`Layout::value`]).
+                                        let v = img.value(&w.layout, i);
                                         if v.is_null() {
                                             continue 'line;
                                         }
@@ -4713,16 +4806,11 @@ impl Engine {
                         let objs = objects
                             .as_mut()
                             .expect("a Full-key trigger means the table has objects");
-                        // The key's own rendering: a `binary`-family column reaches the template
-                        // as the hex text of its bytes (see [`Layout::key_object`]).
-                        let obj = objs[hex as usize][ii]
-                            .get_or_insert_with(|| {
-                                if hex {
-                                    img.key_object(&w.layout)
-                                } else {
-                                    img.object(&w.layout, false)
-                                }
-                            })
+                        // The row's object: every column in its one rendering, so a
+                        // `binary`-family column reaches the template as the hex text of
+                        // its bytes, the same text its key carries (see [`Layout::value`]).
+                        let obj = objs[ii]
+                            .get_or_insert_with(|| img.object(&w.layout))
                             .clone();
                         // The row's context, built rather than serialised: `json!` of a
                         // `Value` deep-copies it, so this one object — owned once by the
@@ -4746,17 +4834,14 @@ impl Engine {
                                     // asked, but only now — a key without one is never looked
                                     // at (see [`Layout::key_is_lossy`]).
                                     if k.contains(char::REPLACEMENT_CHARACTER) {
-                                        // Asked of the rendering the key itself uses: a hex key
-                                        // holds the hex of the row's bytes and no decoder's
-                                        // character (see [`Layout::key_value`]).
+                                        // Asked of the rendering the key itself uses: a hex
+                                        // column holds the hex of the row's bytes and no
+                                        // decoder's character, so it is never the one at fault
+                                        // (see [`Layout::value`] and [`Layout::key_is_lossy`]).
                                         let bad = key_column_reads(t, &w.layout)
                                             .into_iter()
                                             .find(|&i| {
-                                                let v = if hex {
-                                                    img.key_value(&w.layout, i)
-                                                } else {
-                                                    img.value(&w.layout, i)
-                                                };
+                                                let v = img.value(&w.layout, i);
                                                 img.key_is_lossy(&w.layout, i, &v)
                                             })
                                             .and_then(|i| w.layout.column_name(i))
@@ -4810,11 +4895,10 @@ impl Engine {
                     for c in &ks.columns {
                         match w.layout.index(c) {
                             Some(i) => {
-                                let v = if w.layout.key_is_hex(i) {
-                                    img.key_value(&w.layout, i)
-                                } else {
-                                    img.value(&w.layout, i)
-                                };
+                                // The column's one rendering: a `binary`-family column's
+                                // param is its hex text, which is what the `UNHEX(?)`
+                                // above compares (see [`Layout::value`]).
+                                let v = img.value(&w.layout, i);
                                 if img.key_is_lossy(&w.layout, i, &v) {
                                     bad = Some(c.clone());
                                     break;
@@ -6857,6 +6941,9 @@ mod schedule_batch_tests;
 #[cfg(test)]
 #[path = "tests/engine_binary_key_tests.rs"]
 mod binary_key_tests;
+#[cfg(test)]
+#[path = "tests/engine_hex_render_tests.rs"]
+mod hex_render_tests;
 #[cfg(test)]
 #[path = "tests/engine_lossy_key_tests.rs"]
 mod lossy_key_tests;

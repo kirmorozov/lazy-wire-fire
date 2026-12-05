@@ -574,8 +574,10 @@ fn layout_from_names_keeps_the_charsets() {
     let row = BinlogRow::new(vec![bytes(vec![0xff]); 4], Arc::new([]));
     assert_eq!(l.value(&row, 1), Value::String("\u{fffd}".into()));
     assert_eq!(l.value(&row, 2), Value::String("\u{fffd}".into()));
-    assert_eq!(l.value(&row, 3), Value::String("\u{fffd}".into()));
-    // the types travel with them — the key's own rendering reads them from the derived layout too
+    // and the blob's document value is its hex too: one column, one spelling (HEX-2), so the
+    // row image and the key below answer with the same text
+    assert_eq!(l.value(&row, 3), Value::String("FF".into()));
+    // the types travel with them — the rendering reads them from the derived layout too
     assert_eq!(l.column_type(0), Some("varchar"));
     assert_eq!(l.column_type(1), Some("int"));
     // a key may stand on the decoded latin1, the number, and the unknown name (no refusal on a
@@ -587,9 +589,9 @@ fn layout_from_names_keeps_the_charsets() {
     assert_eq!(l.key_unsafe(3), None, "a blob carries a key");
     assert!(l.key_is_hex(3), "the blob is hex by name");
     assert_eq!(
-        l.key_value(&row, 3),
+        l.value(&row, 3),
         Value::String("FF".into()),
-        "and its key is the hex of the bytes the row holds"
+        "key and document read the same hex of the bytes the row holds"
     );
 }
 
@@ -830,16 +832,16 @@ fn a_charset_that_names_its_bytes_is_never_read_by_the_guard() {
             "{charset:?}: a charset lazywf decodes cannot owe the guard a look"
         );
     }
-    // The `binary` family keys on the hex text of its bytes, which no decoder made: the guard
-    // holds the line for it too, both for the text `value` renders and for `key_value`.
+    // The `binary` family spells its bytes as hex text everywhere, which no decoder made: the
+    // guard holds the line for it too, and the row image carries that hex already (HEX-2) —
+    // one reading answers for the key and for the document.
     let l = typed("c", Charset::Binary, "binary");
-    assert!(!l.key_is_lossy(&row, 0, &l.value(&row, 0)));
     assert_eq!(
-        l.key_value(&row, 0),
+        l.value(&row, 0),
         Value::String("FFFE".into()),
-        "the key is the hex of the row's own bytes"
+        "the row image is the hex of the row's own bytes"
     );
-    assert!(!l.key_is_lossy(&row, 0, &l.key_value(&row, 0)));
+    assert!(!l.key_is_lossy(&row, 0, &l.value(&row, 0)));
     // a number under an unknown charset: no bytes, so nothing to read
     let n = row_of(Some(BinlogValue::Value(My::Int(7))));
     let l = typed("n", Charset::Unknown, "int");
@@ -929,6 +931,66 @@ fn binary_columns_carry_a_hex_key() {
         let l = typed("c", charset, t);
         assert!(!l.key_is_hex(0), "{t} in {charset:?} keys as text");
     }
+}
+
+/// The same hex that names such a column's key names its row image (HEX-2): `value`, `object`
+/// and the difference `changed_columns` reads all answer it, asked from the same
+/// [`Layout::key_is_hex`] the key asks. Before it the document rendered these bytes through
+/// `from_utf8_lossy` — one column, two spellings, and two rows whose bytes differed only in
+/// what no charset can read were the same text there.
+#[test]
+fn binary_columns_render_hex_in_the_row_image() {
+    let bytes = |b: &[u8]| row_of(Some(BinlogValue::Value(My::Bytes(b.to_vec()))));
+    for charset in [Charset::Binary, Charset::Unknown] {
+        // named by its charset, and by its type for a server that reports the charset NULL
+        let l = typed("code", charset, "varbinary");
+        assert_eq!(
+            l.value(&bytes(&[0xF0, 0x9F, 0x98, 0x80]), 0),
+            Value::from("F09F9880"),
+            "{charset:?}: the document is the hex text, the very one the key carries"
+        );
+        assert_eq!(
+            l.object(&bytes(&[0x00, 0xFF])),
+            serde_json::json!({"code": "00FF"}),
+            "{charset:?}: the object a Full key renders and a document's context holds"
+        );
+        // the collision the key was never allowed, answered in the image too: bytes no charset
+        // reads as text still say different things once hexed, so `changed_columns` catches them
+        assert!(
+            l.changed(&bytes(&[0xFF]), &bytes(&[0xFE]), 0),
+            "{charset:?}: the lossy path made both one U+FFFD and called the row unchanged"
+        );
+        // identical bytes still cost nothing: the shortcut answers before any conversion
+        let (same_a, same_b) = (bytes(&[0xFF]), bytes(&[0xFF]));
+        let ((), n) = alloc_measure::count(|| {
+            for _ in 0..20 {
+                std::hint::black_box(l.changed(&same_a, &same_b, 0));
+            }
+        });
+        assert_eq!(n, 0, "{charset:?}: identical bytes were converted anyway");
+    }
+    // Text keeps its own spellings untouched: utf8mb4 renders exactly, latin1 decodes one byte
+    // to one character, and bytes of an unknown charset keep the lossy path the guard watches.
+    let l = typed("c", Charset::Utf8, "varchar");
+    assert_eq!(l.value(&bytes("café".as_bytes()), 0), Value::from("café"));
+    let l = typed("c", Charset::Latin1, "varchar");
+    assert_eq!(
+        l.value(&bytes(&[0xC9]), 0),
+        Value::from("\u{c9}"),
+        "latin1 is not the binary family, name notwithstanding"
+    );
+    let l = typed("c", Charset::Unknown, "varchar");
+    assert_eq!(l.value(&bytes(&[0xff, 0x41]), 0), Value::from("\u{FFFD}A"));
+    // the other kinds pay nothing for the answer: a `binary` charset reported on a kind whose
+    // payload is not bytes of a charset still renders its own form (the mask, not the hex)
+    let l = Layout::with_charsets(
+        vec!["n".into()],
+        vec![ColKind::Unsigned(32)],
+        vec![Charset::Binary],
+        vec!["int".into()],
+    );
+    let neg = row_of(Some(BinlogValue::Value(My::Int(-1))));
+    assert_eq!(l.value(&neg, 0), Value::from(4_294_967_295u64));
 }
 
 /// The geometry family: opaque WKB under a `NULL` charset, spelled as each server spells it
