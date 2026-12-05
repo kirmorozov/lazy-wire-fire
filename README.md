@@ -1,6 +1,7 @@
 # lazy_wire_fire (lazywf)
 
 [![ci](https://github.com/kirmorozov/lazy-wire-fire/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/kirmorozov/lazy-wire-fire/actions/workflows/ci.yml)
+[![Ask DeepWiki](https://deepwiki.com/badge.svg)](https://deepwiki.com/kirmorozov/lazy-wire-fire)
 [![image](https://img.shields.io/badge/image-ghcr.io%2Fkirmorozov%2Flazy--wire--fire-2496ED?logo=docker&logoColor=white)](https://github.com/kirmorozov/lazy-wire-fire/pkgs/container/lazy-wire-fire)
 [![license: MIT](https://img.shields.io/badge/license-MIT-green)](LICENSE)
 
