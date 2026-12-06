@@ -63,11 +63,14 @@ test-otel:
 # count an inline `#[cfg(test)]` body as production lines, and scripts/test-coverage-summary.sh is
 # what proves that subtraction happens — with the same shipped script, the same exact-numbers-not
 # "it went down" style, and the pre-fix row asserted too so it cannot pass vacuously.
+# The security summary's self-test runs here too (lwf-super, 2026-12-06): its fixtures, yanked
+# crates included, then fail on every PR's lint job, not only in the daily security workflow.
 lint:
 	$(CARGO) fmt --check
 	scripts/check-panic-sites.sh
 	scripts/test-check-panic-sites.sh
 	scripts/test-coverage-summary.sh
+	python3 scripts/ci-security-summary.py --self-test
 	$(CARGO) clippy --all-targets -- -D warnings
 	$(CARGO) clippy --all-targets --features roaring -- -D warnings
 	scripts/sync-lazyview.sh --check $(if $(CI),--upstream)
