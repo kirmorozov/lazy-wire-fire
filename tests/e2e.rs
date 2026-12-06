@@ -1875,7 +1875,17 @@ async fn ddl_resets_and_rules_change_live() {
     db.trigger("c", "customers", Some("cust-{{new.id}}"), None)
         .await;
     db.exec("UPDATE lazy_wire_fire_rule SET template = 'POST /k2 HTTP/1.1\n\n{{join keys \",\"}}' WHERE name = 'o'").await;
-    sleep_ms(500).await;
+    // Both config writes are in the engine before the rows go in: each rule's own row moved past
+    // them, which is the proof the reload those writes armed has run (see `wait_rule_past`). The
+    // fixed 500 ms this used to sleep is shorter than a poll on a loaded box, and a flush that
+    // beats the reload answers the rows with the OLD template — the keys are consumed, `/k2`
+    // never arrives, and the wait below is the thing that fails for a cause it says nothing about.
+    let edited_at = binlog_end(&db).await;
+    db.tick().await;
+    wait_rule_past(&db, "o", &edited_at).await;
+    // The new rule's row exists only once a reload has added it: the same wait is what proves
+    // `c` is loaded, rather than arriving in the same race as the rows.
+    wait_rule_past(&db, "c", &edited_at).await;
     mock.clear();
     db.exec("INSERT INTO customers VALUES (5, 'Eve')").await;
     db.exec("INSERT INTO orders VALUES (31, 5, 'new', 1)").await;
@@ -2919,11 +2929,20 @@ async fn virtual_generated_column_between_real_columns() {
 
     // The rules keep their continuity either way; and no rule that reads only real columns carries
     // a refusal on any server — that is the point of deciding it from the event.
-    let status = wait_for(Duration::from_secs(15), "the status position", || async {
-        let s = db.status("items").await?;
-        (!s.0.is_empty() && s.1 > 0).then_some(s)
-    })
-    .await;
+    //
+    // What the three assertions below speak of is a rule that has read everything this test wrote
+    // and has nothing of its own in flight, so that is what is waited for: the engine's own
+    // confirmed position passing this test's last write, behind a `tick` of a table of its own.
+    // It used to be the `lag_ms` column turning positive, and that column is not that claim:
+    // `Engine::rule_lag_ms` is the AGE OF THE RULE'S OWN PENDING MARKS, floored at 0 and `max`ed
+    // with a stream lag that is 0 whenever the reader has caught up. A rule that has flushed and
+    // caught up reports 0 and keeps reporting it while nothing writes, so the wait had no
+    // condition to reach — the MariaDB 10.6 leg under load ran out its allowance there
+    // (FLAKE-21) while the row beside it was already saying everything the assert reads.
+    inst.quiet().await;
+    let written = binlog_end(&db).await;
+    db.tick().await;
+    let status = wait_rule_past(&db, "items", &written).await;
     let (_, _, reset, err) = status;
     assert!(
         reset.starts_with("missing: first start"),
@@ -2933,15 +2952,7 @@ async fn virtual_generated_column_between_real_columns() {
     // The rule that reads the columns before the VIRTUAL one never carries a refusal, on any
     // server. Polled to a written position first, so the assertion below is about an answer and not
     // about a status row the persist tick has not written yet.
-    let kept = wait_for(
-        Duration::from_secs(15),
-        "the kept rule's position",
-        || async {
-            let s = db.status("kept").await?;
-            (!s.0.is_empty() && s.1 > 0).then_some(s)
-        },
-    )
-    .await;
+    let kept = wait_rule_past(&db, "kept", &written).await;
     assert!(
         kept.3.is_none(),
         "the rule that reads before the VIRTUAL column reports {:?}",
@@ -2949,15 +2960,7 @@ async fn virtual_generated_column_between_real_columns() {
     );
     // The Handlebars rule either: judged by the columns its tags name, it reads the same values on
     // both servers and says nothing about either.
-    let tpl = wait_for(
-        Duration::from_secs(15),
-        "the Handlebars rule's position",
-        || async {
-            let s = db.status("tpl").await?;
-            (!s.0.is_empty() && s.1 > 0).then_some(s)
-        },
-    )
-    .await;
+    let tpl = wait_rule_past(&db, "tpl", &written).await;
     assert!(tpl.3.is_none(), "the Handlebars rule reports {:?}", tpl.3);
     inst.stop().await;
 }
@@ -14150,6 +14153,30 @@ fn traffic(mock: &Mock, log: &Arc<Mutex<Vec<String>>>) -> String {
     )
 }
 
+/// The rule's status row, once its `reset_state` carries `needle`. The row is the last state the
+/// persist tick happened to write (the engine's live `/status` is a beat ahead — see
+/// [`reset_walk_over`]), so a test that reads a step of a running walk out of it is reading a
+/// witness that has not caught up yet: a fixed sleep in front of it is a race the runner decides.
+/// Safe here because every test that calls this leaves the walk parked on a step the mock holds
+/// frozen, so the state it waits for is the state the walk stays in.
+async fn wait_rule_reset_text(
+    db: &Db,
+    rule: &str,
+    needle: &str,
+) -> (String, u64, String, Option<String>) {
+    let want = needle.to_string();
+    wait_for(
+        Duration::from_secs(30),
+        &format!("rule {rule}'s row to report the reset step `{want}`"),
+        || async {
+            db.status(rule)
+                .await
+                .filter(|(_, _, rs, _)| rs.contains(&want))
+        },
+    )
+    .await
+}
+
 /// The engine started directly (as `Instance::with` does), with the parts a test drives by
 /// hand: the shutdown sender, the health, and the engine's own answer once the task is done.
 struct Direct {
@@ -15450,10 +15477,14 @@ async fn a_reset_requested_while_a_step_is_in_flight_runs_the_steps_once_more() 
     )
     .await;
     // The request waits instead of interrupting: the step in flight belongs to the run that
-    // started before it, and that send is still outstanding. Two seconds of waiting, and nothing
-    // has been sent again — the row still reports the same run at the same step.
-    sleep_ms(2_000).await;
-    let mid = db.status("wedge").await.expect("the status row");
+    // started before it, and that send is still outstanding. What has to be waited for is the row
+    // catching up with the run it reports: `reset_state` reaches the table on the status cadence,
+    // so the fixed 2 s sleep this used to sleep was asking a lagging witness for an answer
+    // (FLAKE-21, the MariaDB 10.6 leg under load). The walk is parked on the frozen send, so the
+    // state waited for is the state it stays in. That the request itself was read is proven at
+    // the end of the test, where its queued walk runs: this rule's position is pinned by the very
+    // run that stands frozen, so it cannot serve as the witness here.
+    let mid = wait_rule_reset_text(&db, "wedge", "running: step 2/3").await;
     assert!(
         mid.2.contains("running: step 2/3"),
         "the request restarted the run that was already in flight: {mid:?}"
@@ -15630,10 +15661,13 @@ async fn a_reset_requested_while_a_prep_step_is_in_flight_finishes() {
          WHERE name = 'wedgyp'",
     )
     .await;
-    // Two seconds of it, held: the listing in flight is the run's own, so the request starts
-    // nothing of its own — no second listing goes out while the first is still out.
-    sleep_ms(2_000).await;
-    let mid = db.status("wedgyp").await.expect("the status row");
+    // Held: the listing in flight is the run's own, so the request starts nothing of its own — no
+    // second listing goes out while the first is still out. What is waited for is the row catching
+    // up with the run it reports (its `reset_state` is written on the status cadence, so the fixed
+    // 2 s sleep this used to sleep raced the persist; FLAKE-21, the MariaDB 10.6 leg under load).
+    // The run stands on the frozen listing, so the state waited for is the state it stays in, and
+    // that the request was read at all is proven below, where its own walk runs.
+    let mid = wait_rule_reset_text(&db, "wedgyp", "running: step 1/2").await;
     assert!(
         mid.2.contains("running: step 1/2"),
         "the request restarted the run whose prep step was in flight: {mid:?}"
@@ -15708,29 +15742,31 @@ async fn writing_the_same_stamp_again_asks_for_nothing() {
     .await;
     db.trigger("shp", "items", Some("{{new.id}}"), None).await;
     let inst = Instance::ready(config(&db, &[])).await;
-    wait_for(
-        Duration::from_secs(20),
-        "the first start's reset",
-        || async {
-            (answered(&ans, "/shp/cache") == 1
-                && db
-                    .status("shp")
-                    .await
-                    .is_some_and(|s| s.2.starts_with("done:")))
-            .then_some(())
-        },
-    )
-    .await;
+    // Both waits below are the engine's own report of the walk being over, not the mock's answer
+    // log beside a status row that may still carry the PREVIOUS walk's `done:`: the negative half
+    // (the identical stamp asks for nothing) only means something if it starts from a rule with no
+    // step of a walk still outstanding (see [`reset_walk_over`]).
+    wait_reset_walk_over(&inst, "shp").await;
+    let first = answered(&ans, "/shp/cache");
+    assert!(
+        first >= 1,
+        "the first start's walk reported itself over without the mock answering its step ({})",
+        traffic(&mock, &ans)
+    );
 
     let stamp = "2026-05-06 07:08:09.101112";
     db.exec(&format!(
         "UPDATE lazy_wire_fire_rule SET reset_requested = '{stamp}' WHERE name = 'shp'"
     ))
     .await;
+    let asked_at = binlog_end(&db).await;
+    db.tick().await;
     wait_for(Duration::from_secs(20), "the requested reset", || async {
-        (answered(&ans, "/shp/cache") == 2).then_some(())
+        (answered(&ans, "/shp/cache") > first && reset_walk_over(&inst, "shp")).then_some(())
     })
     .await;
+    // The engine read the write that asked (and so ran the reload that write armed).
+    wait_rule_past(&db, "shp", &asked_at).await;
     let asked: Vec<Option<String>> = db
         .query(
             "SELECT CAST(reset_requested AS CHAR) FROM lazy_wire_fire_rule \
@@ -15744,15 +15780,22 @@ async fn writing_the_same_stamp_again_asks_for_nothing() {
     );
 
     // The same literal again: ROW format makes no event for a row that did not change, and a
-    // value nobody changed asks for nothing.
+    // value nobody changed asks for nothing. The window is the engine having read past the write
+    // (a transaction of the tick's own stands behind it, so the stream really has gone through it)
+    // and the rule being quiet — not the fixed 2 s this used to sleep, which let the engine's
+    // config poll decide where the check fell on a loaded box (FLAKE-21, the MariaDB 10.6 leg).
+    let before = answered(&ans, "/shp/cache");
     db.exec(&format!(
         "UPDATE lazy_wire_fire_rule SET reset_requested = '{stamp}' WHERE name = 'shp'"
     ))
     .await;
-    sleep_ms(2_000).await;
+    let same_at = binlog_end(&db).await;
+    db.tick().await;
+    wait_rule_past(&db, "shp", &same_at).await;
+    inst.quiet().await;
     assert_eq!(
         answered(&ans, "/shp/cache"),
-        2,
+        before,
         "a write of the same stamp ran the steps again ({})",
         traffic(&mock, &ans)
     );
@@ -15799,35 +15842,58 @@ async fn an_edit_of_another_column_of_the_rule_row_asks_for_nothing() {
     .await;
     db.trigger("eco", "items", Some("{{new.id}}"), None).await;
     let inst = Instance::ready(config(&db, &[])).await;
-    wait_for(
-        Duration::from_secs(20),
-        "the first start's reset",
-        || async { (answered(&ans, "/eco/cache") == 1).then_some(()) },
-    )
-    .await;
+    // The first start's walk, waited for on the engine's own report rather than on the mock's
+    // answer log. The log records a DELIVERED request; the walk is over only when the engine has
+    // taken the answer back (`drive_reset` moves a step on a target-confirmed send alone), and
+    // `wait_reset_walk_over` is exactly that moment: the run object gone, the rule's lane free.
+    wait_reset_walk_over(&inst, "eco").await;
+    let first = answered(&ans, "/eco/cache");
+    assert!(
+        first >= 1,
+        "the first start's walk reported itself over without the mock answering its step ({})",
+        traffic(&mock, &ans)
+    );
     db.exec(
         "UPDATE lazy_wire_fire_rule SET reset_requested = '2026-06-07 08:09:10.111213' \
          WHERE name = 'eco'",
     )
     .await;
+    let asked_at = binlog_end(&db).await;
+    db.tick().await;
+    // The request served, again engine-side: the walk this stamp bought has run and is over. The
+    // row's `done:` alone could not say it — it is the last state the persist wrote, so it can be
+    // the FIRST walk's `done:` while the second walk's step is still outstanding. The position
+    // moving past the stamp write says the engine read the request at all.
     wait_for(Duration::from_secs(20), "the requested reset", || async {
-        (answered(&ans, "/eco/cache") == 2
-            && db
-                .status("eco")
-                .await
-                .is_some_and(|s| s.2.starts_with("done:")))
-        .then_some(())
+        (answered(&ans, "/eco/cache") > first && reset_walk_over(&inst, "eco")).then_some(())
     })
     .await;
+    wait_rule_past(&db, "eco", &asked_at).await;
 
-    // The edit that asks nothing: another column of the same row. Two seconds of it, and the
-    // step went out for the two walks and no more.
+    // The edit that asks nothing: another column of the same row. The premise this test's own
+    // comment states — a rule whose requested reset has JUST finished — is what the two waits
+    // above proved on the engine's side, and it is load-bearing: `debounce_ms` is a member of the
+    // rule's fingerprint (`RuleDef::fingerprint` carries `(debounce, max_delay)`), so the same
+    // edit made while a step of the walk is still outstanding is answered by `update_rule`'s
+    // "a run of a different def cannot continue" arm, which starts the walk over and sends the
+    // step a third time. That is the third `/eco/cache` this assert used to catch, 2 s after the
+    // edit, on the loaded MariaDB 10.6 leg (FLAKE-21): the sleep was neither the premise nor the
+    // window, and the engine's 1 s config poll decided the outcome inside it.
+    //
+    // So the window is a condition now: snapshot the count, make the edit, and wait for the
+    // engine to have READ the edit — its own row moved past it, which is also the proof the
+    // reload that write armed has run — with nothing of the rule's in flight. "No third walk" is
+    // then a claim about the edit rather than about where the poll happened to fall.
+    let before = answered(&ans, "/eco/cache");
     db.exec("UPDATE lazy_wire_fire_rule SET debounce_ms = 1500 WHERE name = 'eco'")
         .await;
-    sleep_ms(2_000).await;
+    let edited_at = binlog_end(&db).await;
+    db.tick().await;
+    wait_rule_past(&db, "eco", &edited_at).await;
+    inst.quiet().await;
     assert_eq!(
         answered(&ans, "/eco/cache"),
-        2,
+        before,
         "an edit of the rule's other column started a reset ({})",
         traffic(&mock, &ans)
     );
