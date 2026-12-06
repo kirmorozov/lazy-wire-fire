@@ -152,6 +152,7 @@ Environment variables:
 | `OTEL_CONFIG_FILE` | — (off) | the standard OpenTelemetry declarative-configuration variable, and the **only** telemetry setting: there is no `LAZYWF_*` name for it and no other `OTEL_*` variable is read. Unset or blank: off, silently; a path that is not an existing readable regular file: off with one WARN naming the variable and the path, and a normal start; a file: the whole config, and the standard `OTEL_*` names reach it only through its own `${…}` substitution. Traces only, over OTLP/gRPC: the binlog reader's spans (one per read batch, one per source transaction). `GET /metrics` above is untouched by any of it ([Telemetry](docs/reference.md#telemetry)) |
 | `LAZYWF_HEARTBEAT_MS` | `5000` | binlog heartbeat (a silent connection is dropped after 3×) |
 | `LAZYWF_VISIBILITY_DELAY_MS` | `20` | the last-resort visibility fence, when GTIDs, a consistent-snapshot position and the commit fence are all unavailable ([server setup](docs/server-setup.md#binlog-settings)) |
+| `LAZYWF_PENDING_BUDGET` | `1000000` | the largest number of keys this instance may hold buffered across its rules at once (the sum of the rules' `pending_keys`). Over it the binlog **reader** pauses at the next transaction boundary — the flushes keep draining and the stream keeps its savepoints — and resumes on its own once the count falls to 90 % of the budget, so the buffer can stand one transaction's keys above it: the pause is taken only at a boundary, and the commit that crossed it is the last writer. One WARN when it starts, one INFO when it ends. `0` disables it (and `/status` then shows `budget_keys: null`); at the default a million buffered keys is about 20 MB of heap with integer keys and about 70 MB with text keys. A value that is not a number is a startup error naming the variable ([Status](docs/reference.md#status), [Prometheus metrics](docs/reference.md#prometheus-metrics)) |
 | `LAZYWF_POOL_SIZE` | `16` | query connections (selects run concurrently) |
 | `LAZYWF_SEND_CONCURRENCY` | `16` | concurrent actions of a `fire_per: key` flush |
 | `LAZYWF_STATUS_MS` | `5000` | status rows are written at most this often |
@@ -597,6 +598,17 @@ recreating each other's containers. The lock is `tmp/out/lwf-heavy-suite.lock` o
 (`SUITE_LOCK=` moves it), which is why the worktrees of one repository queue behind each other;
 `make` prints what it is waiting for, and a caller that already holds the lock —
 `LWF_HEAVY_HELD=1`, or the file open on an inherited descriptor — is never made to wait for itself.
+An ad-hoc command on that project — the `up` / `rm` / `down` someone runs by hand — goes through
+`scripts/compose-suite.sh <compose args>`, which takes the same lock and then runs
+`docker compose -f docker-compose.test.yml` with your arguments
+(`scripts/compose-suite.sh --profile eventbridge --profile sns up -d --wait moto`); a plain
+`docker compose` on that file skips the lock and can recreate the containers a running suite is
+talking to. `scripts/suite-lock.sh <command>` is the same lock around any other command that owns the
+project. Neither one wraps a `make` test target or the suite's own helper: those take the lock
+themselves. The moto emulator the EventBridge and SNS tests use has a compose **healthcheck**, so
+`up -d --wait moto` returns when it *answers* rather than when its process started (its import of
+botocore is what takes the seconds), and the suite's in-test wait carries the same 120 s budget as the
+fallback for a server started without `--wait`.
 
 CI ([ci.yml](.github/workflows/ci.yml)) runs on every push and pull request, weekly and on demand:
 lint, unit tests (with the grpc streaming suite: `make test` runs `make test-grpc`), the integration
