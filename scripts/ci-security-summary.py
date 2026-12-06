@@ -14,6 +14,11 @@ the version in Cargo.lock, what kind of advisory it is, the fix cargo-deny offer
 crate in — including whether that path is a dev-dependency only, since a crate the released
 binary never contains is triaged differently from one it does.
 
+A `yanked` diagnostic is rendered by the same table but labelled for what it is: crates.io
+withdrawn the release, there is no RustSec advisory behind it (`code: "yanked"`, no `advisory`
+object, no id — the crate and version come from the `span` label and the fix from the message's
+`try \`cargo update -p …\`` hint), so the row must not point an owner at a nonexistent advisory.
+
 WHY A SCRIPT AND NOT AWK IN THE WORKFLOW, AND WHY IT IS TESTED: this table is the whole product
 of the job (the red is the report; the table is the report's text), so a renderer that prints an
 empty table on a real finding would turn a security scan green-by-appearance. `--self-test` runs
@@ -21,8 +26,9 @@ the shipped code over fixtures and fails if any of these stop holding:
 
     a finding renders id, crate, version, kind, fix and path   a dev-only path is marked
     a clean scan says so                                        no-fix advisory says so
-    a stats line that claims findings the table does not hold  unparseable output, and a
-      FAILS rather than printing a shorter table                  non-zero scan, FAILS
+    a yanked crate renders crate, version, path and reads       a stats line that claims
+      "yanked", never an advisory                                 findings the table lacks FAILS
+    unparseable output, and a non-zero scan, FAILS
 
 The last two are the fail-closed pair: "the scan produced nothing I can read" is never "no
 advisories today".
@@ -112,8 +118,15 @@ def parse_findings(lines):
         if isinstance(fields.get("advisories"), dict):
             stats = fields["advisories"]
             continue
+        # A `yanked` diagnostic reports a crates.io withdrawal, not a RustSec advisory: cargo-deny
+        # 0.22.2 sends it with the same `code`/`severity`/`labels`/`graphs` fields but no
+        # `advisory` object and no id at all. It is a finding (the summary line counts it as a
+        # warning), so the renderer reads it; any other code without an `advisory` stays a skipped
+        # line, where the stats-vs-table check fails the run closed instead.
+        code = str(fields.get("code") or "")
+        yanked = code == "yanked"
         adv = fields.get("advisory")
-        if not isinstance(adv, dict):
+        if not isinstance(adv, dict) and not yanked:
             skipped += 1
             continue
         notes = [n for n in fields.get("notes", []) if isinstance(n, str)]
@@ -128,20 +141,29 @@ def parse_findings(lines):
         # `span` is "zstd 0.13.3 registry+https://github.com/rust-lang/crates.io-index": the
         # version THIS lockfile pins, which is not the version the advisory was written for.
         span_parts = span.split()
-        crate = str(adv.get("package") or (span_parts[0] if span_parts else ""))
+        crate = str(adv.get("package") if isinstance(adv, dict) else "") \
+            or (span_parts[0] if span_parts else "")
         version = span_parts[1] if len(span_parts) > 1 else ""
-        ident = str(adv.get("id") or note_named(notes, "ID:"))
-        url = (note_named(notes, "Advisory:") or str(adv.get("url") or "")
+        ident = str(adv.get("id") if isinstance(adv, dict) else "") or note_named(notes, "ID:")
+        url = (note_named(notes, "Advisory:")
+               or (str(adv.get("url") or "") if isinstance(adv, dict) else "")
                or (f"https://rustsec.org/advisories/{ident}" if ident.startswith("RUSTSEC-") else ""))
+        fix = note_named(notes, "Solution:")
+        if yanked and not fix:
+            # The yanked diagnostic carries no `Solution:` note; its message ends with
+            # "(try `cargo update -p <crate>`)", which is the same hint, phrased by cargo-deny.
+            hint = re.search(r"try `([^`]+)`", str(fields.get("message") or ""))
+            fix = hint.group(1) if hint else (f"cargo update -p {crate}" if crate else "")
         findings.append({
             "id": ident,
             "url": url,
-            "title": str(fields.get("message") or adv.get("title") or ""),
+            "title": str(fields.get("message") or (adv.get("title") if isinstance(adv, dict) else "") or ""),
             "crate": crate,
             "version": version,
-            "code": str(fields.get("code") or ""),
+            "code": code,
+            "yanked": yanked,
             "severity": str(fields.get("severity") or ""),
-            "fix": note_named(notes, "Solution:"),
+            "fix": fix,
             "path": reached_through(fields.get("graphs")),
         })
     return findings, stats, skipped
@@ -172,20 +194,36 @@ def render(findings, stats, skipped, status, version):
                    " exemption list.")
         return "\n".join(out)
 
-    out.append(f"**{len(findings)} advisory finding(s)** against this `Cargo.lock`. "
-               "`deny.toml`'s `ignore` list is empty by design: an entry there is the owner's"
-               " decision, with a dated reason, and comes out when the lockfile moves.")
+    n_yanked = sum(1 for f in findings if f["yanked"])
+    if n_yanked == len(findings):
+        lead = f"**{n_yanked} yanked crate(s)**"
+    elif n_yanked:
+        lead = f"**{len(findings) - n_yanked} advisory finding(s) and {n_yanked} yanked crate(s)**"
+    else:
+        lead = f"**{len(findings)} advisory finding(s)**"
+    out.append(f"{lead} against this `Cargo.lock`. A yanked crate is not an advisory: crates.io"
+               " withdrew that release, so the lockfile still builds today but the published"
+               " artifact was pulled back. `deny.toml`'s `ignore` list is empty by design: an"
+               " entry there is the owner's decision, with a dated reason, and comes out when the"
+               " lockfile moves.")
     out.append("")
     out.append("| advisory | crate | version | kind | severity | fix | reached through |")
     out.append("|---|---|---|---|---|---|---|")
     for f in sorted(findings, key=lambda f: (f["id"], f["crate"], f["version"])):
-        adv = f"[{cell(f['id'])}]({f['url']})" if f["url"] else cell(f["id"])
+        if f["yanked"]:
+            # No id, no RustSec page: the row itself has to say what kind of finding this is.
+            adv = "**yanked** (not an advisory)"
+            fix = f["fix"] or "yanked on crates.io — no replacement published"
+        else:
+            adv = f"[{cell(f['id'])}]({f['url']})" if f["url"] else cell(f["id"])
+            fix = f["fix"] or "no fix published — see the advisory"
         out.append("| {} | `{}` | {} | {} | {} | {} | {} |".format(
             adv, cell(f["crate"]), cell(f["version"]), cell(f["code"]), cell(f["severity"]),
-            cell(f["fix"] or "no fix published — see the advisory"), cell(f["path"])))
+            cell(fix), cell(f["path"])))
     out.append("")
     out.append("Title of each: " + "; ".join(
-        f"`{f['id']}` {f['title']}" for f in sorted(findings, key=lambda f: f["id"]))[:1800])
+        f"`{f['id'] or f['crate'] + ' ' + f['version']}` {f['title']}"
+        for f in sorted(findings, key=lambda f: (f["id"], f["crate"])))[:1800])
     out.append("")
     out.append("Fix it with `cargo update -p <crate>` in a pull request (Dependabot opens the"
                " weekly bumps too); the other way out is a dated `ignore` entry in `deny.toml`,"
@@ -215,16 +253,22 @@ def check(findings, stats, skipped, status, raw):
                 f"the table holds {len(findings)} findings, the scan's summary counts"
                 f" {claimed}: the two disagree, so neither can be trusted")
     if findings:
-        bare = [f for f in findings if not f["id"] or not f["crate"]]
+        # A yanked row has no id by nature (there is no advisory); what it must carry is the
+        # crate AND the version it was withdrawn at, or the owner cannot act on it.
+        bare = [f for f in findings if not f["crate"]
+                or (f["yanked"] and not f["version"])
+                or (not f["yanked"] and not f["id"])]
         if bare:
-            problems.append(f"{len(bare)} finding(s) came out without an id or a crate name")
+            problems.append(f"{len(bare)} finding(s) came out without a crate (or, for an"
+                            " advisory, an id; for a yanked crate, a version)")
     return problems
 
 
 # --------------------------------------------------------------------------- self-test
 
 # A trimmed real capture (zstd / RUSTSEC-2026-0391) plus an unmaintained entry with no Solution
-# note and a dev-only path: the two shapes the table has to survive.
+# note and a dev-only path, plus the trimmed real yanked capture (pin-project-lite 0.2.17, run
+# 47662426150: no `advisory` object at all): the three shapes the table has to survive.
 FIXTURE_FINDINGS = "\n".join([
     json.dumps({
         "type": "diagnostic",
@@ -264,7 +308,29 @@ FIXTURE_FINDINGS = "\n".join([
                     {"kind": "dev", "name": "lazy-wire-fire", "version": "0.3.0"}]}]}],
         },
     }),
-    json.dumps({"type": "summary", "fields": {"advisories": {"errors": 1, "warnings": 1,
+    json.dumps({
+        "type": "diagnostic",
+        "fields": {
+            "code": "yanked", "severity": "warning",
+            "message": "detected yanked crate (try `cargo update -p pin-project-lite`)",
+            "labels": [{"span": "pin-project-lite 0.2.17 registry+https://github.com/rust-lang/crates.io-index",
+                        "line": 250, "column": 1, "message": "yanked version"}],
+            # Verbatim trims of run 47662426150 (which holds 18 parents and 252 paths): a
+            # repeat-node stub (shortest chain wins), the workspace-shipped chain through
+            # `tokio`, and a chain hanging on a dev-dependency (`kind: "dev"` inside the
+            # workspace `Krate`, cut by `"repeat": true`) that must not mark the row dev-only.
+            "graphs": [{"Krate": {"name": "pin-project-lite", "version": "0.2.17"}, "parents": [
+                {"Krate": {"name": "aws-smithy-http", "version": "0.64.3"}, "repeat": True},
+                {"Krate": {"name": "tokio", "version": "1.54.1"}, "parents": [
+                    {"Krate": {"name": "lazy-wire-fire", "version": "0.4.0"}, "repeat": True}]},
+                {"Krate": {"name": "futures-util", "version": "0.3.34"}, "parents": [
+                    {"Krate": {"name": "futures", "version": "0.3.34"}, "parents": [
+                        {"Krate": {"name": "rskafka", "version": "0.6.0"}, "parents": [
+                            {"Krate": {"kind": "dev", "name": "lazy-wire-fire",
+                                       "version": "0.4.0"}, "repeat": True}]}]}]}]}],
+        },
+    }),
+    json.dumps({"type": "summary", "fields": {"advisories": {"errors": 1, "warnings": 2,
                                                               "notes": 0, "helps": 0}}}),
 ])
 
@@ -276,11 +342,11 @@ def self_test():
         if not cond:
             fails.append(f"{name}: {detail}")
 
-    # 1. a finding renders every column the owner needs.
+    # 1. a finding renders every column the owner needs, and a yanked crate renders as itself.
     findings, stats, skipped = parse_findings(FIXTURE_FINDINGS.splitlines())
     problems = check(findings, stats, skipped, 1, FIXTURE_FINDINGS.splitlines())
     md = render(findings, stats, skipped, 1, "0.0.0-test")
-    expect("findings parsed", len(findings) == 2, f"got {len(findings)}")
+    expect("findings parsed", len(findings) == 3, f"got {len(findings)}")
     expect("no fatal problem on a real scan", not problems, str(problems))
     expect("skipped lines", skipped == 0, str(skipped))
     for want in ("RUSTSEC-2026-0391", "`zstd`", "0.13.3", "vulnerability", "error",
@@ -290,7 +356,21 @@ def self_test():
         expect("renders " + want, want in md, md)
     expect("the id links to RustSec, not to the crate's commit", "gyscos" not in md, md)
     expect("the long description stays out", "abandoned on a context" not in md, md)
-    expect("stats agree with the table", "2 advisory finding(s)" in md, md)
+    expect("stats agree with the table", "2 advisory finding(s) and 1 yanked crate(s)" in md, md)
+    # The yanked row: crate, version, kind, the dependency path, the fix cargo-deny hints at,
+    # and — the whole point — that it says "yanked", not "advisory", with no id to link.
+    yank_row = [ln for ln in md.splitlines() if "`pin-project-lite` | 0.2.17" in ln]
+    expect("the yanked crate renders its own row", len(yank_row) == 1, md)
+    if yank_row:
+        row = yank_row[0]
+        for want in ("**yanked** (not an advisory)", "yanked", "warning",
+                     "cargo update -p pin-project-lite", "aws-smithy-http", "(+2 more)"):
+            expect("yanked row " + want, want in row, row)
+        expect("the yanked row links nothing", "](" not in row, row)
+    expect("the yanked row is not dev-only (it ships)", "(dev only)" not in (yank_row or [""])[0],
+           str(yank_row))
+    expect("the title line names it by crate and version",
+           "`pin-project-lite 0.2.17` detected yanked crate" in md, md)
 
     # 2. a clean scan says clean, and does not print a table.
     findings, stats, skipped = parse_findings([])
