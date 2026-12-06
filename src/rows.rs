@@ -800,11 +800,10 @@ pub fn table_map_names(tme: &TableMapEvent<'_>) -> Option<Vec<String>> {
 /// (owned, so nothing of the reader has to live past that point). [`Catalog::layout`] answers a
 /// layout from exactly two facts of the event — how many columns it declares, and the names it
 /// carries when it carries any — and the stream loop takes them synchronously where the event is
-/// still in hand: the reader is not `Sync` (the copy's `Tracker` image-map memo is a `RefCell`,
-/// lazyview #353; upstream #492 restores the bound), and rustc keeps every shared reference an
-/// `async fn` takes alive across every await of its body, so a `&BinlogReader` may not be handed
-/// into an async call at all while the run loop is spawned (tests/common spawns it; lazyview's
-/// own engine keeps its stream on the main task, where `!Send` is free).
+/// still in hand, so the async half of the TABLE_MAP arm needs nothing of the reader across its
+/// await (see `Engine::on_item`). The copy's reader is `Send + Sync` again since lazyview #492
+/// (#497), so this is what the loop's future carries by choice, not a compiler rule: an event is
+/// applied without one, and only a table never routed before reaches for the catalog.
 pub struct MapFacts {
     /// `columns_count` as the event declares it.
     pub(crate) count: usize,

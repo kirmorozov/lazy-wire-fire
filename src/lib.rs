@@ -17,7 +17,8 @@ pub mod aws;
 // would be a second authority deciding from `source::MEASURED_BASE_ONLY`. rustc lints an unused
 // re-export as `unused_imports`, not `dead_code`, so the allow carries that too (the re-export in
 // the copy's header stays byte for byte). Same arrangement as the `source` and `dialect` seams
-// below; lazyview #492 restores the `Sync` the copy lost, after which a lazywf caller may appear.
+// below. lazyview #492 (#497) restored the `Sync` the copy had lost to #353, so nothing here is a
+// compiler rule: the machinery simply still has no lazywf caller, for the reason above.
 #[allow(dead_code, unused_imports)]
 pub mod binlog;
 pub mod cascade;
