@@ -1807,6 +1807,7 @@ matches (constant-time compare, 401 with `WWW-Authenticate: Bearer` otherwise), 
 | `statement_events_ignored` | instance only, not per rule: the DML that reached this build as a **statement-format** `QUERY` event since the start — an `INSERT` / `REPLACE` / `UPDATE` / `DELETE` logged by a session that set its own `binlog_format` away from `ROW`, so its rows are not in the binlog at all and the rules on that table missed those changes until the target is rebuilt. Nothing is marked and no reset starts: the engine cannot see the rows. One WARN per table per minute names it (`DML logged in statement format: its rows are not in the binlog, the rules on this table missed this change`, with the kind, schema, table and position and never the statement text, which in this format carries the row values) and counts the events folded into it; past 1000 such tables the lines stop and only the count goes on |
 | `undecodable` | instance only, not per rule: the binlog events this build could not decode since the start, counted at both sites — the refused event a round backs off from (a reader that comes back to the same bytes counts it again each round), and the refused rows of a watched table, which exit the process. Non-zero with the stream's `position` not moving and a non-null `stream_error` is a reader stuck on bytes this build cannot read: it waits for a new build, not for the source; the number standing back at 0 after every restart, next to that ERROR line, is the crash loop itself; [Reset steps](#reset-steps) |
 | `binlog_filtered_schemas` | instance only, not per rule: the checked schemas the server's binlog filters drop (sorted); [Binlog filters](server-setup.md#binlog-filters) |
+| `backpressure` | instance only, not per rule: the reader's budget state as `{"paused": …, "paused_ms": …, "buffered_keys": …, "budget_keys": …}` — `buffered_keys` the keys buffered across all rules (what `lazywf_pending_keys` sums), `budget_keys` the `LAZYWF_PENDING_BUDGET` that governs them (`null` when it is `0`, so a disabled backpressure reads differently from a run that is merely not paused), `paused` whether the reader is standing still by choice and `paused_ms` how long this pause has held (`null` while it runs). A pause is chosen, not a fault: over the budget the reader stops pulling at the next transaction boundary, the flushes keep draining through it, and it resumes on its own at 90 % of the budget; the count can stand one transaction's keys above the budget, because the pause is only ever taken at a boundary. A reader at one `position` with `paused: true` is waiting for its own flushes, not for the source; the same numbers the pause's WARN line names ([the reader's pause](#the-readers-pause), [Prometheus metrics](#prometheus-metrics)) |
 
 The counters are in memory only: they start at 0 at each start and are not written to
 `lazy_wire_fire_status`, which keeps only what a restart needs.
@@ -1823,6 +1824,31 @@ misconfiguration on the user's end. Setting either variable to `off` (or empty) 
 all — as leaving `LAZYWF_METRICS_ADDR` unset does — and the INFO line naming an endpoint's URL
 comes only after a bind that worked. `LAZYWF_METRICS_ADDR` is bound the same way, before the engine
 reads anything ([Prometheus metrics](#prometheus-metrics)).
+
+### The reader's pause
+
+`LAZYWF_PENDING_BUDGET` is the one bound on what the instance buffers. When the keys the rules hold
+waiting pass it — the sum of their `pending_keys`, all of it in memory — the binlog reader stops
+polling **at the next transaction boundary**, and starts again on its own once the count falls to 90 %
+of the budget (hysteresis, so a count that hovers at the budget does not flap the reader). The pause
+stops the pull, not the run: due flushes keep starting and draining to their targets, the loop's wake
+and flush-completion arms stay armed, and the stream keeps its savepoints (everything the reader holds
+between two reads is sequence state, and the events stay where the pause left them — in the server's
+binlog — because the engine reconnects only ever from the applied position). The silence timer is
+gated the same way, so a pause the engine chose never reads as a dead source, and a pause never claims
+the source's head either, so the lag figures keep aging. The count can therefore stand one
+transaction's keys above the budget: the marks of a half-read transaction reach the buffers only at its
+commit, so pausing inside one could wait forever on keys still unread in the reader. One `WARN` per
+pause names both numbers (`reader paused: the buffered keys are over the budget, waiting for the
+flushes to drain`, with `budget` and `buffered`) and one `INFO` per resume says how long it held
+(`reader resumed: the buffered keys drained below the resume mark`, with `held_ms` and `buffered`);
+while a pause stands, `/status` `backpressure` and `lazywf_backpressure_paused` carry the same figures
+([Status](#status)). For an operator this is the difference between a source that has gone quiet and a
+run applying its own backlog: lag growing with `paused: true` is the second one, and the slow side is
+the delivering one — a target refusing, a lane held, a target in backoff — which
+`lazywf_pending_keys{rule}` names. Restarting a paused instance is never the fix: the buffered keys
+are memory only, so the restart drops them and the stream replays them
+([What to alert on](deployment.md#what-to-alert-on)).
 
 ### Resuming on another server
 
@@ -1886,10 +1912,15 @@ prepared body was never read this run leaves the set not fully known, which no s
 
 A save that cannot describe its position exactly saves no set: the row keeps the last pair a
 successful save wrote. That is why **a stop in the middle of a transaction no longer wipes the saved
-set** — the shutdown's forced write rewrites the pair the engine last believed rather than `NULL`.
-Only the transactions consumed *after* that saved pair go unattested, which is the design: a set
-claiming more than its own position had consumed is the wrong resume this whole path exists to
-forbid.
+set**. Such a stop is also the one case where the shutdown's forced write goes further than keeping:
+the stream has proved everything through the settled position — a number joins the set only when its
+transaction committed, so the half-read one is not in it, and nothing a rule could ever mark stands
+between that position and the last transaction the stream read whole — so the write puts the **settled
+pair** on the row and the next start resumes past the transactions this run consumed instead of
+reading them again. Where something else holds the resume position below that point — a rule still
+behind on its keys, an `XA PREPARE` this run read but never saw resolved — the save keeps the last
+written pair instead, and only the transactions consumed *after* it go unattested: attesting past a
+lagging rule's unflushed keys is the wrong resume this whole path exists to forbid.
 
 Two degradations, both reported rather than fatal. Where the account cannot run the `ALTER` that
 adds `binlog_cursor` — the grants
@@ -1991,6 +2022,7 @@ rendered by hand and the hot-path state is plain atomics.
 | `lazywf_statement_events_ignored_total` | counter | — (DML that arrived as a statement-format QUERY event: a session switched its own `binlog_format` away from `ROW`, so its rows are not in the binlog and the rules on its table missed those changes until they are rebuilt. The same source as the `/status` `statement_events_ignored` field; the table belongs to the WARN line, not to a label) |
 | `lazywf_binlog_undecodable_total` | counter | — (binlog events this build could not decode: the reader keeps coming back to the position one of them sits at until a build that decodes it ships. The same source as the `/status` `undecodable` field; the position and the decoder's words stay in the log line) |
 | `lazywf_pending_keys` | gauge | `rule` |
+| `lazywf_backpressure_paused` | gauge | — (1 while the reader is paused on the pending-key budget `LAZYWF_PENDING_BUDGET`: the buffered keys are over it and the engine waits for its flushes to drain below the resume mark. The when and the numbers are `/status` `backpressure` and the pause's `WARN` line, so the gauge carries no labels) |
 | `lazywf_source_lag_seconds` | gauge | `rule` (how far behind the source the rule is, on the source's own clock; the same source as the `/status` `source_lag_seconds` field, and deliberately **not** `lazywf_binlog_lag_seconds`, which is the reader's own distance) |
 | `lazywf_flush_total` | counter | `rule`, `target`, `outcome` (`success`: expect met, `retry`: transient, kept pending, `refused`: permanent refusal) |
 | `lazywf_dropped_keys_total` | counter | `rule`, `target` (keys dropped after the fifth refusal) |
@@ -2016,7 +2048,7 @@ declarative-configuration file, read by the vendored telemetry module (`src/otel
 it names itself, through its own `${…}` substitution, which is how an operator carries
 `service.name` and `service.instance.id` the standard way. There is no `LAZYWF_*`
 telemetry setting, and this tool reads no other `OTEL_*` name at all. `lazywf --help`
-prints the same rule.
+prints the same rule and names the keys the spans carry.
 
 | `OTEL_CONFIG_FILE` | telemetry | what the log says |
 |---|---|---|
@@ -2039,8 +2071,8 @@ opens no span of its own anywhere.
 
 | span | one of | attributes |
 |---|---|---|
-| `lazy-wire-fire.binlog.read_batch` | the events read between two flushes | `lazyview.source.position` (where the batch opened), `lazyview.source.flavor` |
-| `lazy-wire-fire.binlog.transaction` | one source transaction, a child of the batch it was read in | `lazyview.source.position` (where it opened, then, at its end, where replay would restart), `lazyview.events`, `lazyview.rows`, and `lazyview.source.gtid` where the transaction carried one |
+| `lazy-wire-fire.binlog.read_batch` | the events read between two flushes | `lazy-wire-fire.source.position` (where the batch opened), `db.system.name` (the source's product: `mysql`, `mariadb`, `percona`) |
+| `lazy-wire-fire.binlog.transaction` | one source transaction, a child of the batch it was read in | `lazy-wire-fire.source.position` (where it opened, then, at its end, where replay would restart), `lazy-wire-fire.events`, `lazy-wire-fire.rows`, and `lazy-wire-fire.source.gtid` where the transaction carried one |
 
 A read batch ends when the dump has nothing left to send **and when a flush starts** while
 the engine is outside a transaction — so catching up on a backlog closes a batch at every
@@ -2051,9 +2083,14 @@ reader reads, opens no span and joins no count. A span's full name is
 own — `lazy-wire-fire` — which `src/engine.rs` hands the module as a parameter of its
 `init`, so a lazywf run reports its spans under its own namespace and never under the one
 the reader was copied from ([the copy set](../README.md#development)). The attribute keys
-keep the `lazyview.` prefix on purpose: they are the half of the vocabulary the two
-projects agreed on verbatim, so a row event the reader stamps and the delivery this tool
-builds from it carry the same names. An attribute is a name, a count or
+follow the same rule, which is what an operator greps for: where the OTel semantic conventions
+already name the thing, their name goes out **verbatim** — the source's product is `db.system.name`,
+so a backend groups this run's flavor with every other instrumented MySQL, MariaDB or Percona process
+— and everywhere else the key is `{scope}.{suffix}`, this tool's own scope again. The five keys above
+are all a lazywf run exports, and the suite asserts both halves of that: the keys out of the spans
+themselves, and the absence of any other name over the whole exported message
+(`otel_config_file_exports_the_binlog_spans_of_a_run`). What the two projects share is the *set* of
+attributes and their values, not a name in both binaries. An attribute is a name, a count or
 a coordinate: **no key value, payload, statement or DSN reaches a span**, and the one way
 a span records a failure (`Span::fail`) takes a `&'static str` class name rather than an
 error's text, so nothing of the sort can arrive that way either. With telemetry off, each
@@ -2107,7 +2144,8 @@ a `traceparent`.
 **The resource goes out with the spans.** What the file's `resource` section says, what
 `attributes_list` brings in, and the defaults installed under them — `service.name`
 (`lazy-wire-fire`, unless the file says otherwise), `service.version`, the source's server
-identity (`lazyview.source.server`), `telemetry.sdk.*` — reach the exporter and every
+identity (`lazy-wire-fire.source.server` — the same rule as a span's keys: the host's own name in
+front of the suffix), `telemetry.sdk.*` — reach the exporter and every
 request it makes: the wrapper in front of the OTLP exporter forwards the provider's
 `set_resource`, which is the only call an OTLP exporter takes its resource from, and the
 e2e suite reads the resource back off what a collector was actually given. A dashboard can
