@@ -7,6 +7,17 @@
 set -euo pipefail
 
 image=${1:?usage: docker-e2e.sh IMAGE}
+# FLAKE-17 (the #276 follow-up): this script brings mysql84 and redis of the project `lazywf-test`
+# up (fixed container names, fixed host ports), so it owns the host-wide suite lock for its whole
+# body. `make docker-e2e` already takes it (SUITE_GUARD); a direct call used to run unlocked and
+# could recreate containers a running suite is talking to (seen 2026-12-05 mid-suite). Re-exec
+# under scripts/suite-lock.sh unless the lock is held: that script runs at once when LWF_HEAVY_HELD=1
+# or a caller's descriptor already holds the lock (so a `make` call never waits for itself), and
+# exports LWF_HEAVY_HELD=1 once it holds it, which is what stops this second entry from locking
+# again.
+if [[ ${LWF_HEAVY_HELD:-0} != 1 ]]; then
+  exec "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/suite-lock.sh" "${BASH_SOURCE[0]}" "$image"
+fi
 compose=(docker compose -f docker-compose.test.yml)
 name=lazywf-docker-e2e
 schema=lwf_image

@@ -6,17 +6,21 @@
 #   make test-e2e-all        # the integration tests on both, and the unit tests that need a server
 #   make test-matrix         # every other required line (profile `matrix`), one at a time
 #   make test-prerelease     # the advisory MariaDB pre-release, 13.2.1-rc (profile `prerelease`)
-#   docker compose -f docker-compose.test.yml --profile search up -d --wait    # + OpenSearch, Elasticsearch 8 / 7
-#   docker compose -f docker-compose.test.yml --profile varnish up -d --wait   # + Varnish (host network)
-#   docker compose -f docker-compose.test.yml --profile amqp up -d --wait      # + RabbitMQ (the amqp target tests)
-#   docker compose -f docker-compose.test.yml --profile smtp up -d --wait      # + Mailpit (the smtp target tests)
-#   docker compose -f docker-compose.test.yml --profile kafka up -d --wait     # + Redpanda (the kafka target tests, host network)
+#   scripts/compose-suite.sh --profile search up -d --wait                       # + OpenSearch, Elasticsearch 8 / 7
+#   scripts/compose-suite.sh --profile varnish up -d --wait                      # + Varnish (host network)
+#   scripts/compose-suite.sh --profile amqp up -d --wait                         # + RabbitMQ (the amqp target tests)
+#   scripts/compose-suite.sh --profile smtp up -d --wait                         # + Mailpit (the smtp target tests)
+#   scripts/compose-suite.sh --profile kafka up -d --wait                        # + Redpanda (the kafka target tests, host network)
 #   make test-e2e-pgsrc      # + the source PostgreSQL (profile `pgsrc`: logical decoding, the pgoutput tests)
 #   make servers-down        # every profile, volumes included
 #
 # Each `make test-e2e*` and `make test-matrix` run starts exactly the services it talks to and
 # removes them when it ends (the owner's rule of 2026-11-16: a test server is a composition for the
 # run, not a container that stays up); `make servers` is the standing set for work at the desk.
+# Ad-hoc bring-up and removal around the Makefile goes through `scripts/compose-suite.sh` — the same
+# `docker compose` on this file, holding the host-wide suite lock the Makefile targets hold (the
+# project has fixed container names and fixed host ports, so an unlocked `up` recreates the
+# containers a running suite is talking to — seen 2026-12-05 mid-suite on the MySQL 8.4 line).
 # Every service but kafka and varnish (host network) runs on docker's default bridge network: a
 # service is reached through its published 127.0.0.1 port only, no health check or setting resolves
 # a compose service name, so no project network is wanted and none is created.
@@ -38,6 +42,9 @@
 #     flake-server-up-mariadb131-first.log)
 #   PostgreSQL 8-10 s alone, 25-70 s on that busy host (same report, finding 1)
 #   Redis 4 s   Redpanda 7 s   RabbitMQ 9 s   Elasticsearch 7 31 s, 8 46 s
+#   moto 5 s   (five cold starts on a host busy with a suite, load ~7, 15 GiB free: 4.9-5.4 s,
+#     `tmp/out/lwf-worker-flake17/flake17-cold-moto.sh` — the healthcheck command and interval,
+#     retries out of the way, as with the lines above)
 #
 # The rule is budget >= 2 x the worst measured, which is what the database lines (2 s x 200 = 400 s,
 # twice the ~190 s MariaDB init) and the two PostgreSQL lines (2 s x 80 = 160 s, twice 70 s) now
@@ -46,6 +53,13 @@
 # `make servers` and `make test-matrix` wait with no ceiling at all. The non-DB lines keep their
 # budgets because 2 x their measured cold start is already far below what they allow (Redis 8 s
 # against 60, Redpanda 14 s against 120, RabbitMQ 18 s against 180, Elasticsearch 92 s against 240).
+# moto (2 s x 60 = 120 s) takes more margin than that ratio: the 5 s is what its import of all of
+# botocore costs on a busy host, and the one recorded worst — 2026-12-05, a coverage run loaded the
+# box and moto answered its first request only after the suite's fixed 30 s in-test budget (#276's
+# eventbridge flake) — says the import stretches past 30 s under host pressure. 120 s is four of
+# those, and `MOTO_UP_BUDGET_SECS` in tests/e2e.rs (the in-test fallback for a server started
+# without `--wait`) carries the same number, pinned equal by
+# `moto_waits_are_gated_by_a_compose_healthcheck`.
 #
 # MySQL and Percona run with GTIDs on except MySQL 8.0 (off, as in RDS for MySQL's default
 # parameter group), MariaDB with its own (always on). Host ports: 341xx for
@@ -96,7 +110,7 @@ services:
   # integrating PostgreSQL as a replication source, lazywf copies the reader when it lands).
   # Its own server with its own settings — the `postgres` service above stays the sink, untouched.
   # Not started by `make servers`: `make test-e2e-pgsrc`, or
-  # `docker compose -f docker-compose.test.yml --profile pgsrc up -d --wait pgsrc`. Logical
+  # `scripts/compose-suite.sh --profile pgsrc up -d --wait pgsrc`. Logical
   # decoding on (wal_level=logical, the slot and walsender budgets the reader needs); the
   # replication role the tests connect as is created by docker/pgsrc/init.sql.
   pgsrc:
@@ -123,7 +137,7 @@ services:
     ports: ["127.0.0.1:34070:7070"]
 
   # The SQS API for the `sqs` target tests (ElasticMQ, native build). Not started by `make
-  # servers`: `docker compose -f docker-compose.test.yml --profile sqs up -d --wait elasticmq`.
+  # servers`: `scripts/compose-suite.sh --profile sqs up -d --wait elasticmq`.
   elasticmq:
     image: softwaremill/elasticmq-native:1.6.16
     network_mode: bridge
@@ -131,7 +145,7 @@ services:
     ports: ["127.0.0.1:34561:9324"]
 
   # The Kinesis API for the `kinesis` target tests (kinesis-mock, JVM). Not started by `make
-  # servers`: `docker compose -f docker-compose.test.yml --profile kinesis up -d --wait kinesis-mock`.
+  # servers`: `scripts/compose-suite.sh --profile kinesis up -d --wait kinesis-mock`.
   # Plain HTTP on 4568 (4567 is TLS; it does not check signatures); the tests create their own streams.
   kinesis-mock:
     image: ghcr.io/etspaceman/kinesis-mock:0.2.7@sha256:adb6587e83985d617299e0dff1adba1b31dc8576fee8c66494367d5989142a0e
@@ -143,7 +157,7 @@ services:
   # `servicebus` ones (the same listener answers AMQP 1.0: RabbitMQ 4 speaks it natively and
   # picks the protocol by itself) and the stream broker for the `rabbitmq-stream` target
   # tests (the stream protocol plugin, port 5552). Not started by `make servers`:
-  # `docker compose -f docker-compose.test.yml --profile amqp up -d --wait rabbitmq`. The
+  # `scripts/compose-suite.sh --profile amqp up -d --wait rabbitmq`. The
   # stream plugin is enabled at start (the image does not ship it on).
   # 34560 is the `amqp` tests' port; 34610 is the same listener published again for the
   # `servicebus` tests (`LAZYWF_TEST_SERVICEBUS`), so the two kinds can be told apart and the
@@ -160,7 +174,7 @@ services:
     healthcheck: { test: ["CMD", "rabbitmq-diagnostics", "-q", "ping"], interval: 3s, retries: 60 }
 
   # Mailpit for the `smtp` target tests (SMTP on 1025, its HTTP API on 8025). Not started by
-  # `make servers`: `docker compose -f docker-compose.test.yml --profile smtp up -d --wait mailpit`.
+  # `make servers`: `scripts/compose-suite.sh --profile smtp up -d --wait mailpit`.
   # AUTH takes any credentials (the log_secrets flow); anonymous sends still work. The recipient
   # allow-list (a 550 on the rest) is what the refusal test addresses against.
   mailpit:
@@ -174,8 +188,8 @@ services:
     ports: ["127.0.0.1:34565:1025", "127.0.0.1:34566:8025"]
 
   # Google's Pub/Sub emulator for the `pubsub` target tests (Google Cloud SDK `emulators` image,
-  # pinned by digest; ~1.1 GB). Not started by `make servers`: `docker compose -f
-  # docker-compose.test.yml --profile pubsub up -d --wait pubsub-emulator`. REST and gRPC on 8085.
+  # pinned by digest; ~1.1 GB). Not started by `make servers`:
+  # `scripts/compose-suite.sh --profile pubsub up -d --wait pubsub-emulator`. REST and gRPC on 8085.
   pubsub-emulator:
     image: gcr.io/google.com/cloudsdktool/google-cloud-cli@sha256:a93b21b913b5707798577fdc0c1ec6487c045cd4993f4c1d162f2191af4a4e15
     network_mode: bridge
@@ -185,7 +199,7 @@ services:
 
   # The Kafka-protocol broker for the `kafka` target tests (Redpanda, a single node, pinned by
   # manifest digest; one core, ~174 MiB, ready in ~10 s). Not started by `make servers`:
-  # `docker compose -f docker-compose.test.yml --profile kafka up -d --wait kafka`. Host network
+  # `scripts/compose-suite.sh --profile kafka up -d --wait kafka`. Host network
   # (the varnish precedent): its advertised address is 127.0.0.1, which both the host's clients
   # and its own rpk reach; the baked-in configuration binds 0.0.0.0:9092/9644/33145, which a
   # shared host must not keep. Kafka on 34564, the admin API on 34567, the RPC on 34568: 34565
@@ -207,16 +221,25 @@ services:
 
   # The AWS API for the `eventbridge` and `sns` target tests (moto: one server for every AWS
   # service's API, dispatching by the service of the SigV4 credential scope; it does not check
-  # signatures). Not started by `make servers`: `docker compose -f docker-compose.test.yml
+  # signatures). Not started by `make servers`: `scripts/compose-suite.sh
   # --profile eventbridge --profile sns up -d --wait moto`. The tests create their own buses,
   # topics, subscriptions and read-back queues; moto answers as the account 123456789012. Port
   # 34569: the queue emulators take 34560-34567 and Redpanda's RPC 34568, and
   # `make test-e2e-queues` runs them all.
+  # Health check (FLAKE-17, the #276 follow-up): before it had none, `up -d --wait` returned when
+  # the container merely RAN — moto imports all of botocore before its server listens — and the
+  # first eventbridge/sns test died in `Moto::new` (tests/e2e.rs) at its fixed in-test budget while
+  # moto came up late (2026-12-05: answered after 30 s on a loaded box, and the `sns` test seconds
+  # later passed). `GET /` is the request the test's own wait makes, and the image ships curl; the
+  # budget is sized from the cold starts measured above, and `make test-e2e-queues` and
+  # `coverage-e2e`, which already `up -d --wait moto`, now wait for an answer, not for a pid — the
+  # way every line above waits on its database.
   moto:
     image: motoserver/moto:5.2.6@sha256:344e076f31ad1f5ff1ec4492f741e7d42911d1c7a1ef9b1590f56c340b968513
     network_mode: bridge
     profiles: ["eventbridge", "sns"]
     ports: ["127.0.0.1:34569:5000"]
+    healthcheck: { test: ["CMD", "curl", "-sf", "--max-time", "2", "http://127.0.0.1:5000/"], interval: 2s, retries: 60 }
 
   opensearch:
     image: opensearchproject/opensearch:2.19.8
@@ -439,7 +462,7 @@ services:
   # ---- profile `fences`: servers started with the settings the visibility fence branches on --
   # The tests that need them (tests/e2e.rs, `fence_*`) skip when the port answers nothing;
   # start them with
-  #   docker compose -f docker-compose.test.yml --profile fences up -d --wait mysql80-noorder mariadb1011-nobin
+  #   scripts/compose-suite.sh --profile fences up -d --wait mysql80-noorder mariadb1011-nobin
   # Nothing here is a runtime `SET GLOBAL`: the answers are what the server was STARTED with.
   #
   # MySQL 8.0 with binlog_order_commits OFF (it cannot coexist with GTIDs, so GTIDs stay off, as

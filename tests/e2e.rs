@@ -12640,6 +12640,82 @@ fn eventbridge_root() -> Option<String> {
     common::queues::queue_endpoint("the eventbridge tests", "LAZYWF_TEST_EVENTBRIDGE")
 }
 
+/// What waiting for a cold moto costs, in seconds: the `moto:` healthcheck's budget in
+/// docker-compose.test.yml (`interval` x `retries`, sized 2026-12-06 from measured cold starts —
+/// ~5 s on a busy host, one recorded start past 30 s under host pressure, which is the #276
+/// eventbridge flake). `moto_waits_are_gated_by_a_compose_healthcheck` pins this number equal to
+/// the healthcheck's; change one, change both.
+const MOTO_UP_BUDGET_SECS: u64 = 120;
+
+/// The compose healthcheck is what makes the suites wait on moto the way they wait on the
+/// databases: `make test-e2e-queues` and `coverage-e2e` run `up -d --wait`, which now returns
+/// only when moto ANSWERS (before FLAKE-17 it had none, `up --wait` returned when the container
+/// merely ran, and the first test that called moto died in `Moto::new` at its fixed budget).
+/// This test pins the two budgets — the healthcheck's and `MOTO_UP_BUDGET_SECS`, the in-test
+/// fallback — so neither can drift into a re-break or a silent skip of the proof.
+#[test]
+fn moto_waits_are_gated_by_a_compose_healthcheck() {
+    let compose = std::fs::read_to_string(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/docker-compose.test.yml"
+    ))
+    .unwrap();
+    let mut hc: Option<String> = None;
+    let mut in_moto = false;
+    for line in compose.lines() {
+        if line == "  moto:" {
+            in_moto = true;
+            continue;
+        }
+        if !in_moto {
+            continue;
+        }
+        if line.starts_with("  ") && !line.starts_with("    ") && line.ends_with(':') {
+            break; // the next service
+        }
+        if let Some(rest) = line.trim().strip_prefix("healthcheck:") {
+            hc = Some(rest.to_string());
+        }
+    }
+    let hc = hc.expect(
+        "the moto service of docker-compose.test.yml has no healthcheck: `up -d --wait` would \
+         return when the container merely runs, which is the #276 eventbridge flake",
+    );
+    let number = |key: &str| -> u64 {
+        let at = hc
+            .find(key)
+            .unwrap_or_else(|| panic!("moto healthcheck has no {key}: {hc}"));
+        hc[at + key.len()..]
+            .trim_start()
+            .chars()
+            .take_while(char::is_ascii_digit)
+            .collect::<String>()
+            .parse()
+            .unwrap_or_else(|_| panic!("moto healthcheck: unreadable {key} in {hc}"))
+    };
+    let (interval, retries) = (number("interval:"), number("retries:"));
+    assert_eq!(
+        interval * retries,
+        MOTO_UP_BUDGET_SECS,
+        "the moto healthcheck budget (interval {interval} s x retries {retries} = {} s) and the \
+         in-test fallback MOTO_UP_BUDGET_SECS ({MOTO_UP_BUDGET_SECS} s) are one number, sized \
+         from the measured cold starts (docker-compose.test.yml): edit them together",
+        interval * retries,
+    );
+    assert!(
+        hc.contains("http://127.0.0.1:5000/"),
+        "the moto healthcheck must answer-check the server's own port 5000, as Moto::new does: {hc}"
+    );
+    // And the failure message must state the budget it enforces (the repo's habit: an assertion
+    // that names its own number, so a raised budget that left the message behind is caught here).
+    let harness =
+        std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/e2e.rs")).unwrap();
+    assert!(
+        harness.contains(&format!("did not come up within {MOTO_UP_BUDGET_SECS} s")),
+        "Moto::new's failure message must state the budget it enforces ({MOTO_UP_BUDGET_SECS} s)"
+    );
+}
+
 macro_rules! need_eventbridge {
     () => {
         match eventbridge_root() {
@@ -12658,7 +12734,12 @@ struct Moto {
 }
 
 impl Moto {
-    /// Waits for the server: compose has no healthcheck for it (the other emulators' precedent).
+    /// Waits for the server. The compose healthcheck (the databases' precedent, see the `moto:`
+    /// service of docker-compose.test.yml) is the real gate: the suites `up -d --wait` on it, so
+    /// by the time a test runs, moto already answers. This loop is the fallback for a server
+    /// started without `--wait`, and its budget is the healthcheck's — the fixed 30 s it carried
+    /// before FLAKE-17 was #276's flake: moto imported all of botocore late on a loaded box, and
+    /// the first test that called it died here while the `sns` one seconds later passed.
     async fn new(root: &str) -> Moto {
         let moto = Moto {
             root: root.to_string(),
@@ -12675,7 +12756,7 @@ impl Moto {
             body: Vec::new(),
         };
         req.set_header("Host", root.trim_start_matches("http://").to_string());
-        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        let deadline = std::time::Instant::now() + Duration::from_secs(MOTO_UP_BUDGET_SECS);
         loop {
             if matches!(moto.client.send(&req, Duration::from_secs(2)).await, Ok(r) if r.status < 500)
             {
@@ -12683,7 +12764,7 @@ impl Moto {
             }
             assert!(
                 std::time::Instant::now() < deadline,
-                "moto at {root} did not come up within 30 s"
+                "moto at {root} did not come up within 120 s"
             );
             sleep_ms(200).await;
         }
