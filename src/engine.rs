@@ -2141,9 +2141,11 @@ pub async fn run(
         service_name: "lazy-wire-fire",
         service_version: env!("CARGO_PKG_VERSION"),
         // lazywf's own namespace (lazyview #466): the instrumentation scope of every span the copy
-        // opens and the prefix of its name, so a run exports `lazy-wire-fire.binlog.read_batch`
-        // and not a span named after the project the code was copied from. The `lazyview.*`
-        // attribute keys are the shared half of the vocabulary and stay as they are.
+        // opens, the prefix of its name, and since #504 the prefix of every attribute key the
+        // conventions do not own — so a run exports `lazy-wire-fire.binlog.read_batch` carrying
+        // `lazy-wire-fire.source.position`, and `db.system.name` for the source's product, whose
+        // name the conventions own. `Attr::key_for` decides all of it from this one string, so
+        // nothing a run emits is named after the project the code was copied from.
         scope: "lazy-wire-fire",
         source: (!e.identity.is_empty()).then_some(e.identity.as_str()),
     });

@@ -20500,9 +20500,12 @@ async fn otel_shop(db: &Db, rule: &str) -> Mock {
 /// SDK environment detector, so an export reaching this collector at all is the file having been the
 /// config source). Since lazyview #466 the span names carry *this* host's prefix, `scope` of
 /// `otel::Host` (which `src/engine.rs` passes as `lazy-wire-fire`): the names here are
-/// `lazy-wire-fire.binlog.*`, and the `lazyview.*` names below are the attribute keys, which stay
-/// shared between the two hosts on purpose (the copy set's own
-/// `each_host_names_its_own_scope_and_spans` proves the foreign-host half).
+/// `lazy-wire-fire.binlog.*`. Since lazyview #504 the attribute keys follow the same rule in the
+/// other direction — an attribute the OTel semantic conventions own keeps their name verbatim (the
+/// source's product is `db.system.name`), and every other key is this host's own
+/// `lazy-wire-fire.<suffix>`, so a real export of this tool names no lazyview anywhere. Both halves
+/// are asserted: the keys out of the spans themselves, and the absence over the whole message (the
+/// copy set's own `each_host_names_its_own_scope_and_spans` proves the foreign-host half).
 ///
 /// The resource is asserted now, on both sides of its one rule. The copies' exporter wrappers
 /// (`RateLimited` and `Built` in `src/otel.rs`) did not forward `SpanExporter::set_resource`, so
@@ -20644,22 +20647,6 @@ async fn otel_config_file_exports_the_binlog_spans_of_a_run() {
             "lazy-wire-fire.binlog.transaction",
             "the span the reader opens for one source transaction, under the same prefix",
         ),
-        (
-            "lazyview.source.position",
-            "the binlog position a batch and a transaction are at (the attribute keys stay shared)",
-        ),
-        (
-            "lazyview.source.flavor",
-            "the server flavor the batch was read from",
-        ),
-        (
-            "lazyview.events",
-            "how many events a transaction span covered",
-        ),
-        (
-            "lazyview.rows",
-            "how many rows of it a rule was asked about",
-        ),
     ] {
         assert!(
             body.contains(needle),
@@ -20667,6 +20654,54 @@ async fn otel_config_file_exports_the_binlog_spans_of_a_run() {
             body.chars().take(4000).collect::<String>()
         );
     }
+    // The attribute keys, read out of the spans themselves. lazyview #504 made the key's spelling
+    // the host's own: an attribute the OTel conventions name goes out under that name verbatim
+    // (`db.system.name`), and every other key is `{scope}.{suffix}` with this host's scope, so a
+    // lazy-wire-fire run exports `lazy-wire-fire.*` and nothing named after the project the reader
+    // was copied from. `body_text` cannot answer either half of that: the host's name is also the
+    // instrumentation scope of every span (#466), so a dotted name anywhere in these bytes says
+    // nothing about which field it sat in.
+    let span_attrs = collector.span_attributes();
+    for (key, what) in [
+        (
+            "lazy-wire-fire.source.position",
+            "the binlog position a batch and a transaction are at, under the host's own key",
+        ),
+        (
+            "db.system.name",
+            "the source's product, which the conventions name, so it keeps their name verbatim",
+        ),
+        (
+            "lazy-wire-fire.events",
+            "how many events a transaction span covered",
+        ),
+        (
+            "lazy-wire-fire.rows",
+            "how many rows of it a rule was asked about",
+        ),
+    ] {
+        assert!(
+            span_attrs.iter().any(|(k, _)| k == key),
+            "{what} is not an attribute key of any span the collector was given: {span_attrs:?}"
+        );
+    }
+    // `db.system.name` is the DBMS product, not a label: `src/binlog/stream.rs`'s `flavor_name` is
+    // the only thing that can put that value there.
+    let flavor = span_attrs
+        .iter()
+        .find(|(k, _)| k == "db.system.name")
+        .map(|(_, v)| v.as_str());
+    assert!(
+        matches!(flavor, Some("mysql") | Some("percona") | Some("mariadb")),
+        "db.system.name carries {flavor:?}, which is not a flavor the reader can name"
+    );
+    // And the other half of #504: no key or name of a real export names lazyview any more. A span
+    // attribute, a span name or a resource attribute could all have carried it.
+    assert!(
+        !body.contains("lazyview."),
+        "something in the exported message still names lazyview, which #504 ends: the spans and \
+         their keys belong to the host that opened them. Span attributes were {span_attrs:?}"
+    );
     // The resource reaches the wire (lazyview #465): this file sets no `service.name`, so the one
     // the host handed `otel::init` goes out with every request, beside the SDK detector's own keys.
     // Both are read out of the *resource*, not out of the bytes anywhere in the request, because

@@ -150,6 +150,16 @@ impl Collector {
         scope_names_in(&g.bodies)
     }
 
+    /// The string-valued **span** attributes of every whole message it was given, as
+    /// `(key, value)`. Since lazyview #504 the keys are the whole question a telemetry run answers:
+    /// one is either a name the OTel conventions own, emitted verbatim (`db.system.name`), or the
+    /// host's own `{scope}.{suffix}`, and `body_text` cannot tell a span's attribute from a resource
+    /// attribute or a scope name carrying the same text. This reads them out of the spans themselves.
+    pub fn span_attributes(&self) -> Vec<(String, String)> {
+        let g = self.seen.lock().expect("the collector's state");
+        span_attributes_in(&g.bodies)
+    }
+
     /// What it holds, as one line: each call's byte count and whole frames, then what the two
     /// readers make of them. A wait that times out says only what it waited for, and "the resource
     /// was not there" is worth more when it also says what was — bytes that arrived and a frame that
@@ -164,8 +174,16 @@ impl Collector {
                 grpc_messages(call).len()
             ));
         }
+        // The span keys, capped: a flush of a big run holds hundreds of spans, and this line rides
+        // on a panic message.
+        let mut keys: Vec<String> = span_attributes_in(&g.bodies)
+            .into_iter()
+            .map(|(k, _)| k)
+            .collect();
+        keys.dedup();
+        keys.truncate(12);
         out.push_str(&format!(
-            "resources {:?} scopes {:?}",
+            "resources {:?} scopes {:?} span keys {keys:?}",
             resource_attributes_in(&g.bodies),
             scope_names_in(&g.bodies)
         ));
@@ -221,6 +239,39 @@ fn scope_names_in(calls: &[Vec<u8>]) -> Vec<String> {
                                 if let Some(s) = utf8(name) {
                                     out.push(s.to_string());
                                 }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// [`Collector::span_attributes`] over the per-call buffers, under the caller's lock.
+fn span_attributes_in(calls: &[Vec<u8>]) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    for msg in calls.iter().flat_map(|call| grpc_messages(call)) {
+        for (num, resource_spans) in fields(msg) {
+            if num != 1 {
+                continue;
+            }
+            for (num, scope_spans) in fields(resource_spans) {
+                if num != 2 {
+                    continue; // 1 is the Resource
+                }
+                for (num, span) in fields(scope_spans) {
+                    if num != 2 {
+                        continue; // 1 is the InstrumentationScope, 3 its schema_url
+                    }
+                    // `Span.attributes` is field 9. An Event's (11) and a Link's (13) own attributes
+                    // are never entered, so only what the span itself carries comes back — which is
+                    // exactly what #504 puts the question to.
+                    for (num, kv) in fields(span) {
+                        if num == 9 {
+                            if let Some(pair) = key_value(kv) {
+                                out.push(pair);
                             }
                         }
                     }
