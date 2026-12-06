@@ -1345,8 +1345,9 @@ pub async fn sleep_ms(ms: u64) {
 /// with a [`Db::tick`] behind it: a rule with nothing pending cannot pass a write of the status
 /// table that slipped in front of it, and the tick is a transaction of a table of its own.
 ///
-/// Same name, shape and semantics as the helper of that name in #284 (lwf-worker-flake18, where
-/// it serves the fake-broker tests): whichever of the two lands second drops its copy.
+/// Same helper as the one #284 carried beside the fake-broker tests: when that PR landed on main
+/// its local copy went away and this one, in `common`, stayed — both suites' tests take it from
+/// `common::*`, so there is one reading of "the row moved", not two that can drift.
 pub async fn wait_rule_past(
     db: &Db,
     rule: &str,
@@ -1396,4 +1397,279 @@ pub async fn wait_reset_walk_over(inst: &Instance, rule: &str) {
         || async { reset_walk_over(inst, rule).then_some(()) },
     )
     .await
+}
+
+// ---------------------------------------------------------------------------------------------
+// Shared by the e2e and the chaos suites: the GTID-2 stop pair moved to `tests/chaos.rs` and the
+// e2e cases that stayed both read these, so they live here rather than in one suite. A test that
+// needs one of them takes it from `common::*`; `#![allow(dead_code)]` above means a suite that does
+// not need it says nothing about it.
+// ---------------------------------------------------------------------------------------------
+pub async fn shop(db: &Db) {
+    db.exec("CREATE TABLE customers (id INT PRIMARY KEY, name VARCHAR(50))")
+        .await;
+    db.exec("CREATE TABLE orders (id INT PRIMARY KEY, customer_id INT, status VARCHAR(20), total DECIMAL(10,2))").await;
+    db.exec("CREATE TABLE order_tags (order_id INT, tag VARCHAR(20), PRIMARY KEY (order_id, tag))")
+        .await;
+    tables(db).await;
+}
+
+/// The keys `path` received, over all its requests (comma-separated bodies).
+pub fn fired(reqs: &[Req], path: &str) -> Vec<String> {
+    reqs.iter()
+        .filter(|r| r.path == path)
+        .flat_map(|r| r.body.split(',').map(String::from).collect::<Vec<_>>())
+        .collect()
+}
+
+/// The captured WARN-and-above lines that contain every needle. The raw form, for the texts that
+/// carry nothing of the test's own — in the arms this section reads there are exactly three, and
+/// they are these (`src`, as of `8415d23`):
+///
+/// ```text
+/// warn!("writing lazy_wire_fire_status: {e:#}")                    src/engine.rs:3241
+/// warn!("reloading the configuration: {e:#}; retrying")            src/engine.rs:3230
+/// warn!("standby: control connection lost ({e}); reconnecting")   src/lock.rs:44
+/// ```
+///
+/// No needle can attribute those, so a test that reads one does it in two moves: `warn_baselines` /
+/// `warn_grew` make the line carry a reason (a wording of [`DEAD_CONNECTION`], or an error text of
+/// the test's own), and the claim itself is settled where the test does own the evidence — the
+/// session gone from `information_schema.processlist`, the lock's holder being a live connection of
+/// another id, the standby's own account having a new connection, the status row not having moved,
+/// the key the mock ANSWERED. Every other WARN read here carries `rule = %name`, and a test's rule
+/// names are its own: no other test in this file inserts a rule of that name.
+pub fn warn_lines(needles: &[&str]) -> Vec<String> {
+    warnings()
+        .into_iter()
+        .filter(|l| needles.iter().all(|n| l.contains(n)))
+        .collect()
+}
+
+/// The captured-WARN counts for one needle set plus each wording of `reasons`, in that order. The
+/// ring is process-wide (every engine in this binary logs into it, tests and their retries
+/// included), so a test never matches history: it takes this baseline before it breaks something
+/// and asks `warn_grew` whether one of the lines appeared after.
+pub fn warn_baselines(needles: &[&str], reasons: &[&str]) -> Vec<usize> {
+    reasons
+        .iter()
+        .map(|r| warn_lines(&[needles, &[*r]].concat()).len())
+        .collect()
+}
+
+/// The first wording of `reasons` that has more matching lines than in `base` — the WARN that
+/// appeared since `warn_baselines` — as the line itself, so a test asserts on what the engine
+/// actually said rather than on the fact that something was logged.
+pub fn warn_grew(needles: &[&str], reasons: &[&str], base: &[usize]) -> Option<String> {
+    reasons.iter().zip(base).find_map(|(r, b)| {
+        let matched = warn_lines(&[needles, &[*r]].concat());
+        (matched.len() > *b)
+            .then(|| matched.last().cloned())
+            .flatten()
+    })
+}
+
+/// One column of the instance (`*`) status row, as the engine wrote it; empty for NULL. The nested
+/// `Option` is the shape `query_first` has: the outer one is "no such row", the inner one is the
+/// column's own NULL, and asking for `String` straight would panic on it — as it did on a server
+/// with GTIDs off, where the cursor column is legitimately empty.
+pub async fn star_column(db: &Db, column: &str) -> String {
+    assert!(
+        column
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_'),
+        "not a column name: {column}"
+    );
+    let mut c = db.conn().await;
+    let v: Option<Option<String>> = c
+        .query_first(format!(
+            "SELECT {column} FROM lazy_wire_fire_status WHERE rule = '*'"
+        ))
+        .await
+        .unwrap();
+    quit(c).await;
+    v.flatten().unwrap_or_default()
+}
+
+/// One row of `lazy_wire_fire_status`, in the order the query below reads it. Named rather than
+/// spelled out there because a six-element tuple is what `clippy::type_complexity` is there to
+/// catch, the way `tests/common/fault.rs` names its `SampledPhase`.
+pub type StatusRow = (String, String, u64, String, Option<String>, Option<String>);
+
+/// Every status row as the engine wrote it: where it believes it is, what each rule's reset state
+/// is, what it last failed on, and the identity it saved. A wait that gives up prints this beside
+/// the mock's traffic — an engine parked at a position the server has moved past and an engine that
+/// is reading the stream but holding a rule's keys look the same from outside, and which of them it
+/// is decides whether a red is a test bug or a product bug.
+pub async fn status_dump(db: &Db) -> String {
+    let mut c = db.conn().await;
+    let rows: Vec<StatusRow> = c
+        .query(
+            "SELECT `rule`, `binlog_file`, `binlog_pos`, `reset_state`, `last_error`, \
+             `server_identity` FROM `lazy_wire_fire_status` ORDER BY `rule`",
+        )
+        .await
+        .unwrap_or_default();
+    quit(c).await;
+    rows.iter()
+        .map(|(rule, file, pos, state, err, id)| {
+            format!(
+                "{rule}@{file}:{pos} reset={state} error={error} identity={identity}",
+                error = err.as_deref().unwrap_or("-"),
+                identity = id.as_deref().unwrap_or("-"),
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(" | ")
+}
+
+/// Whether this server can take part in a resume by GTID at all. MySQL/Percona need
+/// `gtid_mode=ON`: the `mysql80` CI variant runs with GTIDs off, every transaction in its binlog is
+/// anonymous, and there is no set for any server to cover — so a resume asked of it has nothing to
+/// decide. MariaDB carries GTIDs in the binlog by construction. A test whose subject is that resume
+/// `return`s here, the way the commit fence's test skips the servers it cannot run on; the reason is
+/// printed by this function, once, so the callers cannot word it four ways. It asks on the root DSN,
+/// so a test that has not created its schema yet can decide before it does.
+pub async fn gtid_resume_available(root: &str) -> bool {
+    let mut c = match tokio::time::timeout(
+        Duration::from_secs(20),
+        mysql_async::Conn::new(
+            mysql_async::Opts::from_url(format!("{root}/?prefer_socket=false").as_str()).unwrap(),
+        ),
+    )
+    .await
+    {
+        Ok(c) => c.unwrap(),
+        Err(_) => panic!("{root}: the server did not answer a new connection in 20 s"),
+    };
+    let version: String = c
+        .query_first("SELECT VERSION()")
+        .await
+        .unwrap()
+        .unwrap_or_default();
+    let mode: Option<String> = if version.contains("MariaDB") {
+        Some("ON".to_string())
+    } else {
+        c.query_first("SELECT @@GLOBAL.gtid_mode").await.unwrap()
+    };
+    quit(c).await;
+    let on = mode.as_deref() == Some("ON");
+    if !on {
+        eprintln!(
+            "skipping the GTID resume: this server runs with gtid_mode = {:?}, so its binlog \
+             carries no GTIDs for a new server's set to cover",
+            mode
+        );
+    }
+    on
+}
+
+/// The set a cursor text carries, out of its bracket: the `[g=…]` half of `file:pos[g=…]`.
+pub fn cursor_set(cursor: &str) -> String {
+    cursor
+        .split_once("[g=")
+        .map(|(_, rest)| rest.trim_end_matches(']').to_string())
+        .unwrap_or_default()
+}
+
+/// The instance (`*`) row's cursor carrying a consumed set: the saved position a restart on a
+/// changed server can be checked against. What is waited for is the bracket and a non-empty set
+/// inside it, not mere non-emptiness: the engine writes the cursor only as `file:pos[g=…]` with
+/// the set it has PROVEN behind it (`Consumed::text` withholds an empty, unproven or seed-unmet
+/// set, and a save that cannot vouch for its own position keeps the previous text rather than
+/// write a bare `file:pos`), so "the cursor carries a `[g=` set" is exactly the gate the next
+/// start's resume-by-GTID asks, not an approximation of it.
+pub async fn wait_for_saved_set(db: &Db, what: &str) -> String {
+    wait_for(Duration::from_secs(25), what, || async {
+        let t = star_column(db, "binlog_cursor").await;
+        (t.contains("[g=") && !cursor_set(&t).is_empty()).then_some(t)
+    })
+    .await
+}
+
+/// A GTID set text as each flavor writes it — `uuid:1-5,uuid:7` on the MySQL family,
+/// `0-1-45,0-1-47-60` on MariaDB — read into the source ids it names (`uuid`, or
+/// `domain-server`) and the transaction numbers each covers, overlapping and adjacent intervals
+/// merged. The tests' set checks are made here rather than with the server's `GTID_SUBSET`, which
+/// MariaDB does not implement: the same comparison then runs on every flavor.
+pub fn parse_gtid_set(text: &str) -> std::collections::BTreeMap<String, Vec<(u64, u64)>> {
+    let mut out: std::collections::BTreeMap<String, Vec<(u64, u64)>> =
+        std::collections::BTreeMap::new();
+    for item in text.split(',').map(str::trim).filter(|i| !i.is_empty()) {
+        // The source id is everything before the numbers: the uuid on the MySQL family (which
+        // itself holds dashes, hence the colon), the domain and server id on MariaDB.
+        let (src, nums): (String, Vec<u64>) = match item.split_once(':') {
+            Some((s, r)) => (
+                s.trim().to_string(),
+                r.split('-').filter_map(|v| v.parse().ok()).collect(),
+            ),
+            None => {
+                let p: Vec<&str> = item.split('-').collect();
+                if p.len() < 3 {
+                    continue;
+                }
+                (
+                    format!("{}-{}", p[0].trim(), p[1].trim()),
+                    p[2..].iter().filter_map(|v| v.parse().ok()).collect(),
+                )
+            }
+        };
+        let span = match nums.as_slice() {
+            [one] => (*one, *one),
+            [first, rest @ ..] => (*first, *rest.last().unwrap()),
+            [] => continue,
+        };
+        if span.1 >= span.0 && !src.is_empty() {
+            out.entry(src).or_default().push(span);
+        }
+    }
+    for spans in out.values_mut() {
+        spans.sort_unstable();
+        let mut merged: Vec<(u64, u64)> = Vec::with_capacity(spans.len());
+        for (a, z) in spans.iter().copied() {
+            match merged.last_mut() {
+                // `a <= last.1 + 1` folds `1-5,6-9` into one interval: adjacency is coverage too.
+                Some(last) if a <= last.1.saturating_add(1) => last.1 = last.1.max(z),
+                _ => merged.push((a, z)),
+            }
+        }
+        *spans = merged;
+    }
+    out
+}
+
+/// Whether the transaction number a `Gtid` event named (`uuid:n` on the MySQL family,
+/// `domain-server-seq` on MariaDB) stands inside the set text of the same flavor.
+pub fn gtid_set_has(set_text: &str, gtid: &str) -> bool {
+    let (src, seq) = match gtid.split_once(':') {
+        Some((s, n)) => (s.trim().to_string(), n.parse::<u64>().ok()),
+        None => {
+            let p: Vec<&str> = gtid.split('-').collect();
+            if p.len() < 3 {
+                return false;
+            }
+            (
+                format!("{}-{}", p[0].trim(), p[1].trim()),
+                p[2].trim().parse::<u64>().ok(),
+            )
+        }
+    };
+    let Some(seq) = seq else { return false };
+    parse_gtid_set(set_text)
+        .get(&src)
+        .is_some_and(|spans| spans.iter().any(|(a, z)| seq >= *a && seq <= *z))
+}
+
+/// Whether every transaction `small` names is also in `big` — the check `GTID_SUBSET(small, big)`
+/// is on MySQL, written out because MariaDB has no such function.
+pub fn gtid_subset(small: &str, big: &str) -> bool {
+    let big = parse_gtid_set(big);
+    parse_gtid_set(small)
+        .into_iter()
+        .all(|(src, spans)| match big.get(&src) {
+            Some(in_big) => spans
+                .iter()
+                .all(|(a, z)| in_big.iter().any(|(ba, bz)| a >= ba && z <= bz)),
+            None => false,
+        })
 }
