@@ -361,6 +361,7 @@ fn the_status_shows_the_counter_and_the_stuck_position() {
         Vec::new(),
         // No consumed set in these: the keys under test are the stream's own.
         Value::Null,
+        Value::Null,
     );
     assert_eq!(
         v["undecodable"], 2,
@@ -384,6 +385,7 @@ fn the_status_shows_the_counter_and_the_stuck_position() {
         0,
         Map::new(),
         Vec::new(),
+        Value::Null,
         Value::Null,
     );
     assert!(quiet["undecodable"].is_number(), "0, not absent");
@@ -458,6 +460,7 @@ fn a_reader_that_gets_unstuck_is_said_to_be_stuck_again() {
         Vec::new(),
         // No consumed set in these: the keys under test are the stream's own.
         Value::Null,
+        Value::Null,
     );
     assert!(
         shown["stream_error"]
@@ -485,6 +488,8 @@ fn a_reader_that_gets_unstuck_is_said_to_be_stuck_again() {
         Map::new(),
         Vec::new(),
         // No consumed set in these: the keys under test are the stream's own.
+        Value::Null,
+        // No backpressure either: the stream keys under test are the whole subject.
         Value::Null,
     );
     assert!(

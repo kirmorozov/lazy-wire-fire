@@ -95,6 +95,7 @@ fn state(rule: &Arc<Rule>) -> RuleState {
         rule: rule.clone(),
         incarnation: 1,
         buffer: Buffer::default(),
+        pending_cached: 0,
         lane: None,
         prep: false,
         skip_until: None,

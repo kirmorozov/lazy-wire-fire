@@ -105,6 +105,7 @@ pub(super) async fn engine_with_flush_ready(
         status_every: std::time::Duration::from_secs(5),
         max_backoff: std::time::Duration::from_secs(30),
         stop_grace: std::time::Duration::from_secs(5),
+        pending_budget: 0,
         allowed_hosts: None,
         health_token: None,
         // The flush's allocation budget is measured with telemetry off (the off path is what
@@ -117,6 +118,7 @@ pub(super) async fn engine_with_flush_ready(
         rule: rule(),
         incarnation: 1,
         buffer: Buffer::default(),
+        pending_cached: 0,
         lane: None,
         prep: false,
         skip_until: None,
@@ -225,6 +227,8 @@ pub(super) async fn engine_with_flush_ready(
             ..SourceClock::default()
         },
         last_clock: Instant::now(),
+        buffered_keys: 0,
+        bp: Backpressure::new(0),
     };
     Some((e, rx))
 }

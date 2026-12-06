@@ -461,6 +461,7 @@ fn rule() -> RuleState {
         rule: plain_rule(),
         incarnation: 1,
         buffer: Buffer::default(),
+        pending_cached: 0,
         lane: None,
         prep: false,
         skip_until: None,

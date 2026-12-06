@@ -223,6 +223,10 @@ pub struct Metrics {
     /// restart starts back at 0 is itself the crash-loop's signal, next to the ERROR line).
     /// No labels: the position and the decoder's words belong to the log line.
     undecodable: AtomicU64,
+    /// `lazywf_backpressure_paused`: 1 while the reader is paused on the pending-key budget
+    /// (BP-1) — flushes keep draining, only the pull on the reader stands still. Written at
+    /// the pause transitions, no labels, one relaxed store each side.
+    backpressure_paused: AtomicU64,
 }
 
 impl Metrics {
@@ -298,6 +302,14 @@ impl Metrics {
         self.undecodable.fetch_add(1, Ordering::Relaxed);
     }
 
+    /// Publishes the reader's backpressure state (BP-1): the two stream-loop transitions
+    /// (`reader paused` / `reader resumed`) write it, the scrape reads it. One relaxed store,
+    /// never the hot path.
+    pub fn set_backpressure_paused(&self, paused: bool) {
+        self.backpressure_paused
+            .store(u64::from(paused), Ordering::Relaxed);
+    }
+
     /// Renders the exposition (`text/plain; version=0.0.4`). Allocates freely: only a scrape
     /// calls this. The order is deterministic (rules and pairs sorted, outcomes and buckets in
     /// fixed order) so a scrape snapshot is hand-checkable.
@@ -314,6 +326,7 @@ impl Metrics {
             self.statement_events_ignored.load(Ordering::Relaxed),
         );
         undecodable(&mut out, self.undecodable.load(Ordering::Relaxed));
+        backpressure(&mut out, self.backpressure_paused.load(Ordering::Relaxed));
         pending_keys(&mut out, &r.rules);
         source_lag(&mut out, &r.rules);
         flush_total(&mut out, &r.pairs);
@@ -393,6 +406,17 @@ fn undecodable(out: &mut String, n: u64) {
     out.push_str("# TYPE lazywf_binlog_undecodable_total counter\n");
     out.push_str("lazywf_binlog_undecodable_total ");
     out.push_str(&n.to_string());
+    out.push('\n');
+}
+
+/// The reader's backpressure state (BP-1): 1 while the reader is paused on the pending-key
+/// budget (the flushes keep draining; only the pull on the reader stands still). The when and
+/// the numbers belong to `/status` and to the pause's WARN line; the label sets are frozen.
+fn backpressure(out: &mut String, paused: u64) {
+    out.push_str("# HELP lazywf_backpressure_paused 1 while the reader is paused on the pending-key budget (LAZYWF_PENDING_BUDGET): the buffered keys are over it and the engine is waiting for its flushes to drain below the resume mark.\n");
+    out.push_str("# TYPE lazywf_backpressure_paused gauge\n");
+    out.push_str("lazywf_backpressure_paused ");
+    out.push_str(&paused.to_string());
     out.push('\n');
 }
 
@@ -677,6 +701,9 @@ mod tests {
             "# HELP lazywf_binlog_undecodable_total Binlog events this build could not decode: the reader keeps coming back to the position one of them sits at until a build that decodes it ships.",
             "# TYPE lazywf_binlog_undecodable_total counter",
             "lazywf_binlog_undecodable_total 0",
+            "# HELP lazywf_backpressure_paused 1 while the reader is paused on the pending-key budget (LAZYWF_PENDING_BUDGET): the buffered keys are over it and the engine is waiting for its flushes to drain below the resume mark.",
+            "# TYPE lazywf_backpressure_paused gauge",
+            "lazywf_backpressure_paused 0",
             "# HELP lazywf_pending_keys Keys pending in a rule's dedup buffer, not yet delivered.",
             "# TYPE lazywf_pending_keys gauge",
             "lazywf_pending_keys{rule=\"orders\"} 5",

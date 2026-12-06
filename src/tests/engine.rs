@@ -1011,6 +1011,7 @@ async fn xa_engine(fence_flavor: Option<crate::source::Flavor>) -> Option<XaEngi
         status_every: std::time::Duration::from_secs(5),
         max_backoff: std::time::Duration::from_secs(30),
         stop_grace: std::time::Duration::from_secs(5),
+        pending_budget: 0,
         allowed_hosts: None,
         health_token: None,
         // A unit test's engine never names a telemetry file: the off path is what it runs on.
@@ -1036,6 +1037,7 @@ async fn xa_engine(fence_flavor: Option<crate::source::Flavor>) -> Option<XaEngi
         rule,
         incarnation: 1,
         buffer: Buffer::default(),
+        pending_cached: 0,
         lane: None,
         prep: false,
         skip_until: None,
@@ -1126,6 +1128,8 @@ async fn xa_engine(fence_flavor: Option<crate::source::Flavor>) -> Option<XaEngi
             ..SourceClock::default()
         },
         last_clock: now,
+        buffered_keys: 0,
+        bp: Backpressure::new(0),
     };
     Some(XaEngine {
         e,
