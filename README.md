@@ -44,8 +44,8 @@ LAZYWF_DSN=mysql://lazywf:secret@db:3306/app LAZYWF_ALLOWED_HOSTS=opensearch laz
 
 Since 0.3.0 an unset `LAZYWF_ALLOWED_HOSTS` denies every target host, so the run lists the one
 host the search target below points at (`opensearch`); a target to an unlisted host fails at
-load with a refusal naming the setting. Upgrading? [Upgrading to 0.3.0](#upgrading-to-030) and
-[Upgrading to 0.4.0](#upgrading-to-040).
+load with a refusal naming the setting. Upgrading? [Upgrading to 0.3.0](#upgrading-to-030),
+[Upgrading to 0.4.0](#upgrading-to-040) and [Upgrading to 0.5.0](#upgrading-to-050).
 
 On macOS or Windows, run that inside Docker or WSL 2: [Platforms](#platforms).
 
@@ -293,6 +293,42 @@ reads as a URL the next config reload delivers that target's pending keys with n
   is the one the message names: write the whole row in its images, or move the generated column after
   the columns the trigger reads ([reference → Triggers](docs/reference.md#triggers)).
 
+## Upgrading to 0.5.0
+
+0.5.0 gives a `binary`-family column one spelling and moves one refusal earlier, to where the rule
+is loaded. What each one changes, what you meet if you do nothing, and the way out:
+
+* **the bytes of a `binary`-family column are one hex text, in a document as in its key.** A
+  `BINARY`, `VARBINARY` or `BLOB` column now renders as the UPPERCASE hex text of its bytes — what
+  SQL's `HEX()` returns — wherever its value reaches a text: in a document built from the row or
+  from a `selects` statement, in the `row`, `old` and `new` of a template's context, and in a key
+  template over the column. Its key has arrived that way since 0.4.0; its value was decoded as UTF-8
+  with every impossible byte replaced by U+FFFD, so one column had two spellings, a document could
+  not be read back as the row it came from, and two rows whose bytes differed only where no charset
+  can read them shared one document.
+
+  Doing nothing costs no rule its position or its deliveries, and a rule that never looked at such a
+  column cannot tell. What changes is what a target is given: bytes that read as ASCII arrive as
+  `4162` where they arrived as `Ab`, and the U+FFFD is gone from the rest. A template that compared
+  such a value compares the hex spelling from now on, and a target that stored it stores hex, which
+  `UNHEX()` gives back. What an index already holds keeps the old spelling until its key is written
+  again, so the way to make one consistent is a reset of the rules that carry such a column
+  ([reference → Reset steps](docs/reference.md#reset-steps)). There is no opt-out to the old
+  rendering — the second rendering is gone, not kept beside the first — and no other column type is
+  touched: a text column keeps the text of its own charset.
+* **a rule whose triggers name keys of both kinds is refused where it is loaded.** Two triggers of
+  one rule, one keying on the bytes of a `binary`-family column and one on text, cannot be served by
+  one flush: the batch's `:keys` go out bound one way, and the half bound the other way matches no
+  row, so its `DELETE` removes another row's document. The rule now freezes at load rather than
+  waiting for a row of one table or the other to arrive: it marks nothing, its position holds, one
+  `WARN` says `rule cannot mark keys: …`, and `/status` and `lazy_wire_fire_status.last_error` carry
+  the reason with both sides named by trigger id and table. Doing nothing, for such a rule, is
+  delivering nothing — where before it delivered what the trigger that was right about its own table
+  marked. The way out is the one the message names: key both triggers on one kind, the bytes alone
+  (named by their hex text) or text alone. A rule whose triggers all key one way is unaffected, and
+  so is one trigger that mixes the kinds inside its own key: that stays a per-trigger refusal, the
+  rule going on with what its other triggers mark.
+
 ## Undelivered keys
 
 A key is dropped only when the target refuses it for good: it is refused five times while other
@@ -421,7 +457,7 @@ blocks `edge` and releases. Builds are pinned exactly in
 | MariaDB | 11.4 LTS | 11.4.14 | LTS, blocking | 2029-05-29 |
 | MariaDB | 11.4 (short row images) | 11.4.13 | LTS, blocking | 2029-05-29 |
 | MariaDB | 11.8 LTS | 11.8.10 | LTS, blocking | 2028-06-04 |
-| MariaDB | 12.3 LTS | 12.3.3 (held: its [compose note](docker-compose.test.yml) says 12.3.4 waits for the same generated-column probe fix) | LTS, blocking | 2029-06-12 |
+| MariaDB | 12.3 LTS | 12.3.4 | LTS, blocking | 2029-06-12 |
 | MariaDB | 13.0 rolling | 13.0.2 | GA, blocking | Q4 2026 |
 | MariaDB | 13.1 | 13.1.2 | GA, blocking | Q1 2027 (policy page) |
 | MariaDB | 13.2 | 13.2.1-rc | pre-release, advisory | pre-release; GA date unknown |
@@ -521,7 +557,7 @@ make test-prerelease           # the advisory pre-release line (MariaDB 13.2.1-r
 make test-e2e-search           # OpenSearch, Elasticsearch 7 and 8, one at a time
 make test-e2e-queues           # SQS, Kinesis, AMQP, Service Bus, RabbitMQ Streams, Pub/Sub, SMTP, Kafka, EventBridge and SNS against their emulators (the sqs, kinesis, amqp, pubsub, smtp, kafka, eventbridge and sns compose profiles; the servicebus flows ride the amqp profile's RabbitMQ, whose listener answers AMQP 1.0 too, and the rabbitmq-stream flows its stream plugin on port 5552)
 make test-e2e-pgsrc            # the pgoutput source tests (`pg_*`) against the opt-in `pgsrc` service: a PostgreSQL 17 with wal_level=logical, its own container (not started by `make servers`) — the engine cannot read a PostgreSQL source yet; CI's postgres-src job is advisory
-make coverage                  # unit tests, the e2e suite, the queue kinds, `grpc_stream`, `reserved` and `log_secrets` under cargo-llvm-cov 0.9.1 into tmp/coverage (informational, not a gate)
+make coverage                  # unit tests, the e2e suite, the queue kinds, `grpc_stream`, `reserved` and `log_secrets` under cargo-llvm-cov 0.9.1 into tmp/coverage (informational, not a gate; the instrumented build and its profile data stay in this checkout's own tmp/llvm-cov-target, so a report sees only this tree's binaries — COV_TARGET_DIR moves it)
 docker buildx build -t lazywf:dev --load .   # static musl binary on distroless
 make docker-smoke docker-e2e   # the loaded lazywf:dev: no shell, uid 65532; a row fires through Redis
 ```
@@ -535,6 +571,11 @@ same suite lock, under `LAZYWF_TEST_REQUIRE_DSN=1`: on such a run a gated test t
 neither direction of the flag can pass vacuously). A test that skips for a reason of its own keeps
 its skip and its own message: one half of the XA commit fence belongs to the other flavor and says
 so.
+
+Both the dev and the test profile compile this crate with `debug = "line-tables-only"`
+(`Cargo.toml`): a failing test's backtrace keeps its file and line, and the crate's own `rustc` peak
+drops by about a quarter, which is what lets `make test` fit a shared host. The release profile is
+its own and the published binary is untouched by it.
 
 The integer key sets have two backends: a hash set by default, and 64-bit roaring bitmaps
 behind the `roaring` Cargo feature (`cargo build --release --features roaring`). `make test`
@@ -598,9 +639,10 @@ buffer wraps, and its ids back the rule keys, which `src/keyspace.rs` maps from 
 core's id spaces), the integer key set (`src/intset.rs`, the set the core's integer spaces
 keep their numbers in) and the OpenTelemetry module (`src/otel.rs`, `src/otel/`), whose spans the
 reader opens and which reads nothing of this tool's itself: the host hands it the resolved
-`OTEL_CONFIG_FILE`, its service name and version, and the source's identity
+`OTEL_CONFIG_FILE`, its service name and version, its own instrumentation scope (the prefix of
+every span name), and the source's identity
 ([Telemetry](docs/reference.md#telemetry)); the example declarative config
-(`deploy/helm/lazyview/files/otel-config.example.json`) travels in the same lock, because the
+(`src/otel/testdata/otel-config.example.json`) travels in the same lock, because the
 copies' own tests read it as their fixture; the core's tuple ids live on the copied tuple datum
 (`src/datum.rs`).
 One is not used by the engine: the view planner (`src/analyze.rs`, `src/analyzer/`,

@@ -1359,7 +1359,10 @@ schema; when the source tables live in another schema, qualify them (`FROM app.o
 
 Registration problems are reported, not fatal. A rule whose selects, template or target are broken
 keeps marking keys (its position holds) and fires them once fixed. One path written by two selects
-is such a problem.
+is such a problem. A rule whose **triggers** cannot mark keys is the other half of it: it freezes
+where it stands, marking nothing with its position held, and says why on `/status`, in
+`lazy_wire_fire_status.last_error` and in one `WARN` (`rule cannot mark keys: …`) instead of
+delivering half of what it was asked to ([Triggers](#triggers)).
 
 ## Triggers
 
@@ -1407,8 +1410,11 @@ key:
   `UNHEX(?)`, so the user's own `WHERE code IN (:keys)` matches the column the key came from and the
   `_key` the statement returns comes back as the same hex text. The columns a `keys_sql` BINDS travel
   the same way: the `?` of a `binary`-family parameter becomes `UNHEX(?)` when the route is built.
-  The bytes are asked about as a KEY only — a binary column inside a document renders as it always
-  did, as lossy UTF-8 text — since that value is the row's payload, not its name.
+  The column has one spelling, not two: its value is that hex text too wherever it reaches a
+  text — in a `doc` from a select, or in the `row`, `old` and `new` a template is given — and
+  never a lossy decode of the bytes. A document therefore reads back as the row it came from, and
+  two rows whose bytes differ only where no charset could read them keep two documents and two
+  `changed_columns` answers.
 - An opaque type (the `GEOMETRY` family, `VECTOR`) cannot carry a key at all: its bytes do not
   survive the trip over the binlog at all, and the lossy UTF-8 decode turns every impossible byte
   into a replacement character, so two rows can share a key and one row's `DELETE` removes another
@@ -1420,13 +1426,21 @@ key:
   them) a `STORED` `HEX` projection works too — `code_hex CHAR(32) AS (HEX(code)) STORED`; on a
   server whose images run short, the rows that leave it out are refused as described below, so the
   plain column the application keeps is the one read everywhere.
-- A key that is half such bytes and half text is refused the same way, and so is a trigger whose
-  keys are of the other kind from another trigger of the SAME rule, on this table or another one:
-  one flush hands a rule's whole batch of keys to one statement, which binds every `:keys` of it
-  either as `UNHEX(?)` or as plain text, and the half that does not fit its answer matches no row
-  — so its `DELETE` removes another row's document. A rule therefore keys on bytes, or on text,
-  never on both; `last_error` names the refused trigger beside the one whose answer it contradicts,
-  and the trigger that keeps marking keys is always one its own table is right about.
+- A key that is half such bytes and half text is refused the same way, at the route: the trigger
+  marks nothing and the reason is the rule's `last_error`. A trigger whose keys are of the other
+  kind from another trigger of the SAME rule, on this table or another one, is refused where the
+  rule is **loaded**, because that contradiction is a fact about the configuration and not about a
+  row: one flush hands a rule's whole batch of keys to one statement, which binds every `:keys` of
+  it either as `UNHEX(?)` or as plain text, and the half that does not fit its answer matches no
+  row — so its `DELETE` removes another row's document. Such a rule freezes where it stands: its
+  position holds, it marks nothing, one `WARN` says `rule cannot mark keys: …`, and `/status` and
+  `lazy_wire_fire_status.last_error` carry the reason, which names both sides by trigger id and
+  fully qualified table — the hex side first, each side ordered by id, so the line reads the same
+  whatever order the triggers were written in (`the rule's triggers name both kinds of key: …`).
+  A rule therefore keys on bytes, or on text, never on both. Where the load's catalog read could
+  not answer for a table, this refusal falls back to the route, which refuses the single trigger
+  contradicting the answer the rule recorded: the trigger that keeps marking keys is always one
+  its own table is right about, so what is lost is a stale document, never a wrong delete.
 - A key column whose bytes are in a charset lazywf has no table for (`latin2`, `gbk`, `ujis`, …),
   or in none the catalog named at all (a privilege gap, a table the catalog does not list, a race
   with DDL), is refused per row at its decode: such a row marks nothing — neither a lookup, a
@@ -1544,7 +1558,9 @@ The rows of all selects for a batch are merged by `_key`:
 * NULL means empty: a scalar becomes `null`; a NULL collect value is dropped, so an empty set is
   `[]`. To report "nothing left", return one row of NULLs for the key (a `LEFT JOIN`).
 * Values: integers and floats are numbers, `DECIMAL` keeps its exact digits (`12.50`), dates are
-  `YYYY-MM-DD[ HH:MM:SS[.ffffff]]`, strings and blobs are text.
+  `YYYY-MM-DD[ HH:MM:SS[.ffffff]]`, strings are text, and the bytes of a `binary`-family column are
+  the UPPERCASE hex text SQL's `HEX()` returns for them — the same spelling their key carries, so a
+  document reads back as the row it came from ([key columns](#triggers)).
 
 ## Templates
 
@@ -1769,7 +1785,7 @@ run and wants a further walk stamps it again once the rule's `reset_state` says 
 | `binlog_cursor` | `*` only, and `NULL` on every rule row: the instance's cursor — the saved position and the set of transactions the instance consumed through it, as one value `file:pos[g=…]`, in the source's own grammar (`uuid:1-5,…` on MySQL and Percona, `domain-server-seq,…` on MariaDB). A start on a **different** server resumes by that set when the new server holds every transaction in it and no rule stands behind that position, instead of every rule losing continuity; `NULL` reads "no set" and resumes by file and position, as it did before the set existed. It is written only where the position the set describes is the position being saved, so a row never carries a set belonging to another point, and a cursor too long for the column is refused, naming the column, rather than stored shortened. `lazywf` adds the column at start; where the account cannot run the `ALTER` it runs with that column named in no statement at all — [Resuming on another server](#resuming-on-another-server) |
 | `lag_ms` | age of the oldest change not yet confirmed (or how far the stream is behind) |
 | `reset_state` | `none`, `pending: <reason>`, `running: step i/n fp<digest> <step>: …`, `done: <time>`, `missing: <reason>` (continuity lost, the rule has no reset steps). The `fp…` token beside the step counter digests the rule's definition and its target: only a line whose token matches the rule as it is loaded now lets a restart take that run up at that step, asked for or not — [Reset steps](#reset-steps) |
-| `last_error`, `last_error_at` | the last failure |
+| `last_error`, `last_error_at` | the last failure, and the reason a rule cannot work: a broken select, template or target, or, when the rule's own row is fine and its triggers cannot mark keys, the trigger refusal — a rule frozen by its triggers says why here and in the log (`rule cannot mark keys: …`) instead of only stopping ([Triggers](#triggers)) |
 | `server_identity` | `*` only: the server the positions belong to. It moves with the first position this server itself read, so a position inherited from another server is never claimed as this one's — [Resuming on another server](#resuming-on-another-server) |
 | `updated_at` | written when the position moves, and at least every 30 s |
 
@@ -2011,7 +2027,10 @@ prints the same rule.
 Telemetry must never stop a pipeline, so each of those off answers, and every problem
 **inside** a file, is one `WARN` and a normal start — never a failed start, never a panic:
 the text is not JSON, the `file_format` is not a `1.x` version, the file asks for
-something this build cannot carry. A typo in a path costs spans, not the run. `"disabled":
+something this build cannot carry. A problem inside a file that was read is reported with
+that file's path in front of it (`<path>: the file is not valid JSON: …`), because
+`OTEL_CONFIG_FILE` can name any path and the reason alone would not say which file. A typo
+in a path costs spans, not the run. `"disabled":
 true` at the top of the file is off as well, and says nothing: that one the operator asked
 for, in the file they pointed us at.
 
@@ -2020,16 +2039,21 @@ opens no span of its own anywhere.
 
 | span | one of | attributes |
 |---|---|---|
-| `lazyview.binlog.read_batch` | the events read between two flushes | `lazyview.source.position` (where the batch opened), `lazyview.source.flavor` |
-| `lazyview.binlog.transaction` | one source transaction, a child of the batch it was read in | `lazyview.source.position` (where it opened, then, at its end, where replay would restart), `lazyview.events`, `lazyview.rows`, and `lazyview.source.gtid` where the transaction carried one |
+| `lazy-wire-fire.binlog.read_batch` | the events read between two flushes | `lazyview.source.position` (where the batch opened), `lazyview.source.flavor` |
+| `lazy-wire-fire.binlog.transaction` | one source transaction, a child of the batch it was read in | `lazyview.source.position` (where it opened, then, at its end, where replay would restart), `lazyview.events`, `lazyview.rows`, and `lazyview.source.gtid` where the transaction carried one |
 
 A read batch ends when the dump has nothing left to send **and when a flush starts** while
 the engine is outside a transaction — so catching up on a backlog closes a batch at every
 flush instead of hanging hundreds of transactions under one parent that never ends.
 Dropping the reader ends what is open; a heartbeat, or an event carrying nothing the
-reader reads, opens no span and joins no count. Both names and the instrumentation scope
-carry lazyview's prefix, because the reader and its spans are vendored bytes rather than
-this tool's ([the copy set](../README.md#development)). An attribute is a name, a count or
+reader reads, opens no span and joins no count. A span's full name is
+`{scope}.{suffix}`: the **suffix** comes with the copy set, the **scope** is this tool's
+own — `lazy-wire-fire` — which `src/engine.rs` hands the module as a parameter of its
+`init`, so a lazywf run reports its spans under its own namespace and never under the one
+the reader was copied from ([the copy set](../README.md#development)). The attribute keys
+keep the `lazyview.` prefix on purpose: they are the half of the vocabulary the two
+projects agreed on verbatim, so a row event the reader stamps and the delivery this tool
+builds from it carry the same names. An attribute is a name, a count or
 a coordinate: **no key value, payload, statement or DSN reaches a span**, and the one way
 a span records a failure (`Span::fail`) takes a `&'static str` class name rather than an
 error's text, so nothing of the sort can arrive that way either. With telemetry off, each
@@ -2050,20 +2074,24 @@ defaults to `always_on`; `{"trace_id_ratio_based": {"ratio": 0.05}}` and `parent
 are read, and a sampler this build does not have costs one `WARN` and the SDK's own
 default, not the run.
 
-**Name `batch`, not `simple`.** A batch processor hands each finished span to a queue and
-exports on its own thread, where a failed export costs one batch. A `simple` one exports
-on the thread that **ended** the span — here, the reader's own task — and on a busy rule
-that is how a run stops making progress. lazyview's own module has the change open that
-turns a `simple` section into a batch with a `WARN`; until that copy lands here, `batch`
-is the only processor to name. Every batch knob the file gives, and every one it leaves
-out (at the specification's defaults), is passed to the SDK explicitly, so the flat
-`OTEL_BSP_*` names change nothing — with one exception the log states once: this SDK build
-cannot set `batch.export_timeout`, so that one knob stays the SDK's own door
+**Only `batch` runs.** A batch processor hands each finished span to a queue and exports
+on its own thread, where a failed export costs one batch. A `simple` one exports on the
+thread that **ended** the span — here, the reader's own task — and on a busy rule that is
+how a run stops making progress. So the operator's file cannot put a network export on
+the hot path: a `simple` section is read, installed as a **batch** processor over the
+same exporter with the standard knobs, and the swap is said once, naming the file —
+`<path>: simple exports synchronously on the caller's task; batch is used (only the batch
+processor is supported)`. What the swap costs is the one thing a batch always costs: a
+finished span waits up to the batch schedule delay (5 s, or what `batch.schedule_delay`
+says) before it goes out. Every batch knob the file gives, and every one it leaves out (at
+the specification's defaults), is passed to the SDK explicitly, so the flat `OTEL_BSP_*`
+names change nothing — with one exception the log states once: this SDK build cannot set
+`batch.export_timeout`, so that one knob stays the SDK's own door
 (`OTEL_BSP_MAX_EXPORT_TIMEOUT`, the specification's 30 s unless the environment says
 otherwise).
 
 The shape is the specification's, and the example that travels with the copies shows it:
-`deploy/helm/lazyview/files/otel-config.example.json` — `file_format` `1.2`, a `resource`
+`src/otel/testdata/otel-config.example.json` — `file_format` `1.2`, a `resource`
 section, `propagator`, and a `tracer_provider` with one batch `otlp_grpc` processor.
 `${NAME}`, `${env:NAME}` and `${NAME:-default}` substitute there and nowhere else (`$$`
 for a literal `$`, an unset name with no default becoming empty); `file_format` is
@@ -2076,13 +2104,16 @@ only through the file's substitution. `propagator` is validated — `tracecontex
 transaction's parent through it inside the process. No request lazywf makes today carries
 a `traceparent`.
 
-**Until the next lazyview re-sync, no resource attribute reaches a collector.** What the
-file's `resource` section says, what `attributes_list` brings in, and the defaults
-installed under them — `service.name`, `service.version`, the source's server identity
-(`lazyview.source.server`), `telemetry.sdk.*` — are all read and put on the provider, but
-the exporter wrapper in front of the OTLP exporter never receives them, so the spans and
-their attributes arrive while the attribution does not. Until then, group a dashboard on
-the spans' own attributes rather than on a service name.
+**The resource goes out with the spans.** What the file's `resource` section says, what
+`attributes_list` brings in, and the defaults installed under them — `service.name`
+(`lazy-wire-fire`, unless the file says otherwise), `service.version`, the source's server
+identity (`lazyview.source.server`), `telemetry.sdk.*` — reach the exporter and every
+request it makes: the wrapper in front of the OTLP exporter forwards the provider's
+`set_resource`, which is the only call an OTLP exporter takes its resource from, and the
+e2e suite reads the resource back off what a collector was actually given. A dashboard can
+therefore group on `service.name`; the tool's own instance name is deliberately **not**
+offered to telemetry, so carry `service.instance.id` through the file when several
+instances report to one collector.
 
 An unreachable collector is never an incident of its own. Failed exports are counted and
 reach the log as at most one `WARN` a minute — `OpenTelemetry export failed: <reason>;
