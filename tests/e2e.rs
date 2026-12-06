@@ -15133,12 +15133,14 @@ async fn a_broken_rule_freezes_where_it_stands_and_heals_by_its_reset() {
         || async { (answered(&ans, "/zpurge") >= 2).then_some(()) },
     )
     .await;
-    wait_for(Duration::from_secs(20), "the reset to finish", || async {
-        let (_, _, rs, _) = db.status("zrul").await?;
-        rs.starts_with("done:").then_some(())
-    })
-    .await;
-    sleep_ms(500).await;
+    // The walk being over is the engine's claim, not the row's: `reset_walk_over` is the live
+    // `/status` reporting `done:` with the rule's lane free and nothing buffered — which is also
+    // the instant at which no third `/zpurge` can still be on its way. The row's `done:` beside a
+    // fixed 500 ms is what this used to be: the state the persist happened to write, plus a moment
+    // the runner chooses (the FLAKE-21 shape, and the reason the count below is the assert rather
+    // than the wait).
+    wait_reset_walk_over(&inst, "zrul").await;
+    inst.quiet().await;
     assert_eq!(
         answered(&ans, "/zpurge"),
         2,
@@ -15349,16 +15351,26 @@ async fn a_rule_change_restarts_the_reset_in_flight() {
     // the abandoned run's own step — held, then reset by `heal()` — goes out again as the HTTP
     // layer's fresh retry (a step is at-least-once, which is why it must be idempotent).
     mock.heal();
+    // What has to be waited for is the engine having nothing outstanding, not a moment. The row's
+    // `done:` says the walk ended in memory (the row was just seen carrying the restarted run's
+    // `running:` text, so a later `done:` cannot be the first start's), but it says nothing about
+    // the OTHER run's send: the abandoned step goes out again as the HTTP layer's fresh retry, and
+    // `answered()` counts what the mock ANSWERED — the record is written after the request was
+    // received, so the fixed 500 ms this used to sleep was too short to make sure that answer had
+    // been written (the MariaDB 10.6 leg under load read `/rcache` answered once, twice arrived).
+    // Waiting for the second answer is not begging the question: the count's claim is that it
+    // STOPS at two — once at first start, once as the retry — and that half stays an assert.
     wait_for(
         Duration::from_secs(20),
-        "the restarted reset to finish",
+        "both walks' steps answered, by the engine's own report",
         || async {
-            let (_, _, rs, _) = db.status("rrul").await?;
-            (rs.starts_with("done:") && answered(&ans, "/rcache2") >= 1).then_some(())
+            (answered(&ans, "/rcache") >= 2 && reset_walk_over(&inst, "rrul")).then_some(())
         },
     )
     .await;
-    sleep_ms(500).await;
+    // And nothing else of the instance's in flight either: the window in which "exactly once" and
+    // "exactly twice" mean what they are meant to mean.
+    inst.quiet().await;
     assert_eq!(
         answered(&ans, "/rcache2"),
         1,
