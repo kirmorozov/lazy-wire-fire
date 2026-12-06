@@ -6179,8 +6179,30 @@ impl Engine {
         // is what makes "the last pair the engine believed together" true of `kept` in name.
         let kept = self.saved.get(INSTANCE_ROW).and_then(|s| s.cursor.clone());
         let exact = !unreal && resume == self.settled && !self.in_txn;
-        let cursor = match self.consumed.text_for_save(&resume, exact) {
-            Some(set) if exact => Some(
+        // A stop that lands inside a transaction saves the settled pair instead of the kept one.
+        // The shutdown check breaks the stream loop without clearing `in_txn` (only the reconnect
+        // tail does), so such a stop makes the save above non-exact and the row falls back to the
+        // kept pair: every transaction consumed after that save stands unattested, and the next
+        // start reads them again. Here the stream HAS proved everything through `settled`: a
+        // number joins `consumed` only at `end_txn`, so the half-read transaction — ordinary, or
+        // an XA body whose number waits for its resolution — is not in the set the save carries;
+        // and between `settled` and `boundary` (the last transaction the stream read whole) can
+        // stand nothing but the tool's own bookkeeping (status and fence rows, `own` in
+        // `on_item`) and empty transactions, because any foreign one would have moved `settled`
+        // past it. No rule can ever mark those, and the set the `exact` save above pairs with
+        // `settled` has always carried them too — its `exact` never compares `boundary` at all.
+        // Writing the pair therefore puts on the row what the next exact save would have
+        // written: a resume on another server that skips the tail skips nothing. `force` keeps
+        // the branch on the shutdown save alone (`persist(false)` runs only outside a
+        // transaction — the stream loop calls `housekeeping` on `!in_txn` alone), and
+        // `resume == self.settled` keeps it to the case where the half-read transaction is the
+        // ONLY non-exactness: where a rule's floor or an open prepared XA holds `resume_pos`
+        // below `settled`, the save stays on the kept path, for attesting past a lagging rule's
+        // unflushed keys is the silent wrong resume this gate exists to forbid.
+        let settled_pair = force && !unreal && self.in_txn && resume == self.settled;
+        let with_set = exact || settled_pair;
+        let cursor = match self.consumed.text_for_save(&resume, with_set) {
+            Some(set) if with_set => Some(
                 source::Cursor::from_parts(self.flavor, written_pos.file.clone(), written_pos.pos)
                     .with_gtid(Some(set))
                     .to_string(),
