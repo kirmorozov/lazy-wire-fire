@@ -612,6 +612,107 @@ impl Default for Buffer {
     }
 }
 
+/// The backpressure state of the reader (BP-1): one budget over the keys buffered across all
+/// rules, no per-rule budgets (lv-super's ruling — one number an operator can reason about).
+/// The reader is pull-based and `next()` is cancel-safe (lazyview's design), so pausing is
+/// simply *not polling* the reader: everything the reader keeps between `next()` calls is
+/// sequence state, safe across any gap, and the events stay where a pause leaves them — the
+/// server's binlog — because the engine only ever reconnects from the applied position.
+///
+/// The decision itself is [`Backpressure::decide`], split out so the unit test drives it
+/// without a live engine (the `stmt_dml_gate` idiom). The stream loop turns the outcome into
+/// the `if`-guards on the reader's two select arms; everything else the loop polls —
+/// shutdown, `rx` (flush completions), the wake timer — stays armed while paused, which is
+/// what lets a pause drain: the marks of the rules being flushed keep reaching their targets.
+#[derive(Debug)]
+struct Backpressure {
+    /// Pause once the buffered count stands strictly above this. `u64::MAX`: disabled (a
+    /// `LAZYWF_PENDING_BUDGET` of 0), where the one compare of the hot turn can never fire.
+    budget: u64,
+    /// Resume once the count falls to this or below (hysteresis at 90 %: a count hovering at
+    /// the budget must not make the reader pause and resume every turn).
+    resume_at: u64,
+    paused: bool,
+    /// When the current pause started (the moment `/status` shows the operator).
+    since: Option<Instant>,
+}
+
+/// What one [`Backpressure::decide`] turn says the loop should say out loud.
+#[derive(Debug, PartialEq, Eq)]
+enum BpEvent {
+    None,
+    Started,
+    Ended { held: std::time::Duration },
+}
+
+impl Backpressure {
+    /// `budget` in buffered keys; `0` disables backpressure entirely (the pre-BP-1 behaviour,
+    /// which stays one integer compare per loop turn to test).
+    fn new(budget: u64) -> Self {
+        let budget = if budget == 0 { u64::MAX } else { budget };
+        Self {
+            budget,
+            resume_at: budget - budget / 10,
+            paused: false,
+            since: None,
+        }
+    }
+
+    /// One turn of the stream loop. The hot path is the two compares below and nothing else:
+    /// no allocation, no clock read while nothing changes (only a transition takes `now`).
+    ///
+    /// * Pause only at a transaction boundary: the marks of a half-read transaction reach the
+    ///   buffers only at its COMMIT, so a pause taken inside one could wait forever for a
+    ///   flush of keys that are still sitting unread in the reader. Over budget while
+    ///   `in_txn`, the reader keeps reading; the next boundary re-decides. The overshoot is
+    ///   therefore bounded by one transaction's keys above the budget: the count at the
+    ///   boundary before the commit stood at or below the budget (else this pause had already
+    ///   started), and the committing transaction is the only writer since.
+    /// * Resume at `resume_at` (90 % of the budget), never at the budget itself, so a count
+    ///   that oscillates around the budget does not flap the reader.
+    fn decide(&mut self, buffered: u64, in_txn: bool, now: Instant) -> BpEvent {
+        if !self.paused {
+            if !in_txn && buffered > self.budget {
+                self.paused = true;
+                self.since = Some(now);
+                return BpEvent::Started;
+            }
+            return BpEvent::None;
+        }
+        if buffered <= self.resume_at {
+            // Held from `since`; a state this struct reports as paused always has one (the
+            // field is only ever cleared here). Same-thread monotonic clock, so `now >= since`
+            // — the comparison is belt for the panic-free path, not a real branch.
+            let held = self
+                .since
+                .map(|s| if now > s { now - s } else { Default::default() })
+                .unwrap_or_default();
+            self.paused = false;
+            self.since = None;
+            return BpEvent::Ended { held };
+        }
+        BpEvent::None
+    }
+}
+
+/// Moves one rule's pending-count change into the engine-wide total (BP-1): re-read the
+/// rule's buffer, shift the difference between what the total already carries for it
+/// (`pending_cached`) and what it now holds into `total`, and rest the cache.
+///
+/// The sites that change a buffer's pending count and must call this: `apply` (a committed
+/// transaction's marks arrive), `spawn_flush` (the `begin`/`take` pair moves everything out
+/// — including the failed early-out, where nothing moved and the sync is a no-op), the
+/// `Outcome::Flush` arm of `on_done` (a chunk completes or comes back), and `rebase` (the
+/// drain re-marks the whole buffer, generation included, at the new position). Rule removal
+/// subtracts the removed rule's share at its site in `reload_config`. `persist` re-derives
+/// every rule's share from the buffers themselves, which bounds any missed site to one
+/// status tick and lets the subtraction below saturate instead of panic.
+fn sync_buffered(st: &mut RuleState, total: &mut u64) {
+    let now = st.buffer.pending_keys() as u64;
+    *total = total.saturating_sub(st.pending_cached) + now;
+    st.pending_cached = now;
+}
+
 enum Lane {
     Flush {
         since_ts: u32,
@@ -721,6 +822,10 @@ struct RuleState {
     rule: Arc<Rule>,
     incarnation: u64,
     buffer: Buffer,
+    /// This rule's share of `Engine::buffered_keys`: its `buffer.pending_keys()` as of the
+    /// last [`Engine::sync_buffered`]. The sync moves the difference into the engine total,
+    /// so the backpressure check never walks the buffers (BP-1).
+    pending_cached: u64,
     lane: Option<Lane>,
     /// A read-only reset job (snapshot keys, stray listing) is running.
     prep: bool,
@@ -1484,6 +1589,15 @@ pub struct Engine {
     /// When the source's time was last asked ([`Engine::refresh_source_clock`]); moves on every
     /// attempt, failure included, so a flapping source cannot make this a per-turn statement.
     last_clock: Instant,
+    /// The keys buffered across all rules: the sum of every rule's `Buffer::pending_keys`,
+    /// the same count `/status` and `lazywf_pending_keys` expose per rule. Maintained at the
+    /// four sites that change a buffer's pending count ([`Engine::sync_buffered`]) and
+    /// re-derived from the buffers on every `persist`, so the stream loop's backpressure
+    /// check reads a cached `u64` — one integer compare per loop turn, no allocation, no
+    /// walk over the rules (BP-1).
+    buffered_keys: u64,
+    /// The reader's backpressure state (see [`Backpressure`]).
+    bp: Backpressure,
 }
 
 fn server_code(e: &anyhow::Error) -> Option<u16> {
@@ -2123,6 +2237,8 @@ pub async fn run(
             ..SourceClock::default()
         },
         last_clock: Instant::now(),
+        buffered_keys: 0,
+        bp: Backpressure::new(cfg.pending_budget),
         cfg,
     };
     e.reload_config(true).await?;
@@ -2770,7 +2886,12 @@ impl Engine {
         self.boundary = p.clone();
         self.settled = p.clone();
         self.xa_pending.clear();
-        for st in self.rules.values_mut() {
+        let Engine {
+            rules,
+            buffered_keys,
+            ..
+        } = self;
+        for st in rules.values_mut() {
             // The core cannot raise an origin: everything pending (and any generation in
             // flight) comes back re-marked at `p`. A flush job still out gets its refused
             // ids re-marked at `p` too once it reports (`on_done` sees no generation).
@@ -2788,6 +2909,10 @@ impl Engine {
                 for i in items {
                     st.buffer.core.item(i, p);
                 }
+                // BP-1: the drain took the generation in flight back into pending too, so
+                // this rule's share moved; pending-only buffers re-mark identically and the
+                // sync is a no-op for them.
+                sync_buffered(st, buffered_keys);
             }
             st.skip_until = None;
             if st.frozen_at.is_some() {
@@ -3067,6 +3192,8 @@ impl Engine {
         for name in existing {
             if !compiled.contains_key(&name) {
                 let st = self.rules.remove(&name).expect("present");
+                // BP-1: the removed rule's buffered keys leave the engine total with it.
+                self.buffered_keys = self.buffered_keys.saturating_sub(st.pending_cached);
                 let pos = self.rule_pos(&st);
                 if disabled.contains(&name) {
                     info!(rule = %name, "rule disabled");
@@ -3245,6 +3372,7 @@ impl Engine {
             rule: rule.clone(),
             incarnation: self.incarnations,
             buffer: Buffer::default(),
+            pending_cached: 0,
             lane: None,
             prep: false,
             skip_until: None,
@@ -3487,11 +3615,51 @@ impl Engine {
                 self.health.beat();
                 let wake = self.next_wakeup();
                 let mut quiet = false;
+                // BP-1 backpressure (see [`Backpressure`]): over the budget, the reader arm is
+                // not polled. The shutdown, flush-completion (`rx`) and wake arms stay armed,
+                // so the flushes keep draining while the reader stands still — the pause is
+                // not a stall of the engine, only of the pull on the reader — and the silence
+                // timer is gated the same way, so a pause the engine chose never reads as a
+                // dead source. The check itself is one integer compare per loop turn.
+                let paused = match self
+                    .bp
+                    .decide(self.buffered_keys, self.in_txn, Instant::now())
+                {
+                    BpEvent::Started => {
+                        warn!(
+                            budget = self.bp.budget,
+                            buffered = self.buffered_keys,
+                            "reader paused: the buffered keys are over the budget, waiting for \
+                             the flushes to drain"
+                        );
+                        if let Some(reg) = &self.metrics {
+                            reg.set_backpressure_paused(true);
+                        }
+                        true
+                    }
+                    BpEvent::Ended { held } => {
+                        info!(
+                            held_ms = held.as_millis() as u64,
+                            buffered = self.buffered_keys,
+                            "reader resumed: the buffered keys drained below the resume mark"
+                        );
+                        if let Some(reg) = &self.metrics {
+                            reg.set_backpressure_paused(false);
+                        }
+                        // The silence timer counts from now, not from the last real event: a
+                        // pause may outlive the timer, and re-arming the arm against a stale
+                        // `last_event` would have the loop reconnect on the very first turn
+                        // back.
+                        last_event = Instant::now();
+                        false
+                    }
+                    BpEvent::None => self.bp.paused,
+                };
                 tokio::select! {
                     biased;
                     _ = shutdown.changed() => if *shutdown.borrow() { break 'reconnect; },
                     Some(done) = rx.recv() => self.on_done(done),
-                    item = reader.next() => {
+                    item = reader.next(), if !paused => {
                         last_event = Instant::now();
                         match item {
                             Ok(Some(item)) => {
@@ -3606,13 +3774,19 @@ impl Engine {
                         }
                     }
                     _ = tokio::time::sleep_until(wake.into()) => quiet = true,
-                    _ = tokio::time::sleep_until((last_event + silence).into()) => {
+                    _ = tokio::time::sleep_until((last_event + silence).into()), if !paused => {
                         warn!("no binlog event or heartbeat for {silence:?}; reconnecting");
                         break;
                     }
                 }
                 if quiet && !self.in_txn {
-                    self.caught_up = true;
+                    // A pause must not claim the head: the reader stands still by choice, the
+                    // backlog is still ahead of it (`stream_lag_ms` ages honestly). Ending the
+                    // read batch stays right in either case — it closes what the last read
+                    // opened, and with telemetry off it is one relaxed load.
+                    if !paused {
+                        self.caught_up = true;
+                    }
                     // The read batch ends here: everything the reader had is read and handed to the
                     // flush scheduler below, which is lazywf's "between two flushes" (the flush of
                     // a rule runs as its own job, so the copy's call cannot sit in it). The vendored
@@ -4933,8 +5107,13 @@ impl Engine {
         let now = Instant::now();
         let ts = self.last_event_ts;
         let mut requested: Vec<String> = Vec::new();
+        let Engine {
+            rules,
+            buffered_keys,
+            ..
+        } = self;
         for (name, m) in marks {
-            let Some(st) = self.rules.get_mut(&name) else {
+            let Some(st) = rules.get_mut(&name) else {
                 continue;
             };
             if st.skip_until.as_ref().is_some_and(|s| end <= s) {
@@ -4990,6 +5169,9 @@ impl Engine {
             st.buffer.hold_ts(ts);
             st.buffer.first.get_or_insert(now);
             st.buffer.last = Some(now);
+            // BP-1: this transaction's keys have now entered the buffer, which is what the
+            // reader's backpressure check reads.
+            sync_buffered(st, buffered_keys);
         }
         // Outside the loop: serving one rule's request can start its run, which wants the
         // engine, not one borrowed rule state.
@@ -5206,7 +5388,12 @@ impl Engine {
         // fence entirely.
         let lock_confirmed = !self.gate.parked();
         let gate = Arc::clone(&self.gate);
-        let st = self.rules.get_mut(name).expect("present");
+        let Engine {
+            rules,
+            buffered_keys,
+            ..
+        } = self;
+        let st = rules.get_mut(name).expect("present");
         let buf = &mut st.buffer;
         // The whole buffer in one generation, taken at once (unbounded, as always).
         // `schedule` calls this only when the buffer is due (so it is not empty) and the
@@ -5214,6 +5401,9 @@ impl Engine {
         // must still not take the engine down: skipping one tick costs nothing.
         if !buf.core.begin() {
             warn!(rule = %name, "flush skipped: empty or a generation is already in flight");
+            // BP-1: `begin` is all-or-nothing, so nothing moved here; the sync keeps the
+            // cached share honest with the buffer on this path too (a no-op when it is).
+            sync_buffered(st, buffered_keys);
             return;
         }
         // `begin` moved the non-empty pending sets into the generation, so this cannot be
@@ -5251,6 +5441,10 @@ impl Engine {
         buf.since_ts = 0;
         buf.first = None;
         buf.last = None;
+        // BP-1: `begin` moved everything pending into the generation this line pair just
+        // took, so the buffer is empty: the engine total loses this rule's whole share,
+        // which is what can take a paused reader back below the resume mark.
+        sync_buffered(st, buffered_keys);
         let (rule, incarnation, name) = (st.rule.clone(), st.incarnation, name.to_string());
         // The panic fallback, built only if the task dies: an armed `Outcome` here would
         // copy every key on every flush, including the ones that go out well. The job owns
@@ -5512,6 +5706,7 @@ impl Engine {
             target_backoff,
             clock,
             settled,
+            buffered_keys,
             ..
         } = self;
         let Some(st) = rules.get_mut(&d.rule) else {
@@ -5650,6 +5845,9 @@ impl Engine {
                     p.flush(FlushOutcome::classify(had_refusals, expect_met));
                 }
                 st.dirty = true;
+                // BP-1: the flush just settled its pending set (everything delivered, or the
+                // refused keys and queries put back) — the drain a paused reader waits on.
+                sync_buffered(st, buffered_keys);
             }
             Outcome::Reset { run: rid, fired } => {
                 if matches!(st.lane, Some(Lane::Reset)) {
@@ -6036,6 +6234,7 @@ impl Engine {
                 target_backoff,
                 clock,
                 in_txn,
+                buffered_keys,
                 ..
             } = self;
             // Rows read but not handed to a rule (lazywf has no drain queue): the reading may not
@@ -6050,6 +6249,11 @@ impl Engine {
                 {
                     st.applied_ts = clock.fed_ts;
                 }
+                // BP-1: the status tick is also where the engine-wide buffered count is
+                // re-derived from the buffers themselves, so the incremental maintenance of
+                // `sync_buffered` is self-healing: any drift a missed call site could leave
+                // is repaired at the latest on this tick.
+                sync_buffered(st, buffered_keys);
             }
         }
         // The head proof for this publish ([`SourceClock::lag_with`]): the reference's heartbeat,
@@ -6098,10 +6302,12 @@ impl Engine {
             let source_lag_seconds =
                 self.clock
                     .lag_with(st.applied_ts, rule_settled(st, target_blocked, now), head);
-            // The pending gauge reads the same source the status table shows (`pending_keys`,
-            // which reads the dedup buffer's `pending_len`); the value is pushed to the atomic.
+            // The pending gauge reads the same source the status table shows: `pending_cached`,
+            // the rule's share of the engine-wide buffered count, re-derived from the buffer
+            // (`pending_keys`, which reads the dedup buffer's `pending_len`) on the tick above;
+            // the value is pushed to the atomic.
             if let Some(m) = &st.mrule {
-                m.set_pending(st.buffer.pending_keys() as u64);
+                m.set_pending(st.pending_cached);
                 m.set_source_lag(source_lag_seconds);
             }
             let reset_state = if st.reset_state.is_empty() {
@@ -6115,7 +6321,7 @@ impl Engine {
                     "position": pos.to_string(),
                     "lag_ms": lag,
                     "source_lag_seconds": source_lag_seconds,
-                    "pending_keys": st.buffer.pending_keys() as u64,
+                    "pending_keys": st.pending_cached,
                     "firing": st.lane.is_some(),
                     "events": st.counters.events,
                     "actions_ok": st.counters.actions_ok,
@@ -6250,6 +6456,18 @@ impl Engine {
         if let Some(reg) = &self.metrics {
             reg.set_binlog_lag(self.stream_lag_ms() as f64 / 1000.0);
         }
+        // The backpressure fields of `/status` (BP-1): the same numbers the pause's WARN line
+        // names, in memory only.
+        let backpressure = json!({
+            "paused": self.bp.paused,
+            "paused_ms": self.bp.since.map(|s| s.elapsed().as_millis() as u64),
+            "buffered_keys": self.buffered_keys,
+            "budget_keys": if self.bp.budget == u64::MAX {
+                Value::Null
+            } else {
+                json!(self.bp.budget)
+            },
+        });
         self.health.set_status(status_json(
             &self.cfg.instance,
             &resume,
@@ -6260,6 +6478,7 @@ impl Engine {
             summary,
             self.binlog_filtered.iter().cloned().collect(),
             shown,
+            backpressure,
         ));
         if rows.is_empty() {
             return Ok(());
@@ -6769,6 +6988,7 @@ fn status_json(
     rules: Map<String, Value>,
     binlog_filtered: Vec<String>,
     gtid: Value,
+    backpressure: Value,
 ) -> Value {
     json!({
         "instance": instance,
@@ -6782,6 +7002,11 @@ fn status_json(
         "stream_error": stream_error,
         "statement_events_ignored": statement_events_ignored,
         "undecodable": undecodable,
+        // The reader's backpressure (BP-1): what an an operator reads when the reader stands at
+        // one position and nothing moves by choice — paused, since when (`paused_ms`), what is
+        // buffered against the budget. `budget_keys` is `null` when backpressure is disabled
+        // (`LAZYWF_PENDING_BUDGET=0`). In-memory facts only: nothing here is persisted (owner rule).
+        "backpressure": backpressure,
         "rules": rules,
         "binlog_filtered_schemas": binlog_filtered,
     })
@@ -7001,3 +7226,11 @@ mod fire_gate_tests;
 #[cfg(test)]
 #[path = "tests/engine_gtid_set_tests.rs"]
 mod gtid_set_tests;
+
+#[cfg(test)]
+#[path = "tests/engine_backpressure_decision_tests.rs"]
+mod backpressure_decision_tests;
+
+#[cfg(test)]
+#[path = "tests/engine_bp1_alloc_tests.rs"]
+mod bp1_alloc_tests;

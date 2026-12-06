@@ -5696,3 +5696,163 @@ async fn e1_control_stall_keeps_the_stream() {
     lazy.kill();
     sp.stop();
 }
+
+// --------------------------------------------------------------------------- B1 backpressure
+
+/// B1 (BP-1): the engine pauses its own reader on the pending-key budget, and while it is
+/// paused the dump connection dies — the exact observable event of the server dropping a
+/// dump thread that stopped pulling (`net_write_timeout`, whose 60 s default no test on the
+/// shared servers may wait out, let alone reconfigure: no `SET GLOBAL` here, and the cut
+/// below touches only this engine's own connection through its own proxy). The claims, each
+/// gated on an observed event:
+///
+/// * the pause really happens (the child's `/status` says so, and its own log line with the
+///   same numbers is the proof the shipped binary — not just the in-process test — logs it);
+/// * the engine keeps making real progress while paused *with the dump connection already
+///   gone*: the in-flight flush completes and the pause ends by itself (the drain arms are
+///   not gated by the pause — only the reader's poll is);
+/// * the dead connection is noticed when the reader next polls and the reconnect rides the
+///   saved APPLIED position (P1 + P6 are the sampler's: nothing committed is lost, no
+///   position ever went backwards), so every key arrives;
+/// * duplicates stay inside the fault window (the sampler's P4) — re-reading from the
+///   applied position re-marks what the buffer forgot, which is the at-least-once price of
+///   the design and is reported, not hidden.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn b1_backpressure_pause_outlives_a_dump_cut() {
+    let root = need_db!();
+    let db = Db::fresh(&root, "chaos_b1").await;
+    chaos_shop(&db).await;
+    let log = FaultLog::new();
+    let mock = Mock::start().await;
+    mock.set_fault_log(log.clone());
+    mock.tag("b1-hook");
+    let host = server_addr(&root);
+    let mainp = FaultProxy::start(&host, "main", Some(log.clone())).await;
+    let binp = FaultProxy::start(&host, "binlog", Some(log.clone())).await;
+    let qp = FaultProxy::start(&host, "query", Some(log.clone())).await;
+    db.target("hook", "http", &mock.url(), None, "{}").await;
+    join_rule(&db, "o", "hook", "orders").await;
+    let (dsn_main, dsn_bin, dsn_q) = (
+        via(&root, mainp.addr(), &db.schema),
+        via(&root, binp.addr(), &db.schema),
+        via(&root, qp.addr(), &db.schema),
+    );
+    let mut env = proxy_env(&dsn_main, &dsn_bin, &dsn_q).to_vec();
+    env.push(("LAZYWF_PENDING_BUDGET", "100"));
+    let mut lazy = Lazy::start(
+        "b1_backpressure_pause_outlives_a_dump_cut",
+        &db,
+        &env,
+        Some(log.clone()),
+    );
+    ready_or_skip!(lazy, 60);
+    let sp = Sampler::start(&db, log.clone());
+    sp.add_proxy(&mainp);
+    sp.add_proxy(&binp);
+    sp.add_proxy(&qp);
+    sp.add_log(&lazy.log_path);
+
+    // A slow target makes one generation stay in flight for seconds; while it is out, the
+    // rule's one lane cannot take the next generation and every commit only feeds the
+    // buffer — which is what the budget is measured on. The delay is inside the target's
+    // own timeout, so every answer is a delivery.
+    mock.delay(2500, 3000);
+    bulk_orders(&db, 1, 5).await;
+    wait_for(
+        Duration::from_secs(30),
+        "the first flush to reach the (slow) hook",
+        || async { mock.arrived("/hook").map(|_| ()) },
+    )
+    .await;
+    // 24 transactions of 10 keys, written while that flush is in flight: the reader crosses
+    // the 100-key budget and pauses at a boundary.
+    for b in 0..24u32 {
+        bulk_orders(&db, 6 + b * 10, 15 + b * 10).await;
+    }
+    let s = wait_for(
+        Duration::from_secs(30),
+        "the reader to pause over the pending budget",
+        || async {
+            let s = lazy.status().await;
+            (s["backpressure"]["paused"] == true).then_some(s)
+        },
+    )
+    .await;
+    let buffered = s["backpressure"]["buffered_keys"]
+        .as_u64()
+        .expect("buffered_keys while paused");
+    assert!(
+        buffered > 100 && buffered <= 110,
+        "B1: paused at {buffered} keys — over the budget (that is why it paused) and at \
+         most one 10-key transaction past it (the boundary rule): {s}"
+    );
+
+    // The dump connection dies while the reader stands still by choice. (Issued the moment
+    // the pause is observed; should a slow schedule end the pause in between, the cut still
+    // lands on the engine's own dump connection and every claim below holds — this race
+    // weakens no assertion, it only widens what "while paused" can mean.)
+    let conns = binp.conns();
+    log.add("dump cut during the BP-1 pause");
+    binp.cut_all();
+
+    // The drain does not need the reader: the in-flight flush answers, the next `begin`
+    // takes the buffer, and the pause ends by itself — with the dump role still cut.
+    wait_for(
+        Duration::from_secs(90),
+        "the pause to end on the drain alone (dump still cut)",
+        || async {
+            let s = lazy.status().await;
+            (s["backpressure"]["paused"] == false).then_some(())
+        },
+    )
+    .await;
+
+    // The dead socket is noticed on the reader's next poll, and the engine reconnects on
+    // its own (S1's gate: the attempt counted at the proxy). Healing comes after the
+    // attempt, as everywhere in this suite.
+    binp.wait(
+        |st| st.conns > conns,
+        "the engine's reconnect attempt on the dump role after the pause",
+    )
+    .await;
+    binp.heal();
+
+    let cp = binlog_end(&db).await;
+    db.tick().await;
+    sp.add_phase(
+        "o",
+        "burst through the pause and the cut",
+        cp.clone(),
+        keyset(1, 245),
+        &mock,
+    );
+    // 90 s drain + the reconnect backoff + the seconds each held flush costs.
+    drain(&sp, &lazy, &db, "o", cp.clone(), 120).await;
+    sp.check();
+
+    assert_all_keys(&mock, 1, 245, "B1");
+    // The shipped binary itself said the pause, with its numbers (the same strings the
+    // binary proof greps for).
+    let child_log = std::fs::read_to_string(&lazy.log_path)
+        .unwrap_or_else(|e| panic!("read {}: {e}", lazy.log_path.display()));
+    assert!(
+        child_log.contains("reader paused"),
+        "the child never logged the pause it made /status show:\n{}",
+        child_log
+            .lines()
+            .rev()
+            .take(40)
+            .collect::<Vec<_>>()
+            .join("\n")
+    );
+    assert_no_undelivered(&lazy);
+    let (delivered, repeated) = delivery_report(&mock);
+    eprintln!(
+        "B1: 245 keys through an engine-chosen pause and a dump cut taken during it: the \
+         reader paused at {buffered} against the 100-key budget, the drain ended the pause \
+         with the dump role still cut, the reconnect came from the saved applied position \
+         (deliveries={delivered}, repeated={repeated} — P4's window is the sampler's)"
+    );
+    lazy.kill();
+    sp.stop();
+}

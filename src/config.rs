@@ -36,6 +36,14 @@ pub struct Config {
     pub status_every: Duration,
     pub max_backoff: Duration,
     pub stop_grace: Duration,
+    /// `LAZYWF_PENDING_BUDGET` (BP-1): the largest number of keys this instance may hold in its
+    /// rule buffers at once — the sum of the per-rule `pending_keys` that `/status` and
+    /// `lazywf_pending_keys` expose. Over it, the reader pauses at the next transaction
+    /// boundary (flushes keep draining, the stream keeps its savepoints) and resumes once the
+    /// count falls to 90 % of the budget; `0` disables backpressure entirely. Default
+    /// 1 000 000 keys — a few hundred MB of heap at the text-key worst case (the measurement
+    /// the default was chosen from is `buffered_keys_cost` in the engine tests).
+    pub pending_budget: u64,
     /// `LAZYWF_ALLOWED_HOSTS`: the endpoint hosts a target may connect to. `from_lookup`
     /// always sets it: unset becomes the deny-all list (0.3.0), `*` the allow-all one.
     /// `None` only exists for tests that carry no operator setting.
@@ -79,6 +87,7 @@ impl std::fmt::Debug for Config {
             .field("status_every", &self.status_every)
             .field("max_backoff", &self.max_backoff)
             .field("stop_grace", &self.stop_grace)
+            .field("pending_budget", &self.pending_budget)
             .field(
                 "allowed_hosts",
                 &self.allowed_hosts.as_ref().map(HostList::len),
@@ -221,6 +230,7 @@ impl Config {
             status_every: ms("LAZYWF_STATUS_MS", 5_000)?.max(Duration::from_millis(100)),
             max_backoff: ms("LAZYWF_MAX_BACKOFF_MS", 60_000)?.max(Duration::from_millis(100)),
             stop_grace: ms("LAZYWF_STOP_GRACE_MS", 10_000)?,
+            pending_budget: num("LAZYWF_PENDING_BUDGET", 1_000_000)?,
             // Unset denies all target egress (0.3.0): the configuration rows are SQL, and an
             // INSERT grant must not be able to turn a target into a channel to any address.
             // The operator opts out with `LAZYWF_ALLOWED_HOSTS=*` (the behaviour unset had

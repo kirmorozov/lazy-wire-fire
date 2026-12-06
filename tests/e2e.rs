@@ -22345,3 +22345,197 @@ async fn a_malformed_otel_config_warns_and_the_run_goes_on_without_telemetry() {
     );
     collector.stop();
 }
+
+// --------------------------------------------------------------------------- BP-1
+
+/// BP-1 (backpressure): over `LAZYWF_PENDING_BUDGET` buffered keys the reader pauses at the
+/// next transaction boundary and the engine waits for its flushes to drain — the one state
+/// where the reader stands still by choice while everything else keeps running. This test
+/// pins the four things an operator would otherwise have to trust from a log line:
+///
+/// * `/status` says so (`backpressure.paused`, `buffered_keys`, `paused_ms`, `budget_keys`)
+///   and `/metrics` mirrors it (`lazywf_backpressure_paused`), and the pause's WARN line is
+///   the same numbers.
+/// * The overshoot above the budget stays inside one transaction: the pause is taken only at
+///   a boundary, so the last commit before it is the only writer after the budget was last
+///   checked. With 10-key transactions and a budget of 100, a paused publish reads at most
+///   110 — a bigger number would mean the reader kept applying commits while it said it had
+///   stopped.
+/// * The drain works while paused: the flush that was already in flight completes (the slow
+///   target answers), the next flush begins, and the pause ends by itself.
+/// * Nothing is lost or duplicated by the pause: all 245 keys arrive with the same documents
+///   they would have without a budget, each exactly once (there is no fault in this test for
+///   the at-least-once window to open — the chaos seed B1 is where a dump cut during a
+///   pause is exercised).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn reader_pauses_over_the_pending_budget_and_resumes_when_the_flushes_drain() {
+    let root = need_db!();
+    let db = Db::fresh(&root, "bp1_budget").await;
+    shop(&db).await;
+    let mock = Mock::start().await;
+    mock.respond(|_| (200, r#"{"errors":false,"items":[]}"#.into()));
+    order_rule(&db, &mock).await;
+    let metrics = Arc::new(lazy_wire_fire::metrics::Metrics::default());
+    let inst = Instance::ready_with_metrics(
+        config(&db, &[("LAZYWF_PENDING_BUDGET", "100")]),
+        metrics.clone(),
+    )
+    .await;
+
+    let bp = || -> serde_json::Value {
+        inst.health
+            .status()
+            .get("backpressure")
+            .cloned()
+            .unwrap_or(serde_json::Value::Null)
+    };
+    let gauge = || -> u64 {
+        metrics
+            .render()
+            .lines()
+            .find_map(|l| l.strip_prefix("lazywf_backpressure_paused "))
+            .and_then(|v| v.trim().parse().ok())
+            .expect("the backpressure gauge is on the exposition")
+    };
+    // The health status starts empty and fills only with the first `persist` (one status
+    // tick): the first publish that carries the object must carry it whole.
+    let b0 = wait_for(
+        Duration::from_secs(30),
+        "the first /status publish to carry the backpressure object",
+        || async {
+            let b = bp();
+            (b.get("paused").is_some()).then_some(b)
+        },
+    )
+    .await;
+    assert_eq!(
+        b0["budget_keys"], 100,
+        "the budget as configured is what /status shows"
+    );
+    assert_eq!(
+        b0["paused"], false,
+        "quiet at the start: nothing is buffered"
+    );
+    assert_eq!(gauge(), 0);
+
+    // The target is slow — late but in time (the rule's own `timeout_ms` is 3000): every
+    // flush spends seconds in flight, which is what lets the buffer stand full while one
+    // lane carries it. `delay` is armed before the first row so the very first flush of the
+    // test is the slow one.
+    mock.delay(2500, 3000);
+
+    // (1) One small transaction first, and the wait for its flush to reach the target: the
+    // rule's lane is its own, so a generation in flight is exactly the state in which new
+    // marks can only pile up — the burst below is what pushes the buffer over the budget.
+    db.exec("INSERT INTO orders VALUES (1, 1, 'new', 1.00),(2, 1, 'new', 1.00),(3, 1, 'new', 1.00),(4, 1, 'new', 1.00),(5, 1, 'new', 1.00)")
+        .await;
+    wait_for(
+        Duration::from_secs(30),
+        "the first flush to reach the (slow) target",
+        || async { mock.arrived("/orders/_bulk").map(|_| ()) },
+    )
+    .await;
+
+    // (2) The burst: 24 transactions of 10 keys each, written while that flush is in
+    // flight. The reader crosses the budget mid-burst and pauses at a boundary; the pause
+    // can only end when a flush completes and the next one begins, so it holds for the rest
+    // of the in-flight flush.
+    let mut next = 6u32;
+    for _ in 0..24 {
+        let rows: Vec<String> = (next..next + 10)
+            .map(|i| format!("({i}, 1, 'new', 1.00)"))
+            .collect();
+        db.exec(&format!("INSERT INTO orders VALUES {}", rows.join(",")))
+            .await;
+        next += 10;
+    }
+    assert_eq!(next, 246);
+
+    // (3) The pause, as `/status` publishes it: waited for, never slept toward. The gauge
+    // is read in the same condition — a later read could race the resume itself, and the
+    // point of the gauge is that it agrees with the published status.
+    let b = wait_for(
+        Duration::from_secs(30),
+        "the reader to pause over the pending budget",
+        || async {
+            let b = bp();
+            (b["paused"] == true && gauge() == 1).then_some(b)
+        },
+    )
+    .await;
+    let buffered = b["buffered_keys"]
+        .as_u64()
+        .expect("buffered_keys while paused");
+    assert!(
+        buffered > 100 && buffered <= 110,
+        "the reader said it paused with {buffered} buffered: over the budget of 100 (it \
+         paused because of it) and no further than one 10-key transaction past it (only a \
+         boundary pause may do that): {b}"
+    );
+    assert!(
+        b["paused_ms"].is_number(),
+        "the operator sees how long the pause has held: {b}"
+    );
+    assert_eq!(
+        gauge(),
+        1,
+        "the exposition says paused while /status says paused"
+    );
+    assert!(
+        warnings()
+            .iter()
+            .any(|w| w.contains("reader paused") && w.contains("budget=100")),
+        "the pause was not said out loud with its numbers (WARN lines: {})",
+        warnings()
+            .iter()
+            .filter(|w| w.contains("paused"))
+            .cloned()
+            .collect::<Vec<_>>()
+            .join(" | ")
+    );
+
+    // (4) The drain ends the pause by itself: the in-flight flush answers, `begin` takes the
+    // whole rest (the counter falls to zero and then below the 90 % resume mark — the
+    // hysteresis cannot strand a reader with an empty buffer), and the rest of the burst is
+    // read. A second, shorter pause may follow as the rest crosses the budget; what is
+    // asserted here is that the engine does not need a push to leave the pause.
+    wait_for(
+        Duration::from_secs(90),
+        "the reader to resume once the flushes drained the buffer",
+        || async { (bp()["paused"] == false).then_some(()) },
+    )
+    .await;
+    assert_eq!(gauge(), 0, "the exposition says running once /status does");
+
+    // (5) The pause cost nothing: every key arrived with the document it would have had
+    // without a budget, each exactly once.
+    let docs = wait_for(
+        Duration::from_secs(60),
+        "all 245 keys to be delivered",
+        || async {
+            let d = last_docs(&mock.requests());
+            let all = (1..246u32).all(|i| {
+                d.get(&i.to_string())
+                    .filter(|v| v.as_ref().is_some_and(|v| v["status"] == "new"))
+                    .is_some()
+            });
+            all.then_some(d)
+        },
+    )
+    .await;
+    let ops: usize = mock
+        .requests()
+        .iter()
+        .map(|r| {
+            r.ndjson()
+                .iter()
+                .filter(|l| l.get("update").is_some())
+                .count()
+        })
+        .sum();
+    assert_eq!(
+        ops, 245,
+        "a pause is not a reason to deliver a key twice: {ops} update operations for 245 keys"
+    );
+    assert_eq!(docs.len(), 245, "one document per key");
+}
