@@ -1898,6 +1898,18 @@ fn fired(reqs: &[Req], path: &str) -> Vec<String> {
         .collect()
 }
 
+/// When `key` first reached `path` at this mock (`None`: it never did). The stamp is the accept
+/// task's (`Req::arrived`), the same monotonic clock the test stamps its own instants with, which is
+/// what lets a delivery be ordered against a statement the test issued itself.
+fn fired_arrival(mock: &Mock, path: &str, key: &str) -> Option<std::time::Instant> {
+    mock.requests()
+        .iter()
+        .filter(|r| r.path == path)
+        .filter(|r| r.body.split(',').any(|k| k == key))
+        .map(|r| r.arrived)
+        .min()
+}
+
 /// The route cache (the hot-path audit's finding 8) must not turn a live rule edit into the
 /// old world: the rebuild that carries the edit drops the built routes, so the next event of
 /// the table is answered by the rule as it is now — its template, then its key — and not by
@@ -17989,6 +18001,11 @@ async fn gtid2_stop_attempt(db: Db, megabytes: u64) -> Result<Gtid2Stop, String>
     const TAIL_SECS: f64 = 3.0;
     let est = (rows * (payload + 420)) as f64;
     let released = tokio::time::Instant::now();
+    // The same moment on this process's monotonic clock — the clock `Req::arrived` is stamped with.
+    // A transaction reaches the binlog at COMMIT, so before this instant the group, its commit
+    // event and its key do not exist anywhere the engine could read: W1 below measures the mock's
+    // arrival of key 42 against it, at both ends on one clock.
+    let released_at = std::time::Instant::now();
     // Where the binlog stands before the COMMIT: the witness W2 below compares the row's position to
     // it, so it has to be taken while nothing of the giant transaction is in the file yet — which is
     // exactly this moment, since a transaction reaches the binlog at COMMIT.
@@ -18066,9 +18083,6 @@ async fn gtid2_stop_attempt(db: Db, megabytes: u64) -> Result<Gtid2Stop, String>
             "the giant transaction did not land once the test released its commit ({err})"
         ));
     }
-    // The group's own end, read off the server now that the COMMIT has returned and all of it is in
-    // the file. W2 below bounds the row by this and by `pos_before`, the group's start.
-    let pos_after = binlog_end(&db).await;
     // The moment of the stop, and the snapshot that brackets it. Where the sampling did not ask for
     // the shutdown, this is where it is asked for: the group is published (the COMMIT returned) and
     // the run stands inside its read only while the read is the slower half.
@@ -18105,16 +18119,18 @@ async fn gtid2_stop_attempt(db: Db, megabytes: u64) -> Result<Gtid2Stop, String>
     let left = star_column(&db, "binlog_cursor").await;
     let (row_file, row_pos, _, _) = db.status("*").await.unwrap();
     // W2, the witness that decides a retry, reads the row against the group's own span. A transaction
-    // reaches the binlog at COMMIT, so `pos_before` sits at or before the giant's first event and
-    // `pos_after`, taken once the COMMIT had returned, just past its last: the group is the span
-    // (`pos_before`, `pos_after`]. The save under test stands at `settled`, the close of the last
-    // transaction the run consumed whole, and the giant is not one of its members —
+    // reaches the binlog at COMMIT, so `pos_before` sits at or before the giant's first event and the
+    // group's `close`, read off the server's event list once the COMMIT had returned, just past its
+    // last: the group is the span (`pos_before`, `group.close`]. The save under test stands at
+    // `settled`, the close of the last transaction the run consumed whole, and the giant is not one
+    // of its members —
     //
     //  * at or after `pos_before`: the run had read everything that came before the group, including
     //    whatever the tests running beside this one committed in between. Below it the run was still
     //    back over run A's rows, and its save says nothing about a read in progress;
-    //  * strictly below `pos_after`: the run had not reached the group's commit event. At or past it the
-    //    run consumed the giant and saved the exact position — the ordinary save, not this branch.
+    //  * strictly below the group's `close`: the run had not reached the group's commit event. At or
+    //    past it the run consumed the giant and saved the exact position — the ordinary save, not
+    //    this branch.
     //
     // Both bounds come off the row rather than off timing, because delivery to the mock is asynchronous
     // and says nothing about a read in progress. Either bound missed means this attempt proved nothing
@@ -18125,6 +18141,16 @@ async fn gtid2_stop_attempt(db: Db, megabytes: u64) -> Result<Gtid2Stop, String>
     // before the group, and on a runner with tests committed beside this one that close sits a few
     // hundred bytes to tens of kilobytes past `pos_before`. Every CI attempt was then called a miss and
     // four legs died on the retry limit (`bin_pos_lt(&files, &pos_before, &row)` was the whole bug).
+    //
+    // The upper bound used to be a second `binlog_end` snapshot, which is not the group's end: it is
+    // where the SERVER stands, moved by its own status write, by the tests running beside this one and
+    // by a rotation of the log. A half-gigabyte group that ended near a rotation left that snapshot at
+    // the top of the next file — a position far past the group's real close — and the gate let an
+    // attempt through whose run had read the group clean through (2026-12-06, main red on MariaDB
+    // 11.4.14). The group's span is read off `SHOW BINLOG EVENTS` for this run's own `bulk_load`, and
+    // only after the run is down: the scan is the slow half, and the stop has to be asked for while the
+    // read still trails the publish.
+    let group = giant_group(&db, &pos_before, &db.schema).await;
     let files = binlog_files(&db).await;
     if bin_pos_lt(&files, &(row_file.clone(), row_pos), &pos_before) {
         return Err(format!(
@@ -18133,11 +18159,11 @@ async fn gtid2_stop_attempt(db: Db, megabytes: u64) -> Result<Gtid2Stop, String>
             pos_before.0, pos_before.1
         ));
     }
-    if !bin_pos_lt(&files, &(row_file.clone(), row_pos), &pos_after) {
+    if !bin_pos_lt(&files, &(row_file.clone(), row_pos), &group.close) {
         return Err(format!(
             "the run had consumed the giant transaction: the row stands at {row_file}:{row_pos}, at or \
-             past the group's end at {}:{} ({publish})",
-            pos_after.0, pos_after.1
+             past the group's close at {}:{} (the group runs {}:{}, its own GTID {})",
+            group.close.0, group.close.1, group.start.0, group.start.1, group.gtid
         ));
     }
     // W3, the row's own answer: a forced mid-transaction save is the settled pair, so the cursor
@@ -18149,19 +18175,37 @@ async fn gtid2_stop_attempt(db: Db, megabytes: u64) -> Result<Gtid2Stop, String>
              save was not forced while the group was being read ({publish})"
         ));
     }
-    // W1, kept as a claim about the product rather than as a gate: no key of a transaction leaves
-    // the buffer before its commit event is read (`xa_fires_only_after_commit` holds the same rule
-    // for XA), so a run that saved at `settled` — below the group, per W2 — cannot have delivered
-    // the key of the row it stopped inside.
+    // W1, the product's own rule — no key of a transaction leaves the buffer before its commit event
+    // is read (`xa_fires_only_after_commit` holds the same rule for XA) — at the one boundary this
+    // test owns, measured at both ends on this process's clock: a transaction reaches the binlog at
+    // COMMIT, so before `released_at` the group, its commit event and its key do not exist anywhere to
+    // be read, and a delivery of key 42 that early is the rule broken outright.
+    //
+    // What is NOT a claim about the product is the row. `row_file:row_pos` is the PERSISTED position:
+    // a rule's position is written on the status cadence once its flush met `expect` (a one-hour
+    // cadence here, so only the forced save at the stop writes it), and a stop can therefore land
+    // after a key reached the mock and before the row moved — at-least-once, the documented contract,
+    // and a restart re-delivers. Reading "the key cannot have been delivered" off a row below the
+    // commit is what made this red on MariaDB 11.4.14 (2026-12-06): `fired_at_ask` already carried 42,
+    // so that run had read the group's commit event before the stop was even asked for, and the row
+    // had simply not caught up. Such an attempt stood nowhere inside the group, so it is a miss like
+    // the others — retried with a bigger group, the same window made longer — rather than a verdict.
     let fired_at_stop = fired(&mock.requests(), "/gto");
-    assert!(
-        !fired_at_stop.iter().any(|k| k == "42"),
-        "the run saved at {row_file}:{row_pos}, below the giant transaction's commit event at \
-         {}:{}, and still delivered key 42 of that transaction (at the ask: {fired_at_ask:?}; at \
-         the stop: {fired_at_stop:?}): a key left the buffer before its commit event was read",
-        pos_after.0,
-        pos_after.1
-    );
+    if let Some(at) = fired_arrival(&mock, "/gto", "42") {
+        assert!(
+            at >= released_at,
+            "key 42 of the giant transaction reached the mock at {at:?}, before the test released the \
+             transaction's COMMIT at {released_at:?}: the group was not in the binlog yet, so its key \
+             left the buffer before its commit event was read (at the stop: {fired_at_stop:?})",
+        );
+    }
+    if fired_at_stop.iter().any(|k| k == "42") {
+        return Err(format!(
+            "the run delivered key 42 of the giant transaction, so it had read the group's commit \
+             event before the stop landed (at the ask: {fired_at_ask:?}; at the stop: \
+             {fired_at_stop:?}): the save under test is not the one made inside the group ({publish})"
+        ));
+    }
     Ok(Gtid2Stop {
         db,
         mock,
@@ -18232,13 +18276,26 @@ fn bin_pos_lt(files: &[String], a: &(String, u64), b: &(String, u64)) -> bool {
 }
 
 /// One transaction as the server's own `SHOW BINLOG EVENTS` describes it: the GTID it opened
-/// with (the flavor's own text), the tables its row events mapped, and the position its commit
-/// closed at. This is the server's word on what a transaction touched — the witness the
-/// row-vs-server check reads, independent of everything the engine believes.
+/// with (the flavor's own text), the tables its row events mapped, and the positions its first
+/// event started at and its commit closed at. This is the server's word on what a transaction
+/// touched — the witness the row-vs-server check reads, independent of everything the engine
+/// believes.
 struct BinTxn {
     gtid: String,
     tables: Vec<String>,
+    start: (String, u64),
     close: (String, u64),
+}
+
+/// Whether `t` is the giant transaction of THIS run: the filler table belongs to one schema, and
+/// the neighbouring stop test has a `bulk_load` of its own, in its own schema, running at the same
+/// moment on the same server. To this run that group is an ordinary foreign transaction it
+/// consumed and legitimately attested, and a scan that cannot name the schema reads it as this
+/// run's own half-read giant.
+fn maps_bulk_load(t: &BinTxn, schema: &str) -> bool {
+    t.tables
+        .iter()
+        .any(|tb| bare_table(tb) == "bulk_load" && table_schema(tb) == schema)
 }
 
 /// The table's own name out of a mapped `schema.table`.
@@ -18260,6 +18317,22 @@ fn table_schema(t: &str) -> &str {
 /// — `Xid`, `XA PREPARE`, a bare statement (`Query` that is not `BEGIN`). A transaction still
 /// open when the walk ends is reported with a closing position beyond every real one.
 async fn binlog_txns(db: &Db, from: &(String, u64), until: &(String, u64)) -> Vec<BinTxn> {
+    binlog_txns_to(db, from, Some(until), |_| false).await
+}
+
+/// The walk behind [`binlog_txns`], with an early exit and an open-ended bound: every closed
+/// transaction is handed to `stop`, and the walk ends — with that transaction in the result — as soon
+/// as it says true. `until` names where to stop reading, or `None` reads to the end of the last file
+/// the server lists, which is what a caller hunting for one group wants: a bound read from the file
+/// list a moment earlier can name a file that is no longer the last one by the time the walk looks it
+/// up. Scanning a gigabyte of row events is the slow half of the stop tests, and a caller that wants
+/// one group should not read the files behind it to find it.
+async fn binlog_txns_to(
+    db: &Db,
+    from: &(String, u64),
+    until: Option<&(String, u64)>,
+    mut stop: impl FnMut(&BinTxn) -> bool,
+) -> Vec<BinTxn> {
     let files = binlog_files(db).await;
     let index = |f: &str| {
         files
@@ -18268,7 +18341,10 @@ async fn binlog_txns(db: &Db, from: &(String, u64), until: &(String, u64)) -> Ve
             .unwrap_or_else(|| panic!("binlog file {f:?} is not in {files:?}"))
     };
     let (mut fi, mut pos) = (index(&from.0), from.1);
-    let last_fi = index(&until.0);
+    let last_fi = match until {
+        Some(u) => index(&u.0),
+        None => files.len().saturating_sub(1),
+    };
     let mut out = Vec::new();
     let mut cur: Option<BinTxn> = None;
     // The walk's own frontier: the last event folded in, as (file index, its `Pos`). Each batch is
@@ -18327,6 +18403,7 @@ async fn binlog_txns(db: &Db, from: &(String, u64), until: &(String, u64)) -> Ve
                     Some(BinTxn {
                         gtid,
                         tables: Vec::new(),
+                        start: (files[fi].clone(), start),
                         close: (files[fi].clone(), u64::MAX),
                     })
                 } else {
@@ -18386,7 +18463,11 @@ async fn binlog_txns(db: &Db, from: &(String, u64), until: &(String, u64)) -> Ve
                     };
                     let mut t = cur.take().unwrap();
                     t.close = (files[fi].clone(), closed_at);
+                    let wanted = stop(&t);
                     out.push(t);
+                    if wanted {
+                        return out;
+                    }
                 }
             }
             done = Some((fi, start));
@@ -18413,6 +18494,30 @@ async fn binlog_txns(db: &Db, from: &(String, u64), until: &(String, u64)) -> Ve
         out.push(t);
     }
     out
+}
+
+/// Where THIS run's giant transaction stands in the server's own binlog: the `Gtid` event that
+/// opened it (`start`) and the position its closing event ended at (`close`). The server's event
+/// list is the only witness for that span: `binlog_end` answers where the SERVER stands, and its own
+/// status write, the tests running beside this one and a rotation of the log all move that — a
+/// half-gigabyte group that ended near a rotation left a `SHOW MASTER STATUS` snapshot at the top of
+/// the next file, hundreds of megabytes past the group's real close. The walk starts at `from`, the
+/// snapshot taken while nothing of the group was in the file yet, and ends at the first transaction
+/// mapping this schema's `bulk_load` — the table only the giant writes. Panics when the walk never
+/// saw it: the COMMIT had returned, so the whole group is in the file, and a scan that cannot find it
+/// is blind rather than unlucky (the same reading the row-vs-server check depends on).
+async fn giant_group(db: &Db, from: &(String, u64), schema: &str) -> BinTxn {
+    // The bound is open: the walk stops at the group, so it only has to reach past it, and a bound
+    // read off the file list a moment earlier can name a file the server no longer lists as the last
+    // one by the time the walk looks it up.
+    let seen = binlog_txns_to(db, from, None, |t| maps_bulk_load(t, schema)).await;
+    seen.into_iter().last().unwrap_or_else(|| {
+        panic!(
+            "the scan from {:?} never saw a transaction mapping {schema}.bulk_load: the giant \
+             transaction of this run is not in the server's event list",
+            from
+        )
+    })
 }
 
 /// A GTID set text as each flavor writes it — `uuid:1-5,uuid:7` on the MySQL family,
@@ -18649,10 +18754,15 @@ async fn a_stop_inside_a_transaction_saves_the_settled_pair() {
         "the cursor does not stand at the position its row records: cursor {left:?}, row \
          {row_file}:{row_pos}"
     );
+    // The helper only ever returns an attempt whose mock never saw key 42 (a run that delivered it had
+    // read the group's commit event and is a miss, retried bigger). The claim is kept here as what a
+    // landed attempt MEANS: the watched row rode inside the giant transaction, and the run the shutdown
+    // broke inside that group delivered nothing of it.
     assert!(
         !fired_at_stop.iter().any(|k| k == "42"),
-        "key 42 fired although its transaction had not committed while run B was up: \
-         {fired_at_stop:?} — the watched row was meant to ride inside the giant transaction"
+        "key 42 of the giant transaction reached the mock although the attempt landed the save inside \
+         the group: {fired_at_stop:?} — the row says the run stood inside the group and the mock says \
+         it read it through"
     );
     // Run A's set stands inside the saved one: the save only ever grows the attestation.
     assert!(
@@ -18783,16 +18893,9 @@ async fn the_saved_pair_never_attests_past_its_position() {
         s.started_at,
         until
     );
-    // The giant transaction specifically — THIS run's. The neighbouring stop test has a `bulk_load`
-    // of its own, in its own schema, running at the same moment on the same server: to this run that
-    // group is an ordinary foreign transaction it consumed and legitimately attested, and a scan that
-    // cannot name the schema reads it as this run's own half-read giant.
-    fn maps_this_run_bulk_load(t: &BinTxn, schema: &str) -> bool {
-        t.tables
-            .iter()
-            .any(|tb| bare_table(tb) == "bulk_load" && table_schema(tb) == schema)
-    }
-    let giant = txns.iter().any(|t| maps_this_run_bulk_load(t, &db.schema));
+    // The giant transaction specifically — THIS run's: see [`maps_bulk_load`], which is why the scan
+    // keeps the schema of every mapped table.
+    let giant = txns.iter().any(|t| maps_bulk_load(t, &db.schema));
     if !giant {
         let seen: Vec<(&str, &[String])> = txns
             .iter()
@@ -18818,7 +18921,7 @@ async fn the_saved_pair_never_attests_past_its_position() {
     assert!(
         !txns
             .iter()
-            .any(|t| maps_this_run_bulk_load(t, &db.schema) && gtid_set_has(&set, &t.gtid)),
+            .any(|t| maps_bulk_load(t, &db.schema) && gtid_set_has(&set, &t.gtid)),
         "the saved set attests the giant transaction the stop left half-read: {:?}",
         set
     );
