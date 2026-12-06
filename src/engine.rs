@@ -833,16 +833,15 @@ enum Route {
 /// stream loop still owes a [`Item::TableMap`] its route lookup — the async half of the TABLE_MAP
 /// arm ([`Engine::on_table_map`]).
 ///
-/// The split exists because of one rustc rule: an `async fn`'s future captures its parameters
-/// and holds them across EVERY await of the body, so handing `&BinlogReader` into an async call
-/// makes `&reader` — and with it the whole run loop's future — not `Send` while the reader is
-/// not `Sync` (the copy's `Tracker` image-map memo is a `RefCell`, lazyview #353; upstream #492
-/// restores the bound). lazywf spawns `engine::run` on the multithreaded runtime (tests/common),
-/// where lazyview's own engine keeps its stream on the main task. So the loop takes everything it
-/// needs of the reader synchronously — here the TABLE_MAP's two facts — and the async half runs
-/// without the reader in hand. The glue stays harmless after #492: prefetching two numbers the
-/// event already holds costs nothing on the cold path, and `on_item` being synchronous is a
-/// property, not a workaround.
+/// The split was born of one rustc rule: an `async fn`'s future captures its parameters and holds
+/// them across EVERY await of the body, so handing `&BinlogReader` into an async call made the run
+/// loop's future not `Send` while the reader was not `Sync` (the copy's `Tracker` image-map memo
+/// was a `RefCell`, lazyview #353). lazyview #492 (#497) put that memo back to a plain field, so
+/// the copy now pins `Send + Sync` at compile time (`src/binlog/stream.rs`) and the loop COULD
+/// hold the reader across an await. The shape stays as a property, not as a workaround: applying
+/// one event runs with no await at all, so none of the hot path enters the loop's future, and the
+/// one async step an item can need — the TABLE_MAP's route — is handed the two facts it reads,
+/// never the reader. Prefetching numbers the event already holds costs nothing on that cold path.
 enum OnItem {
     Done,
     /// The TABLE_MAP's async half: route this table and insert the answer into `table_ids`.
@@ -2142,9 +2141,11 @@ pub async fn run(
         service_name: "lazy-wire-fire",
         service_version: env!("CARGO_PKG_VERSION"),
         // lazywf's own namespace (lazyview #466): the instrumentation scope of every span the copy
-        // opens and the prefix of its name, so a run exports `lazy-wire-fire.binlog.read_batch`
-        // and not a span named after the project the code was copied from. The `lazyview.*`
-        // attribute keys are the shared half of the vocabulary and stay as they are.
+        // opens, the prefix of its name, and since #504 the prefix of every attribute key the
+        // conventions do not own — so a run exports `lazy-wire-fire.binlog.read_batch` carrying
+        // `lazy-wire-fire.source.position`, and `db.system.name` for the source's product, whose
+        // name the conventions own. `Attr::key_for` decides all of it from this one string, so
+        // nothing a run emits is named after the project the code was copied from.
         scope: "lazy-wire-fire",
         source: (!e.identity.is_empty()).then_some(e.identity.as_str()),
     });

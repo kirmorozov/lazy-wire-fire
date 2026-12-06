@@ -1,5 +1,14 @@
-//! Hashable, owned SQL values used as de-duplication keys and as query parameters.
+//! Hashable, owned SQL values used as de-duplication keys and as query parameters, and the one
+//! row shape the de-duplication core reads ([`RowImage`]).
+//!
+//! This module is where a source's value representation becomes lazyview's: a MySQL-family
+//! binlog value through [`Datum::from_binlog`], and a PostgreSQL pgoutput value through
+//! `Datum::from_pg_text` (S2h, `pgsrc-pgdatum`). Both sit here, beside [`RowImage`], so no second
+//! codec and no second row shape grows anywhere else.
 
+use std::mem::size_of;
+
+use mysql_async::binlog::row::BinlogRow;
 use mysql_async::binlog::value::BinlogValue;
 use mysql_async::Value;
 
@@ -191,6 +200,103 @@ fn serde_json_text(j: &mysql_async::binlog::jsonb::Value<'_>) -> Option<String> 
     Some(v.to_string())
 }
 
+/// One row's columns as a replication event's image carries them: the row shape the de-duplication
+/// core reads (S1b, `pgsrc-neutrow`).
+///
+/// The core is written against this and never against a source's own row type: a MySQL-family
+/// reader hands it [`RowImage::Binlog`], and a PostgreSQL reader will hand it the columns of a
+/// pgoutput `Tuple` message as a second variant, arriving with S2h (`pgsrc-pgdatum`) beside
+/// `Datum::from_pg_text`. Every read the core makes of a row is one of the methods below, so a new
+/// source family answers the same handful of questions and no shape in `src/dedup/` changes. Each
+/// method matches on the variant rather than hiding it behind a trait: adding a variant makes the
+/// compiler name every place the new family must answer.
+///
+/// Cost: a variant that borrows one row carries no tag and no payload, so `RowImage` and
+/// `Option<RowImage>` keep the layout and the calling convention of the `&BinlogRow` and
+/// `Option<&BinlogRow>` the core took before (the compile-time check below pins it, and
+/// `alloc_measure::a_row_image_reads_a_binlog_row_at_the_same_cost` the work per row). Each method
+/// is the call the core made before: `BinlogRow::as_ref` on the row's own slots, and
+/// [`Datum::from_binlog`] on what it finds there, with no decode and no allocation of its own.
+#[derive(Clone, Copy)]
+pub enum RowImage<'a> {
+    /// A MySQL-family binlog image, borrowed from the reader's row event.
+    Binlog(&'a BinlogRow),
+}
+
+/// `BinlogRow` is not itself `Debug`, so an image prints its family and its width: enough to name
+/// the row in a failed assert, without printing every value in it.
+impl std::fmt::Debug for RowImage<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Binlog(r) => f.debug_tuple("Binlog").field(&r.len()).finish(),
+        }
+    }
+}
+
+/// A row image is the row it borrows: one variant needs no tag, so the neutral shape costs the
+/// core nothing at the call boundary (S1b: neutral *and* free, not neutral *instead of* free).
+const _: () = {
+    assert!(size_of::<RowImage<'static>>() == size_of::<&'static BinlogRow>());
+    assert!(size_of::<Option<RowImage<'static>>>() == size_of::<Option<&'static BinlogRow>>());
+};
+
+impl RowImage<'_> {
+    /// The columns the image carries. A row event that omits trailing columns carries a shorter
+    /// image than the table has columns (see `crate::cascade::provable_omission`).
+    pub fn len(self) -> usize {
+        match self {
+            Self::Binlog(r) => r.len(),
+        }
+    }
+
+    /// Whether the image carries no columns at all (the companion of [`Self::len`]).
+    pub fn is_empty(self) -> bool {
+        self.len() == 0
+    }
+
+    /// Whether the image holds a value of column `c`: the column is inside the image and its cell
+    /// was written. A column past its end and a cell the event left out both answer `false`, which
+    /// is what [`Self::datum`] reads as SQL NULL.
+    pub fn present_at(self, c: usize) -> bool {
+        match self {
+            Self::Binlog(r) => r.as_ref(c).is_some(),
+        }
+    }
+
+    /// Whether column `c` is a partial in-place update (MySQL's `PARTIAL_JSON`): the event carries
+    /// a diff to apply to the stored value rather than the new value, so the column cannot be read
+    /// and any compare of it says changed. No source that sends whole columns has such a cell.
+    pub fn partial_at(self, c: usize) -> bool {
+        match self {
+            Self::Binlog(r) => matches!(r.as_ref(c), Some(BinlogValue::JsonDiff(_))),
+        }
+    }
+
+    /// Whether column `c` can be read: [`Self::present_at`] and not [`Self::partial_at`]. The
+    /// question `crate::cascade` asks before it keeps or replays a column's value.
+    pub fn readable_at(self, c: usize) -> bool {
+        self.present_at(c) && !self.partial_at(c)
+    }
+
+    /// Whether `self` and `other` hold the same value of column `c`, compared where the values
+    /// stand: no decode and no allocation. Two images of different source families never compare
+    /// equal, which reads as changed — the conservative side: one id too many, never one too few.
+    pub fn same_at(self, other: Self, c: usize) -> bool {
+        match (self, other) {
+            (Self::Binlog(a), Self::Binlog(b)) => a.as_ref(c) == b.as_ref(c),
+        }
+    }
+
+    /// Column `c` as the [`Datum`] the core keys and binds it by, decoded as `col` declares it. A
+    /// column past the image, an unwritten cell and a partial update all give `Datum::Null`,
+    /// exactly as [`Datum::from_binlog`] does for the same three (`row_image_datum_matches_from_binlog`).
+    pub fn datum(self, c: usize, col: &Column) -> Datum {
+        match self {
+            Self::Binlog(r) => Datum::from_binlog(r.as_ref(c), col),
+        }
+    }
+}
+
 pub fn key_has_null(k: &[Datum]) -> bool {
     k.iter().any(Datum::is_null)
 }
@@ -244,14 +350,14 @@ mod tests {
         assert_eq!(d, Datum::UInt(u64::MAX));
     }
 
-    /// Every binlog value of every column kind survives `from_binlog` -> `to_binlog` ->
-    /// `from_binlog` unchanged (the cascade map replays kept datums as row images).
-    #[test]
-    fn binlog_values_round_trip() {
+    /// One column of every kind [`Datum::from_binlog`] decodes by, with the binlog values of it a
+    /// row event carries. The shared fixture of [`binlog_values_round_trip`] and
+    /// [`row_image_datum_matches_from_binlog`], so the second cannot drift from the first.
+    fn kind_cases() -> Vec<(Column, Vec<Value>)> {
         let col = |dt: &str, ct: &str, octets: Option<u64>| {
             Column::new("c", dt, ct, None, None, octets, false)
         };
-        let cases: Vec<(Column, Vec<Value>)> = vec![
+        vec![
             (
                 col("int", "int", None),
                 vec![Value::Int(-7), Value::Int(0), Value::NULL],
@@ -314,12 +420,173 @@ mod tests {
                 col("decimal", "decimal(10,2)", None),
                 vec![Value::Bytes(b"-12.50".to_vec())],
             ),
-        ];
-        for (c, values) in cases {
+        ]
+    }
+
+    /// Every binlog value of every column kind survives `from_binlog` -> `to_binlog` ->
+    /// `from_binlog` unchanged (the cascade map replays kept datums as row images).
+    #[test]
+    fn binlog_values_round_trip() {
+        for (c, values) in kind_cases() {
             for v in values {
                 let d = Datum::from_binlog(Some(&bv(v.clone())), &c);
                 let back = Datum::from_binlog(Some(&bv(d.to_binlog(&c))), &c);
                 assert_eq!(back, d, "{} {v:?}", c.data_type);
+            }
+        }
+    }
+
+    /// A binlog image of `vals`, one value per column it carries (an image that omits a column is
+    /// short: the values it does hold stand in table order from slot 0). Only the length of the
+    /// column list matters here — `as_ref` reads the values by position.
+    fn image(vals: Vec<Option<BinlogValue<'static>>>) -> BinlogRow {
+        use mysql_async::consts::ColumnType;
+        let columns: Vec<mysql_async::Column> = (0..vals.len())
+            .map(|_| mysql_async::Column::new(ColumnType::MYSQL_TYPE_NULL))
+            .collect();
+        BinlogRow::new(vals, std::sync::Arc::from(columns))
+    }
+
+    /// A partial JSON update: the event carries a diff, not the new value.
+    fn diff() -> BinlogValue<'static> {
+        BinlogValue::JsonDiff(Vec::new())
+    }
+
+    /// The neutral row image answers the four questions the core asks of it exactly as the binlog
+    /// row behind it does: how wide the image is, whether it holds a column, and how a column of
+    /// each shape of absence reads. Nothing here is a rule the core invents about binlog rows:
+    /// each assert names a fact of the row event, and [`row_image_datum_matches_from_binlog`]
+    /// ties the answers to the decoder's own.
+    #[test]
+    fn row_image_len_and_nulls() {
+        let col = Column::simple("c", "int");
+        // Three columns: a value, an SQL NULL, and a partial JSON update.
+        let raw = image(vec![
+            Some(BinlogValue::Value(Value::Int(7))),
+            Some(BinlogValue::Value(Value::NULL)),
+            Some(diff()),
+        ]);
+        let r = RowImage::Binlog(&raw);
+        assert_eq!(r.len(), 3, "the image is as wide as the event wrote");
+        assert!(!r.is_empty());
+        assert!(
+            r.present_at(0) && r.present_at(1) && r.present_at(2),
+            "every column of the image is present, whatever its value"
+        );
+        // An SQL NULL is a present column whose value is NULL — not a missing one.
+        assert_eq!(r.datum(0, &col), Datum::Int(7));
+        assert_eq!(r.datum(1, &col), Datum::Null);
+        assert!(r.datum(1, &col).is_null());
+        // A partial update is present but holds no value to read: it is never readable, and the
+        // core's compare of it says changed even against an identical cell — the rule of
+        // `crate::dedup::consumer::changed` ("not the same value, or a diff"), which is why
+        // `same_at` and `partial_at` are two questions and not one.
+        assert!(r.present_at(2) && r.partial_at(2));
+        assert!(!r.readable_at(2));
+        assert_eq!(r.datum(2, &col), Datum::Null);
+        assert!(r.same_at(r, 2), "two identical cells do compare equal");
+        assert!(
+            crate::dedup::consumer::changed(r, r, &[false, false, true]),
+            "…and yet a diff is a change: the core never treats a partial JSON update as an \
+             unchanged column"
+        );
+        assert!(
+            !crate::dedup::consumer::changed(r, r, &[true, true, false]),
+            "and only through that column: the two values beside it are unchanged"
+        );
+        assert!(r.same_at(r, 0) && r.same_at(r, 1), "a value is itself");
+
+        // The three shapes of absence — an unwritten cell, a column past the image's end, and an
+        // image of no columns at all — read the same way: not present, not partial, not readable,
+        // and `Datum::Null` as a key, the way `Datum::from_binlog(None, _)` answers.
+        let holes = image(vec![None, Some(BinlogValue::Value(Value::Int(1)))]);
+        let h = RowImage::Binlog(&holes);
+        assert_eq!(h.len(), 2);
+        assert!(!h.present_at(0) && !h.partial_at(0) && !h.readable_at(0));
+        assert_eq!(h.datum(0, &col), Datum::Null);
+        assert!(
+            h.present_at(1) && h.readable_at(1),
+            "the next column is intact"
+        );
+        for c in [2, 3, 64] {
+            assert!(
+                !h.present_at(c) && !h.readable_at(c) && h.datum(c, &col).is_null(),
+                "column {c} is past the end of a two-column image"
+            );
+        }
+        // A short image is compared column by column, not by width: a column one side does not
+        // carry differs from a column the other does, and two columns neither carries agree.
+        let short = image(vec![Some(BinlogValue::Value(Value::Int(1)))]);
+        let s = RowImage::Binlog(&short);
+        assert!(!s.same_at(h, 0), "absent on one side is a change");
+        assert!(!s.same_at(h, 1), "the other way round too");
+        assert!(
+            s.same_at(s, 1),
+            "a column past both images is the same in both"
+        );
+        let none = image(Vec::new());
+        let n = RowImage::Binlog(&none);
+        assert_eq!(n.len(), 0);
+        assert!(n.is_empty());
+        assert!(!n.present_at(0) && !n.readable_at(0) && n.same_at(n, 0));
+        assert_eq!(n.datum(0, &col), Datum::Null);
+    }
+
+    /// The neutral image is not a second codec: for every column of a row, and for every kind
+    /// [`Datum::from_binlog`] decodes, [`RowImage::datum`] returns exactly what
+    /// `Datum::from_binlog` returns for the value the row holds at that position — including the
+    /// three shapes of absence, which both read as SQL NULL.
+    #[test]
+    fn row_image_datum_matches_from_binlog() {
+        // One row, one column of each of several kinds, read by position the way the core reads it.
+        let cols: Vec<Column> = vec![
+            Column::simple("id", "int"),
+            Column::new("u", "bigint", "bigint unsigned", None, None, None, false),
+            Column::simple("s", "varchar"),
+            Column::new("b", "binary", "binary(4)", None, None, Some(4), false),
+            Column::new("f", "bit", "bit(12)", None, None, None, false),
+            Column::new("e", "enum", "enum('a','b','c')", None, None, None, false),
+            Column::simple("t", "timestamp"),
+            Column::simple("n", "int"),
+        ];
+        let raw = image(vec![
+            Some(BinlogValue::Value(Value::Int(-7))),
+            Some(BinlogValue::Value(Value::Int(-1))),
+            Some(BinlogValue::Value(Value::Bytes(b"a b".to_vec()))),
+            Some(BinlogValue::Value(Value::Bytes(vec![1, 2]))),
+            Some(BinlogValue::Value(Value::Bytes(vec![0x0a, 0xbc]))),
+            Some(BinlogValue::Value(Value::Int(2))),
+            Some(BinlogValue::Value(Value::Int(1_700_000_000))),
+            Some(diff()),
+        ]);
+        let r = RowImage::Binlog(&raw);
+        assert_eq!(r.len(), cols.len());
+        for (c, col) in cols.iter().enumerate() {
+            assert_eq!(
+                r.datum(c, col),
+                Datum::from_binlog(raw.as_ref(c), col),
+                "column {c} ({}) must decode through the image exactly as through the row",
+                col.data_type,
+            );
+        }
+        // The absent column past the end, and every kind the decoder dispatches on, one value at
+        // a time: the same equality, on the shared fixture of `binlog_values_round_trip`.
+        let tail = Column::simple("x", "int");
+        assert_eq!(
+            r.datum(cols.len(), &tail),
+            Datum::from_binlog(raw.as_ref(cols.len()), &tail),
+            "a column past the image's end is the same answer both ways"
+        );
+        for (col, values) in kind_cases() {
+            for v in values {
+                let one = image(vec![Some(BinlogValue::Value(v.clone()))]);
+                let i = RowImage::Binlog(&one);
+                assert_eq!(
+                    i.datum(0, &col),
+                    Datum::from_binlog(one.as_ref(0), &col),
+                    "{} {v:?}",
+                    col.data_type,
+                );
             }
         }
     }

@@ -1,6 +1,7 @@
 //! The consumer of the dedup core (keymap §4): per source table, every occurrence of that table in
-//! every target's plans, compiled from the plans' access paths. Copy set: std, mysql_async's row types,
-//! `crate::{access, analyze, catalog, datum, intset}` and `super::*` only.
+//! every target's plans, compiled from the plans' access paths. Copy set: std,
+//! `crate::{access, analyze, catalog, cascade, datum, intset}` and `super::*` only — it reads a row
+//! through `datum::RowImage`, never through a source's own row type (S1b).
 //!
 //! Per row change and occurrence, in order: the read columns (an UPDATE that changes none of them is
 //! skipped), the constant filters per image (`ConstFilter::passes`; a side failing them is not the
@@ -16,31 +17,25 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use mysql_async::binlog::row::BinlogRow;
-use mysql_async::binlog::value::BinlogValue;
-
 use crate::access::{AccessPlan, Path, Route, Via};
 use crate::analyze::{CascadeRoute, ConstFilter, ViewPlan};
 use crate::cascade;
 use crate::catalog::{FkAction, TableInfo, TableRef};
-use crate::datum::{Datum, Key as Tuple};
+use crate::datum::{Datum, Key as Tuple, RowImage};
 use crate::intset;
 
 use super::hop::{HopPlan, Hops};
 use super::key::{HopId, Item, Key, Op, SpaceId, Spaces};
 
-/// The value of column `c` of `row` (`None`: not in the image).
-pub fn value_at(row: &BinlogRow, c: usize) -> Option<&BinlogValue<'_>> {
-    row.as_ref(c)
-}
-
 /// Whether an UPDATE from `before` to `after` changes a column of `mask` (a partial JSON update
-/// counts as a change). Moved from `accumulate` (same body).
-pub fn changed(before: &BinlogRow, after: &BinlogRow, mask: &[bool]) -> bool {
-    mask.iter().enumerate().any(|(c, &m)| {
-        m && (value_at(before, c) != value_at(after, c)
-            || matches!(value_at(after, c), Some(BinlogValue::JsonDiff(_))))
-    })
+/// counts as a change). Moved from `accumulate` (same body); since S1b it asks [`RowImage`] the two
+/// questions that body asks: is the column not the same value in the two images (`same_at`, the
+/// values compared where they stand — no decode, no allocation), or is it a diff with no value in
+/// it (`partial_at`).
+pub fn changed(before: RowImage, after: RowImage, mask: &[bool]) -> bool {
+    mask.iter()
+        .enumerate()
+        .any(|(c, &m)| m && (!before.same_at(after, c) || after.partial_at(c)))
 }
 
 /// Where the consumer puts what it derives: the core's buffers or its staging (src/dedup/mod.rs),
@@ -414,8 +409,8 @@ impl Consumer {
     pub fn row<U, S: Sink<U>>(
         &self,
         s: &Source,
-        before: Option<&BinlogRow>,
-        after: Option<&BinlogRow>,
+        before: Option<RowImage<'_>>,
+        after: Option<RowImage<'_>>,
         hops: &mut Hops,
         sink: &mut S,
     ) {
@@ -430,8 +425,8 @@ impl Consumer {
                 }
             }
             // A side failing the occurrence's constant filters is not its row.
-            let b = before.filter(|r| ConstFilter::passes(&o.filters, r, &o.table));
-            let a = after.filter(|r| ConstFilter::passes(&o.filters, r, &o.table));
+            let b = before.filter(|r| ConstFilter::passes(&o.filters, *r, &o.table));
+            let a = after.filter(|r| ConstFilter::passes(&o.filters, *r, &o.table));
             if b.is_none() && a.is_none() {
                 sink.row(o.target, true);
                 continue;
@@ -479,8 +474,8 @@ impl Consumer {
         &self,
         t: usize,
         table: &TableRef,
-        before: Option<&BinlogRow>,
-        after: Option<&BinlogRow>,
+        before: Option<RowImage<'_>>,
+        after: Option<RowImage<'_>>,
         hops: &mut Hops,
         sink: &mut S,
     ) {
@@ -498,8 +493,8 @@ impl Consumer {
                     continue;
                 }
             }
-            let b = before.filter(|r| ConstFilter::passes(&o.filters, r, &o.table));
-            let a = after.filter(|r| ConstFilter::passes(&o.filters, r, &o.table));
+            let b = before.filter(|r| ConstFilter::passes(&o.filters, *r, &o.table));
+            let a = after.filter(|r| ConstFilter::passes(&o.filters, *r, &o.table));
             if b.is_none() && a.is_none() {
                 sink.row(t, true);
                 continue;
@@ -575,8 +570,8 @@ fn ids<U, S: Sink<U>>(
     space: SpaceId,
     cols: &[usize],
     cascaded: bool,
-    before: Option<&BinlogRow>,
-    after: Option<&BinlogRow>,
+    before: Option<RowImage<'_>>,
+    after: Option<RowImage<'_>>,
     sink: &mut S,
 ) {
     let t = o.target;
@@ -592,7 +587,7 @@ fn ids<U, S: Sink<U>>(
     };
     if let &[c] = cols {
         // One id column: the Datums decide, an integer never builds a tuple.
-        let datum = |r: &BinlogRow| Datum::from_binlog(value_at(r, c), &o.table.columns[c]);
+        let datum = |r: RowImage<'_>| r.datum(c, &o.table.columns[c]);
         let new = after.map(datum);
         let old = before.map(datum).filter(|d| new.as_ref() != Some(d));
         let same = before.is_some() && old.is_none();
@@ -637,8 +632,8 @@ fn send<U, S: Sink<U>>(t: usize, s: SpaceId, k: Tuple, op: Op, cascaded: bool, s
 fn cascade<U, S: Sink<U>>(
     cons: &Consumer,
     cas: &Cas,
-    before: Option<&BinlogRow>,
-    after: Option<&BinlogRow>,
+    before: Option<RowImage<'_>>,
+    after: Option<RowImage<'_>>,
     hops: &mut Hops,
     sink: &mut S,
 ) {
@@ -647,11 +642,7 @@ fn cascade<U, S: Sink<U>>(
     let action = match after {
         None => c.on_delete,
         Some(a) => {
-            if !c
-                .parent_cols
-                .iter()
-                .any(|&p| value_at(b, p) != value_at(a, p))
-            {
+            if !c.parent_cols.iter().any(|&p| !b.same_at(a, p)) {
                 return;
             }
             c.on_update
@@ -663,13 +654,10 @@ fn cascade<U, S: Sink<U>>(
     // A key no alias of the child pins: none of its child rows is read, before or after (the
     // new key of a CASCADE update, or NULL). A short image or an absent value may reach it.
     if let Some((pc, values)) = &c.reach {
-        let reaches = |r: &BinlogRow| {
+        let reaches = |r: RowImage<'_>| {
             r.len() != c.parent.columns.len()
-                || value_at(r, *pc).is_none()
-                || values.contains(&Datum::from_binlog(
-                    value_at(r, *pc),
-                    &c.parent.columns[*pc],
-                ))
+                || !r.present_at(*pc)
+                || values.contains(&r.datum(*pc, &c.parent.columns[*pc]))
         };
         let moved = after.filter(|_| action == FkAction::Cascade);
         if !reaches(b) && !moved.is_some_and(reaches) {
@@ -690,10 +678,10 @@ fn cascade<U, S: Sink<U>>(
     let Some(pcols) = &c.unit_from_parent else {
         return;
     };
-    let unit = |row: &BinlogRow| -> Tuple {
+    let unit = |row: RowImage<'_>| -> Tuple {
         pcols
             .iter()
-            .map(|&p| Datum::from_binlog(value_at(row, p), &c.parent.columns[p]))
+            .map(|&p| row.datum(p, &c.parent.columns[p]))
             .collect()
     };
     let nulls = || pcols.iter().map(|_| Datum::Null).collect();
@@ -722,20 +710,20 @@ fn derived<U, S: Sink<U>>(
     cas: &Cas,
     c: &CascadeRoute,
     action: FkAction,
-    b: &BinlogRow,
-    after: Option<&BinlogRow>,
+    b: RowImage<'_>,
+    after: Option<RowImage<'_>>,
     sink: &mut S,
 ) {
-    let full = |r: &BinlogRow| r.len() == c.parent.columns.len();
+    let full = |r: RowImage<'_>| r.len() == c.parent.columns.len();
     // The children's FK after the change: the new key (CASCADE update) or NULL (SET NULL).
     let new_key = after.filter(|_| action == FkAction::Cascade);
     if !full(b) || new_key.is_some_and(|a| !full(a)) {
         sink.note(cas.target, Note::ShortParentImage);
         return;
     }
-    let datum = |r: &BinlogRow, p: usize| Datum::from_binlog(value_at(r, p), &c.parent.columns[p]);
+    let datum = |r: RowImage<'_>, p: usize| r.datum(p, &c.parent.columns[p]);
     for pin in &c.pinned {
-        let pinned = |r: &BinlogRow| {
+        let pinned = |r: RowImage<'_>| {
             let v = datum(r, pin.parent_col);
             pin.values
                 .iter()
@@ -764,7 +752,7 @@ fn derived<U, S: Sink<U>>(
         }
     }
     for (set, pcols) in &c.partial_from_parent {
-        let key = |r: &BinlogRow| -> Tuple { pcols.iter().map(|&p| datum(r, p)).collect() };
+        let key = |r: RowImage<'_>| -> Tuple { pcols.iter().map(|&p| datum(r, p)).collect() };
         let new = match new_key {
             Some(a) => Some(key(a)),
             None if action == FkAction::SetNull => {
@@ -784,17 +772,18 @@ fn derived<U, S: Sink<U>>(
 /// what makes the caller hold the position until [`Consumer::install`]. No id.
 fn feed_map<U, S: Sink<U>>(
     m: &MapChild,
-    before: Option<&BinlogRow>,
-    after: Option<&BinlogRow>,
+    before: Option<RowImage<'_>>,
+    after: Option<RowImage<'_>>,
     sink: &mut S,
 ) {
     let c = &m.plan.cascades[m.ci];
     let Some(map) = &c.map else { return };
     if let (Some(b), Some(a)) = (before, after) {
-        if !map.cols.iter().any(|&k| {
-            value_at(b, k) != value_at(a, k)
-                || matches!(value_at(a, k), Some(BinlogValue::JsonDiff(_)))
-        }) {
+        if !map
+            .cols
+            .iter()
+            .any(|&k| !b.same_at(a, k) || a.partial_at(k))
+        {
             return;
         }
     }
@@ -822,21 +811,21 @@ fn feed_mapped_cascade<U, S: Sink<U>>(
     cons: &Consumer,
     cas: &Cas,
     action: FkAction,
-    b: &BinlogRow,
-    after: Option<&BinlogRow>,
+    b: RowImage<'_>,
+    after: Option<RowImage<'_>>,
     hops: &mut Hops,
     sink: &mut S,
 ) {
     let c = &cas.plan.cascades[cas.ci];
-    let full = |r: &BinlogRow| r.len() == c.parent.columns.len();
+    let full = |r: RowImage<'_>| r.len() == c.parent.columns.len();
     if !full(b) || after.is_some_and(|a| !full(a)) {
         sink.note(cas.target, Note::ShortParentImage);
         return;
     }
-    let key = |r: &BinlogRow| -> Tuple {
+    let key = |r: RowImage<'_>| -> Tuple {
         c.parent_cols
             .iter()
-            .map(|&p| Datum::from_binlog(value_at(r, p), &c.parent.columns[p]))
+            .map(|&p| r.datum(p, &c.parent.columns[p]))
             .collect()
     };
     // The children's FK after the change: the new key (a CASCADE update), NULLs (SET NULL), or
@@ -886,8 +875,8 @@ fn expand<U, S: Sink<U>>(
         cons.replay(
             cas.target,
             &c.child,
-            Some(&before),
-            after.as_ref(),
+            Some(RowImage::Binlog(&before)),
+            after.as_ref().map(RowImage::Binlog),
             hops,
             sink,
         );
@@ -895,9 +884,9 @@ fn expand<U, S: Sink<U>>(
 }
 
 /// Columns `cols` of `r` as a key, the way `o`'s table declares them.
-fn project(o: &Occ, r: &BinlogRow, cols: &[usize]) -> Tuple {
+fn project(o: &Occ, r: RowImage<'_>, cols: &[usize]) -> Tuple {
     cols.iter()
-        .map(|&c| Datum::from_binlog(value_at(r, c), &o.table.columns[c]))
+        .map(|&c| r.datum(c, &o.table.columns[c]))
         .collect()
 }
 
@@ -908,8 +897,8 @@ fn hop_ids<U, S: Sink<U>>(
     o: &Occ,
     h: HopId,
     cascaded: bool,
-    before: Option<&BinlogRow>,
-    after: Option<&BinlogRow>,
+    before: Option<RowImage<'_>>,
+    after: Option<RowImage<'_>>,
     hops: &mut Hops,
     sink: &mut S,
 ) {
@@ -917,7 +906,7 @@ fn hop_ids<U, S: Sink<U>>(
     let (t, space) = (o.target, p.space);
     // cost: the link columns are read where they sit (the hop's plan, borrowed while the shared
     // cache lookups run), so a hop row costs its projections and nothing else.
-    let link = |r: &BinlogRow| project(o, r, &p.link_cols);
+    let link = |r: RowImage<'_>| project(o, r, &p.link_cols);
     let new = after.map(link);
     let old = before.map(link).filter(|l| new.as_ref() != Some(l));
     for l in old.into_iter().chain(new) {

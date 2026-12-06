@@ -375,6 +375,13 @@ impl Catalog {
         self.default_collations.clear();
     }
 
+    /// The table's entry if it is cached: the answer [`Self::get`] gives without a round trip.
+    pub fn cached(&self, schema: &str, name: &str) -> Option<Arc<TableInfo>> {
+        self.tables
+            .get(&(schema.to_string(), name.to_string()))
+            .cloned()
+    }
+
     pub async fn get(
         &mut self,
         conn: &mut Conn,

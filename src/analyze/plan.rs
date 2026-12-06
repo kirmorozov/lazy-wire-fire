@@ -1,5 +1,6 @@
 use super::*;
 use super::{build::*, vocab::*};
+use crate::datum::RowImage;
 
 impl std::fmt::Display for Mode {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -55,8 +56,8 @@ pub struct AliasPlan {
 }
 
 /// A constant filter of an alias (see `const_filters`): a row of its table is that alias's row
-/// in some row of the query only if column `col` holds one of `values`, as decoded from the
-/// binlog (`Datum::from_binlog`).
+/// in some row of the query only if column `col` holds one of `values`, as decoded from the row
+/// image ([`RowImage::datum`], which for a binlog row is `Datum::from_binlog`).
 #[derive(Debug, Clone, PartialEq)]
 pub struct ConstFilter {
     pub col: usize,
@@ -64,21 +65,15 @@ pub struct ConstFilter {
 }
 
 impl ConstFilter {
-    /// Whether `row`, a binlog image of `table`, can be a row of the alias pinned by `filters`:
+    /// Whether `row`, an image of `table`, can be a row of the alias pinned by `filters`:
     /// a few comparisons of decoded integers, no allocation. A row that is not a full image,
     /// or lacks the value, passes.
-    pub fn passes(
-        filters: &[ConstFilter],
-        row: &mysql_async::binlog::row::BinlogRow,
-        table: &TableInfo,
-    ) -> bool {
+    pub fn passes(filters: &[ConstFilter], row: RowImage<'_>, table: &TableInfo) -> bool {
         filters.is_empty()
             || row.len() != table.columns.len()
-            || filters.iter().all(|f| match row.as_ref(f.col) {
-                None => true,
-                v => f
-                    .values
-                    .contains(&Datum::from_binlog(v, &table.columns[f.col])),
+            || filters.iter().all(|f| {
+                !row.present_at(f.col)
+                    || f.values.contains(&row.datum(f.col, &table.columns[f.col]))
             })
     }
 }
@@ -241,8 +236,8 @@ pub struct MapPlan {
 }
 
 impl MapPlan {
-    /// Whether the map keeps `row` (a binlog image of the child).
-    pub fn keeps(&self, row: &mysql_async::binlog::row::BinlogRow, table: &TableInfo) -> bool {
+    /// Whether the map keeps `row` (an image of the child).
+    pub fn keeps(&self, row: RowImage<'_>, table: &TableInfo) -> bool {
         self.filters.is_empty()
             || self
                 .filters
@@ -294,6 +289,8 @@ pub struct ViewPlan {
     pub cascades: Vec<CascadeRoute>,
     /// Column names from `CREATE VIEW v (a, b, ...)`, applied positionally to the materialized
     /// table (the SELECT itself keeps its own aliases so GROUP BY / HAVING resolve as written).
+    /// The list half of `analyze::decls::view_column_names` (#543): the parse check and
+    /// the target's declaration check both answer from the names this renames the layout with.
     pub output_names: Option<Vec<String>>,
     /// Top-N views (single-unit, recomputed with one bounded query per batch): the
     /// `ORDER BY … LIMIT n` that ends their SELECT.

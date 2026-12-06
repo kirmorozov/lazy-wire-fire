@@ -47,6 +47,11 @@ COMMON SETTINGS:
                          binlog reader's — one per read batch and one per source transaction —
                          under this host's own instrumentation scope:
                          lazy-wire-fire.binlog.read_batch and lazy-wire-fire.binlog.transaction.
+                         Their keys follow the same rule (lazyview #504): the OTel conventions'
+                         own name where one exists — the source's product is db.system.name —
+                         and this host's own for the rest: lazy-wire-fire.source.position,
+                         lazy-wire-fire.source.gtid, lazy-wire-fire.events, lazy-wire-fire.rows.
+                         Nothing exported names the project the reader was copied from.
                          A processor the file names is installed as a batch one, so a collector
                          that is slow or down cannot hold up the binlog reader. The Prometheus
                          /metrics endpoint is unchanged.
