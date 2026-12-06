@@ -68,10 +68,10 @@ a server binlog filter
 over a watched schema says its triggers will never fire; a rule with no `reset_steps` that loses its
 position says the changes in between are not covered. A refusal is kept only where **lazywf itself
 could not produce correct output** — where the alternative to refusing is sending the wrong
-document or deleting another row's. All four in force stop a trigger from acting on what lazywf
-cannot get exactly — a value no charset or the binlog lets it read, or a key whose kind a single
-flush cannot bind: each leaves what it cannot use unmarked, is warned about once, and leaves the
-reason as the rule's `last_error`:
+document or deleting another row's. All four in force stop a trigger — a whole rule, where its
+triggers contradict each other — from acting on what lazywf cannot get exactly: a value no
+charset or the binlog lets it read, or a key whose kind a single flush cannot bind. Each leaves
+what it cannot use unmarked, is said once, and leaves the reason as the rule's `last_error`:
 
 * **a row image that comes up short, for a trigger reading a column of it that the image does not
   carry** (or rendering the whole row, which may name any column): some MariaDB patch lines leave
@@ -96,13 +96,19 @@ reason as the rule's `last_error`:
   keeps, written as hex. The `binary` charset family this list used to name beside it — `BINARY`,
   `VARBINARY`, the `BLOB`s — is no longer refused: such a column now carries its key as the
   UPPERCASE hex text of its bytes, the very text `HEX()` returns, which is what makes its `:keys`
-  bind back through `UNHEX(?)` and match the row it came from (a rule that was refused there before
-  runs now, and the documents it publishes are keyed by that hex text);
-* **a key that mixes the two kinds, or a trigger whose keys are of the other kind from another
-  trigger of the same rule** — one flush binds a rule's whole batch of `:keys` one way, `UNHEX(?)`
-  or plain text, so the half of a mixed batch that does not fit its answer matches no row and its
-  delete can carry another row's key: `refuse_binary_keys` refuses the contradicting trigger when
-  the route is built, and the trigger that keeps marking is always one its own table is right about;
+  bind back through `UNHEX(?)` and match the row it came from, and which is now the column's one
+  text wherever its value reaches a document, a row image or a template (before, only the key was
+  read that way and the value was a lossy UTF-8 decode of the same bytes: a rule that was refused
+  there before runs now, and what it publishes is keyed **and filled** by that hex text);
+* **a key that mixes the two kinds, or a rule whose triggers name keys of both kinds** — one flush
+  binds a rule's whole batch of `:keys` one way, `UNHEX(?)` or plain text, so the half of a mixed
+  batch that does not fit its answer matches no row and its delete can carry another row's key: the
+  mixing inside one trigger is refused where its route is built, while the contradiction between
+  two triggers of one rule is refused where the rule is **loaded** (`key_kind_refusal`) and freezes
+  the rule where it stands, its position held, both sides named on `/status` and in `last_error`;
+  the per-route refusal of the contradicting trigger stays as the backstop for what the load's
+  catalog read could not answer, and there the trigger that keeps marking is always one its own
+  table is right about;
 
 A refusal of that kind is a fix when a release adds one, and is written up as one: what it stops was
 producing output that was wrong. The same goes for an added check that only refuses what could not
