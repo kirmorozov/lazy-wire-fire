@@ -1234,9 +1234,12 @@ fn image_layouts_matrix() {
 fn image_maps_by_layout() {
     use crate::binlog::ImageRead;
     use crate::source::{image_layouts, Skip};
-    let t = Tracker::new(Flavor::MariaDb, &pos("mariadb-bin.000001", 4));
+    let mut t = Tracker::new(Flavor::MariaDb, &pos("mariadb-bin.000001", 4));
     let info = generated_table(&["id", "name", "g", "base", "extra"], &[2], &[3]);
     // The TABLE_MAP count is the full catalog width on every server we measure.
+    //
+    // #492: `mut` because reconciling writes the memo through `&mut self`, which is what keeps
+    // the reader `Sync`; reading it (`image_map`, `image_maps_reconciled`) stays `&self`.
     t.set_image_maps(
         key(),
         &info,
@@ -1334,7 +1337,7 @@ fn image_maps_of_a_catalog_order_image_are_read_by_position() {
 
     // The whole MySQL family: one candidate, the catalog (the engine does not even reconcile
     // there; this is the reader's own answer for such a candidate set).
-    let t = Tracker::new(Flavor::MySql, &pos("mysql-bin.000001", 4));
+    let mut t = Tracker::new(Flavor::MySql, &pos("mysql-bin.000001", 4));
     let info = generated_table(&["id", "name", "g"], &[2], &[]);
     t.set_image_maps(key(), &info, 3, image_layouts(Flavor::MySql, "8.4.0"))
         .expect("reconciles");
@@ -1349,7 +1352,7 @@ fn image_maps_of_a_catalog_order_image_are_read_by_position() {
 
     // The same table on a compacting MariaDB release: the catalog's width reads by positions, the two
     // candidates that leave the VIRTUAL column out are one map, any other width is refused.
-    let t = Tracker::new(Flavor::MariaDb, &pos("mariadb-bin.000001", 4));
+    let mut t = Tracker::new(Flavor::MariaDb, &pos("mariadb-bin.000001", 4));
     let maria = image_layouts(Flavor::MariaDb, "13.0.2-MariaDB");
     t.set_image_maps(key(), &info, 3, maria)
         .expect("reconciles");
@@ -1394,7 +1397,7 @@ fn image_maps_reconcile_once_per_table_shape() {
     use crate::binlog::ImageRead;
     use crate::source::{image_layouts, Skip};
     let maria = image_layouts(Flavor::MariaDb, "13.0.2-MariaDB");
-    let t = Tracker::new(Flavor::MariaDb, &pos("mariadb-bin.000001", 4));
+    let mut t = Tracker::new(Flavor::MariaDb, &pos("mariadb-bin.000001", 4));
     let info = generated_table(&["id", "name", "g", "base", "extra"], &[2], &[3]);
     t.set_image_maps(key(), &info, 5, maria)
         .expect("reconciles");
@@ -1465,7 +1468,7 @@ fn image_maps_reconcile_once_per_table_shape() {
 #[test]
 fn image_maps_of_an_unreconcilable_table_are_poisoned() {
     use crate::binlog::ImageRead;
-    let t = Tracker::new(Flavor::MariaDb, &pos("mariadb-bin.000001", 4));
+    let mut t = Tracker::new(Flavor::MariaDb, &pos("mariadb-bin.000001", 4));
     let info = generated_table(&["id", "name", "g", "base", "extra"], &[2], &[]);
     let e = t
         .set_image_maps(key(), &info, 4, &[crate::source::Skip::None])

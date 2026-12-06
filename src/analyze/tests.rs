@@ -3076,6 +3076,109 @@ fn column_list_for_full_rebuilds() {
     assert_eq!(v.output_names, Some(vec!["a".to_string(), "b".into()]));
 }
 
+/// #543 — the columns a declaration may name have ONE source of truth,
+/// [`super::decls::view_column_names`]: the `CREATE VIEW v (a, b)` column list when the definition
+/// has one, else the SELECT's output names. The materialized table is named by exactly those
+/// (`ViewPlan::output_names` carries the list and `mv::layout_from` renames the probed columns
+/// with it), so a declaration naming a LIST column is a declaration the target can build — the
+/// parse check used to answer from the SELECT's names alone and refused every one of them, while
+/// the target check read the layout, so a column-list view could never get a declared index.
+/// The list width not matching the SELECT is refused by the planner (`view column list has N
+/// names but SELECT returns M columns`, pinned by [`column_list_for_full_rebuilds`]); nothing
+/// here re-checks it.
+#[test]
+fn a_declaration_names_the_view_columns_by_the_lists_names() {
+    // The shared source itself: the list when present — even where the SELECT's own names are
+    // not statically nameable (an expression) — else the SELECT's output names.
+    let with_list =
+        parse_definition("CREATE VIEW v (up, n) AS SELECT id, UPPER(name) FROM regions").unwrap();
+    assert_eq!(
+        super::decls::view_column_names(&with_list.columns, &with_list.query),
+        vec!["up".to_string(), "n".to_string()],
+        "the list is the view's columns, expression or not"
+    );
+    let bare = parse_definition("CREATE VIEW v AS SELECT id, name FROM regions").unwrap();
+    assert_eq!(
+        super::decls::view_column_names(&bare.columns, &bare.query),
+        vec!["id".to_string(), "name".to_string()],
+        "without a list the SELECT's names answer, as they always did"
+    );
+
+    // The bug's own shape: `CREATE VIEW v (a, b) AS SELECT id, name FROM regions` declaring an
+    // index on the LIST names must parse (refused at parse was #543), and one on a SELECT-only
+    // name must be refused — the target table has the list names, not the SELECT's.
+    let d = parse_definition(
+        "CREATE VIEW v (a, b) AS SELECT id, name FROM regions; \
+         CREATE INDEX i_a ON v (a); CREATE INDEX i_b ON v (b)",
+    )
+    .unwrap();
+    assert!(
+        d.refused.is_empty(),
+        "a declaration over the list names must parse; refused: {:?}",
+        d.refused.iter().map(|r| &r.reason).collect::<Vec<_>>()
+    );
+    assert_eq!(d.decls.len(), 2);
+    let d = parse_definition(
+        "CREATE VIEW v (a, b) AS SELECT id, name FROM regions; CREATE INDEX i_id ON v (id)",
+    )
+    .unwrap();
+    assert!(
+        d.decls.is_empty(),
+        "the SELECT-only name is not a column of the view"
+    );
+    assert_eq!(d.refused.len(), 1, "refused once, that statement alone");
+    let why = &d.refused[0].reason;
+    assert!(
+        why.contains("id"),
+        "the refusal must name the column it refuses: {why}"
+    );
+    assert!(
+        why.contains("a") && why.contains("b"),
+        "the refusal must name the columns the view does have: {why}"
+    );
+
+    // The comparison is case-insensitive, like the view's own name resolution.
+    let d = parse_definition(
+        "CREATE VIEW v (a, b) AS SELECT id, name FROM regions; CREATE INDEX i_a ON v (A)",
+    )
+    .unwrap();
+    assert_eq!(
+        d.decls.len(),
+        1,
+        "the list names match case-insensitively: {:?}",
+        d.refused
+    );
+
+    // Without a column list the old acceptance stands (the refusal above cannot be earned by
+    // refusing everything), and with neither list nor statically nameable projection
+    // (`SELECT *`) the check stays silent and the engine's layout check answers, as before.
+    let d = parse_definition(
+        "CREATE VIEW v AS SELECT id, name FROM regions; CREATE INDEX i ON v (name)",
+    )
+    .unwrap();
+    assert!(d.decls.len() == 1 && d.refused.is_empty());
+    let d =
+        parse_definition("CREATE VIEW v AS SELECT * FROM regions; CREATE INDEX i ON v (whatever)")
+            .unwrap();
+    assert!(
+        d.decls.len() == 1 && d.refused.is_empty(),
+        "empty names skip the check"
+    );
+    // …but a list names even a wildcard's columns: the materialized table carries the list.
+    let d = parse_definition(
+        "CREATE VIEW v (a, b) AS SELECT * FROM regions; \
+         CREATE INDEX i_a ON v (a); CREATE INDEX i_id ON v (id)",
+    )
+    .unwrap();
+    assert_eq!(d.decls.len(), 1, "the list name builds");
+    assert_eq!(
+        d.refused.len(),
+        1,
+        "the SELECT's own name does not: {:?}",
+        d.refused
+    );
+}
+
 #[test]
 fn unaliased_expressions_keep_their_source_text() {
     let v = p("CREATE VIEW v AS SELECT id, CONCAT(status,'-',note), CASE WHEN total > 1 THEN 'y' ELSE 'n' END, \

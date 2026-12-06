@@ -34,12 +34,13 @@ mod vocab;
 pub(crate) use self::build::expand_star_over_using;
 pub use self::build::{plan, plan_block};
 pub(crate) use self::columns::virtual_expansion;
-pub use self::decls::{parsed_decls, ColumnDecl, Decl, IndexDecl};
+pub use self::decls::{parsed_decls, IgnoredClause, IndexDecl, PkDecl, RefusedDecl};
 pub(crate) use self::expr::null_propagating;
 use self::parse::tokenize;
 pub use self::parse::{
-    body_hash, decls_hash, definition_hash, definition_name, function_calls, is_create_statement,
-    parse_definition, parse_select, referenced_tables, select_tables, ParsedDef,
+    body_hash, body_hashes, decls_hash, definition_hash, definition_name, function_calls,
+    is_create_statement, parse_definition, parse_select, referenced_tables, same_body,
+    select_tables, ParsedDef,
 };
 pub(crate) use self::plan::int_sql;
 pub use self::plan::{

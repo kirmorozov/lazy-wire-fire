@@ -92,7 +92,7 @@ fn direct_ids_from_both_images() {
     x.c.row(
         &s,
         None,
-        Some(&row(&[Some(1), Some(7), Some(0)])),
+        Some(RowImage::Binlog(&row(&[Some(1), Some(7), Some(0)]))),
         &mut x.hops,
         &mut rec,
     );
@@ -100,8 +100,8 @@ fn direct_ids_from_both_images() {
     // Update to [1, 8, 0]: it keeps its id, so it is marked once.
     x.c.row(
         &s,
-        Some(&row(&[Some(1), Some(7), Some(0)])),
-        Some(&row(&[Some(1), Some(8), Some(0)])),
+        Some(RowImage::Binlog(&row(&[Some(1), Some(7), Some(0)]))),
+        Some(RowImage::Binlog(&row(&[Some(1), Some(8), Some(0)]))),
         &mut x.hops,
         &mut rec,
     );
@@ -112,15 +112,15 @@ fn direct_ids_from_both_images() {
     // Update [1, 8, 0] to [2, 8, 0]: the old id goes, the new one comes.
     x.c.row(
         &s,
-        Some(&row(&[Some(1), Some(8), Some(0)])),
-        Some(&row(&[Some(2), Some(8), Some(0)])),
+        Some(RowImage::Binlog(&row(&[Some(1), Some(8), Some(0)]))),
+        Some(RowImage::Binlog(&row(&[Some(2), Some(8), Some(0)]))),
         &mut x.hops,
         &mut rec,
     );
     // Delete [2, 8, 0].
     x.c.row(
         &s,
-        Some(&row(&[Some(2), Some(8), Some(0)])),
+        Some(RowImage::Binlog(&row(&[Some(2), Some(8), Some(0)]))),
         None,
         &mut x.hops,
         &mut rec,
@@ -146,8 +146,20 @@ fn unread_column_update_marks_nothing() {
     let mut rec = Rec::default();
     x.c.row(
         &s,
-        Some(&row(&[Some(4), Some(99), Some(0), Some(5), Some(1)])),
-        Some(&row(&[Some(4), Some(99), Some(0), Some(5), Some(2)])),
+        Some(RowImage::Binlog(&row(&[
+            Some(4),
+            Some(99),
+            Some(0),
+            Some(5),
+            Some(1),
+        ]))),
+        Some(RowImage::Binlog(&row(&[
+            Some(4),
+            Some(99),
+            Some(0),
+            Some(5),
+            Some(2),
+        ]))),
         &mut x.hops,
         &mut rec,
     );
@@ -166,7 +178,13 @@ fn filters_drop_other_rows_and_rows_leaving_them() {
     x.c.row(
         &s,
         None,
-        Some(&row(&[Some(5), Some(98), Some(0), Some(1), Some(0)])),
+        Some(RowImage::Binlog(&row(&[
+            Some(5),
+            Some(98),
+            Some(0),
+            Some(1),
+            Some(0),
+        ]))),
         &mut x.hops,
         &mut rec,
     );
@@ -175,14 +193,32 @@ fn filters_drop_other_rows_and_rows_leaving_them() {
     // A row leaving them: its id is gone.
     x.c.row(
         &s,
-        Some(&row(&[Some(5), Some(99), Some(0), Some(1), Some(0)])),
-        Some(&row(&[Some(5), Some(98), Some(0), Some(1), Some(0)])),
+        Some(RowImage::Binlog(&row(&[
+            Some(5),
+            Some(99),
+            Some(0),
+            Some(1),
+            Some(0),
+        ]))),
+        Some(RowImage::Binlog(&row(&[
+            Some(5),
+            Some(98),
+            Some(0),
+            Some(1),
+            Some(0),
+        ]))),
         &mut x.hops,
         &mut rec,
     );
     assert_eq!(rec.ints(0, SpaceId::FULL), vec![(5, Op::Delete)]);
     // A short image is not a full image: it passes the filters.
-    x.c.row(&s, None, Some(&row(&[Some(5)])), &mut x.hops, &mut rec);
+    x.c.row(
+        &s,
+        None,
+        Some(RowImage::Binlog(&row(&[Some(5)]))),
+        &mut x.hops,
+        &mut rec,
+    );
     assert_eq!(
         rec.ints(0, SpaceId::FULL),
         vec![(5, Op::Delete), (5, Op::Insert)]
@@ -203,8 +239,20 @@ fn a_row_comes_back_to_the_filters_and_another_leaves_them() {
     // Re-entry: key_id 98 (not the filters' row) becomes key_id 99 (it is).
     x.c.row(
         &s,
-        Some(&row(&[Some(5), Some(98), Some(0), Some(1), Some(0)])),
-        Some(&row(&[Some(5), Some(99), Some(0), Some(1), Some(0)])),
+        Some(RowImage::Binlog(&row(&[
+            Some(5),
+            Some(98),
+            Some(0),
+            Some(1),
+            Some(0),
+        ]))),
+        Some(RowImage::Binlog(&row(&[
+            Some(5),
+            Some(99),
+            Some(0),
+            Some(1),
+            Some(0),
+        ]))),
         &mut x.hops,
         &mut rec,
     );
@@ -217,8 +265,20 @@ fn a_row_comes_back_to_the_filters_and_another_leaves_them() {
     // The reverse: key_id 99 becomes 98, so only the before-image is the row and its id is gone.
     x.c.row(
         &s,
-        Some(&row(&[Some(5), Some(99), Some(0), Some(1), Some(0)])),
-        Some(&row(&[Some(5), Some(98), Some(0), Some(1), Some(0)])),
+        Some(RowImage::Binlog(&row(&[
+            Some(5),
+            Some(99),
+            Some(0),
+            Some(1),
+            Some(0),
+        ]))),
+        Some(RowImage::Binlog(&row(&[
+            Some(5),
+            Some(98),
+            Some(0),
+            Some(1),
+            Some(0),
+        ]))),
         &mut x.hops,
         &mut rec,
     );
@@ -253,7 +313,13 @@ fn partial_ids_go_to_their_space() {
     c.row(
         &s,
         None,
-        Some(&row(&[Some(4), Some(7), Some(0), Some(9), Some(0)])),
+        Some(RowImage::Binlog(&row(&[
+            Some(4),
+            Some(7),
+            Some(0),
+            Some(9),
+            Some(0),
+        ]))),
         &mut hops,
         &mut rec,
     );
@@ -284,15 +350,33 @@ fn a_tuple_id_that_keeps_its_parts_is_marked_once() {
     x.c.row(
         &s,
         None,
-        Some(&row(&[Some(5), Some(99), Some(0), Some(1), Some(0)])),
+        Some(RowImage::Binlog(&row(&[
+            Some(5),
+            Some(99),
+            Some(0),
+            Some(1),
+            Some(0),
+        ]))),
         &mut x.hops,
         &mut rec,
     );
     // Update `val` only: both id columns stay, so the tuple is marked once, as an update.
     x.c.row(
         &s,
-        Some(&row(&[Some(5), Some(99), Some(0), Some(1), Some(0)])),
-        Some(&row(&[Some(5), Some(99), Some(0), Some(2), Some(0)])),
+        Some(RowImage::Binlog(&row(&[
+            Some(5),
+            Some(99),
+            Some(0),
+            Some(1),
+            Some(0),
+        ]))),
+        Some(RowImage::Binlog(&row(&[
+            Some(5),
+            Some(99),
+            Some(0),
+            Some(2),
+            Some(0),
+        ]))),
         &mut x.hops,
         &mut rec,
     );
@@ -306,8 +390,20 @@ fn a_tuple_id_that_keeps_its_parts_is_marked_once() {
     // An update that does move an id column still marks the old tuple gone and the new one in.
     x.c.row(
         &s,
-        Some(&row(&[Some(5), Some(99), Some(0), Some(2), Some(0)])),
-        Some(&row(&[Some(6), Some(99), Some(0), Some(2), Some(0)])),
+        Some(RowImage::Binlog(&row(&[
+            Some(5),
+            Some(99),
+            Some(0),
+            Some(2),
+            Some(0),
+        ]))),
+        Some(RowImage::Binlog(&row(&[
+            Some(6),
+            Some(99),
+            Some(0),
+            Some(2),
+            Some(0),
+        ]))),
         &mut x.hops,
         &mut rec,
     );
@@ -335,7 +431,7 @@ fn composite_ids_are_tuples() {
     x.c.row(
         &s,
         None,
-        Some(&row_typed(&[Cell::Int(3), Cell::Int(4)])),
+        Some(RowImage::Binlog(&row_typed(&[Cell::Int(3), Cell::Int(4)]))),
         &mut x.hops,
         &mut rec,
     );
@@ -347,15 +443,15 @@ fn composite_ids_are_tuples() {
     // Update [3, 4] to [3, 5]: the old tuple goes, the new one comes.
     x.c.row(
         &s,
-        Some(&row_typed(&[Cell::Int(3), Cell::Int(4)])),
-        Some(&row_typed(&[Cell::Int(3), Cell::Int(5)])),
+        Some(RowImage::Binlog(&row_typed(&[Cell::Int(3), Cell::Int(4)]))),
+        Some(RowImage::Binlog(&row_typed(&[Cell::Int(3), Cell::Int(5)]))),
         &mut x.hops,
         &mut rec,
     );
     // Delete [3, 5].
     x.c.row(
         &s,
-        Some(&row_typed(&[Cell::Int(3), Cell::Int(5)])),
+        Some(RowImage::Binlog(&row_typed(&[Cell::Int(3), Cell::Int(5)]))),
         None,
         &mut x.hops,
         &mut rec,
@@ -381,7 +477,10 @@ fn a_string_id_is_a_tuple() {
     x.c.row(
         &s,
         None,
-        Some(&row_typed(&[Cell::Text("abc"), Cell::Int(7)])),
+        Some(RowImage::Binlog(&row_typed(&[
+            Cell::Text("abc"),
+            Cell::Int(7),
+        ]))),
         &mut x.hops,
         &mut rec,
     );
@@ -405,7 +504,10 @@ fn an_unsigned_id_above_i64_max_is_a_tuple() {
     x.c.row(
         &s,
         None,
-        Some(&row_typed(&[Cell::UInt(OVER), Cell::Int(7)])),
+        Some(RowImage::Binlog(&row_typed(&[
+            Cell::UInt(OVER),
+            Cell::Int(7),
+        ]))),
         &mut x.hops,
         &mut rec,
     );
@@ -417,7 +519,7 @@ fn an_unsigned_id_above_i64_max_is_a_tuple() {
     x.c.row(
         &s,
         None,
-        Some(&row_typed(&[Cell::UInt(5), Cell::Int(7)])),
+        Some(RowImage::Binlog(&row_typed(&[Cell::UInt(5), Cell::Int(7)]))),
         &mut x.hops,
         &mut rec,
     );
@@ -439,7 +541,7 @@ fn a_smallint_id_stays_the_int_hook() {
     x.c.row(
         &s,
         None,
-        Some(&row_typed(&[Cell::Int(-3), Cell::Int(7)])),
+        Some(RowImage::Binlog(&row_typed(&[Cell::Int(-3), Cell::Int(7)]))),
         &mut x.hops,
         &mut rec,
     );
@@ -456,7 +558,12 @@ fn shape_mismatch_skips_the_occurrence() {
     x.c.row(
         &s,
         None,
-        Some(&row(&[Some(1), Some(7), Some(0), Some(0)])),
+        Some(RowImage::Binlog(&row(&[
+            Some(1),
+            Some(7),
+            Some(0),
+            Some(0),
+        ]))),
         &mut x.hops,
         &mut rec,
     );
@@ -467,7 +574,7 @@ fn shape_mismatch_skips_the_occurrence() {
     x.c.row(
         &s,
         None,
-        Some(&row(&[Some(1), Some(7), Some(0)])),
+        Some(RowImage::Binlog(&row(&[Some(1), Some(7), Some(0)]))),
         &mut x.hops,
         &mut rec,
     );
@@ -482,8 +589,8 @@ fn closed_targets_get_nothing() {
     rec.closed.push(0);
     x.c.row(
         &s,
-        Some(&row(&[Some(1), Some(7), Some(0)])),
-        Some(&row(&[Some(1), Some(8), Some(0)])),
+        Some(RowImage::Binlog(&row(&[Some(1), Some(7), Some(0)]))),
+        Some(RowImage::Binlog(&row(&[Some(1), Some(8), Some(0)]))),
         &mut x.hops,
         &mut rec,
     );
@@ -500,7 +607,7 @@ fn remove_drops_a_target() {
         x.c.row(
             &s,
             None,
-            Some(&row(&[Some(1), Some(7), Some(0)])),
+            Some(RowImage::Binlog(&row(&[Some(1), Some(7), Some(0)]))),
             &mut x.hops,
             &mut rec,
         );
@@ -527,7 +634,7 @@ fn two_targets_share_a_source_table() {
     x.c.row(
         &s,
         None,
-        Some(&row(&[Some(1), Some(7), Some(0)])),
+        Some(RowImage::Binlog(&row(&[Some(1), Some(7), Some(0)]))),
         &mut x.hops,
         &mut rec,
     );
@@ -545,7 +652,12 @@ fn two_targets_share_a_source_table() {
     x.c.row(
         &s,
         None,
-        Some(&row(&[Some(1), Some(7), Some(0), Some(0)])),
+        Some(RowImage::Binlog(&row(&[
+            Some(1),
+            Some(7),
+            Some(0),
+            Some(0),
+        ]))),
         &mut x.hops,
         &mut rec,
     );
@@ -562,7 +674,7 @@ fn two_targets_share_a_source_table() {
     x.c.row(
         &s,
         None,
-        Some(&row(&[Some(2), Some(7), Some(0)])),
+        Some(RowImage::Binlog(&row(&[Some(2), Some(7), Some(0)]))),
         &mut x.hops,
         &mut rec,
     );
@@ -720,7 +832,13 @@ fn two_partial_sets_keep_their_ids_apart() {
     c.row(
         &s,
         None,
-        Some(&row(&[Some(4), Some(7), Some(0), Some(9), Some(0)])),
+        Some(RowImage::Binlog(&row(&[
+            Some(4),
+            Some(7),
+            Some(0),
+            Some(9),
+            Some(0),
+        ]))),
         &mut hops,
         &mut rec,
     );
@@ -841,7 +959,7 @@ fn hop_hit_marks_cached_ids() {
     x.c.row(
         &s,
         None,
-        Some(&row(&[Some(5), Some(3)])),
+        Some(RowImage::Binlog(&row(&[Some(5), Some(3)]))),
         &mut x.hops,
         &mut rec,
     );
@@ -865,8 +983,8 @@ fn hop_miss_defers_one_item_per_link_value() {
     // Update [5, 3] to [5, 4]: nothing is cached, so each link value defers its own item.
     x.c.row(
         &s,
-        Some(&row(&[Some(5), Some(3)])),
-        Some(&row(&[Some(5), Some(4)])),
+        Some(RowImage::Binlog(&row(&[Some(5), Some(3)]))),
+        Some(RowImage::Binlog(&row(&[Some(5), Some(4)]))),
         &mut x.hops,
         &mut rec,
     );
@@ -906,7 +1024,7 @@ fn delete_through_a_hop_uses_the_before_image() {
     // Delete [5, 3]: the before-image is the only one that gives the link value.
     x.c.row(
         &s,
-        Some(&row(&[Some(5), Some(3)])),
+        Some(RowImage::Binlog(&row(&[Some(5), Some(3)]))),
         None,
         &mut x.hops,
         &mut rec,
@@ -933,8 +1051,8 @@ fn partner_row_change_evicts_its_values() {
     // both images' partner values lose their entries.
     x.c.row(
         &s,
-        Some(&row(&[Some(1), Some(3), Some(9)])),
-        Some(&row(&[Some(1), Some(4), Some(9)])),
+        Some(RowImage::Binlog(&row(&[Some(1), Some(3), Some(9)]))),
+        Some(RowImage::Binlog(&row(&[Some(1), Some(4), Some(9)]))),
         &mut x.hops,
         &mut rec,
     );
@@ -972,8 +1090,8 @@ fn other_chain_row_clears_the_hop() {
     let items = x.c.source(&table_ref("items"), Some(3)).expect("watched");
     x.c.row(
         &items,
-        Some(&row(&[Some(1), Some(3), Some(9)])),
-        Some(&row(&[Some(1), Some(4), Some(9)])),
+        Some(RowImage::Binlog(&row(&[Some(1), Some(3), Some(9)]))),
+        Some(RowImage::Binlog(&row(&[Some(1), Some(4), Some(9)]))),
         &mut x.hops,
         &mut rec,
     );
@@ -990,8 +1108,8 @@ fn other_chain_row_clears_the_hop() {
             .expect("watched");
     x.c.row(
         &links,
-        Some(&row(&[Some(3), Some(9)])),
-        Some(&row(&[Some(4), Some(9)])),
+        Some(RowImage::Binlog(&row(&[Some(3), Some(9)]))),
+        Some(RowImage::Binlog(&row(&[Some(4), Some(9)]))),
         &mut x.hops,
         &mut rec,
     );
@@ -1016,8 +1134,8 @@ fn unread_partner_update_keeps_the_cache() {
     // the chain invalidation of its alias never runs.
     x.c.row(
         &s,
-        Some(&row(&[Some(1), Some(3), Some(9)])),
-        Some(&row(&[Some(1), Some(3), Some(10)])),
+        Some(RowImage::Binlog(&row(&[Some(1), Some(3), Some(9)]))),
+        Some(RowImage::Binlog(&row(&[Some(1), Some(3), Some(10)]))),
         &mut x.hops,
         &mut rec,
     );
@@ -1055,7 +1173,7 @@ fn composite_link_hit_marks_tuple_ids_and_miss_defers_the_whole_link() {
     x.c.row(
         &s,
         None,
-        Some(&row(&[Some(4), Some(3)])),
+        Some(RowImage::Binlog(&row(&[Some(4), Some(3)]))),
         &mut x.hops,
         &mut rec,
     );
@@ -1073,7 +1191,7 @@ fn composite_link_hit_marks_tuple_ids_and_miss_defers_the_whole_link() {
     x.c.row(
         &s,
         None,
-        Some(&row(&[Some(5), Some(3)])),
+        Some(RowImage::Binlog(&row(&[Some(5), Some(3)]))),
         &mut x.hops,
         &mut rec,
     );
@@ -1106,8 +1224,8 @@ fn composite_partner_row_evicts_both_values() {
     // entries.
     x.c.row(
         &s,
-        Some(&row(&[Some(1), Some(3), Some(9)])),
-        Some(&row(&[Some(1), Some(4), Some(10)])),
+        Some(RowImage::Binlog(&row(&[Some(1), Some(3), Some(9)]))),
+        Some(RowImage::Binlog(&row(&[Some(1), Some(4), Some(10)]))),
         &mut x.hops,
         &mut rec,
     );
@@ -1149,7 +1267,7 @@ fn parent_delete_marks_the_fk_ids() {
     // A delete of owners [7, ...]: the cascade marks the FK value it took with it.
     x.c.row(
         &s,
-        Some(&row(&[Some(7), Some(0)])),
+        Some(RowImage::Binlog(&row(&[Some(7), Some(0)]))),
         None,
         &mut x.hops,
         &mut rec,
@@ -1176,7 +1294,7 @@ fn restrict_and_unchanged_keys_mark_nothing() {
     // A delete the engine restricts: the view saw nothing.
     x.c.row(
         &s,
-        Some(&row(&[Some(7), Some(0)])),
+        Some(RowImage::Binlog(&row(&[Some(7), Some(0)]))),
         None,
         &mut x.hops,
         &mut rec,
@@ -1185,8 +1303,8 @@ fn restrict_and_unchanged_keys_mark_nothing() {
     // An update of `name` only: no `parent_cols` value changed, so no cascade.
     x.c.row(
         &s,
-        Some(&row(&[Some(7), Some(1)])),
-        Some(&row(&[Some(7), Some(2)])),
+        Some(RowImage::Binlog(&row(&[Some(7), Some(1)]))),
+        Some(RowImage::Binlog(&row(&[Some(7), Some(2)]))),
         &mut x.hops,
         &mut rec,
     );
@@ -1206,7 +1324,7 @@ fn set_null_marks_the_null_key() {
     // A delete sets the children's FK to NULL: the old key and the NULL key are marked.
     x.c.row(
         &s,
-        Some(&row(&[Some(7), Some(0)])),
+        Some(RowImage::Binlog(&row(&[Some(7), Some(0)]))),
         None,
         &mut x.hops,
         &mut rec,
@@ -1304,15 +1422,15 @@ fn derived_cascades() {
     let mut rec = Rec::default();
     c.row(
         &kind_src,
-        Some(&row(&[Some(50)])),
+        Some(RowImage::Binlog(&row(&[Some(50)]))),
         None,
         &mut hops,
         &mut rec,
     );
     c.row(
         &kind_src,
-        Some(&row(&[Some(50)])),
-        Some(&row(&[Some(51)])),
+        Some(RowImage::Binlog(&row(&[Some(50)]))),
+        Some(RowImage::Binlog(&row(&[Some(51)]))),
         &mut hops,
         &mut rec,
     );
@@ -1323,7 +1441,13 @@ fn derived_cascades() {
 
     // The pinned key: a presence item for the units its presence column names.
     let mut rec = Rec::default();
-    c.row(&kind_src, Some(&row(&[Some(7)])), None, &mut hops, &mut rec);
+    c.row(
+        &kind_src,
+        Some(RowImage::Binlog(&row(&[Some(7)]))),
+        None,
+        &mut hops,
+        &mut rec,
+    );
     assert_eq!(rec.rows, vec![(0, false)]);
     assert_eq!(
         rec.items,
@@ -1342,8 +1466,8 @@ fn derived_cascades() {
     let mut rec = Rec::default();
     c.row(
         &kind_src,
-        Some(&row(&[Some(50)])),
-        Some(&row(&[Some(7)])),
+        Some(RowImage::Binlog(&row(&[Some(50)]))),
+        Some(RowImage::Binlog(&row(&[Some(7)]))),
         &mut hops,
         &mut rec,
     );
@@ -1364,12 +1488,18 @@ fn derived_cascades() {
     let mut rec = Rec::default();
     c.row(
         &kind_src,
-        Some(&row(&[Some(7)])),
-        Some(&row(&[Some(51)])),
+        Some(RowImage::Binlog(&row(&[Some(7)]))),
+        Some(RowImage::Binlog(&row(&[Some(51)]))),
         &mut hops,
         &mut rec,
     );
-    c.row(&kind_src, Some(&row(&[Some(7)])), None, &mut hops, &mut rec);
+    c.row(
+        &kind_src,
+        Some(RowImage::Binlog(&row(&[Some(7)]))),
+        None,
+        &mut hops,
+        &mut rec,
+    );
     assert_eq!(
         rec.items,
         vec![
@@ -1396,11 +1526,17 @@ fn derived_cascades() {
     // The partial units from the parent's key: the deleted key, the old and the new key
     // of an update, all as updates of the partial set, all cascaded.
     let mut rec = Rec::default();
-    c.row(&obj_src, Some(&row(&[Some(5)])), None, &mut hops, &mut rec);
     c.row(
         &obj_src,
-        Some(&row(&[Some(6)])),
-        Some(&row(&[Some(9)])),
+        Some(RowImage::Binlog(&row(&[Some(5)]))),
+        None,
+        &mut hops,
+        &mut rec,
+    );
+    c.row(
+        &obj_src,
+        Some(RowImage::Binlog(&row(&[Some(6)]))),
+        Some(RowImage::Binlog(&row(&[Some(9)]))),
         &mut hops,
         &mut rec,
     );
@@ -1415,7 +1551,13 @@ fn derived_cascades() {
     // A parent image that is not full cannot be read: a note, nothing else (the core
     // never rebuilds).
     let mut rec = Rec::default();
-    c.row(&kind_src, Some(&row(&[])), None, &mut hops, &mut rec);
+    c.row(
+        &kind_src,
+        Some(RowImage::Binlog(&row(&[]))),
+        None,
+        &mut hops,
+        &mut rec,
+    );
     assert_eq!(rec.notes, vec![(0, Note::ShortParentImage)]);
     assert!(rec.ids.is_empty() && rec.items.is_empty(), "{rec:?}");
 }
@@ -1528,7 +1670,12 @@ fn mapped_cascades_keep_and_replay_child_rows() {
     x.c.row(
         &s,
         None,
-        Some(&row(&[Some(1), Some(10), Some(7), Some(5)])),
+        Some(RowImage::Binlog(&row(&[
+            Some(1),
+            Some(10),
+            Some(7),
+            Some(5),
+        ]))),
         &mut x.hops,
         &mut rec,
     );
@@ -1539,8 +1686,18 @@ fn mapped_cascades_keep_and_replay_child_rows() {
     );
     x.c.row(
         &s,
-        Some(&row(&[Some(1), Some(10), Some(7), Some(5)])),
-        Some(&row(&[Some(1), Some(10), Some(7), Some(6)])),
+        Some(RowImage::Binlog(&row(&[
+            Some(1),
+            Some(10),
+            Some(7),
+            Some(5),
+        ]))),
+        Some(RowImage::Binlog(&row(&[
+            Some(1),
+            Some(10),
+            Some(7),
+            Some(6),
+        ]))),
         &mut x.hops,
         &mut rec,
     );
@@ -1549,7 +1706,12 @@ fn mapped_cascades_keep_and_replay_child_rows() {
     x.c.row(
         &s,
         None,
-        Some(&row(&[Some(2), Some(10), Some(8), Some(5)])),
+        Some(RowImage::Binlog(&row(&[
+            Some(2),
+            Some(10),
+            Some(8),
+            Some(5),
+        ]))),
         &mut x.hops,
         &mut rec,
     );
@@ -1557,16 +1719,36 @@ fn mapped_cascades_keep_and_replay_child_rows() {
     // A new FK: kept under it; out of the filters, and deleted: gone.
     x.c.row(
         &s,
-        Some(&row(&[Some(1), Some(10), Some(7), Some(5)])),
-        Some(&row(&[Some(1), Some(11), Some(7), Some(5)])),
+        Some(RowImage::Binlog(&row(&[
+            Some(1),
+            Some(10),
+            Some(7),
+            Some(5),
+        ]))),
+        Some(RowImage::Binlog(&row(&[
+            Some(1),
+            Some(11),
+            Some(7),
+            Some(5),
+        ]))),
         &mut x.hops,
         &mut rec,
     );
     assert!(kept_of(&rec, 10).is_empty() && kept_of(&rec, 11).len() == 1);
     x.c.row(
         &s,
-        Some(&row(&[Some(1), Some(11), Some(7), Some(5)])),
-        Some(&row(&[Some(1), Some(11), Some(9), Some(5)])),
+        Some(RowImage::Binlog(&row(&[
+            Some(1),
+            Some(11),
+            Some(7),
+            Some(5),
+        ]))),
+        Some(RowImage::Binlog(&row(&[
+            Some(1),
+            Some(11),
+            Some(9),
+            Some(5),
+        ]))),
         &mut x.hops,
         &mut rec,
     );
@@ -1574,13 +1756,23 @@ fn mapped_cascades_keep_and_replay_child_rows() {
     x.c.row(
         &s,
         None,
-        Some(&row(&[Some(3), Some(12), Some(7), Some(5)])),
+        Some(RowImage::Binlog(&row(&[
+            Some(3),
+            Some(12),
+            Some(7),
+            Some(5),
+        ]))),
         &mut x.hops,
         &mut rec,
     );
     x.c.row(
         &s,
-        Some(&row(&[Some(3), Some(12), Some(7), Some(5)])),
+        Some(RowImage::Binlog(&row(&[
+            Some(3),
+            Some(12),
+            Some(7),
+            Some(5),
+        ]))),
         None,
         &mut x.hops,
         &mut rec,
@@ -1594,19 +1786,30 @@ fn mapped_cascades_keep_and_replay_child_rows() {
     x.c.row(
         &s,
         None,
-        Some(&row(&[Some(1), Some(10), Some(7), Some(5)])),
+        Some(RowImage::Binlog(&row(&[
+            Some(1),
+            Some(10),
+            Some(7),
+            Some(5),
+        ]))),
         &mut x.hops,
         &mut rec,
     );
     x.c.row(
         &ls,
         None,
-        Some(&row(&[Some(4), Some(10)])),
+        Some(RowImage::Binlog(&row(&[Some(4), Some(10)]))),
         &mut x.hops,
         &mut rec,
     );
     let (n, m, k) = (rec.ids.len(), rec.items.len(), rec.hops.len());
-    x.c.row(&os, Some(&row(&[Some(10)])), None, &mut x.hops, &mut rec);
+    x.c.row(
+        &os,
+        Some(RowImage::Binlog(&row(&[Some(10)]))),
+        None,
+        &mut x.hops,
+        &mut rec,
+    );
     assert_eq!(
         rec.ids[n..],
         [(
@@ -1640,7 +1843,13 @@ fn mapped_cascades_keep_and_replay_child_rows() {
     let mut gap = cascade::Cache::default();
     gap.gap = true;
     rec.caches.insert((0, 0), gap);
-    x.c.row(&os, Some(&row(&[Some(20)])), None, &mut x.hops, &mut rec);
+    x.c.row(
+        &os,
+        Some(RowImage::Binlog(&row(&[Some(20)]))),
+        None,
+        &mut x.hops,
+        &mut rec,
+    );
     assert!(rec.ids.is_empty() && rec.items.is_empty(), "{rec:?}");
     assert_eq!(
         rec.notes,
@@ -1655,12 +1864,23 @@ fn mapped_cascades_keep_and_replay_child_rows() {
     x.c.row(
         &s,
         None,
-        Some(&row(&[Some(1), Some(10), Some(7), Some(5)])),
+        Some(RowImage::Binlog(&row(&[
+            Some(1),
+            Some(10),
+            Some(7),
+            Some(5),
+        ]))),
         &mut x.hops,
         &mut rec,
     );
     let (n, h, m) = (rec.ids.len(), rec.hops.len(), rec.items.len());
-    x.c.row(&os, Some(&row(&[Some(10)])), None, &mut x.hops, &mut rec);
+    x.c.row(
+        &os,
+        Some(RowImage::Binlog(&row(&[Some(10)]))),
+        None,
+        &mut x.hops,
+        &mut rec,
+    );
     assert!(
         rec.ids[n..].is_empty() && rec.hops[h..].is_empty() && rec.items[m..].is_empty(),
         "while the cache seeds the parent gives nothing: {rec:?}"
@@ -1693,11 +1913,17 @@ fn mapped_cascades_keep_and_replay_child_rows() {
     x.c.row(
         &s,
         None,
-        Some(&row(&[Some(9), Some(30)])),
+        Some(RowImage::Binlog(&row(&[Some(9), Some(30)]))),
         &mut x.hops,
         &mut rec,
     );
-    x.c.row(&os, Some(&row(&[Some(30)])), None, &mut x.hops, &mut rec);
+    x.c.row(
+        &os,
+        Some(RowImage::Binlog(&row(&[Some(30)]))),
+        None,
+        &mut x.hops,
+        &mut rec,
+    );
     assert!(rec.ids.is_empty(), "{rec:?}");
     assert!(rec.notes.contains(&(0, Note::IncompleteKeptRow)), "{rec:?}");
 
@@ -1733,19 +1959,30 @@ fn mapped_cascades_keep_and_replay_child_rows() {
     z.c.row(
         &zl,
         None,
-        Some(&row(&[Some(4), Some(10)])),
+        Some(RowImage::Binlog(&row(&[Some(4), Some(10)]))),
         &mut z.hops,
         &mut rec,
     );
     z.c.row(
         &zs,
         None,
-        Some(&row(&[Some(1), Some(10), Some(7), Some(5)])),
+        Some(RowImage::Binlog(&row(&[
+            Some(1),
+            Some(10),
+            Some(7),
+            Some(5),
+        ]))),
         &mut z.hops,
         &mut rec,
     );
     let (n, m, h) = (rec.ids.len(), rec.items.len(), rec.hops.len());
-    z.c.row(&zo, Some(&row(&[Some(10)])), None, &mut z.hops, &mut rec);
+    z.c.row(
+        &zo,
+        Some(RowImage::Binlog(&row(&[Some(10)]))),
+        None,
+        &mut z.hops,
+        &mut rec,
+    );
     assert_eq!(
         rec.ids[n..],
         [(
@@ -1836,7 +2073,7 @@ fn cache_only_cascade_changes_hold_no_replay_position() {
     x.c.row(
         &ms,
         None,
-        Some(&row(&[Some(5), Some(1)])),
+        Some(RowImage::Binlog(&row(&[Some(5), Some(1)]))),
         &mut x.hops,
         &mut rec,
     );
@@ -1849,7 +2086,13 @@ fn cache_only_cascade_changes_hold_no_replay_position() {
     // Its parent deleted: the kept row replays through the consumer's routes of `mid`, of
     // which the view has none, and no leaf row is kept under it: no id.
     let n = rec.notes.len();
-    x.c.row(&gs, Some(&row(&[Some(1)])), None, &mut x.hops, &mut rec);
+    x.c.row(
+        &gs,
+        Some(RowImage::Binlog(&row(&[Some(1)]))),
+        None,
+        &mut x.hops,
+        &mut rec,
+    );
     assert_eq!(rec.notes[n..], [(0, Note::CascadeRows(1))], "{rec:?}");
     assert!(rec.ids.is_empty(), "{rec:?}");
     assert_eq!(kept(&rec, to_mid, 1), 0, "the replay took the row");
@@ -1860,20 +2103,26 @@ fn cache_only_cascade_changes_hold_no_replay_position() {
     x.c.row(
         &ms,
         None,
-        Some(&row(&[Some(6), Some(2)])),
+        Some(RowImage::Binlog(&row(&[Some(6), Some(2)]))),
         &mut x.hops,
         &mut rec,
     );
     x.c.row(
         &ls,
         None,
-        Some(&row(&[Some(6), Some(1), Some(3)])),
+        Some(RowImage::Binlog(&row(&[Some(6), Some(1), Some(3)]))),
         &mut x.hops,
         &mut rec,
     );
     assert!(rec.notes.is_empty(), "{rec:?}");
     let n = rec.ids.len();
-    x.c.row(&gs, Some(&row(&[Some(2)])), None, &mut x.hops, &mut rec);
+    x.c.row(
+        &gs,
+        Some(RowImage::Binlog(&row(&[Some(2)]))),
+        None,
+        &mut x.hops,
+        &mut rec,
+    );
     assert_eq!(
         rec.ids[n..],
         [(
@@ -1898,19 +2147,25 @@ fn cache_only_cascade_changes_hold_no_replay_position() {
     y.c.row(
         &yms,
         None,
-        Some(&row(&[Some(6), Some(2)])),
+        Some(RowImage::Binlog(&row(&[Some(6), Some(2)]))),
         &mut y.hops,
         &mut rec,
     );
     y.c.row(
         &yls,
         None,
-        Some(&row(&[Some(6), Some(1), Some(3)])),
+        Some(RowImage::Binlog(&row(&[Some(6), Some(1), Some(3)]))),
         &mut y.hops,
         &mut rec,
     );
     let (n, m) = (rec.ids.len(), rec.notes.len());
-    y.c.row(&ygs, Some(&row(&[Some(2)])), None, &mut y.hops, &mut rec);
+    y.c.row(
+        &ygs,
+        Some(RowImage::Binlog(&row(&[Some(2)]))),
+        None,
+        &mut y.hops,
+        &mut rec,
+    );
     assert!(rec.ids[n..].is_empty(), "{rec:?}");
     assert_eq!(rec.notes[m..], [(0, Note::CascadeRows(1))], "{rec:?}");
     assert_eq!(kept(&rec, to_leaf, 6), 1, "the leaf row stays");
@@ -1927,14 +2182,14 @@ fn cache_only_cascade_changes_hold_no_replay_position() {
     x.c.row(
         &ms,
         None,
-        Some(&row(&[Some(7), Some(3)])),
+        Some(RowImage::Binlog(&row(&[Some(7), Some(3)]))),
         &mut x.hops,
         &mut rec,
     );
     x.c.row(
         &ls,
         None,
-        Some(&row(&[Some(7), Some(1), Some(3)])),
+        Some(RowImage::Binlog(&row(&[Some(7), Some(1), Some(3)]))),
         &mut x.hops,
         &mut rec,
     );
@@ -1943,7 +2198,13 @@ fn cache_only_cascade_changes_hold_no_replay_position() {
         "{rec:?}"
     );
     let (n, m) = (rec.ids.len(), rec.notes.len());
-    x.c.row(&gs, Some(&row(&[Some(3)])), None, &mut x.hops, &mut rec);
+    x.c.row(
+        &gs,
+        Some(RowImage::Binlog(&row(&[Some(3)]))),
+        None,
+        &mut x.hops,
+        &mut rec,
+    );
     assert!(
         rec.ids[n..].is_empty(),
         "the parent change is only logged: {rec:?}"
