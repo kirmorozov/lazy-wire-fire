@@ -20637,14 +20637,31 @@ async fn otel_config_file_exports_the_binlog_spans_of_a_run() {
         },
     )
     .await;
+    // The two binlog spans by name, and the same whole-frame reason for waiting on the reader rather
+    // than on `body_text`: what an assertion reads is what its wait waited for. Both names have to be
+    // readable before the key assertions below, because a batch span and a transaction span are ended
+    // at different moments — the transaction at its boundary, the batch when the read loop goes quiet
+    // or a flush starts — so one can be in a parsed frame while the other is still on the wire.
+    const BATCH: &str = "lazy-wire-fire.binlog.read_batch";
+    const TX: &str = "lazy-wire-fire.binlog.transaction";
+    common::otlp::wait_for_export(
+        &collector,
+        Duration::from_secs(30),
+        "the collector to read both binlog spans out of an export",
+        |c| {
+            let names: Vec<String> = c.spans().into_iter().map(|s| s.name).collect();
+            names.iter().any(|n| n == BATCH) && names.iter().any(|n| n == TX)
+        },
+    )
+    .await;
     let body = sent();
     for (needle, what) in [
         (
-            "lazy-wire-fire.binlog.read_batch",
+            BATCH,
             "the span the read loop opens for one batch of events, under lazywf's own scope (#466)",
         ),
         (
-            "lazy-wire-fire.binlog.transaction",
+            TX,
             "the span the reader opens for one source transaction, under the same prefix",
         ),
     ] {
@@ -20654,40 +20671,68 @@ async fn otel_config_file_exports_the_binlog_spans_of_a_run() {
             body.chars().take(4000).collect::<String>()
         );
     }
-    // The attribute keys, read out of the spans themselves. lazyview #504 made the key's spelling
-    // the host's own: an attribute the OTel conventions name goes out under that name verbatim
-    // (`db.system.name`), and every other key is `{scope}.{suffix}` with this host's scope, so a
-    // lazy-wire-fire run exports `lazy-wire-fire.*` and nothing named after the project the reader
-    // was copied from. `body_text` cannot answer either half of that: the host's name is also the
-    // instrumentation scope of every span (#466), so a dotted name anywhere in these bytes says
-    // nothing about which field it sat in.
-    let span_attrs = collector.span_attributes();
-    for (key, what) in [
+    // The attribute keys, read out of the spans themselves — and each one checked on the span that
+    // owns it, because an attribute of one span says nothing about another: `{scope}.events` on the
+    // batch span would answer nothing about what a transaction span carries. lazyview #504 made the
+    // key's spelling the host's own: an attribute the OTel conventions name goes out under that name
+    // verbatim (`db.system.name`), and every other key is `{scope}.{suffix}` with this host's scope,
+    // so a lazy-wire-fire run exports `lazy-wire-fire.*` and nothing named after the project the
+    // reader was copied from. `body_text` cannot answer either half of that: the host's name is also
+    // the instrumentation scope of every span (#466), so a dotted name anywhere in these bytes says
+    // nothing about which field it sat in — and two of these five values are counts, not text at all,
+    // which is why the reader has to render every `AnyValue` kind (`common::otlp::any_value`).
+    let batch_attrs = collector.attributes_of(BATCH);
+    let tx_attrs = collector.attributes_of(TX);
+    // A panic message says which keys a span did carry, once each: the keys are the question, and
+    // hundreds of transactions' worth of pairs would bury the answer.
+    fn once(attrs: &[(String, String)]) -> Vec<&str> {
+        let mut keys: Vec<&str> = attrs.iter().map(|(k, _)| k.as_str()).collect();
+        keys.sort_unstable();
+        keys.dedup();
+        keys
+    }
+    for (span, attrs, key, what) in [
         (
+            BATCH,
+            &batch_attrs,
             "lazy-wire-fire.source.position",
-            "the binlog position a batch and a transaction are at, under the host's own key",
+            "the position the batch opened at, under the host's own key",
         ),
         (
+            BATCH,
+            &batch_attrs,
             "db.system.name",
             "the source's product, which the conventions name, so it keeps their name verbatim",
         ),
         (
-            "lazy-wire-fire.events",
-            "how many events a transaction span covered",
+            TX,
+            &tx_attrs,
+            "lazy-wire-fire.source.position",
+            "where the transaction opened and, once it ended, where replay would restart",
         ),
         (
+            TX,
+            &tx_attrs,
+            "lazy-wire-fire.events",
+            "how many events the transaction covered — a count, so an integer attribute",
+        ),
+        (
+            TX,
+            &tx_attrs,
             "lazy-wire-fire.rows",
-            "how many rows of it a rule was asked about",
+            "how many rows of it a rule was asked about — the other integer",
         ),
     ] {
         assert!(
-            span_attrs.iter().any(|(k, _)| k == key),
-            "{what} is not an attribute key of any span the collector was given: {span_attrs:?}"
+            attrs.iter().any(|(k, _)| k == key),
+            "{key} ({what}) is not an attribute of the {span} span: {} carried {:?}",
+            span,
+            once(attrs),
         );
     }
     // `db.system.name` is the DBMS product, not a label: `src/binlog/stream.rs`'s `flavor_name` is
     // the only thing that can put that value there.
-    let flavor = span_attrs
+    let flavor = batch_attrs
         .iter()
         .find(|(k, _)| k == "db.system.name")
         .map(|(_, v)| v.as_str());
@@ -20695,12 +20740,51 @@ async fn otel_config_file_exports_the_binlog_spans_of_a_run() {
         matches!(flavor, Some("mysql") | Some("percona") | Some("mariadb")),
         "db.system.name carries {flavor:?}, which is not a flavor the reader can name"
     );
+    // The GTID of a transaction, when the server runs with GTIDs at all: MySQL without GTIDs (the
+    // `mysql80*` legs, as in RDS's default parameter group) has none to carry, and the copy sets the
+    // key only where a GTID log event named one.
+    let mut control = db.conn().await;
+    let gtid_mode: Option<String> = control
+        .query_first("SELECT @@GLOBAL.gtid_mode")
+        .await
+        .unwrap_or(None);
+    control.disconnect().await.ok();
+    if gtid_mode.as_deref() == Some("ON") {
+        let gtid = tx_attrs
+            .iter()
+            .find(|(k, _)| k == "lazy-wire-fire.source.gtid")
+            .map(|(_, v)| v.clone());
+        assert!(
+            gtid.as_deref()
+                .is_some_and(|g| g.split(':').next().is_some_and(|u| u.len() == 36)),
+            "this server runs with GTIDs, so a transaction span is expected to carry \
+             lazy-wire-fire.source.gtid with a `uuid:seq` set; it carried {gtid:?} (transaction \
+             spans carried {:?})",
+            once(&tx_attrs),
+        );
+    }
     // And the other half of #504: no key or name of a real export names lazyview any more. A span
     // attribute, a span name or a resource attribute could all have carried it.
     assert!(
         !body.contains("lazyview."),
         "something in the exported message still names lazyview, which #504 ends: the spans and \
-         their keys belong to the host that opened them. Span attributes were {span_attrs:?}"
+         their keys belong to the host that opened them. Batch spans carried {:?}, transaction \
+         spans {:?}",
+        once(&batch_attrs),
+        once(&tx_attrs),
+    );
+    // The same negative once read as keys instead of as bytes: `#504` is about the *key*, so a decoded
+    // key naming lazyview is the fault itself, and reading the keys means a `lazyview.` that happens
+    // to sit inside a value can neither raise this nor hide in it.
+    let named: Vec<String> = collector
+        .span_attributes()
+        .into_iter()
+        .map(|(k, _)| k)
+        .filter(|k| k.contains("lazyview"))
+        .collect();
+    assert!(
+        named.is_empty(),
+        "these span attribute keys still name lazyview, which #504 ends: {named:?}"
     );
     // The resource reaches the wire (lazyview #465): this file sets no `service.name`, so the one
     // the host handed `otel::init` goes out with every request, beside the SDK detector's own keys.
