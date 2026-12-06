@@ -6371,7 +6371,8 @@ async fn kinesis_a_record_the_answer_omits_is_sent_again_and_lands() {
         },
     )
     .await;
-    sleep_ms(1500).await;
+    // No sleep in front of the call log: the wait above saw the fourth send, so both calls the
+    // assertions below read are already in it.
     let calls = kin_calls(&mock);
     let first = &calls[0];
     assert_eq!(first.len(), 3, "one batch of three: {calls:?}");
@@ -6388,14 +6389,13 @@ async fn kinesis_a_record_the_answer_omits_is_sent_again_and_lands() {
         calls.len() == 2 && calls[1] == vec![unanswered.clone()],
         "the retry carried only the unanswered key: {calls:?}"
     );
-    let (f, p, _, last) = db.status("kin_short").await.expect("a status row");
+    // The row's verdict on the short answer, waited for rather than slept past: `last_error` reaches
+    // the table on the status cadence with the position beside it (the same race the fake-broker
+    // tests of 2026-12-05 lost, read here on a mock instead of a fake broker).
+    let (f, p, _, _) = wait_rule_verdict(&db, "kin_short", "no answer").await;
     assert!(
         (f.clone(), p) >= start,
         "the position did not move on: {f}:{p}"
-    );
-    assert!(
-        last.as_deref().unwrap_or("").contains("no answer"),
-        "the transient verdict is not in `last_error`: {last:?}"
     );
     // Nothing was given up for a key the answer said nothing about: no `undelivered` line of this
     // rule at all (the rule name attributes a line that carries no schema).
@@ -8502,6 +8502,50 @@ fn fake_arrivals(broker: &kafka_broker::KafkaBroker, counts: &[(&str, usize)]) -
     broker.key_arrivals("orders") == want
 }
 
+/// The rule's status row, once its `last_error` carries `needle`. This is what the fake-broker tests
+/// assert next, and it is a condition rather than a moment: `last_error` reaches the table on the
+/// status cadence, along with the position beside it, so a fixed sleep in front of it is a race the
+/// runner decides. (main's ci, the MariaDB 10.6.28 leg: a test that slept 1.5 s after the keys
+/// landed then read `last_error: None` — the produce had been decided, the row had not been written.)
+async fn wait_rule_verdict(
+    db: &Db,
+    rule: &str,
+    needle: &str,
+) -> (String, u64, String, Option<String>) {
+    wait_for(
+        Duration::from_secs(30),
+        &format!("rule {rule}'s row to carry {needle:?} in `last_error`"),
+        || async {
+            db.status(rule)
+                .await
+                .filter(|(_, _, _, last)| last.as_deref().unwrap_or("").contains(needle))
+        },
+    )
+    .await
+}
+
+/// The rule's status row, once its position stands strictly past `after`: the persist that attests
+/// the rows this test inserted, which is the one whose `last_error` says what the target thought of
+/// them. Waiting for the move — rather than sleeping and hoping a cadence write landed — is what
+/// makes an assertion about what the row does NOT carry mean something.
+async fn wait_rule_past(
+    db: &Db,
+    rule: &str,
+    after: &(String, u64),
+) -> (String, u64, String, Option<String>) {
+    let want = after.clone();
+    wait_for(
+        Duration::from_secs(30),
+        &format!("rule {rule}'s row to move on past {}:{}", want.0, want.1),
+        || async {
+            db.status(rule)
+                .await
+                .filter(|(f, p, _, _)| (f.as_str(), *p) > (want.0.as_str(), want.1))
+        },
+    )
+    .await
+}
+
 /// The fake broker is under test too: every verdict below is an answer this peer chose, so one
 /// test talks to it with rskafka's own client, with no database and no engine in the way. It pins
 /// the four things the other tests rest on — the metadata lists what was declared (and sorts the
@@ -8812,7 +8856,6 @@ async fn kafka_a_transient_code_answer_waits_and_is_sent_again() {
         || async { (b.stored_count("orders") == 3).then_some(()) },
     )
     .await;
-    sleep_ms(1500).await;
     assert_eq!(
         fake_shape(&b),
         [
@@ -8821,14 +8864,12 @@ async fn kafka_a_transient_code_answer_waits_and_is_sent_again() {
         ],
         "the batch waited and then went as a batch"
     );
-    let (f, p, _, last) = db.status("kf_wait").await.expect("a status row");
+    // The row's own verdict, waited for rather than slept past: `last_error` and the position beside
+    // it arrive on the status cadence, so 1.5 s was a race the runner decided.
+    let (f, p, _, _) = wait_rule_verdict(&db, "kf_wait", "RequestTimedOut").await;
     assert!(
         (f.clone(), p) >= start,
         "the position did not move on: {f}:{p}"
-    );
-    assert!(
-        last.as_deref().unwrap_or("").contains("RequestTimedOut"),
-        "the transient verdict is not in `last_error`: {last:?}"
     );
     assert!(
         fake_arrivals(&b, &[("1", 1), ("2", 1), ("3", 1)]),
@@ -8974,7 +9015,6 @@ async fn kafka_a_produce_that_is_not_answered_waits_and_is_sent_again() {
         || async { (b.stored_count("orders") == 3).then_some(()) },
     )
     .await;
-    sleep_ms(1500).await;
     assert_eq!(
         fake_shape(&b),
         [
@@ -8983,16 +9023,14 @@ async fn kafka_a_produce_that_is_not_answered_waits_and_is_sent_again() {
         ],
         "the batch was sent once into silence and once again"
     );
-    let (f, p, _, last) = db.status("kf_silent").await.expect("a status row");
+    // The row's own verdict on the unanswered produce, waited for rather than slept past:
+    // `last_error` and the position beside it arrive on the status cadence, and the fixed 1.5 s in
+    // front of them lost on a busy runner (main's ci, the MariaDB 10.6.28 leg, 2026-12-05:
+    // "the target's own verdict is not in `last_error`: None", 165 passed / 1 failed).
+    let (f, p, _, _) = wait_rule_verdict(&db, "kf_silent", "no produce answer within").await;
     assert!(
         (f.clone(), p) >= start,
         "the position did not move on: {f}:{p}"
-    );
-    assert!(
-        last.as_deref()
-            .unwrap_or("")
-            .contains("no produce answer within"),
-        "the target's own verdict is not in `last_error`: {last:?}"
     );
     assert!(
         fake_arrivals(&b, &[("1", 1), ("2", 1), ("3", 1)]),
@@ -9046,7 +9084,6 @@ async fn kafka_a_broken_connection_is_sent_again_on_a_new_one() {
         || async { (b.stored_count("orders") == 3).then_some(()) },
     )
     .await;
-    sleep_ms(1500).await;
     assert_eq!(
         fake_shape(&b),
         [
@@ -9065,11 +9102,12 @@ async fn kafka_a_broken_connection_is_sent_again_on_a_new_one() {
     // The engine never heard about the break: rskafka dropped the broken connection and sent the
     // same batch again inside the one call, so there is no failed produce for the engine to report
     // on and no key was struck. The two produces for one action are the only evidence it happened.
-    let (f, p, _, last) = db.status("kf_cut").await.expect("a status row");
-    assert!(
-        (f.clone(), p) >= start,
-        "the position did not move on: {f}:{p}"
-    );
+    // And an absent verdict is only evidence once the row is known to have been written AFTER the
+    // action, which is what the 1.5 s sleep here never established: the cadence that writes
+    // `last_error` runs longer than that, so a quiet row could have been merely an unwritten one.
+    // What is waited for is the persist that moved the position past the rows this test inserted —
+    // the row that attests the action — and the absences are read from that row.
+    let (_, _, _, last) = wait_rule_past(&db, "kf_cut", &start).await;
     let last = last.as_deref().unwrap_or("");
     for failed in ["refused", "no produce answer", "not known to be complete"] {
         assert!(
@@ -9138,7 +9176,8 @@ async fn kafka_an_answer_the_client_cannot_match_is_not_a_loss() {
         || async { (b.key_arrivals("orders").values().copied().sum::<usize>() == 6).then_some(()) },
     )
     .await;
-    sleep_ms(1500).await;
+    // No sleep in front of the produce log: a produce is in it before its record can be on the
+    // partition, so the six arrivals the wait above just saw already put all six produces there.
     let produced = b.produced();
     assert_eq!(
         produced.len(),
@@ -9173,16 +9212,12 @@ async fn kafka_an_answer_the_client_cannot_match_is_not_a_loss() {
         "the partition does not hold each key twice: {:?}",
         b.key_arrivals("orders")
     );
-    let (f, p, _, last) = db.status("kf_unmatch").await.expect("a status row");
+    // The verdict on the unmatchable answers, waited for rather than slept past: it reaches the row
+    // on the status cadence, together with the position beside it.
+    let (f, p, _, _) = wait_rule_verdict(&db, "kf_unmatch", "not known to be complete").await;
     assert!(
         (f.clone(), p) >= start,
         "the position did not move on: {f}:{p}"
-    );
-    assert!(
-        last.as_deref()
-            .unwrap_or("")
-            .contains("not known to be complete"),
-        "the verdict on an unreadable answer is not in `last_error`: {last:?}"
     );
     let dropped = warn_lines(&["undelivered", "rule=kf_unmatch"]);
     assert!(
