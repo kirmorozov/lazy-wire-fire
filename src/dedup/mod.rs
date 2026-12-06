@@ -5,9 +5,13 @@
 //! spawns nothing, holds no lock across a job and logs nothing: what the caller must know comes back as
 //! [`CoreEvent`]s.
 //!
-//! Copy set: lazy-wire-fire copies `src/dedup/**` verbatim. These files import only std, external crates
-//! (mysql_async's row types, foldhash) and the copy-set modules access, analyze, catalog, cascade, datum
-//! and intset. No logging, no environment, no IO, no tokio.
+//! Copy set: lazy-wire-fire copies `src/dedup/**` verbatim. Its shipping files import only std,
+//! external crates (foldhash) and the copy-set modules access, analyze, catalog, cascade, datum and
+//! intset. None of them names a source's own row type: a row reaches the core as [`RowImage`]
+//! (`crate::datum`, S1b), so the core has one row shape whatever produced the row. Only the test
+//! helpers build an image to feed (`testkit::row`, `acceptance`'s fixtures), and they hand it over
+//! as `RowImage::Binlog` at the same boundary the engine's reader does. No logging, no environment,
+//! no IO, no tokio.
 //!
 //! lazyview: one target per live version of a view on the Dedup route; its action writes every target
 //! database (src/exec.rs). Facts off, no caller items (`NoItem`), no executor jobs (`NoJob`), direct mode.
@@ -28,13 +32,11 @@ use std::hash::Hash;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use mysql_async::binlog::row::BinlogRow;
-
 use crate::access::{AccessPlan, Route};
 use crate::analyze::ViewPlan;
 use crate::cascade::Cache;
 use crate::catalog::TableRef;
-use crate::datum::Key as Tuple;
+use crate::datum::{Key as Tuple, RowImage};
 
 pub use buffer::{Fact, Facts, IdSet};
 pub use consumer::{Note, Sink, Source};
@@ -635,7 +637,7 @@ impl<P: Ord + Clone + Debug, U: Hash + Eq + Clone + Debug, J> Core<P, U, J> {
     }
 
     /// One row change of `s`'s table in the open transaction.
-    pub fn row(&mut self, s: &Source, before: Option<&BinlogRow>, after: Option<&BinlogRow>) {
+    pub fn row(&mut self, s: &Source, before: Option<RowImage<'_>>, after: Option<RowImage<'_>>) {
         let Self {
             targets,
             consumer,
@@ -661,8 +663,8 @@ impl<P: Ord + Clone + Debug, U: Hash + Eq + Clone + Debug, J> Core<P, U, J> {
         &mut self,
         origin: &P,
         s: &Source,
-        before: Option<&BinlogRow>,
-        after: Option<&BinlogRow>,
+        before: Option<RowImage<'_>>,
+        after: Option<RowImage<'_>>,
     ) {
         let Self {
             targets,
@@ -1494,7 +1496,7 @@ mod tests {
         let late = core.add_target(late_spec).unwrap();
         let src = core.source(&items_ref(), None).unwrap();
         let ins = testkit::row(&[Some(1), Some(7), Some(1)]);
-        core.row(&src, None, Some(&ins));
+        core.row(&src, None, Some(RowImage::Binlog(&ins)));
         let rows = |core: &Core<u64>, t: TargetId| {
             core.targets[t.slot as usize].as_ref().unwrap().stats.rows
         };
@@ -1504,7 +1506,7 @@ mod tests {
             "held and unstarted are closed"
         );
         core.commit(10, true, Instant::now());
-        core.row(&src, None, Some(&ins));
+        core.row(&src, None, Some(RowImage::Binlog(&ins)));
         assert_eq!(
             (rows(&core, held), rows(&core, late)),
             (0, 1),
@@ -1522,7 +1524,11 @@ mod tests {
         core.row(
             &src,
             None,
-            Some(&testkit::row(&[Some(1), Some(7), Some(1)])),
+            Some(RowImage::Binlog(&testkit::row(&[
+                Some(1),
+                Some(7),
+                Some(1),
+            ]))),
         );
         let now = Instant::now();
         core.commit(1, true, now);
@@ -1557,14 +1563,21 @@ mod tests {
         core.row(
             &src,
             None,
-            Some(&testkit::row(&[Some(1), Some(7), Some(1)])),
+            Some(RowImage::Binlog(&testkit::row(&[
+                Some(1),
+                Some(7),
+                Some(1),
+            ]))),
         );
         core.xa_prepare("x", 5, now);
         for n in 0..1_000u64 {
             core.row(
                 &ls,
                 None,
-                Some(&testkit::row(&[Some(2 + n as i64), Some(3)])),
+                Some(RowImage::Binlog(&testkit::row(&[
+                    Some(2 + n as i64),
+                    Some(3),
+                ]))),
             );
             core.commit(6 + n, true, now);
         }
@@ -1576,7 +1589,11 @@ mod tests {
         core.row(
             &src,
             None,
-            Some(&testkit::row(&[Some(2), Some(7), Some(1)])),
+            Some(RowImage::Binlog(&testkit::row(&[
+                Some(2),
+                Some(7),
+                Some(1),
+            ]))),
         );
         core.xa_prepare("z", 2_001, now);
         core.xa_end("z", false, 2_002, now);
@@ -1602,7 +1619,11 @@ mod tests {
             &3,
             &src,
             None,
-            Some(&testkit::row(&[Some(1), Some(7), Some(1)])),
+            Some(RowImage::Binlog(&testkit::row(&[
+                Some(1),
+                Some(7),
+                Some(1),
+            ]))),
         );
         let tg = core.targets[t.slot as usize].as_ref().unwrap();
         assert_eq!(
@@ -1689,7 +1710,7 @@ mod tests {
         let kind = core
             .source(&("db".into(), "kind".into()), None)
             .expect("watched");
-        core.row(&kind, Some(&testkit::row(&[])), None);
+        core.row(&kind, Some(RowImage::Binlog(&testkit::row(&[]))), None);
         assert!(
             core.events().contains(&CoreEvent::Unknown {
                 target: t,
@@ -1745,7 +1766,12 @@ mod tests {
         core.row(
             &attrs,
             None,
-            Some(&testkit::row(&[Some(1), Some(10), Some(7), Some(5)])),
+            Some(RowImage::Binlog(&testkit::row(&[
+                Some(1),
+                Some(10),
+                Some(7),
+                Some(5),
+            ]))),
         );
         assert!(
             seed_pinned(&core, t),
@@ -1793,7 +1819,11 @@ mod tests {
             core.row(
                 &src,
                 None,
-                Some(&testkit::row(&[Some(n), Some(1), Some(1)])),
+                Some(RowImage::Binlog(&testkit::row(&[
+                    Some(n),
+                    Some(1),
+                    Some(1),
+                ]))),
             );
         }
         let now = Instant::now();
@@ -1836,7 +1866,11 @@ mod tests {
             core.row(
                 &src,
                 None,
-                Some(&testkit::row(&[Some(n), Some(1), Some(1)])),
+                Some(RowImage::Binlog(&testkit::row(&[
+                    Some(n),
+                    Some(1),
+                    Some(1),
+                ]))),
             );
         }
         let now = Instant::now();
@@ -1867,7 +1901,11 @@ mod tests {
             core.row(
                 &src,
                 None,
-                Some(&testkit::row(&[Some(n), Some(1), Some(1)])),
+                Some(RowImage::Binlog(&testkit::row(&[
+                    Some(n),
+                    Some(1),
+                    Some(1),
+                ]))),
             );
         }
         let now = Instant::now();
@@ -1897,8 +1935,16 @@ mod tests {
             .expect("the join has one hop");
         assert_eq!(core.hop_of(h).unwrap().0, t);
         let ls = core.source(&links_ref(), None).unwrap();
-        core.row(&ls, None, Some(&testkit::row(&[Some(5), Some(3)])));
-        core.row(&ls, None, Some(&testkit::row(&[Some(6), Some(4)])));
+        core.row(
+            &ls,
+            None,
+            Some(RowImage::Binlog(&testkit::row(&[Some(5), Some(3)]))),
+        );
+        core.row(
+            &ls,
+            None,
+            Some(RowImage::Binlog(&testkit::row(&[Some(6), Some(4)]))),
+        );
         let now = Instant::now();
         core.commit(1, true, now);
         let jobs = core.due(now);
@@ -1939,7 +1985,10 @@ mod tests {
             core.row(
                 &ls,
                 None,
-                Some(&testkit::row(&[Some(10 + n), Some(100 + n)])),
+                Some(RowImage::Binlog(&testkit::row(&[
+                    Some(10 + n),
+                    Some(100 + n),
+                ]))),
             );
         }
         let now = Instant::now();
@@ -1998,7 +2047,11 @@ mod tests {
             &3,
             &src,
             None,
-            Some(&testkit::row(&[Some(1), Some(1), Some(1)])),
+            Some(RowImage::Binlog(&testkit::row(&[
+                Some(1),
+                Some(1),
+                Some(1),
+            ]))),
         );
         assert_eq!(core.pinned(t), Some(3), "the target pins at 3");
         assert_eq!(core.floor(), 3);
@@ -2023,7 +2076,11 @@ mod tests {
         core.row(
             &src,
             None,
-            Some(&testkit::row(&[Some(1), Some(1), Some(1)])),
+            Some(RowImage::Binlog(&testkit::row(&[
+                Some(1),
+                Some(1),
+                Some(1),
+            ]))),
         );
         core.commit(5, true, now);
         core.hold(t, true);
@@ -2044,7 +2101,11 @@ mod tests {
             core.row(
                 &src,
                 None,
-                Some(&testkit::row(&[Some(n), Some(1), Some(1)])),
+                Some(RowImage::Binlog(&testkit::row(&[
+                    Some(n),
+                    Some(1),
+                    Some(1),
+                ]))),
             );
         }
         core.commit(1, true, Instant::now());

@@ -1,6 +1,5 @@
 use super::*;
 
-use std::cell::RefCell;
 use std::sync::Arc;
 
 use crate::binlog::connect::product;
@@ -263,7 +262,15 @@ pub(super) struct Tracker {
     /// image — so its images are read by their plain positions, which is exactly
     /// what the pre-#7 reader did. The engine drops entries at DDL
     /// boundaries; the next TABLE_MAP reconciles against the new catalog.
-    image_maps: RefCell<HashMap<crate::catalog::TableRef, TableMaps>>,
+    ///
+    /// #492: a plain field, never a cell. Every writer here takes `&mut self` and runs at a
+    /// boundary (a TABLE_MAP that reconciles, a DDL that forgets), with the catalog query
+    /// already answered *before* the borrow; the per-event path (`image_map`,
+    /// `image_maps_reconciled`, `image_map_shape`) only reads it. A `RefCell` made the reader
+    /// `!Sync` — its borrow flag is a write through `&self`, so an embedder that spawns
+    /// `engine::run` could not hold `&BinlogReader` across the reconciler's `await` — while
+    /// buying nothing: the reader has exactly one consumer, so there was nothing to guard.
+    image_maps: HashMap<crate::catalog::TableRef, TableMaps>,
     generation: u64,
     /// Second item produced by one event (MariaDB XA GTID → `Gtid` + `XaStart`).
     queued: Option<Item>,
@@ -278,6 +285,29 @@ pub(super) struct Tracker {
     pub(super) event_ts: u32,
 }
 
+/// The auto traits the reader owes its embedders, checked at compile time (#492).
+///
+/// `BinlogReader` is the type an embedder hands to a spawned read loop: lazy-wire-fire's tests
+/// `tokio::spawn` `engine::run`, and that future holds `&BinlogReader` across the reconciler's
+/// `await`, which is `Send` only while the reader is `Sync`. #353 broke it with a `RefCell` memo
+/// — a `RefCell` borrow flag is a write through `&self`, so `&T` could not be `Sync` — and any
+/// other cell in the tracker, or in a field the tracker gains, breaks it the same way. Checking
+/// it here, in the copy set, is what keeps the next such regression from being an embedder's
+/// test failure. It costs nothing at run time: the assertion is a type check, and the memo it
+/// pins is read per event through `&self` and written per boundary through `&mut self`.
+const _: () = {
+    // `const fn` because a `const` item may only call const functions; the assertion itself is
+    // the type check the bounds make, and nothing here is ever run.
+    const fn assert_send_sync<T: Send + Sync>() {}
+    const fn assert_send<T: Send>() {}
+    assert_send_sync::<BinlogReader>();
+    assert_send_sync::<Tracker>();
+    // The embedder's actual need, spelled out: `&BinlogReader` is what lazy-wire-fire's spawned
+    // `engine::run` holds across the reconciler's `await`, and a future's captured `&T` is `Send`
+    // exactly while `T: Sync` — which is what #353's `RefCell` broke and what this line pins.
+    assert_send::<&BinlogReader>();
+};
+
 impl Tracker {
     pub(super) fn new(flavor: Flavor, from: &Position) -> Tracker {
         Tracker {
@@ -288,7 +318,7 @@ impl Tracker {
             payload: None,
             partial: None,
             tables: HashMap::new(),
-            image_maps: RefCell::new(HashMap::new()),
+            image_maps: HashMap::new(),
             generation: 0,
             queued: None,
             head_pos: 0,
@@ -304,9 +334,14 @@ impl Tracker {
     /// [`ImageRead`]. A table absent from the memo is [`ImageRead::Positional`]: it was never
     /// reconciled, so its images are read by their plain positions, which is exactly what the
     /// pre-#7 reader did.
+    ///
+    /// This is the **per-event** read of the memo (#492): a lookup through `&self`, so no borrow
+    /// flag is written and a future holding `&BinlogReader` across an `await` stays `Send`. What
+    /// a rows event pays is unchanged by that: the one hash lookup it already paid, plus, for a
+    /// table with a compacted layout only, the same `Arc` hand-off of the map it always handed
+    /// out. Nothing here mutates, so nothing here needs `&mut self`.
     pub(super) fn image_map(&self, table: &crate::catalog::TableRef, width: usize) -> ImageRead {
         self.image_maps
-            .borrow()
             .get(table)
             .map_or(ImageRead::Positional, |e| e.for_width(width))
     }
@@ -323,8 +358,13 @@ impl Tracker {
     /// the engine skips this call for those events altogether
     /// ([`Tracker::image_maps_reconciled`]); this early return is the same proof
     /// from the side that holds the catalog.
+    ///
+    /// `&mut self` (#492): this is a boundary, not an event. The caller has the catalog entry in
+    /// hand before it takes the borrow (`Engine::on_item`'s TABLE_MAP arm asks the catalog
+    /// outside it), so no reader borrow is held across that `await` and the memo needs no cell to
+    /// be written from a `&mut BinlogReader`.
     pub(super) fn set_image_maps(
-        &self,
+        &mut self,
         table: crate::catalog::TableRef,
         info: &crate::catalog::TableInfo,
         table_map_columns: u64,
@@ -343,7 +383,7 @@ impl Tracker {
             ));
         }
         let shape = (table_map_columns, Self::catalog_fingerprint(info));
-        if let Some(e) = self.image_maps.borrow().get(&table) {
+        if let Some(e) = self.image_maps.get(&table) {
             if e.shape == shape && e.reconciled() {
                 return Ok(());
             }
@@ -380,7 +420,7 @@ impl Tracker {
             }
             maps.push(m);
         }
-        self.image_maps.borrow_mut().insert(
+        self.image_maps.insert(
             table,
             TableMaps {
                 maps: maps.into(),
@@ -421,7 +461,6 @@ impl Tracker {
         table_map_columns: u64,
     ) -> bool {
         self.image_maps
-            .borrow()
             .get(table)
             .is_some_and(|e| e.reconciled() && e.shape.0 == table_map_columns)
     }
@@ -436,10 +475,7 @@ impl Tracker {
     /// it is refused, so it is one disagreement whatever the width, and the engine releases
     /// its latch when the re-read that refusal was answered with has been taken.
     pub(super) fn image_map_shape(&self, table: &crate::catalog::TableRef) -> (u64, u64) {
-        self.image_maps
-            .borrow()
-            .get(table)
-            .map_or((0, 0), |e| e.shape)
+        self.image_maps.get(table).map_or((0, 0), |e| e.shape)
     }
 
     /// The map for one layout: slot `i` names the i-th catalog column the image
@@ -468,8 +504,11 @@ impl Tracker {
     /// refused (never read by guessed positions) until a TABLE_MAP reconciles.
     /// The sentinel `shape` keeps it out of [`Tracker::image_maps_reconciled`],
     /// so a TABLE_MAP retries the catalog for it.
-    pub(super) fn poison_image_maps(&self, table: crate::catalog::TableRef) {
-        self.image_maps.borrow_mut().insert(
+    ///
+    /// `&mut self` (#492), like [`Tracker::set_image_maps`]: both are the answer to a boundary
+    /// the caller has already decided, never a per-event write.
+    pub(super) fn poison_image_maps(&mut self, table: crate::catalog::TableRef) {
+        self.image_maps.insert(
             table,
             TableMaps {
                 maps: Arc::from(Vec::new()),
@@ -481,19 +520,23 @@ impl Tracker {
 
     /// The engine drops a table's entries at a DDL boundary: a layout
     /// reconciled against the old catalog must never be applied to the new one.
-    pub(super) fn forget_image_maps(&self, table: &crate::catalog::TableRef) {
-        self.image_maps.borrow_mut().remove(table);
+    ///
+    /// `&mut self` (#492): a DDL statement, not an event.
+    pub(super) fn forget_image_maps(&mut self, table: &crate::catalog::TableRef) {
+        self.image_maps.remove(table);
     }
 
     /// The `("schema", "*")` DDL form (a database dropped or not analysable):
     /// the whole memo goes, the way `on_tables_changed` clears the catalog.
-    pub(super) fn forget_all_image_maps(&self) {
-        self.image_maps.borrow_mut().clear();
+    ///
+    /// `&mut self` (#492): a DDL statement, not an event.
+    pub(super) fn forget_all_image_maps(&mut self) {
+        self.image_maps.clear();
     }
 
     #[cfg(test)]
     pub(super) fn has_image_maps(&self, table: &crate::catalog::TableRef) -> bool {
-        self.image_maps.borrow().contains_key(table)
+        self.image_maps.contains_key(table)
     }
 }
 
@@ -688,14 +731,18 @@ impl BinlogReader {
         self.t.event_ts
     }
 
-    /// The position the last heartbeat's payload carried — where the server's dump stood when it
-    /// said "nothing left to send" — 0 until the first heartbeat of this connection, and after
-    /// that the last one's (a heartbeat only ever moves it forward).
+    /// The position the last heartbeat's payload carried — the **server-side** stream head: where
+    /// the server's dump stood when it said "nothing left to send". Zero until the first heartbeat
+    /// of this connection, and after that the last one's (a heartbeat only ever moves it forward).
     ///
-    /// Embedder seam: a server drains its socket to the client at once, so a heartbeat proves
-    /// the *client* is caught up only when the position it carries is the one the embedder has
-    /// applied to; comparing it against the embedder's applied position is how "N seconds
-    /// behind the source" avoids calling a backlog sitting in the read buffer "at the head".
+    /// Embedder seam, unused inside this repo: nothing here compares it against what lazyview
+    /// has applied. The engine's `Heartbeat` arm proves a heartbeat head from
+    /// [`BinlogReader::position`] instead: the engine never queues a heartbeat, so when it
+    /// handles one the reader has read nothing past it, and that position is the head. This
+    /// accessor is kept for an embedder running its own read loop: a server drains its socket to
+    /// the client at once, so the payload proves the *client* caught up only once the embedder
+    /// has applied to that position, which is what lets it tell "at the head" from "the backlog
+    /// still sitting in the socket".
     pub fn heartbeat_head(&self) -> u64 {
         self.t.head_pos
     }
@@ -747,10 +794,19 @@ impl BinlogReader {
         self.t.rows(table_id, event)
     }
 
-    // The five image-map hooks below answer a caller that lives in `engine.rs`, outside
+    // The image-map hooks below answer a caller that lives in `engine.rs`, outside
     // this copy-set file: lazy-wire-fire copies this file byte for byte and has no such
     // call site yet, so each carries the allow that keeps the copy unedited (the
     // arrangement `lib.rs` records for the `dialect` and `source` seams).
+    //
+    // #492 splits them by receiver, and the split is the whole design: the three that answer an
+    // event (`image_map`, `image_maps_reconciled`, `image_map_shape`) take `&self` and only read
+    // the memo; the four that answer a boundary (`set_image_maps`, `poison_image_maps`,
+    // `forget_image_maps`, `forget_all_image_maps`) take `&mut self` and are called where the
+    // TABLE_MAP or DDL is handled, with the catalog `await` already answered by the caller. An
+    // interior-mutable memo would let a caller write it through `&self` from a spawned future —
+    // and would make the reader `!Sync`, which is what this issue is about. The reader's auto
+    // traits are pinned by the assertion next to `Tracker`.
 
     /// C-01 (#7): see [`Tracker::image_map`].
     #[allow(dead_code)] // engine-only hook: see the note above
@@ -761,7 +817,7 @@ impl BinlogReader {
     /// C-01 (#7): see [`Tracker::set_image_maps`].
     #[allow(dead_code)] // engine-only hook: see the note above
     pub(crate) fn set_image_maps(
-        &self,
+        &mut self,
         table: crate::catalog::TableRef,
         info: &crate::catalog::TableInfo,
         table_map_columns: u64,
@@ -772,13 +828,13 @@ impl BinlogReader {
 
     /// C-01 (#7): see [`Tracker::poison_image_maps`].
     #[allow(dead_code)] // engine-only hook: see the note above
-    pub(crate) fn poison_image_maps(&self, table: crate::catalog::TableRef) {
+    pub(crate) fn poison_image_maps(&mut self, table: crate::catalog::TableRef) {
         self.t.poison_image_maps(table);
     }
 
     /// C-01 (#7): see [`Tracker::forget_image_maps`].
     #[allow(dead_code)] // engine-only hook: see the note above
-    pub(crate) fn forget_image_maps(&self, table: &crate::catalog::TableRef) {
+    pub(crate) fn forget_image_maps(&mut self, table: &crate::catalog::TableRef) {
         self.t.forget_image_maps(table);
     }
 
@@ -794,7 +850,7 @@ impl BinlogReader {
 
     /// C-01 (#7): see [`Tracker::forget_all_image_maps`].
     #[allow(dead_code)] // engine-only hook: see the note above
-    pub(crate) fn forget_all_image_maps(&self) {
+    pub(crate) fn forget_all_image_maps(&mut self) {
         self.t.forget_all_image_maps();
     }
 
@@ -1283,11 +1339,14 @@ impl Tracker {
                 Item::Gtid { gtid }
             }
             ty::HEARTBEAT | ty::HEARTBEAT_V2 => {
-                // The payload is the position the server's dump stands at — 8-byte log position
-                // (v2 adds the 4-byte server id). The server sends heartbeats only while it has
-                // nothing left to send, so this is the stream's head as the server sees it; an
-                // embedder that must tell "at the head" from "socket still holds the backlog"
-                // compares it against what it has applied (see [`BinlogReader::heartbeat_head`]).
+                // The payload is the position the server's dump stands at — the stream's head as
+                // the server sees it: 8-byte log position (v2 adds the 4-byte server id). The
+                // server sends heartbeats only while it has nothing left to send. Nothing here
+                // compares it against what lazyview has applied: the engine's `Heartbeat` arm
+                // proves the head from the reader's own position (`BinlogReader::position`), the
+                // end of the last real event read, which a heartbeat does not move. The payload
+                // is kept for embedders with their own read loop (see
+                // [`BinlogReader::heartbeat_head`]).
                 self.head_pos = ev
                     .data()
                     .get(..8)

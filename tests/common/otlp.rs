@@ -150,6 +150,39 @@ impl Collector {
         scope_names_in(&g.bodies)
     }
 
+    /// The string-valued **span** attributes of every whole message it was given, as
+    /// `(key, value)`, from every span at once. Since lazyview #504 the keys are the whole question a
+    /// telemetry run answers: one is either a name the OTel conventions own, emitted verbatim
+    /// (`db.system.name`), or the host's own `{scope}.{suffix}`, and `body_text` cannot tell a span's
+    /// attribute from a resource attribute or a scope name carrying the same text. This reads them out
+    /// of the spans themselves. An attribute that belongs to one span says nothing about another, so
+    /// where the question is "does a *transaction* span carry `events`", ask [`Collector::attributes_of`]
+    /// — which says which span it came from — rather than flattening them together here.
+    pub fn span_attributes(&self) -> Vec<(String, String)> {
+        self.spans()
+            .into_iter()
+            .flat_map(|s| s.attributes)
+            .collect()
+    }
+
+    /// The attributes of the exported spans whose **name** is `name`, all of them merged — which is
+    /// what makes a key's owner an assertion: `{scope}.events` on the batch span would answer nothing
+    /// about what the transaction span carries. Spans are exported when they end, so a span of a name
+    /// here is one that finished, which is when the copy sets what it knows only at the end.
+    pub fn attributes_of(&self, name: &str) -> Vec<(String, String)> {
+        self.spans()
+            .into_iter()
+            .filter(|s| s.name == name)
+            .flat_map(|s| s.attributes)
+            .collect()
+    }
+
+    /// One exported span: its name and the attributes it carries itself.
+    pub fn spans(&self) -> Vec<SpanAttrs> {
+        let g = self.seen.lock().expect("the collector's state");
+        spans_in(&g.bodies)
+    }
+
     /// What it holds, as one line: each call's byte count and whole frames, then what the two
     /// readers make of them. A wait that times out says only what it waited for, and "the resource
     /// was not there" is worth more when it also says what was — bytes that arrived and a frame that
@@ -164,8 +197,19 @@ impl Collector {
                 grpc_messages(call).len()
             ));
         }
+        // The span keys, capped and counted once each: a flush of a big run holds hundreds of spans,
+        // and this line rides on a panic message. `sort` before `dedup` — `dedup` only collapses
+        // *adjacent* duplicates, so without it the line the panic carries is a wall of the same two
+        // keys repeated (CI's first dump of this was 30 KB of it).
+        let mut keys: Vec<String> = spans_in(&g.bodies)
+            .into_iter()
+            .flat_map(|s| s.attributes.into_iter().map(|(k, _)| k))
+            .collect();
+        keys.sort();
+        keys.dedup();
+        keys.truncate(12);
         out.push_str(&format!(
-            "resources {:?} scopes {:?}",
+            "resources {:?} scopes {:?} span keys {keys:?}",
             resource_attributes_in(&g.bodies),
             scope_names_in(&g.bodies)
         ));
@@ -175,6 +219,15 @@ impl Collector {
     pub fn stop(self) {
         self.accept.abort();
     }
+}
+
+/// One span as the collector read it out of an export: the name the reader gave it, and the
+/// attributes it carries itself (`Span.name` / `Span.attributes`). Together they are the only way to
+/// say *which* work an attribute describes.
+#[derive(Debug, Clone)]
+pub struct SpanAttrs {
+    pub name: String,
+    pub attributes: Vec<(String, String)>,
 }
 
 /// [`Collector::resource_attributes`] over the per-call buffers, under the caller's lock.
@@ -224,6 +277,46 @@ fn scope_names_in(calls: &[Vec<u8>]) -> Vec<String> {
                             }
                         }
                     }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// [`Collector::spans`] over the per-call buffers, under the caller's lock.
+fn spans_in(calls: &[Vec<u8>]) -> Vec<SpanAttrs> {
+    let mut out = Vec::new();
+    for msg in calls.iter().flat_map(|call| grpc_messages(call)) {
+        for (num, resource_spans) in fields(msg) {
+            if num != 1 {
+                continue;
+            }
+            for (num, scope_spans) in fields(resource_spans) {
+                if num != 2 {
+                    continue; // 1 is the Resource
+                }
+                for (num, span) in fields(scope_spans) {
+                    if num != 2 {
+                        continue; // 1 is the InstrumentationScope, 3 its schema_url
+                    }
+                    let mut name = String::new();
+                    let mut attributes = Vec::new();
+                    // `Span.name` is 5 and `Span.attributes` is 9. An Event's attributes (11) and a
+                    // Link's (13) are never entered, so only what the span itself carries comes back —
+                    // which is exactly what #504 puts the question to.
+                    for (num, bytes) in fields(span) {
+                        match num {
+                            5 => name = utf8(bytes).unwrap_or_default().to_string(),
+                            9 => {
+                                if let Some(pair) = key_value(bytes) {
+                                    attributes.push(pair);
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    out.push(SpanAttrs { name, attributes });
                 }
             }
         }
@@ -365,11 +458,14 @@ async fn serve(
 }
 
 // ---------------------------------------------------------------------------------------------
-// The two nests of the OTLP envelope the resource and scope readers above walk. Field numbers are
-// from opentelemetry-proto (`ExportTraceServiceRequest.resource_spans` = 1,
-// `ResourceSpans.resource` = 1 / `.scope_spans` = 2, `Resource.attributes` = 1,
-// `ScopeSpans.scope` = 1, `InstrumentationScope.name` = 1, `KeyValue.key` = 1 / `.value` = 2,
-// `AnyValue.string_value` = 1). Nothing else is read, and nothing that cannot be read is guessed.
+// The nests of the OTLP envelope the readers above walk. Field numbers were read out of the
+// `trace.proto` of the `opentelemetry-proto` this build links (`ExportTraceServiceRequest.
+// resource_spans` = 1, `ResourceSpans.resource` = 1 / `.scope_spans` = 2, `Resource.attributes` = 1,
+// `ScopeSpans.scope` = 1 / `.spans` = 2, `InstrumentationScope.name` = 1, `Span.attributes` = 9 —
+// an Event's attributes are 11 and a Link's 13, `KeyValue.key` = 1 / `.value` = 2, and `AnyValue`'s
+// `value` oneof: `string_value` = 1, `bool_value` = 2, `int_value` = 3, `double_value` = 4,
+// `array_value` = 5, `kvlist_value` = 6, `bytes_value` = 7). Nothing else is read, and nothing that
+// cannot be read is guessed.
 // ---------------------------------------------------------------------------------------------
 
 /// One protobuf varint at `at`: its value and the offset after it, or `None` off the end.
@@ -469,23 +565,84 @@ fn grpc_messages(body: &[u8]) -> Vec<&[u8]> {
     out
 }
 
-/// One `KeyValue`, when its value is a string: `(key, value)`. Anything else — an int or bool
-/// attribute, a KeyValue missing either half — is not an answer this collector reports.
+/// A `KeyValue` whose value is a kind with no text (`array_value`, `kvlist_value`, `bytes_value`):
+/// the key is still reported, because the key is what #504 puts the question to.
+const NO_TEXT: &str = "<no text>";
+
+/// One `KeyValue`, as `(key, value)` — and **every kind of `AnyValue` counts as an answer**. This
+/// reader was written for the resource, whose attributes are all strings, and reusing it for spans
+/// hid the two keys the transaction span is asked about: `int_value` is a varint field, which
+/// [`fields`] steps over, so `{scope}.events` and `{scope}.rows` disappeared from the list entirely
+/// instead of coming back with a value the test could not turn into a `&str`. A reader that reports
+/// nothing reads as "the key is not there" — #274's trap, one layer down.
 fn key_value(kv: &[u8]) -> Option<(String, String)> {
     let mut key: Option<String> = None;
     let mut value: Option<String> = None;
     for (num, bytes) in fields(kv) {
         match num {
             1 => key = utf8(bytes).map(str::to_string),
-            2 => {
-                for (n, v) in fields(bytes) {
-                    if n == 1 {
-                        value = utf8(v).map(str::to_string);
-                    }
-                }
-            }
+            2 => value = any_value(bytes),
             _ => {}
         }
     }
     Some((key?, value?))
+}
+
+/// The `value` oneof of an `AnyValue`, rendered as text. It walks its own fields rather than going
+/// through [`fields`], which keeps only the length-delimited ones: three of the seven kinds are
+/// varints or a fixed64 and would be stepped over. `None` only when no kind is set at all — a
+/// presence protobuf does not send for a oneof, so that is a `KeyValue` with no value, not a value
+/// this reader cannot read.
+fn any_value(b: &[u8]) -> Option<String> {
+    let mut at = 0;
+    while at < b.len() {
+        let (tag, next) = varint(b, at)?;
+        at = next;
+        let (num, wire) = (tag >> 3, tag & 7);
+        match (num, wire) {
+            // string_value
+            (1, 2) => {
+                let (len, next) = varint(b, at)?;
+                at = next;
+                let text = utf8(b.get(at..at.checked_add(len as usize)?)?)?;
+                return Some(text.to_string());
+            }
+            // bool_value, then int_value (`int64`, so read as signed: a count is never negative, and
+            // a value the reader sent as u64 is the same bits).
+            (2, 0) | (3, 0) => {
+                let (v, _) = varint(b, at)?;
+                return Some(if num == 2 {
+                    if v == 0 {
+                        "false".to_string()
+                    } else {
+                        "true".to_string()
+                    }
+                } else {
+                    (v as i64).to_string()
+                });
+            }
+            // double_value: fixed64, little-endian.
+            (4, 1) => {
+                let bytes = b.get(at..at + 8)?;
+                let mut le = [0u8; 8];
+                le.copy_from_slice(bytes);
+                return Some(f64::from_le_bytes(le).to_string());
+            }
+            // array_value / kvlist_value / bytes_value, and any fixed field of a kind above: no text.
+            (_, 2) => {
+                let (len, next) = varint(b, at)?;
+                // the bytes it promises have to be there, or it is not a value
+                b.get(next..next.checked_add(len as usize)?)?;
+                return Some(NO_TEXT.to_string());
+            }
+            (_, 0) => {
+                let (_, next) = varint(b, at)?;
+                at = next;
+            }
+            (_, 1) => at += 8,
+            (_, 5) => at += 4,
+            _ => return None, // groups (3, 4) are not in proto3 OTLP
+        }
+    }
+    None
 }

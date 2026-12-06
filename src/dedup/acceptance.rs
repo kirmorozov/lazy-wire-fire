@@ -124,7 +124,11 @@ fn txn(
         .source(&("db".into(), table.to_string()), Some(cols))
         .unwrap();
     for (before, after) in rows {
-        core.row(&src, before.as_ref(), after.as_ref());
+        core.row(
+            &src,
+            before.as_ref().map(RowImage::Binlog),
+            after.as_ref().map(RowImage::Binlog),
+        );
     }
     core.commit(end, true, now);
 }
@@ -644,7 +648,11 @@ fn tx(
             .source(&("db".into(), table.to_string()), Some(*cols))
             .unwrap();
         for (before, after) in rows {
-            core.row(&src, before.as_ref(), after.as_ref());
+            core.row(
+                &src,
+                before.as_ref().map(RowImage::Binlog),
+                after.as_ref().map(RowImage::Binlog),
+            );
         }
     }
     core.commit(end, true, now);

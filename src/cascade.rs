@@ -27,7 +27,7 @@ use mysql_async::Value;
 use crate::analyze::{int_sql, quote_ident, CascadeRoute};
 use crate::binlog::Position;
 use crate::catalog::{ColKind, Column, TableInfo};
-use crate::datum::{Datum, Key};
+use crate::datum::{Datum, Key, RowImage};
 
 /// A child row as a cascade map keeps it: its FK value and, per stored column (`MapPlan::cols`),
 /// the datum its image carried (`None`: not in the image). `complete`: every column the map
@@ -81,20 +81,21 @@ fn provable_omission(t: &TableInfo, omitted: usize) -> Option<usize> {
 /// short and answers it on the streamed path (the counted rebuild in `accumulate`, the #167
 /// whole-view refresh at the engine's reader guard); a full image — `binlog_row_image = FULL` with no
 /// partial JSON updates, the shape of every ordinary write — pays the one length comparison and
-/// one presence test per column read, as before.
-pub fn carries(t: &TableInfo, r: &BinlogRow, mut need: impl Iterator<Item = usize>) -> bool {
+/// one presence test per column read, as before. Since S1b the two tests are the ones every row
+/// shape answers ([`RowImage::readable_at`]), not a binlog row's own.
+pub fn carries(t: &TableInfo, r: RowImage<'_>, mut need: impl Iterator<Item = usize>) -> bool {
     let Some(highest) = provable_omission(t, t.columns.len().saturating_sub(r.len())) else {
         return false;
     };
-    need.all(|k| k <= highest && !matches!(r.as_ref(k), None | Some(BinlogValue::JsonDiff(_))))
+    need.all(|k| k <= highest && r.readable_at(k))
 }
 
-/// Whether `c`'s map keeps the child row `r` of its binlog event, and if so as what: its
+/// Whether `c`'s map keeps the child row `r`, and if so as what: its
 /// key, its FK value and the stored columns. `None`: the filters drop it or its FK is null.
-pub fn kept(c: &CascadeRoute, r: &BinlogRow) -> Option<(Key, KeptRow)> {
+pub fn kept(c: &CascadeRoute, r: RowImage<'_>) -> Option<(Key, KeptRow)> {
     let m = c.map.as_ref()?;
     let t = &c.child_table;
-    let datum = |r: &BinlogRow, k: usize| Datum::from_binlog(r.as_ref(k), &t.columns[k]);
+    let datum = |r: RowImage<'_>, k: usize| r.datum(k, &t.columns[k]);
     if !m.keeps(r, t) {
         return None;
     }
@@ -106,9 +107,12 @@ pub fn kept(c: &CascadeRoute, r: &BinlogRow) -> Option<(Key, KeptRow)> {
     let values = m
         .cols
         .iter()
-        .map(|&k| match r.as_ref(k) {
-            None | Some(BinlogValue::JsonDiff(_)) => None,
-            v => Some(Datum::from_binlog(v, &t.columns[k])),
+        .map(|&k| {
+            if r.readable_at(k) {
+                Some(r.datum(k, &t.columns[k]))
+            } else {
+                None
+            }
         })
         .collect();
     let key = m.key.iter().map(|&k| datum(r, k)).collect();
@@ -664,33 +668,40 @@ mod tests {
         let t = &c.child_table;
         // id, p1, p2, ts, flag: the stored columns (3, 4) are in the image.
         let full = image(vec![int(1), int(100), int(200), int(7), int(9)]);
-        assert!(carries(t, &full, 3..=4));
-        assert!(kept(&c, &full).unwrap().1.complete);
+        assert!(carries(t, RowImage::Binlog(&full), 3..=4));
+        assert!(kept(&c, RowImage::Binlog(&full)).unwrap().1.complete);
         // A column the map does not store may be missing from the image: the row is still
         // readable where it matters, so it is complete.
         let short = image(vec![int(1), int(100), int(200), int(7)]);
-        assert!(!carries(t, &short, 3..=4), "flag is missing");
-        assert!(!carries(t, &short, 4..=4));
-        assert!(!kept(&c, &short).unwrap().1.complete);
+        assert!(
+            !carries(t, RowImage::Binlog(&short), 3..=4),
+            "flag is missing"
+        );
+        assert!(!carries(t, RowImage::Binlog(&short), 4..=4));
+        assert!(!kept(&c, RowImage::Binlog(&short)).unwrap().1.complete);
         // A column past the end of the image is not readable either.
-        assert!(!carries(t, &full, 3..=9));
+        assert!(!carries(t, RowImage::Binlog(&full), 3..=9));
         // A VIRTUAL generated column is in no UPDATE or DELETE image: an image of the other
         // columns is a full one for the route, and the row is never charged as short.
         let v = route_generated(false);
-        assert!(carries(&v.child_table, &full, 3..=4));
-        assert!(kept(&v, &full).unwrap().1.complete);
+        assert!(carries(&v.child_table, RowImage::Binlog(&full), 3..=4));
+        assert!(kept(&v, RowImage::Binlog(&full)).unwrap().1.complete);
         // The image that lacks the VIRTUAL column and one real column is not readable.
         let shorter = image(vec![int(1), int(100), int(200)]);
-        assert!(!carries(&v.child_table, &shorter, 3..=4));
-        assert!(!kept(&v, &shorter).unwrap().1.complete);
+        assert!(!carries(&v.child_table, RowImage::Binlog(&shorter), 3..=4));
+        assert!(!kept(&v, RowImage::Binlog(&shorter)).unwrap().1.complete);
         // A STORED column is written into some images and not others, so a short image says
         // nothing about which columns it holds.
         let s = route_generated(true);
-        assert!(!carries(&s.child_table, &short, 3..=4));
-        assert!(!kept(&s, &short).unwrap().1.complete);
+        assert!(!carries(&s.child_table, RowImage::Binlog(&short), 3..=4));
+        assert!(!kept(&s, RowImage::Binlog(&short)).unwrap().1.complete);
         // The full image of that table (its STORED column included) is readable.
         let with_stored = image(vec![int(1), int(100), int(200), int(7), int(9), int(20)]);
-        assert!(carries(&s.child_table, &with_stored, 3..=4));
-        assert!(kept(&s, &with_stored).unwrap().1.complete);
+        assert!(carries(
+            &s.child_table,
+            RowImage::Binlog(&with_stored),
+            3..=4
+        ));
+        assert!(kept(&s, RowImage::Binlog(&with_stored)).unwrap().1.complete);
     }
 }

@@ -46,7 +46,12 @@ pub fn plan_block(
             bail!("table `{}`.`{}` does not exist", t.0, t.1);
         }
     }
-    let output_names = (!def.columns.is_empty()).then(|| def.columns.clone());
+    // #543: the materialized half of the one source of truth for a view's column names — this
+    // list half of `decls::view_column_names` (the parse check runs the same function), and
+    // `mv::layout_from` renames the probed columns with it positionally: both index checks
+    // therefore name the columns the target table really has.
+    let output_names = (!def.columns.is_empty())
+        .then(|| super::decls::view_column_names(&def.columns, &def.query));
     // The definition as written; the incremental plans below add what the inlined VIRTUAL columns
     // carry. Never a reason to reject, only to bind string parameters the other way.
     let has_explicit_collate = has_collate(&def.query);

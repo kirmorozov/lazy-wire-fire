@@ -20,8 +20,10 @@ House rules for commits, branches and pull requests on this repository.
   green: lint, unit tests, the integration default set (MySQL 8.4 and
   MariaDB 10.11 with the targets), the full server matrix, search and the
   image jobs. Advisory pre-release matrix entries are (`continue-on-error`)
-  and never block; none run at the moment — the MariaDB 13.x lines are held
-  for the row-image probe fix (the note in `docker-compose.test.yml`).
+  and never block; the only one now is MariaDB 13.2.1-rc. The MariaDB 12.3.4
+  (LTS) and 13.1.2 (GA) lines block: both came off hold in #268, and 12.3.4
+  moved to its tag in #272. The pins live in `docker-compose.test.yml`, the
+  tiers in `.github/workflows/ci.yml`.
 - Merge by squashing, so `main` stays a linear history of one commit per
   change, and delete the branch afterwards. The squash message is a pointer:
   subject `<the PR title> (#<n>)`, body `Squash-merged PR #<n>.` — not the

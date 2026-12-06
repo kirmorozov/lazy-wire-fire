@@ -31,10 +31,21 @@ impl SpanExporter for Capture {
 }
 
 impl Capture {
-    /// Everything the exporter was given. Called after [`super::with_telemetry`] returned: its
-    /// `shutdown` is what flushes the batch processor's queue.
+    /// Everything the exporter was given, as it stood when this was called. Normally that is
+    /// everything: [`super::with_telemetry`]'s `shutdown` flushed the queue. It is not a promise —
+    /// the flush waits only for the worker to answer — so a test that expects spans reads them
+    /// through [`Capture::taken_at_least`] or [`Capture::one`] instead (#505).
     fn taken(&self) -> Vec<SpanData> {
         self.0.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    /// The spans as the exporter received them, once the worker has handed over at least `want` of
+    /// them ([`wait_until`]). Reading [`Capture::taken`] straight after a span ended reads a
+    /// condition the batch worker may still owe (#505); the caller still asserts the exact number
+    /// it expected, so the wait takes the race out and decides nothing.
+    fn taken_at_least(&self, want: usize) -> Vec<SpanData> {
+        wait_until(|| self.0.lock().unwrap_or_else(|e| e.into_inner()).len() >= want);
+        self.taken()
     }
 
     /// The resource the SDK's provider handed this exporter, if it ever did — the claim #465
@@ -46,9 +57,18 @@ impl Capture {
 
     /// The span opened from the `span` suffix `name`, found under its full (`{TEST_SCOPE}.{name}`)
     /// name — the copy set prefixes every span name with the host's scope (#466), so a test names
-    /// a span by its suffix and this resolves the name the exporter actually received.
+    /// a span by its suffix and this resolves the name the exporter actually received. Waits for it
+    /// to arrive first: the export that carries it is the worker thread's (#505), and the panic
+    /// below is what says it never did.
     fn one(&self, name: &str) -> SpanData {
         let full = full_name(name);
+        wait_until(|| {
+            self.0
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .iter()
+                .any(|s| s.name.as_ref() == full)
+        });
         let hit = self
             .taken()
             .into_iter()
@@ -90,6 +110,44 @@ const GATE_CAP: Duration = Duration::from_secs(10);
 /// `on_end` is a channel send; anything that waits for the network is orders of magnitude outside
 /// this.
 const END_BOUND: Duration = Duration::from_secs(1);
+
+/// How long a test waits for the batch worker to have brought a condition about (#505), and how
+/// often it looks. The cap is far above what a drain of this module's test-sized queue costs; the
+/// poll is how a bounded wait spends that cap without being an observation window.
+const CONVERGE_CAP: Duration = Duration::from_secs(5);
+const CONVERGE_POLL: Duration = Duration::from_millis(10);
+
+/// A batch `schedule_delay` far beyond any test's lifetime, for the one test whose claim is that the
+/// worker has *not* exported yet: on a runner that keeps this test's threads off the CPU for seconds
+/// at a time, even the shipped [`config::BATCH_SCHEDULE_DELAY`] can fall due mid-test and export the
+/// span the test is still holding (#505). A flush does not wait for it, so the flush half of that
+/// test stays real; the shipped delay is the config reader's subject, named in the test itself.
+const HOLD_SCHEDULE: Duration = Duration::from_secs(600);
+
+/// Waits up to [`CONVERGE_CAP`], polling every [`CONVERGE_POLL`], for `done` to hold, and says
+/// whether it did.
+///
+/// What a batch processor does with a span — the export, and everything an exporter's `export`
+/// writes on its way out — happens on the processor's own thread, so neither [`super::flush`] nor
+/// [`super::shutdown`] is a promise that it happened: each waits only for the worker to answer, up
+/// to the SDK's force-flush timeout and [`FLUSH_TIMEOUT`] (bounded, so a collector that has gone
+/// can never hold a run open), and the module ignores what either returns. A test that reads what
+/// an export left behind therefore waits for the condition itself — the owner's rule for comparing
+/// at convergence, and the fix for #505, where `export_errors` was read as though the flush that
+/// triggered the attempt had also completed it. `false` out of here is the assertion failing, not a
+/// run that was cut short.
+fn wait_until(mut done: impl FnMut() -> bool) -> bool {
+    let deadline = std::time::Instant::now() + CONVERGE_CAP;
+    loop {
+        if done() {
+            return true;
+        }
+        if std::time::Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(CONVERGE_POLL); // poll of the bounded wait, not a window
+    }
+}
 
 /// The words [`install_processors`] must say when a file asks for `simple`. Asserted verbatim: an
 /// operator who reads this line has to be able to find it in the docs.
@@ -133,6 +191,21 @@ impl Held {
             .iter()
             .map(|s| s.name.as_ref().to_string())
             .collect()
+    }
+
+    /// Waits ([`wait_until`]) until the exporter has been reached `want` times: the thread and the
+    /// spans are recorded by `export` itself, on the processor's worker thread, so a test that
+    /// asserts on them after a flush has to wait for the condition rather than trust the flush
+    /// (#505). `true` when they arrived; the assertions that follow say what did not.
+    fn wait_until_reached(&self, want: usize) -> bool {
+        wait_until(|| {
+            self.seen
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .threads
+                .len()
+                >= want
+        })
     }
 
     /// Lets every held export finish. A test calls this before the provider is shut down, so the
@@ -221,25 +294,66 @@ fn attr(s: &SpanData, key: &str) -> Option<Value> {
         .map(|kv| kv.value.clone())
 }
 
-fn str_attr(s: &SpanData, key: &str) -> Option<String> {
-    match attr(s, key) {
+/// The key an attribute carries for a host whose scope is `scope`: [`Attr::key_for`], the same rule
+/// [`init`] applied to build the installed table. A test that asserts a key as a **literal** writes
+/// it out instead (see `every_attribute_key_is_standard_or_host_named`), so the rule cannot agree
+/// with a mistake of its own.
+fn key_at(a: Attr, scope: &'static str) -> String {
+    a.key_for(scope).into_owned()
+}
+
+/// [`key_at`] at the test host's own scope.
+fn key(a: Attr) -> String {
+    key_at(a, TEST_SCOPE)
+}
+
+fn str_attr(s: &SpanData, a: Attr) -> Option<String> {
+    match attr(s, &key(a)) {
         Some(Value::String(v)) => Some(v.as_str().to_string()),
         _ => None,
     }
 }
 
-fn int_attr(s: &SpanData, key: &str) -> Option<i64> {
-    match attr(s, key) {
+fn int_attr(s: &SpanData, a: Attr) -> Option<i64> {
+    match attr(s, &key(a)) {
         Some(Value::I64(v)) => Some(v),
         _ => None,
     }
 }
 
-fn bool_attr(s: &SpanData, key: &str) -> Option<bool> {
-    match attr(s, key) {
+fn bool_attr(s: &SpanData, a: Attr) -> Option<bool> {
+    match attr(s, &key(a)) {
         Some(Value::Bool(v)) => Some(v),
         _ => None,
     }
+}
+
+/// [`str_attr`] for a span exported by a host other than the test host (#495: the same attribute is
+/// keyed differently in each).
+fn str_attr_at(s: &SpanData, a: Attr, scope: &'static str) -> Option<String> {
+    match attr(s, &key_at(a, scope)) {
+        Some(Value::String(v)) => Some(v.as_str().to_string()),
+        _ => None,
+    }
+}
+
+/// [`int_attr`] for a span exported by a host other than the test host.
+fn int_attr_at(s: &SpanData, a: Attr, scope: &'static str) -> Option<i64> {
+    match attr(s, &key_at(a, scope)) {
+        Some(Value::I64(v)) => Some(v),
+        _ => None,
+    }
+}
+
+/// Whether a span carries `a` under the key `scope`'s host gives it.
+fn has_attr(s: &SpanData, a: Attr, scope: &'static str) -> bool {
+    let want = key_at(a, scope);
+    s.attributes.iter().any(|kv| kv.key.as_str() == want)
+}
+
+/// The keys a span carries, as the exporter saw them.
+fn keys(s: &SpanData) -> Vec<&str> {
+    s.attributes.iter().map(|kv| kv.key.as_str()).collect()
 }
 
 fn res(r: &Resource, key: &str) -> Option<String> {
@@ -247,6 +361,13 @@ fn res(r: &Resource, key: &str) -> Option<String> {
         Some(Value::String(v)) => Some(v.as_str().to_string()),
         _ => None,
     }
+}
+
+/// A resource attribute keyed as the host whose scope is `scope` names it (#495). The resource's
+/// `service.*` and the file's own attributes are asserted by literal name above, so the two
+/// together say exactly what the resource carries.
+fn res_attr_at(r: &Resource, a: Attr, scope: &'static str) -> Option<String> {
+    res(r, &key_at(a, scope))
 }
 
 // ---------------------------------------------------------------- the gate
@@ -581,6 +702,35 @@ fn the_seam_reads_a_carrier_with_the_w3c_propagator() {
 
 // ---------------------------------------------------------------- off
 
+/// The other half of the hot-path rule (#495): an attribute's name lives in the table `init` built,
+/// and before `init` — or after a test's reset, which is the same state a process that never turned
+/// telemetry on holds — there is no table to look in. Every setter takes that quietly: nothing is
+/// recorded, and nothing panics, in any profile. (`tests/otel_off_free.rs` is the same claim
+/// counted in allocations from outside the crate; the builders here simply never run.)
+#[test]
+fn an_attribute_without_a_table_records_nothing() {
+    with_off(|| {
+        let mut s = span(span::VIEW_FLUSH, |a| {
+            for k in Attr::ALL {
+                a.u64(*k, 1);
+                a.i64(*k, -1);
+                a.str(*k, "v");
+                a.bool(*k, true);
+            }
+        });
+        assert!(!s.sampled(), "the closure ran on a disabled handle");
+        for k in Attr::ALL {
+            s.set_u64(*k, 1);
+            s.set_str(*k, "v");
+        }
+        s.ok();
+        s.fail("target");
+        drop(s);
+        assert!(!enabled(), "and nothing was built to hold any of it");
+        assert_eq!(export_errors(), 0, "and nothing tried to leave");
+    });
+}
+
 /// The guarantee the agreement asks for, in its unit-test form: with the once-cell unset, the
 /// helpers neither reach the SDK nor report anything. (`tests/otel_off_free.rs` is the same claim
 /// measured in allocations, through the public API.)
@@ -737,6 +887,19 @@ fn on_spans_carry_the_agreed_names_and_values() {
         matches!(write.status, Status::Error { .. }),
         "a failure is an error status"
     );
+    // #495: the class `fail` was given is the standard `error.type` as well as the status
+    // description — a backend that drops descriptions can still group on it.
+    assert_eq!(
+        str_attr(&write, attr::ERROR_TYPE).as_deref(),
+        Some("timeout"),
+        "a failed span says its class under the conventions' own name"
+    );
+    assert_eq!(
+        str_attr(&flush, attr::ERROR_TYPE),
+        None,
+        "and a span that succeeded says nothing there: the conventions set `error.type` only where \
+         the operation failed"
+    );
 
     let read = cap.one(span::BINLOG_READ_BATCH);
     assert_eq!(
@@ -758,7 +921,9 @@ fn on_spans_carry_the_agreed_names_and_values() {
         "a span with no attributes is still a span"
     );
     // Every span says who produced it (the resource is asserted by `the_resource_names_the_producer`).
-    for s in cap.taken() {
+    // Six spans were opened above — the flush, its refresh and write, the read batch, the position
+    // save and the takeover — so that is the number this loop waits for before it judges them.
+    for s in cap.taken_at_least(6) {
         assert_eq!(s.instrumentation_scope.name(), TEST_SCOPE);
         for kv in &s.attributes {
             assert!(
@@ -836,7 +1001,17 @@ fn a_batch_processor_holds_its_spans_until_the_process_flushes() {
             Processor::Batch {
                 exporter: Exporter::Console,
                 batch: config::Batch {
-                    schedule_delay: config::BATCH_SCHEDULE_DELAY,
+                    // The file's other three knobs are the shipped ones; this one is the test's, and
+                    // for a reason: the worker arms its first timer when its thread starts, so a
+                    // worker the runner keeps off the CPU for the first `schedule_delay` finds that
+                    // timer due the moment it runs — an export can land before the `flush` below and
+                    // the "nothing has been exported yet" assert goes red, which is how this test
+                    // flaked (#505). What is under test here is the *processor*, and "nothing yet,
+                    // then the flush sends it" is what proves it. The shipped delay's value is the
+                    // reader's subject (its `a_tracer_provider_with_no_processors_…` and
+                    // `no_flat_otel_variable_reaches_the_plan` in `config::tests`), and every
+                    // `with_telemetry` test above this one runs on the shipped default anyway.
+                    schedule_delay: HOLD_SCHEDULE,
                     export_timeout: config::BATCH_EXPORT_TIMEOUT,
                     max_queue_size: config::BATCH_MAX_QUEUE_SIZE,
                     max_export_batch_size: config::BATCH_MAX_EXPORT_BATCH_SIZE,
@@ -855,11 +1030,17 @@ fn a_batch_processor_holds_its_spans_until_the_process_flushes() {
                 "a batch processor is not a simple one: nothing has been exported yet"
             );
             flush();
-            assert_eq!(
+            // The flush's answer only says the worker replied, and that reply is bounded (#505), so
+            // wait for the span to be there before holding the flush to what it promised to send.
+            let sent = || {
                 cap.taken()
                     .iter()
                     .filter(|s| s.name.as_ref() == full_name(span::VIEW_FLUSH))
-                    .count(),
+                    .count()
+            };
+            wait_until(|| sent() > 0);
+            assert_eq!(
+                sent(),
                 1,
                 "the flush the exit path makes is what sends the batch"
             );
@@ -876,6 +1057,10 @@ fn a_batch_processor_holds_its_spans_until_the_process_flushes() {
 /// working processor (both captures below receive the span, and neither on the caller's thread).
 #[test]
 fn a_files_simple_processor_becomes_a_batch_processor_with_one_warn() {
+    // The lock, because this `reset` clears the notes and the installer's report the *module* keeps:
+    // done while another test's window is open it takes that test's captured WARN away, and which
+    // test lost it depends on thread scheduling — the order dependence this test had in CI (#505).
+    let _g = env_lock();
     reset();
     let file = write_scratch(
         "simple-becomes-batch.json",
@@ -926,6 +1111,9 @@ fn a_files_simple_processor_becomes_a_batch_processor_with_one_warn() {
     );
 
     for (which, held) in [("first", &first), ("second", &second)] {
+        // Both entries' exports are the batch worker's, and the flush above only waited for that
+        // worker to answer (#505): take each entry's state once it has been reached.
+        held.wait_until_reached(1);
         let names = held.names();
         assert!(
             names.iter().any(|n| *n == full_name(span::VIEW_FLUSH)),
@@ -988,6 +1176,9 @@ fn a_files_simple_processor_becomes_a_batch_processor_with_one_warn() {
 /// parks the caller inside `block_on(export)` and the bound fails.
 #[test]
 fn ending_a_span_never_waits_for_a_slow_export() {
+    // As in the test above: this `reset` clears the module's notes and report, so it belongs to the
+    // same lock every other test takes around them (#505).
+    let _g = env_lock();
     reset();
     let file = write_scratch(
         "slow-collector.json",
@@ -1019,11 +1210,7 @@ fn ending_a_span_never_waits_for_a_slow_export() {
                 }
                 // Bounded wait for the exporter to be reached (poll of the wait, not a window):
                 // until this is true, the timing below would prove nothing.
-                let deadline = std::time::Instant::now() + Duration::from_secs(5);
-                while held.threads().is_empty() && std::time::Instant::now() < deadline {
-                    std::thread::sleep(Duration::from_millis(10));
-                }
-                let reached = !held.threads().is_empty();
+                let reached = held.wait_until_reached(1);
                 // The measurement: one transaction span ended while the collector is stuck.
                 let t0 = std::time::Instant::now();
                 {
@@ -1051,15 +1238,21 @@ fn ending_a_span_never_waits_for_a_slow_export() {
         "ending a span waited {elapsed:?} for a collector that is not answering: the export ran on \
          the caller's task, which is #490"
     );
+    // The export that carries the span ended during the stall is the one `flush` asked for, and a
+    // flush's answer is bounded, not a promise (#505): wait for the span to be there, then say what
+    // the exporter saw. `threads` is read after the same wait, so it covers every export that came.
+    let delivered = wait_until(|| {
+        held.names()
+            .iter()
+            .any(|n| *n == full_name(span::BINLOG_TRANSACTION))
+    });
     let threads = held.threads();
     assert!(
         threads.iter().all(|t| t != &caller),
         "an export ran on the task that ended the span (#490)"
     );
     assert!(
-        held.names()
-            .iter()
-            .any(|n| *n == full_name(span::BINLOG_TRANSACTION)),
+        delivered,
         "the span ended during the stall still reached the exporter: {:?}",
         held.names()
     );
@@ -1080,6 +1273,8 @@ fn the_resource_names_the_producer_and_the_file_wins() {
         ],
         ..Plan::default()
     };
+    // The keys are the host's (#495), so the table this resource is built with is the one `init`
+    // would have built for the host named below — `scope: "lazyview"`, not the test host's scope.
     let r = resource(
         &Host {
             config_file: None,
@@ -1089,6 +1284,7 @@ fn the_resource_names_the_producer_and_the_file_wins() {
             source: Some("src-1"),
         },
         &plan,
+        build_keys("lazyview"),
     );
     assert_eq!(
         res(&r, SERVICE_NAME).as_deref(),
@@ -1104,7 +1300,11 @@ fn the_resource_names_the_producer_and_the_file_wins() {
         res(&r, "deployment.environment.name").as_deref(),
         Some("prod")
     );
-    assert_eq!(res(&r, attr::SOURCE_SERVER).as_deref(), Some("src-1"));
+    assert_eq!(
+        res_attr_at(&r, attr::SOURCE_SERVER, "lazyview").as_deref(),
+        Some("src-1"),
+        "the source identity is keyed with the host's own scope (#495)"
+    );
     assert!(
         res(&r, "telemetry.sdk.name").is_some(),
         "the SDK says who produced it"
@@ -1125,9 +1325,10 @@ fn the_resource_names_the_producer_and_the_file_wins() {
             source: None,
         },
         &Plan::default(),
+        build_keys("lazyview"),
     );
     assert!(
-        res(&quiet, attr::SOURCE_SERVER).is_none(),
+        res_attr_at(&quiet, attr::SOURCE_SERVER, "lazyview").is_none(),
         "no source, no attribute"
     );
 
@@ -1139,7 +1340,7 @@ fn the_resource_names_the_producer_and_the_file_wins() {
         "OTEL_RESOURCE_ATTRIBUTES",
         "deployment.environment.name=from-the-environment",
     );
-    let r = resource(&host(), &Plan::default());
+    let r = resource(&host(), &Plan::default(), build_keys(TEST_SCOPE));
     std::env::remove_var("OTEL_SERVICE_NAME");
     std::env::remove_var("OTEL_RESOURCE_ATTRIBUTES");
     assert_eq!(
@@ -1243,19 +1444,18 @@ fn the_provider_resource_reaches_the_exporter_through_the_wrappers() {
             s.ok();
         },
     );
-    // The batch processor takes the resource on its worker thread; `with_plan`'s shutdown
-    // drains that queue (FIFO, and the resource was queued first), so this only confirms the
-    // drain happened — a bounded wait on the condition itself, not an observation window.
-    let deadline = std::time::Instant::now() + Duration::from_secs(5);
-    while seen
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .resource
-        .is_none()
-        && std::time::Instant::now() < deadline
-    {
-        std::thread::sleep(Duration::from_millis(10)); // poll of the bounded wait, not a window
-    }
+    // The provider's resource reaches an exporter through `set_resource`, the batch processor calls
+    // it on its worker thread, and the export that fills the probe's counters is that worker's too
+    // (#505). `with_plan`'s shutdown drains the queue — FIFO, and the resource was queued first —
+    // but a drain's answer is bounded, so this waits for both conditions themselves rather than
+    // trusting the flush. The assertions below are what says so when a wait does not end with one.
+    wait_until(|| {
+        let probed = seen.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        cap.resource().is_some()
+            && probed.resource.is_some()
+            && probed.batches > 0
+            && probed.spans > 0
+    });
     let seen = seen.lock().unwrap_or_else(|e| e.into_inner()).clone();
 
     for (layer, r) in [
@@ -1292,7 +1492,7 @@ fn the_provider_resource_reaches_the_exporter_through_the_wrappers() {
     }
     // And the stack that forwards is still a pipeline: spans go out through both layers.
     assert!(
-        cap.taken()
+        cap.taken_at_least(1)
             .iter()
             .any(|s| s.name.as_ref() == full_name(span::VIEW_FLUSH)),
         "spans still reach the exporter behind RateLimited"
@@ -1318,9 +1518,15 @@ fn a_dead_collector_changes_nothing_about_the_run() {
             span(span::VIEW_REFRESH, |_| {}).sampled(),
             "a failing exporter never takes the pipeline down"
         );
-        shutdown(); // flushes the queue, so every export attempt has been made
+        // The counter is the worker thread's to write (#496), so ask for the batch's turn, take the
+        // exit path, and read the count only once it is there. `flush`'s answer is the SDK saying
+        // the worker got through the attempt; `shutdown` is what a run's exit actually does, and it
+        // gives up on the worker after `FLUSH_TIMEOUT` and says nothing about it — which is how
+        // #505 was read: an attempt still owed by the worker, and a counter of 0 on this thread.
+        flush();
+        shutdown();
         assert!(
-            export_errors() > 0,
+            wait_until(|| export_errors() > 0),
             "the failed exports are counted (the WARN they carry is rate-limited)"
         );
     });
@@ -1422,60 +1628,249 @@ fn a_core_delivered_transaction_links_through_the_bucket() {
     );
 }
 
-/// #466: the instrumentation scope and the span-name prefix are the host's, given to `init`, not a
-/// `lazyview` baked into the copy set. A host that names itself something else gets that name as its
-/// instrumentation scope and as the prefix of every span it opens — and nothing about those spans
-/// says `lazyview`. The agreed *attribute* names, by contrast, stay `lazyview.*` in every host
-/// (they are the shared half of the vocabulary, so the seam's two sides agree on them).
-#[test]
-fn each_host_names_its_own_scope_and_spans() {
-    let host = Host {
+/// A host that is not lazyview at all: the copy set must name nothing in it after lazyview — not its
+/// spans (#466), not its attributes (#495), not its resource.
+fn foreign_host() -> Host<'static> {
+    Host {
         config_file: None,
         service_name: "lazy-wire-fire",
         service_version: "0.0.0",
-        scope: "lazy-wire-fire",
-        source: None,
-    };
+        scope: FOREIGN_SCOPE,
+        source: Some("src-9"),
+    }
+}
+
+/// The scope [`foreign_host`] names itself with.
+const FOREIGN_SCOPE: &str = "lazy-wire-fire";
+
+/// #466 and #495 together: the instrumentation scope, the span-name prefix and the attribute-key
+/// prefix are the host's, all three given to `init`, and nothing a foreign host exports says
+/// `lazyview` — not a span name, not an attribute key, not the resource's source identity.
+#[test]
+fn each_host_names_its_own_scope_spans_and_attributes() {
     let cap = Capture::default();
-    with_telemetry(&host, cap.clone(), || {
+    with_telemetry(&foreign_host(), cap.clone(), || {
         let mut s = span(span::VIEW_FLUSH, |_| {});
         s.set_str(attr::VIEW_NAME, "v");
+        s.set_u64(attr::ROWS, 3);
+        s.ok();
     });
-    let taken = cap.taken();
+    // The one span this host opened arrives on the batch worker (#505), and the checks below read
+    // the whole export at once, so take it once the worker has handed something over.
+    let taken = cap.taken_at_least(1);
     let flush = taken
         .iter()
         .find(|s| s.name.as_ref() == "lazy-wire-fire.view.flush")
         .expect("the host's own scope prefixes the span name — no `lazyview.` on a foreign host");
     assert_eq!(
         flush.instrumentation_scope.name(),
-        "lazy-wire-fire",
+        FOREIGN_SCOPE,
         "the instrumentation scope is the host's, not the copy set's"
     );
-    assert!(
-        taken.iter().all(|s| !s.name.starts_with("lazyview")),
-        "a foreign host exported a `lazyview.*` span: {:?}",
-        taken.iter().map(|s| s.name.to_string()).collect::<Vec<_>>()
+    for s in &taken {
+        assert!(
+            !s.name.starts_with("lazyview"),
+            "a foreign host exported a `lazyview.*` span: {}",
+            s.name
+        );
+        for kv in &s.attributes {
+            assert!(
+                !kv.key.as_str().starts_with("lazyview"),
+                "a foreign host exported a `lazyview.*` attribute key on {}: {}",
+                s.name,
+                kv.key.as_str()
+            );
+        }
+    }
+    // The host-named keys carry the host's own prefix (`Attr::key_for` is the rule `init` applied;
+    // `every_attribute_key_is_standard_or_host_named` is what pins the rule itself).
+    assert_eq!(
+        str_attr_at(flush, attr::VIEW_NAME, FOREIGN_SCOPE).as_deref(),
+        Some("v"),
+        "a host-named attribute is keyed under its own host: {:?}",
+        keys(flush)
     );
-    // The agreed attribute names are host-independent: `attr::VIEW_NAME` reaches the wire verbatim.
-    assert!(
-        flush
-            .attributes
-            .iter()
-            .any(|kv| kv.key.as_str() == "lazyview.view.name"),
-        "the agreed `lazyview.view.name` attribute is emitted unchanged under a foreign host: {:?}",
-        flush
-            .attributes
-            .iter()
-            .map(|kv| kv.key.as_str())
-            .collect::<Vec<_>>()
+    assert_eq!(
+        int_attr_at(flush, attr::ROWS, FOREIGN_SCOPE),
+        Some(3),
+        "…and so is one recorded after the span opened: {:?}",
+        keys(flush)
     );
-    assert!(
-        flush
-            .attributes
-            .iter()
-            .all(|kv| !kv.key.as_str().starts_with("lazy-wire-fire")),
-        "attributes are the shared vocabulary and are never host-prefixed"
+    // The resource is named by the host too: `Host::source` is keyed `{scope}.source.server`.
+    let resource = cap
+        .resource()
+        .expect("the provider handed the exporter its resource");
+    assert_eq!(
+        res_attr_at(&resource, attr::SOURCE_SERVER, FOREIGN_SCOPE).as_deref(),
+        Some("src-9"),
+        "the resource's source identity carries the host's own key"
     );
+}
+
+/// The table #495 agreed, entry by entry: the attributes the OTel semantic conventions name keep
+/// their standard name **in every host**, and every other key is `{scope}.{suffix}` with the host's
+/// own scope. This is the list the PR body and the operator docs carry, so renaming a key means
+/// changing it here too — and `both_hosts_emit_their_own_keys_and_the_same_standard_ones` proves the
+/// same table on the wire, from one init per host.
+#[test]
+fn every_attribute_key_is_standard_or_host_named() {
+    // (the name as authored here, the key under the scope `lazyview`, named by the conventions?)
+    const TABLE: &[(&str, &str, bool)] = &[
+        ("view.id", "lazyview.view.id", false),
+        ("view.name", "lazyview.view.name", false),
+        ("target.name", "lazyview.target.name", false),
+        ("source.position", "lazyview.source.position", false),
+        ("source.gtid", "lazyview.source.gtid", false),
+        ("epoch", "lazyview.epoch", false),
+        // The DBMS product of the source is what the conventions call `db.system.name`.
+        ("db.system.name", "db.system.name", true),
+        ("source.server", "lazyview.source.server", false),
+        ("events", "lazyview.events", false),
+        ("rows", "lazyview.rows", false),
+        ("bytes", "lazyview.bytes", false),
+        ("keys", "lazyview.keys", false),
+        ("views", "lazyview.views", false),
+        ("targets", "lazyview.targets", false),
+        ("mode", "lazyview.mode", false),
+        ("outcome", "lazyview.outcome", false),
+        ("forced", "lazyview.forced", false),
+        ("links", "lazyview.links", false),
+        // The class of a failure is what the conventions call `error.type`.
+        ("error.type", "error.type", true),
+    ];
+    assert_eq!(
+        Attr::ALL.len(),
+        TABLE.len(),
+        "the vocabulary is exactly the keys the issue lists"
+    );
+    for (i, (suffix, under_ours, standard)) in TABLE.iter().enumerate() {
+        let a = Attr(i as u8);
+        assert_eq!(a.suffix(), *suffix, "attribute {i}");
+        assert_eq!(a.is_standard(), *standard, "attribute {suffix}");
+        assert_eq!(
+            a.key_for("lazyview").as_ref(),
+            *under_ours,
+            "attribute {suffix} under lazyview"
+        );
+        // The same attribute in the embedder's host: the standard name is identical, the host's own
+        // key follows *its* scope — the whole point of #495.
+        let theirs = a.key_for(FOREIGN_SCOPE);
+        if *standard {
+            assert_eq!(
+                theirs.as_ref(),
+                *under_ours,
+                "a standard-named attribute cannot be host-prefixed"
+            );
+        } else {
+            assert_eq!(
+                theirs.as_ref(),
+                &format!("{FOREIGN_SCOPE}.{suffix}"),
+                "attribute {suffix} under the embedder"
+            );
+            assert_ne!(
+                theirs.as_ref(),
+                a.key_for("lazyview").as_ref(),
+                "a host-named attribute cannot be identical across hosts"
+            );
+        }
+    }
+}
+
+/// The same table one more time, on the wire: both hosts' keys from one `init` each, read out of
+/// what the exporter was actually sent. Every attribute of the vocabulary is put on one span in
+/// each host, so a key that disagreed with the table anywhere — a leaked name, a stale index, a
+/// prefix applied to a standard name — fails here with the two hosts side by side.
+#[test]
+fn both_hosts_emit_their_own_keys_and_the_same_standard_ones() {
+    let ours = Capture::default();
+    with_telemetry(&host(), ours.clone(), || {
+        drop(span(span::VIEW_FLUSH, |a| {
+            for k in Attr::ALL {
+                a.u64(*k, 1);
+            }
+        }));
+    });
+    let theirs = Capture::default();
+    with_telemetry(&foreign_host(), theirs.clone(), || {
+        drop(span(span::VIEW_FLUSH, |a| {
+            for k in Attr::ALL {
+                a.u64(*k, 1);
+            }
+        }));
+    });
+    // One span per host, and each one arrives on that provider's batch worker: `with_telemetry`'s
+    // shutdown asks for the export, it does not wait for it (#505), so each list is taken once its
+    // worker has handed the span over. The assertions below are the same ones #495 wrote.
+    let mine = one_named(
+        &ours.taken_at_least(1),
+        &format!("{TEST_SCOPE}.{}", span::VIEW_FLUSH),
+    );
+    let other = one_named(
+        &theirs.taken_at_least(1),
+        &format!("{FOREIGN_SCOPE}.{}", span::VIEW_FLUSH),
+    );
+    assert_eq!(
+        mine.attributes.len(),
+        Attr::ALL.len(),
+        "every attribute of the vocabulary reached the collector under its own name: {:?}",
+        keys(&mine)
+    );
+    for k in Attr::ALL {
+        let ours_key = k.key_for(TEST_SCOPE);
+        let theirs_key = k.key_for(FOREIGN_SCOPE);
+        assert!(
+            has_attr(&mine, *k, TEST_SCOPE),
+            "lazyview did not export {} as {ours_key:?}: {:?}",
+            k.suffix(),
+            keys(&mine)
+        );
+        assert!(
+            has_attr(&other, *k, FOREIGN_SCOPE),
+            "the embedder did not export {} as {theirs_key:?}: {:?}",
+            k.suffix(),
+            keys(&other)
+        );
+        if k.is_standard() {
+            assert_eq!(
+                ours_key.as_ref(),
+                theirs_key.as_ref(),
+                "the conventions name {}, so one measurement must be one key in both hosts",
+                k.suffix()
+            );
+        } else {
+            assert_ne!(
+                ours_key.as_ref(),
+                theirs_key.as_ref(),
+                "{} is the host's to name, so the two hosts cannot share its key",
+                k.suffix()
+            );
+        }
+    }
+    // …and neither host ever reaches for the other's namespace.
+    for kv in &mine.attributes {
+        assert!(
+            !kv.key.as_str().starts_with(FOREIGN_SCOPE),
+            "lazyview exported the embedder's key {}",
+            kv.key.as_str()
+        );
+    }
+    for kv in &other.attributes {
+        assert!(
+            !kv.key.as_str().starts_with("lazyview"),
+            "the embedder exported a `lazyview.*` key: {}",
+            kv.key.as_str()
+        );
+    }
+}
+
+/// A span by its full exported name, from any host's capture ([`Capture::one`] resolves a suffix
+/// against the test host's scope, which is the wrong scope for [`foreign_host`]).
+fn one_named(taken: &[SpanData], full: &str) -> SpanData {
+    taken
+        .iter()
+        .find(|s| s.name.as_ref() == full)
+        .unwrap_or_else(|| panic!("no span named {full} was exported"))
+        .clone()
 }
 
 /// #466: a malformed `OTEL_CONFIG_FILE` leaves telemetry off with one `WARN` that names the file's
