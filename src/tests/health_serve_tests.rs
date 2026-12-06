@@ -523,7 +523,9 @@ fn a_held_port_is_refused_once_naming_variable_address_and_cause() {
 
 /// The other half of what the endpoint line means: `health endpoint on http://…` is printed
 /// when a bind worked and the accept loop took over the listener — and only then, with the
-/// address the listener actually holds.
+/// address the listener actually holds. The wait is the accept loop's own answer (a `/livez` that
+/// came back `200`), which the print provably precedes, rather than a budget spent watching the
+/// capture for that print.
 #[test]
 fn the_endpoint_line_is_said_after_a_bind_that_worked() {
     let rt = tokio::runtime::Builder::new_current_thread()
@@ -536,9 +538,6 @@ fn the_endpoint_line_is_said_after_a_bind_that_worked() {
         .with_writer(out.clone())
         .with_ansi(false)
         .finish();
-    let said = |out: &Captured| {
-        String::from_utf8_lossy(&out.0.lock().unwrap().clone()).contains("health endpoint on")
-    };
     let addr = tracing::subscriber::with_default(sub, || {
         rt.block_on(async {
             let listener = bind_endpoint("LAZYWF_HEALTH_ADDR", ([127, 0, 0, 1], 0).into())
@@ -546,13 +545,30 @@ fn the_endpoint_line_is_said_after_a_bind_that_worked() {
                 .expect("the kernel's chosen port is free");
             let addr = listener.local_addr().expect("its address");
             let task = tokio::spawn(serve(listener, addr, h));
-            for _ in 0..400 {
-                if said(&out) {
-                    break;
+            // What the test waits for is the endpoint ANSWERING, not its own line appearing in the
+            // capture. `serve` says the line and only then hands the listener to the accept loop
+            // (`serve_listener`), so any request it answered is proof the line was already said —
+            // and the line stays what the assertion below reads, which is the claim under test.
+            // Waiting on the capture turned the assertion into its own condition, bounded by a
+            // wall clock (400 × 5 ms) that a loaded runner decides: on main's ci at `c91658b` the
+            // spawned task had not been polled once when that budget ran out and the capture was
+            // still empty, on a tree that had been green 17 minutes earlier on its own PR's CI.
+            let answered = tokio::time::timeout(Duration::from_secs(30), async {
+                loop {
+                    if probe(addr, "/livez").await {
+                        break true;
+                    }
+                    tokio::time::sleep(Duration::from_millis(5)).await;
                 }
-                tokio::time::sleep(Duration::from_millis(5)).await;
-            }
+            })
+            .await
+            .unwrap_or(false);
             task.abort();
+            assert!(
+                answered,
+                "the accept loop never answered `/livez` on {addr}: `serve` did not take the \
+                 listener over, so the line below cannot say anything either"
+            );
             addr
         })
     });

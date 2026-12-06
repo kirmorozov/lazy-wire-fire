@@ -21,15 +21,6 @@ Content-Type: application/x-ndjson
 {\"doc\":{{json doc}},\"doc_as_upsert\":true}
 {{/if}}{{/each}}";
 
-async fn shop(db: &Db) {
-    db.exec("CREATE TABLE customers (id INT PRIMARY KEY, name VARCHAR(50))")
-        .await;
-    db.exec("CREATE TABLE orders (id INT PRIMARY KEY, customer_id INT, status VARCHAR(20), total DECIMAL(10,2))").await;
-    db.exec("CREATE TABLE order_tags (order_id INT, tag VARCHAR(20), PRIMARY KEY (order_id, tag))")
-        .await;
-    tables(db).await;
-}
-
 /// The last document each key received in `_bulk` bodies (`None`: deleted).
 fn last_docs(reqs: &[Req]) -> std::collections::BTreeMap<String, Option<Value>> {
     let mut out = std::collections::BTreeMap::new();
@@ -1888,14 +1879,6 @@ async fn ddl_resets_and_rules_change_live() {
     })
     .await;
     inst.stop().await;
-}
-
-/// The keys `path` received, over all its requests (comma-separated bodies).
-fn fired(reqs: &[Req], path: &str) -> Vec<String> {
-    reqs.iter()
-        .filter(|r| r.path == path)
-        .flat_map(|r| r.body.split(',').map(String::from).collect::<Vec<_>>())
-        .collect()
 }
 
 /// The route cache (the hot-path audit's finding 8) must not turn a live rule edit into the
@@ -6388,7 +6371,8 @@ async fn kinesis_a_record_the_answer_omits_is_sent_again_and_lands() {
         },
     )
     .await;
-    sleep_ms(1500).await;
+    // No sleep in front of the call log: the wait above saw the fourth send, so both calls the
+    // assertions below read are already in it.
     let calls = kin_calls(&mock);
     let first = &calls[0];
     assert_eq!(first.len(), 3, "one batch of three: {calls:?}");
@@ -6405,14 +6389,13 @@ async fn kinesis_a_record_the_answer_omits_is_sent_again_and_lands() {
         calls.len() == 2 && calls[1] == vec![unanswered.clone()],
         "the retry carried only the unanswered key: {calls:?}"
     );
-    let (f, p, _, last) = db.status("kin_short").await.expect("a status row");
+    // The row's verdict on the short answer, waited for rather than slept past: `last_error` reaches
+    // the table on the status cadence with the position beside it (the same race the fake-broker
+    // tests of 2026-12-05 lost, read here on a mock instead of a fake broker).
+    let (f, p, _, _) = wait_rule_verdict(&db, "kin_short", "no answer").await;
     assert!(
         (f.clone(), p) >= start,
         "the position did not move on: {f}:{p}"
-    );
-    assert!(
-        last.as_deref().unwrap_or("").contains("no answer"),
-        "the transient verdict is not in `last_error`: {last:?}"
     );
     // Nothing was given up for a key the answer said nothing about: no `undelivered` line of this
     // rule at all (the rule name attributes a line that carries no schema).
@@ -8519,6 +8502,50 @@ fn fake_arrivals(broker: &kafka_broker::KafkaBroker, counts: &[(&str, usize)]) -
     broker.key_arrivals("orders") == want
 }
 
+/// The rule's status row, once its `last_error` carries `needle`. This is what the fake-broker tests
+/// assert next, and it is a condition rather than a moment: `last_error` reaches the table on the
+/// status cadence, along with the position beside it, so a fixed sleep in front of it is a race the
+/// runner decides. (main's ci, the MariaDB 10.6.28 leg: a test that slept 1.5 s after the keys
+/// landed then read `last_error: None` — the produce had been decided, the row had not been written.)
+async fn wait_rule_verdict(
+    db: &Db,
+    rule: &str,
+    needle: &str,
+) -> (String, u64, String, Option<String>) {
+    wait_for(
+        Duration::from_secs(30),
+        &format!("rule {rule}'s row to carry {needle:?} in `last_error`"),
+        || async {
+            db.status(rule)
+                .await
+                .filter(|(_, _, _, last)| last.as_deref().unwrap_or("").contains(needle))
+        },
+    )
+    .await
+}
+
+/// The rule's status row, once its position stands strictly past `after`: the persist that attests
+/// the rows this test inserted, which is the one whose `last_error` says what the target thought of
+/// them. Waiting for the move — rather than sleeping and hoping a cadence write landed — is what
+/// makes an assertion about what the row does NOT carry mean something.
+async fn wait_rule_past(
+    db: &Db,
+    rule: &str,
+    after: &(String, u64),
+) -> (String, u64, String, Option<String>) {
+    let want = after.clone();
+    wait_for(
+        Duration::from_secs(30),
+        &format!("rule {rule}'s row to move on past {}:{}", want.0, want.1),
+        || async {
+            db.status(rule)
+                .await
+                .filter(|(f, p, _, _)| (f.as_str(), *p) > (want.0.as_str(), want.1))
+        },
+    )
+    .await
+}
+
 /// The fake broker is under test too: every verdict below is an answer this peer chose, so one
 /// test talks to it with rskafka's own client, with no database and no engine in the way. It pins
 /// the four things the other tests rest on — the metadata lists what was declared (and sorts the
@@ -8829,7 +8856,6 @@ async fn kafka_a_transient_code_answer_waits_and_is_sent_again() {
         || async { (b.stored_count("orders") == 3).then_some(()) },
     )
     .await;
-    sleep_ms(1500).await;
     assert_eq!(
         fake_shape(&b),
         [
@@ -8838,14 +8864,12 @@ async fn kafka_a_transient_code_answer_waits_and_is_sent_again() {
         ],
         "the batch waited and then went as a batch"
     );
-    let (f, p, _, last) = db.status("kf_wait").await.expect("a status row");
+    // The row's own verdict, waited for rather than slept past: `last_error` and the position beside
+    // it arrive on the status cadence, so 1.5 s was a race the runner decided.
+    let (f, p, _, _) = wait_rule_verdict(&db, "kf_wait", "RequestTimedOut").await;
     assert!(
         (f.clone(), p) >= start,
         "the position did not move on: {f}:{p}"
-    );
-    assert!(
-        last.as_deref().unwrap_or("").contains("RequestTimedOut"),
-        "the transient verdict is not in `last_error`: {last:?}"
     );
     assert!(
         fake_arrivals(&b, &[("1", 1), ("2", 1), ("3", 1)]),
@@ -8991,7 +9015,6 @@ async fn kafka_a_produce_that_is_not_answered_waits_and_is_sent_again() {
         || async { (b.stored_count("orders") == 3).then_some(()) },
     )
     .await;
-    sleep_ms(1500).await;
     assert_eq!(
         fake_shape(&b),
         [
@@ -9000,16 +9023,14 @@ async fn kafka_a_produce_that_is_not_answered_waits_and_is_sent_again() {
         ],
         "the batch was sent once into silence and once again"
     );
-    let (f, p, _, last) = db.status("kf_silent").await.expect("a status row");
+    // The row's own verdict on the unanswered produce, waited for rather than slept past:
+    // `last_error` and the position beside it arrive on the status cadence, and the fixed 1.5 s in
+    // front of them lost on a busy runner (main's ci, the MariaDB 10.6.28 leg, 2026-12-05:
+    // "the target's own verdict is not in `last_error`: None", 165 passed / 1 failed).
+    let (f, p, _, _) = wait_rule_verdict(&db, "kf_silent", "no produce answer within").await;
     assert!(
         (f.clone(), p) >= start,
         "the position did not move on: {f}:{p}"
-    );
-    assert!(
-        last.as_deref()
-            .unwrap_or("")
-            .contains("no produce answer within"),
-        "the target's own verdict is not in `last_error`: {last:?}"
     );
     assert!(
         fake_arrivals(&b, &[("1", 1), ("2", 1), ("3", 1)]),
@@ -9063,7 +9084,6 @@ async fn kafka_a_broken_connection_is_sent_again_on_a_new_one() {
         || async { (b.stored_count("orders") == 3).then_some(()) },
     )
     .await;
-    sleep_ms(1500).await;
     assert_eq!(
         fake_shape(&b),
         [
@@ -9082,11 +9102,12 @@ async fn kafka_a_broken_connection_is_sent_again_on_a_new_one() {
     // The engine never heard about the break: rskafka dropped the broken connection and sent the
     // same batch again inside the one call, so there is no failed produce for the engine to report
     // on and no key was struck. The two produces for one action are the only evidence it happened.
-    let (f, p, _, last) = db.status("kf_cut").await.expect("a status row");
-    assert!(
-        (f.clone(), p) >= start,
-        "the position did not move on: {f}:{p}"
-    );
+    // And an absent verdict is only evidence once the row is known to have been written AFTER the
+    // action, which is what the 1.5 s sleep here never established: the cadence that writes
+    // `last_error` runs longer than that, so a quiet row could have been merely an unwritten one.
+    // What is waited for is the persist that moved the position past the rows this test inserted —
+    // the row that attests the action — and the absences are read from that row.
+    let (_, _, _, last) = wait_rule_past(&db, "kf_cut", &start).await;
     let last = last.as_deref().unwrap_or("");
     for failed in ["refused", "no produce answer", "not known to be complete"] {
         assert!(
@@ -9155,7 +9176,8 @@ async fn kafka_an_answer_the_client_cannot_match_is_not_a_loss() {
         || async { (b.key_arrivals("orders").values().copied().sum::<usize>() == 6).then_some(()) },
     )
     .await;
-    sleep_ms(1500).await;
+    // No sleep in front of the produce log: a produce is in it before its record can be on the
+    // partition, so the six arrivals the wait above just saw already put all six produces there.
     let produced = b.produced();
     assert_eq!(
         produced.len(),
@@ -9190,16 +9212,12 @@ async fn kafka_an_answer_the_client_cannot_match_is_not_a_loss() {
         "the partition does not hold each key twice: {:?}",
         b.key_arrivals("orders")
     );
-    let (f, p, _, last) = db.status("kf_unmatch").await.expect("a status row");
+    // The verdict on the unmatchable answers, waited for rather than slept past: it reaches the row
+    // on the status cadence, together with the position beside it.
+    let (f, p, _, _) = wait_rule_verdict(&db, "kf_unmatch", "not known to be complete").await;
     assert!(
         (f.clone(), p) >= start,
         "the position did not move on: {f}:{p}"
-    );
-    assert!(
-        last.as_deref()
-            .unwrap_or("")
-            .contains("not known to be complete"),
-        "the verdict on an unreadable answer is not in `last_error`: {last:?}"
     );
     let dropped = warn_lines(&["undelivered", "rule=kf_unmatch"]);
     assert!(
@@ -14106,30 +14124,6 @@ fn warn_lines_in(db: &Db, needles: &[&str]) -> Vec<String> {
     warn_lines(&[needles, &[&db.schema]].concat())
 }
 
-/// The captured WARN-and-above lines that contain every needle. The raw form, for the texts that
-/// carry nothing of the test's own — in the arms this section reads there are exactly three, and
-/// they are these (`src`, as of `8415d23`):
-///
-/// ```text
-/// warn!("writing lazy_wire_fire_status: {e:#}")                    src/engine.rs:3241
-/// warn!("reloading the configuration: {e:#}; retrying")            src/engine.rs:3230
-/// warn!("standby: control connection lost ({e}); reconnecting")   src/lock.rs:44
-/// ```
-///
-/// No needle can attribute those, so a test that reads one does it in two moves: `warn_baselines` /
-/// `warn_grew` make the line carry a reason (a wording of [`DEAD_CONNECTION`], or an error text of
-/// the test's own), and the claim itself is settled where the test does own the evidence — the
-/// session gone from `information_schema.processlist`, the lock's holder being a live connection of
-/// another id, the standby's own account having a new connection, the status row not having moved,
-/// the key the mock ANSWERED. Every other WARN read here carries `rule = %name`, and a test's rule
-/// names are its own: no other test in this file inserts a rule of that name.
-fn warn_lines(needles: &[&str]) -> Vec<String> {
-    warnings()
-        .into_iter()
-        .filter(|l| needles.iter().all(|n| l.contains(n)))
-        .collect()
-}
-
 /// How a killed connection answers a statement on these servers. A test that proves an arm noticed
 /// a dead connection ANDs one of these wordings into the WARN it waits for: "a WARN of this shape
 /// appeared" is then "this statement died on a dead connection", not "the engine logged something".
@@ -14141,29 +14135,6 @@ const DEAD_CONNECTION: &[&str] = &[
     "Lost connection",
     "gone away",
 ];
-
-/// The captured-WARN counts for one needle set plus each wording of `reasons`, in that order. The
-/// ring is process-wide (every engine in this binary logs into it, tests and their retries
-/// included), so a test never matches history: it takes this baseline before it breaks something
-/// and asks `warn_grew` whether one of the lines appeared after.
-fn warn_baselines(needles: &[&str], reasons: &[&str]) -> Vec<usize> {
-    reasons
-        .iter()
-        .map(|r| warn_lines(&[needles, &[*r]].concat()).len())
-        .collect()
-}
-
-/// The first wording of `reasons` that has more matching lines than in `base` — the WARN that
-/// appeared since `warn_baselines` — as the line itself, so a test asserts on what the engine
-/// actually said rather than on the fact that something was logged.
-fn warn_grew(needles: &[&str], reasons: &[&str], base: &[usize]) -> Option<String> {
-    reasons.iter().zip(base).find_map(|(r, b)| {
-        let matched = warn_lines(&[needles, &[*r]].concat());
-        (matched.len() > *b)
-            .then(|| matched.last().cloned())
-            .flatten()
-    })
-}
 
 /// Every WARN claim above reads the capture, so a capture that quietly holds the wrong levels makes
 /// a test red for a reason that is not the engine's. It once held `WARN` and dropped `ERROR` — the
@@ -16659,28 +16630,6 @@ fn via(root: &str, proxy: std::net::SocketAddr, schema: &str) -> String {
     format!("{scheme}://{creds}@{proxy}/{schema}?prefer_socket=false")
 }
 
-/// One column of the instance (`*`) status row, as the engine wrote it; empty for NULL. The nested
-/// `Option` is the shape `query_first` has: the outer one is "no such row", the inner one is the
-/// column's own NULL, and asking for `String` straight would panic on it — as it did on a server
-/// with GTIDs off, where the cursor column is legitimately empty.
-async fn star_column(db: &Db, column: &str) -> String {
-    assert!(
-        column
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || c == '_'),
-        "not a column name: {column}"
-    );
-    let mut c = db.conn().await;
-    let v: Option<Option<String>> = c
-        .query_first(format!(
-            "SELECT {column} FROM lazy_wire_fire_status WHERE rule = '*'"
-        ))
-        .await
-        .unwrap();
-    quit(c).await;
-    v.flatten().unwrap_or_default()
-}
-
 /// Whether the status table has the column, as the server itself answers (`information_schema`, the
 /// same question `model::ensure` asks before it considers the `ALTER`). A test that claims the tool
 /// never named a column it does not have proves it by that column still being absent afterwards:
@@ -16718,38 +16667,6 @@ async fn real_identity(db: &Db) -> String {
     let v: Option<String> = c.query_first(q).await.unwrap();
     quit(c).await;
     v.unwrap_or_default()
-}
-
-/// One row of `lazy_wire_fire_status`, in the order the query below reads it. Named rather than
-/// spelled out there because a six-element tuple is what `clippy::type_complexity` is there to
-/// catch, the way `tests/common/fault.rs` names its `SampledPhase`.
-type StatusRow = (String, String, u64, String, Option<String>, Option<String>);
-
-/// Every status row as the engine wrote it: where it believes it is, what each rule's reset state
-/// is, what it last failed on, and the identity it saved. A wait that gives up prints this beside
-/// the mock's traffic — an engine parked at a position the server has moved past and an engine that
-/// is reading the stream but holding a rule's keys look the same from outside, and which of them it
-/// is decides whether a red is a test bug or a product bug.
-async fn status_dump(db: &Db) -> String {
-    let mut c = db.conn().await;
-    let rows: Vec<StatusRow> = c
-        .query(
-            "SELECT `rule`, `binlog_file`, `binlog_pos`, `reset_state`, `last_error`, \
-             `server_identity` FROM `lazy_wire_fire_status` ORDER BY `rule`",
-        )
-        .await
-        .unwrap_or_default();
-    quit(c).await;
-    rows.iter()
-        .map(|(rule, file, pos, state, err, id)| {
-            format!(
-                "{rule}@{file}:{pos} reset={state} error={error} identity={identity}",
-                error = err.as_deref().unwrap_or("-"),
-                identity = id.as_deref().unwrap_or("-"),
-            )
-        })
-        .collect::<Vec<_>>()
-        .join(" | ")
 }
 
 /// A rule with `reset_steps` and one without, both watching `shop`'s tables and both sending to
@@ -17020,47 +16937,6 @@ async fn a_saved_server_identity_that_is_not_this_server_starts_from_now() {
     inst.stop().await;
 }
 
-/// Whether this server can take part in a resume by GTID at all. MySQL/Percona need
-/// `gtid_mode=ON`: the `mysql80` CI variant runs with GTIDs off, every transaction in its binlog is
-/// anonymous, and there is no set for any server to cover — so a resume asked of it has nothing to
-/// decide. MariaDB carries GTIDs in the binlog by construction. A test whose subject is that resume
-/// `return`s here, the way the commit fence's test skips the servers it cannot run on; the reason is
-/// printed by this function, once, so the callers cannot word it four ways. It asks on the root DSN,
-/// so a test that has not created its schema yet can decide before it does.
-async fn gtid_resume_available(root: &str) -> bool {
-    let mut c = match tokio::time::timeout(
-        Duration::from_secs(20),
-        mysql_async::Conn::new(
-            mysql_async::Opts::from_url(format!("{root}/?prefer_socket=false").as_str()).unwrap(),
-        ),
-    )
-    .await
-    {
-        Ok(c) => c.unwrap(),
-        Err(_) => panic!("{root}: the server did not answer a new connection in 20 s"),
-    };
-    let version: String = c
-        .query_first("SELECT VERSION()")
-        .await
-        .unwrap()
-        .unwrap_or_default();
-    let mode: Option<String> = if version.contains("MariaDB") {
-        Some("ON".to_string())
-    } else {
-        c.query_first("SELECT @@GLOBAL.gtid_mode").await.unwrap()
-    };
-    quit(c).await;
-    let on = mode.as_deref() == Some("ON");
-    if !on {
-        eprintln!(
-            "skipping the GTID resume: this server runs with gtid_mode = {:?}, so its binlog \
-             carries no GTIDs for a new server's set to cover",
-            mode
-        );
-    }
-    on
-}
-
 /// The GTID set of a flavor this server has never heard of, in that flavor's own grammar, with the
 /// source id a refusal has to name: the not-covered half of the resume tests. A cursor the server
 /// cannot parse at all would also be refused, and for a different reason — what is being asked here
@@ -17083,14 +16959,6 @@ async fn foreign_set(db: &Db) -> (String, String) {
     }
 }
 
-/// The set a cursor text carries, out of its bracket: the `[g=…]` half of `file:pos[g=…]`.
-fn cursor_set(cursor: &str) -> String {
-    cursor
-        .split_once("[g=")
-        .map(|(_, rest)| rest.trim_end_matches(']').to_string())
-        .unwrap_or_default()
-}
-
 /// The source ids a set text names: what a transaction number belongs to, `uuid` on MySQL/Percona
 /// (`uuid:1-5`) and `domain-server` on MariaDB (`7-3-15`). Deliberately ignorant of the numbers,
 /// which is what makes it safe to ask of two texts read moments apart.
@@ -17104,21 +16972,6 @@ fn set_sources(text: &str) -> std::collections::BTreeSet<String> {
             None => item.split('-').take(2).collect::<Vec<_>>().join("-"),
         })
         .collect()
-}
-
-/// The instance (`*`) row's cursor carrying a consumed set: the saved position a restart on a
-/// changed server can be checked against. What is waited for is the bracket and a non-empty set
-/// inside it, not mere non-emptiness: the engine writes the cursor only as `file:pos[g=…]` with
-/// the set it has PROVEN behind it (`Consumed::text` withholds an empty, unproven or seed-unmet
-/// set, and a save that cannot vouch for its own position keeps the previous text rather than
-/// write a bare `file:pos`), so "the cursor carries a `[g=` set" is exactly the gate the next
-/// start's resume-by-GTID asks, not an approximation of it.
-async fn wait_for_saved_set(db: &Db, what: &str) -> String {
-    wait_for(Duration::from_secs(25), what, || async {
-        let t = star_column(db, "binlog_cursor").await;
-        (t.contains("[g=") && !cursor_set(&t).is_empty()).then_some(t)
-    })
-    .await
 }
 
 /// After the stop of the run that was to persist the consumed set, the row must still carry it:
@@ -17746,846 +17599,10 @@ async fn a_stop_mid_transaction_keeps_the_saved_set_on_the_row() {
     inst.stop().await;
 }
 
-/// Wait until the server has finished unwinding every transaction it is rolling back
-/// (`information_schema.innodb_trx` has no `ROLLING BACK` row), or until `within` has passed.
-/// The tests that build a giant transaction call this before they report a failure: a gigabyte
-/// still unwinding holds its schema's metadata lock, and the next `Db::fresh`'s `DROP DATABASE`
-/// would wait for it — which is how one slow leg once became a 45-minute job timeout for the
-/// whole suite.
-async fn wait_for_rollbacks(db: &Db, within: Duration) {
-    let deadline = tokio::time::Instant::now() + within;
-    loop {
-        let rolling: u64 = db
-            .query::<u64>(
-                "SELECT COUNT(*) FROM information_schema.innodb_trx \
-                 WHERE trx_state = 'ROLLING BACK'",
-            )
-            .await
-            .into_iter()
-            .next()
-            .unwrap_or(0);
-        if rolling == 0 || tokio::time::Instant::now() >= deadline {
-            return;
-        }
-        tokio::time::sleep(Duration::from_millis(500)).await;
-    }
-}
-
-/// What the GTID-2 stop tests share: two runs of one schema. Run A is ordinary — it saves a set
-/// and stops clean. Run B never saves while it is up (a one-hour status cadence leaves only the
-/// forced save at its stop, and the pair that save falls back to is exactly what run A left),
-/// consumes two more keys, and then meets its stop inside a giant transaction: the watched row
-/// for key 42 rides INSIDE that transaction, behind gigabytes of filler, so its commit event —
-/// and the key itself — stand beyond what the engine can read before the save runs. The test
-/// holds the transaction open (one session, `BEGIN`, filler, watched row) and starts its `COMMIT`
-/// itself, and the stop lands while the engine is still reading that group: the filler lives in a
-/// table a trigger points at, so its rows are decoded field by field, and a gigabyte of them takes
-/// the engine longer than the server took to publish the group — which is also why the stop waits
-/// for the COMMIT to return first, so the save's own control write does not queue behind a
-/// gigabyte still being flushed. The shutdown check then breaks the stream loop mid-read, and the
-/// forced save that follows is the one GTID-2 is about. Nothing is left unfinished anywhere else:
-/// every rule's marks were flushed before the giant transaction even began, which is what lets a
-/// later start trust the saved set at all. The row is read while the instance is down — what the
-/// stopped instance wrote there is the witness, and a stream that finished the read on its own
-/// would overwrite it with a pair of its own.
-struct Gtid2Stop {
-    db: Db,
-    mock: Mock,
-    /// The set of the pair run A left on the row: what run B's kept cursor holds, and the set
-    /// every later claim must contain.
-    set_a: String,
-    /// Where run B's dump started — run A's saved file and position: the lower bound of the
-    /// binlog scan the row-vs-server check runs over.
-    started_at: (String, u64),
-    /// The cursor text the stopped run B left on the instance row.
-    left: String,
-    /// Which attempt of [`gtid2_stop_runs`] produced this: 1 is the usual case, more means the
-    /// witness caught a run that did not land the save inside the giant transaction.
-    attempts: u32,
-    /// What the server's binlog said at the moment of the stop, for the failure report.
-    publish: String,
-    /// The row's position columns after the stop: the position the cursor's set must stand at.
-    row_file: String,
-    row_pos: u64,
-    /// The keys `/gto` had received when run B was stopped.
-    fired_at_stop: Vec<String>,
-}
-
-/// One run of the two stop tests' shared sequence. `Err` says why this attempt did not land the
-/// forced save inside the giant transaction, which [`gtid2_stop_runs`] answers with a fresh attempt.
-async fn gtid2_stop_attempt(db: Db, megabytes: u64) -> Result<Gtid2Stop, String> {
-    shop(&db).await;
-    // The filler table is WIDE and watched. Watched, because the reader only decodes the row
-    // images of a table a trigger points at (an unwatched table's row events are stepped over),
-    // and the stop has to land while the engine still stands inside this transaction: parsing a
-    // gigabyte field by field is what makes the read outlast the server's publish, on a MariaDB as
-    // much as on a MySQL. Wide for the same reason — every column is a value the engine has to
-    // read. `k` is the key column of the rule below and stays NULL, so those rows mark nothing:
-    // the rule sees the table, marks no key, and pins no position. `LONGBLOB`, not `BLOB`: a
-    // `BLOB` caps each row at 64 KB and the group could never reach a gigabyte.
-    db.exec(
-        "CREATE TABLE bulk_load (id BIGINT PRIMARY KEY, blob_col LONGBLOB, k TEXT, \
-         c1 VARCHAR(64), c2 VARCHAR(64), c3 VARCHAR(64), c4 VARCHAR(64), c5 VARCHAR(64), \
-         c6 INT, c7 INT, c8 INT, c9 DECIMAL(10,2), c10 DECIMAL(10,2), c11 DATETIME(3), \
-         c12 DATETIME(3))",
-    )
-    .await;
-    let mock = Mock::start().await;
-    db.target("hook", "http", &mock.url(), None, "{}").await;
-    // The firing rule: every row of `orders`, answered by the mock in milliseconds — its keys are
-    // flushed (their marks release the boundary) long before the stop.
-    db.exec_params(
-        "INSERT INTO lazy_wire_fire_rule (name, target, template, debounce_ms) \
-         VALUES ('gto', 'hook', 'POST /gto HTTP/1.1\n\n{{join keys \",\"}}', 50)",
-        (),
-    )
-    .await;
-    db.trigger("gto", "orders", Some("{{new.id}}"), None).await;
-    // The watching rule of the filler table: it reads `k`, which every filler row leaves NULL, so
-    // the key renders nothing and nothing is marked, buffered or flushed — but the engine reads
-    // every row of the table to find that out (see the table above).
-    db.exec_params(
-        "INSERT INTO lazy_wire_fire_rule (name, target, template, debounce_ms) \
-         VALUES ('gbulk', 'hook', 'POST /gbulk HTTP/1.1\n\n{{join keys \",\"}}', 50)",
-        (),
-    )
-    .await;
-    db.trigger("gbulk", "bulk_load", Some("{{new.k}}"), None)
-        .await;
-
-    // Run A: an ordinary run at the suite's cadence, saving the set the next start resumes by.
-    let inst = Instance::ready(config(&db, &[])).await;
-    // The rules were created before the start, and the engine adopts them on a config poll
-    // (observed at ~10 s from a cold start): give the poll its time, as the other rule tests do.
-    tokio::time::sleep(Duration::from_secs(12)).await;
-    db.exec("INSERT INTO orders VALUES (1, 1, 'new', 1)").await;
-    wait_for(
-        Duration::from_secs(25),
-        "key 1 to fire in run A",
-        || async { (fired(&mock.requests(), "/gto") == ["1".to_string()]).then_some(()) },
-    )
-    .await;
-    // A save that carries the set stands at a settled boundary: this is the pair run B keeps.
-    wait_for_saved_set(&db, "run A to save a consumed set").await;
-    inst.stop().await;
-    // What run B starts from, read while the instance is down: EXACTLY the pair its kept cursor
-    // and dump position will be.
-    let left_a = star_column(&db, "binlog_cursor").await;
-    let set_a = cursor_set(&left_a);
-    assert!(
-        left_a.contains("[g=") && !set_a.is_empty(),
-        "run A left no set to keep: the cursor reads {left_a:?}"
-    );
-    let (started_file, started_pos, _, _) = db.status("*").await.unwrap();
-
-    // Run B: one status save per hour is a save never — `persist(false)` runs on that cadence
-    // alone — so every position the run consumes stands unattested until the forced save at its
-    // stop. That is the situation GTID-2 is about. `stop` takes the instance by value and the loop
-    // below is the one that decides when, so it lives in an Option.
-    let mut inst = Some(Instance::ready(config(&db, &[("LAZYWF_STATUS_MS", "3600000")])).await);
-    db.exec("INSERT INTO orders VALUES (2, 1, 'new', 2)").await;
-    db.exec("INSERT INTO orders VALUES (3, 1, 'new', 3)").await;
-    wait_for(
-        Duration::from_secs(25),
-        "keys 2 and 3 to fire exactly once each in run B",
-        || async {
-            let f = fired(&mock.requests(), "/gto");
-            (f.iter().filter(|k| k.as_str() == "2").count() == 1
-                && f.iter().filter(|k| k.as_str() == "3").count() == 1)
-                .then_some(())
-        },
-    )
-    .await;
-    // The two flushed keys leave no mark standing: the boundary, every rule row and the instance
-    // position all say the same place — the shape the settled save demands.
-    tokio::time::sleep(Duration::from_millis(500)).await;
-    // The giant transaction: `BEGIN`, the filler, the watched row and `COMMIT` on ONE session
-    // (`exec` could not serve — a transaction does not span connections). As in
-    // `a_stop_mid_transaction_keeps_the_saved_set_on_the_row`, the server writes the transaction
-    // to the binlog at COMMIT, gigabytes cannot fit in the sockets between server and engine, and
-    // the engine stands inside the read — `in_txn` set — when the stop's forced save runs.
-    // ~512 MB of row images, in 8 KB rows: big enough that the server takes ten-odd seconds to
-    // publish the group at COMMIT (the stop rides that publish, so it needs a burst long enough to
-    // sample and stop inside — a group of a few dozen megabytes would be written before a sample
-    // could be taken), and small enough that each row lives inside its InnoDB page — a giant killed
-    // mid-INSERT then unwinds in seconds, not the half hour that off-page LONGBLOB rows take, and a
-    // stuck unwind would hold this schema's metadata lock against every later `Db::fresh`. The
-    // recursion limit is raised per flavor so the CTE can reach the row count.
-    let payload = 8192u64;
-    let rows = megabytes * 1_048_576 / payload;
-    let flavor = db
-        .query::<String>("SELECT VERSION()")
-        .await
-        .into_iter()
-        .next()
-        .unwrap_or_default();
-    let big_db = std::sync::Arc::new(db.clone());
-    let inserted = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let commit_now = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    // The giant session's connection id, so the test can KILL it if the fill never lands. A
-    // gigabyte left rolling back behind a dropped connection holds this schema's metadata lock
-    // against the next `Db::fresh`, and on the matrix servers (a 128 M InnoDB pool, four e2e tests
-    // in one process: 54 s for this INSERT uncontended, several times that under load) that is how
-    // one slow leg turned into a 45-minute job timeout.
-    let conn_id = Arc::new(std::sync::atomic::AtomicU64::new(0));
-    let (ins, go, cid) = (
-        Arc::clone(&inserted),
-        Arc::clone(&commit_now),
-        Arc::clone(&conn_id),
-    );
-    let mut big = tokio::spawn(async move {
-        use std::sync::atomic::Ordering::SeqCst;
-        let mut c = big_db.conn().await;
-        if let Ok(Some(id)) = c.query_first::<u64, _>("SELECT CONNECTION_ID()").await {
-            cid.store(id, SeqCst);
-        }
-        // Each statement answers into `failing`, and any failure rolls the transaction back ON
-        // THIS CONNECTION and awaits the rollback: `ROLLBACK` returns when the server has unwound
-        // the work, so the schema's lock is free again before the test says anything about it.
-        let mut failing: Option<String> = None;
-        macro_rules! step {
-            ($sql:expr) => {
-                if failing.is_none() {
-                    if let Err(e) = c.query_drop($sql).await {
-                        failing = Some(format!("{}: {e}", $sql));
-                    }
-                }
-            };
-        }
-        step!("BEGIN");
-        if flavor.contains("MariaDB") {
-            // The recursion limits, tolerated rather than required: MariaDB names the knob
-            // `max_recursive_iterations` from 10.6 and `max_select_iteration` before it, its own
-            // default already sits above the row count, and an unknown variable is no reason the
-            // giant transaction cannot be built. (11.4 defaults `max_recursive_iterations` to
-            // 1000, so the first SET is what the CTE needs, and it is a variable that exists.)
-            c.query_drop("SET SESSION max_recursive_iterations = 300000")
-                .await
-                .ok();
-            c.query_drop("SET SESSION max_select_iteration = 300000")
-                .await
-                .ok();
-        } else {
-            step!("SET SESSION cte_max_recursion_depth = 300000");
-        }
-        step!(format!(
-            "INSERT INTO bulk_load WITH RECURSIVE n(i) AS (SELECT 0 UNION ALL SELECT i + 1 \
-             FROM n WHERE i < {rows}) SELECT i, REPEAT('x', {payload}), NULL, \
-             REPEAT('a', 60), REPEAT('b', 60), REPEAT('c', 60), REPEAT('d', 60), \
-             REPEAT('e', 60), i, i + 1, i + 2, i, i + 0.5, NOW(3), NOW(3) FROM n"
-        ));
-        step!("INSERT INTO orders VALUES (42, 1, 'inside', 42)");
-        if failing.is_none() {
-            ins.store(true, SeqCst);
-            // The COMMIT is the test's to start: the stop has to land while the engine reads the
-            // group, and only the test knows when the row it rides in has been written.
-            while !go.load(SeqCst) {
-                tokio::time::sleep(Duration::from_millis(20)).await;
-            }
-            step!("COMMIT");
-        }
-        if failing.is_some() {
-            c.query_drop("ROLLBACK").await.ok();
-        }
-        c.disconnect().await.ok();
-        match failing {
-            None => Ok(()),
-            Some(err) => Err(err),
-        }
-    });
-    // The fill lands before the COMMIT can be released, and that is the slow part on a small
-    // buffer pool shared with three other tests: the bound below is a budget for the slowest
-    // credible server, not a claim about the engine. Exceeding it kills the session and waits for
-    // the server to finish unwinding before the failure is reported, so a slow server costs this
-    // test its run and not the whole suite the schema's metadata lock.
-    let mut giant: Option<Result<(), String>> = None;
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(900);
-    loop {
-        if inserted.load(std::sync::atomic::Ordering::SeqCst) {
-            break;
-        }
-        if let Ok(done) = tokio::time::timeout(Duration::from_secs(1), &mut big).await {
-            giant = Some(done.expect("the giant transaction task to not panic"));
-            break;
-        }
-        if tokio::time::Instant::now() >= deadline {
-            commit_now.store(true, std::sync::atomic::Ordering::SeqCst);
-            let id = conn_id.load(std::sync::atomic::Ordering::SeqCst);
-            if id > 0 {
-                // `KILL` on a session the server has already dropped is an error (1094), and the
-                // suite's own `exec` would panic on it: this is cleanup, not a claim.
-                let mut c = db.conn().await;
-                c.query_drop(format!("KILL {id}")).await.ok();
-                c.disconnect().await.ok();
-            }
-            giant = Some(
-                tokio::time::timeout(Duration::from_secs(900), &mut big)
-                    .await
-                    .map_err(|_| "the killed giant task never returned".to_string())
-                    .and_then(|r| r.map_err(|e| format!("the giant transaction task: {e}")))
-                    .and_then(|inner| inner),
-            );
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
-    if let Some(Err(err)) = giant {
-        wait_for_rollbacks(&db, Duration::from_secs(900)).await;
-        return Err(format!(
-            "the giant transaction did not stand up ({err}): the filler and the watched row have \
-             to be written before the test releases its COMMIT"
-        ));
-    }
-    // ---- releasing the COMMIT, and the stop that has to land inside the group -----------------
-    // Two demands pull apart, and reading the SERVER rather than the client is what satisfies both.
-    //
-    //  * The forced save is one control statement with `CONTROL_STATEMENT_TIMEOUT` (10 s) on it, so
-    //    the server must be within seconds of finishing the group's flush when the stop runs: queued
-    //    behind hundreds of megabytes of write the status UPDATE does not answer in 10 s and the save
-    //    is lost (`saving positions at shutdown: control statement 'the lazy_wire_fire_status write'
-    //    did not answer within 10s`, observed on MySQL 8.4).
-    //  * The save is the settled one only while the engine stands INSIDE the group, and the client's
-    //    OK packet is no guide to that: a transaction reaches the binlog at COMMIT, so the reader
-    //    sits before its BEGIN until the server publishes and then reads at its own speed. When the
-    //    OK lands, the run may have read none of the group, all of it, or anything between.
-    //
-    // So the stop has two ways to land, and the witness below is what says whether either of them
-    // did:
-    //
-    //  * A server that publishes slowly — a mysqld starved of cpus is one — advances the binlog
-    //    position while the COMMIT is in flight. Sample the position during the commit and ask for
-    //    the shutdown a few seconds of flush before the burst's expected end: the reader keeps pace
-    //    with a publish it can see, so the tail is still unwritten when the shutdown is asked for,
-    //    and the save's own UPDATE queues behind those seconds and not behind the gigabyte.
-    //  * A server that publishes at once — measured on MySQL 8.4: the COMMIT came back inside
-    //    100 ms with the whole group already in the file — leaves nothing to sample. Then ask for
-    //    the shutdown as the COMMIT returns, and count on the read being the slower half.
-    //
-    // Both are guesses, and the row the run leaves behind is what turns a guess into a fact: a run
-    // that read the group to its commit event saves the exact position, past the group, while a run
-    // the shutdown broke inside the group saves `settled`, below it (W2 below reads the difference off
-    // the row rather than off timing, because delivery to the mock is asynchronous and says nothing
-    // about a read in progress). Past the group means this attempt proved nothing about the settled
-    // pair: a miss, retried with a bigger group — the same window, made longer.
-    const TAIL_SECS: f64 = 3.0;
-    let est = (rows * (payload + 420)) as f64;
-    let released = tokio::time::Instant::now();
-    // Where the binlog stands before the COMMIT: the witness W2 below compares the row's position to
-    // it, so it has to be taken while nothing of the giant transaction is in the file yet — which is
-    // exactly this moment, since a transaction reaches the binlog at COMMIT.
-    let pos_before = binlog_end(&db).await;
-    commit_now.store(true, std::sync::atomic::Ordering::SeqCst);
-    let mut landed = None;
-    // Whether the shutdown was asked for while the publish was still running.
-    let mut rode_the_publish = false;
-    let mut publish = String::new();
-    let mut written: u64 = 0;
-    let mut prev: Option<(String, u64)> = None;
-    // (seconds since the release, bytes written) for the last second, for the rate.
-    let mut window: std::collections::VecDeque<(f64, u64)> = std::collections::VecDeque::new();
-    loop {
-        if let Ok(done) = tokio::time::timeout(Duration::from_millis(100), &mut big).await {
-            landed = Some(done);
-            break;
-        }
-        // Bounded: `SHOW MASTER STATUS` is not supposed to wait behind a flush, and if a server ever
-        // makes it do so the loop simply stops sampling and the ordinary ordering below takes over.
-        let Ok(now) = tokio::time::timeout(Duration::from_millis(300), binlog_end(&db)).await
-        else {
-            continue;
-        };
-        if let Some((pf, pp)) = prev.as_ref() {
-            // A transaction is never split across binlogs, but the server may rotate to a fresh file
-            // before writing this one: count a new file from its top.
-            written += if pf == &now.0 {
-                now.1.saturating_sub(*pp)
-            } else {
-                now.1.saturating_sub(4)
-            };
-        }
-        prev = Some(now);
-        let secs = released.elapsed().as_secs_f64();
-        window.push_back((secs, written));
-        while window.len() > 2 && secs - window[0].0 > 1.0 {
-            window.pop_front();
-        }
-        if written > 8 * 1024 * 1024 {
-            let (t0, w0) = window.front().copied().unwrap();
-            let rate = ((written - w0) as f64 / (secs - t0).max(0.05)).max(1.0);
-            let left_bytes = est - written as f64;
-            if left_bytes <= (rate * TAIL_SECS).max(8.0 * 1024.0 * 1024.0) {
-                if let Some(run) = inst.as_ref() {
-                    run.signal_stop();
-                }
-                rode_the_publish = true;
-                publish = format!(
-                    "asked for the stop {:#.1?} into the publish: {:.0} MB of ~{:.0} MB written \
-                     at {:.0} MB/s (~{:.1} s of flush left)",
-                    released.elapsed(),
-                    written as f64 / 1_048_576.0,
-                    est / 1_048_576.0,
-                    rate / 1_048_576.0,
-                    (left_bytes / rate).max(0.0),
-                );
-                break;
-            }
-        }
-    }
-    let landed = match landed {
-        Some(r) => r
-            .map_err(|e| format!("the giant transaction task: {e}"))
-            .and_then(|inner| inner),
-        None => tokio::time::timeout(Duration::from_secs(900), &mut big)
-            .await
-            .map_err(|_| "the COMMIT never returned".to_string())
-            .and_then(|r| r.map_err(|e| format!("the giant transaction task: {e}")))
-            .and_then(|inner| inner),
-    };
-    if let Err(err) = landed {
-        wait_for_rollbacks(&db, Duration::from_secs(900)).await;
-        return Err(format!(
-            "the giant transaction did not land once the test released its commit ({err})"
-        ));
-    }
-    // The group's own end, read off the server now that the COMMIT has returned and all of it is in
-    // the file. W2 below bounds the row by this and by `pos_before`, the group's start.
-    let pos_after = binlog_end(&db).await;
-    // The moment of the stop, and the snapshot that brackets it. Where the sampling did not ask for
-    // the shutdown, this is where it is asked for: the group is published (the COMMIT returned) and
-    // the run stands inside its read only while the read is the slower half.
-    let fired_at_ask = fired(&mock.requests(), "/gto");
-    if !rode_the_publish {
-        if let Some(run) = inst.as_ref() {
-            run.signal_stop();
-        }
-        publish = format!(
-            "asked for the stop {:#.1?} after the COMMIT returned, with the group's ~{:.0} MB \
-             published",
-            released.elapsed(),
-            est / 1_048_576.0
-        );
-    }
-    // The run comes down first: a shutdown gives the engine seconds to finish a read it had already
-    // reached and to deliver what it held, so the witnesses that need every delivery it meant to
-    // make are read after this, and the ones that must not be polluted by it (the row) are written
-    // by the run itself on the way down.
-    if let Some(run) = inst.take() {
-        run.wait_stopped().await;
-    }
-    // The filler rule watched the table and marked nothing: no key of the filler rows may have
-    // been buffered or flushed, or a rule floor would pin the resume below `settled` and this test
-    // would be watching a save that cannot fire at all. This one is a property of the schema, not of
-    // timing, so it fails loudly rather than costing another attempt.
-    assert!(
-        fired(&mock.requests(), "/gbulk").is_empty(),
-        "the filler rule marked keys of the giant transaction: {:?}",
-        fired(&mock.requests(), "/gbulk")
-    );
-    // The row: what the stopped instance wrote there is the witness (a save by any later run
-    // would overwrite it, and there is none — the instance is down).
-    let left = star_column(&db, "binlog_cursor").await;
-    let (row_file, row_pos, _, _) = db.status("*").await.unwrap();
-    // W2, the witness that decides a retry, reads the row against the group's own span. A transaction
-    // reaches the binlog at COMMIT, so `pos_before` sits at or before the giant's first event and
-    // `pos_after`, taken once the COMMIT had returned, just past its last: the group is the span
-    // (`pos_before`, `pos_after`]. The save under test stands at `settled`, the close of the last
-    // transaction the run consumed whole, and the giant is not one of its members —
-    //
-    //  * at or after `pos_before`: the run had read everything that came before the group, including
-    //    whatever the tests running beside this one committed in between. Below it the run was still
-    //    back over run A's rows, and its save says nothing about a read in progress;
-    //  * strictly below `pos_after`: the run had not reached the group's commit event. At or past it the
-    //    run consumed the giant and saved the exact position — the ordinary save, not this branch.
-    //
-    // Both bounds come off the row rather than off timing, because delivery to the mock is asynchronous
-    // and says nothing about a read in progress. Either bound missed means this attempt proved nothing
-    // about the settled pair: a miss, retried with a bigger group — the same window, made longer.
-    //
-    // The first version compared the row to the group's START alone ("past it means it consumed the
-    // group"), which is wrong in the direction that matters: `settled` is the close of the transaction
-    // before the group, and on a runner with tests committed beside this one that close sits a few
-    // hundred bytes to tens of kilobytes past `pos_before`. Every CI attempt was then called a miss and
-    // four legs died on the retry limit (`bin_pos_lt(&files, &pos_before, &row)` was the whole bug).
-    let files = binlog_files(&db).await;
-    if bin_pos_lt(&files, &(row_file.clone(), row_pos), &pos_before) {
-        return Err(format!(
-            "the run had not read up to the giant transaction: the row stands at {row_file}:{row_pos}, \
-             below the group's start at {}:{} ({publish})",
-            pos_before.0, pos_before.1
-        ));
-    }
-    if !bin_pos_lt(&files, &(row_file.clone(), row_pos), &pos_after) {
-        return Err(format!(
-            "the run had consumed the giant transaction: the row stands at {row_file}:{row_pos}, at or \
-             past the group's end at {}:{} ({publish})",
-            pos_after.0, pos_after.1
-        ));
-    }
-    // W3, the row's own answer: a forced mid-transaction save is the settled pair, so the cursor
-    // text must carry a consumed set at the row's position. Without it this attempt proved nothing
-    // about the pair, whatever the other witnesses said.
-    if !(left.contains("[g=") && !cursor_set(&left).is_empty()) {
-        return Err(format!(
-            "the stopped run left no set on the row (cursor {left:?} at {row_file}:{row_pos}): the \
-             save was not forced while the group was being read ({publish})"
-        ));
-    }
-    // W1, kept as a claim about the product rather than as a gate: no key of a transaction leaves
-    // the buffer before its commit event is read (`xa_fires_only_after_commit` holds the same rule
-    // for XA), so a run that saved at `settled` — below the group, per W2 — cannot have delivered
-    // the key of the row it stopped inside.
-    let fired_at_stop = fired(&mock.requests(), "/gto");
-    assert!(
-        !fired_at_stop.iter().any(|k| k == "42"),
-        "the run saved at {row_file}:{row_pos}, below the giant transaction's commit event at \
-         {}:{}, and still delivered key 42 of that transaction (at the ask: {fired_at_ask:?}; at \
-         the stop: {fired_at_stop:?}): a key left the buffer before its commit event was read",
-        pos_after.0,
-        pos_after.1
-    );
-    Ok(Gtid2Stop {
-        db,
-        mock,
-        set_a,
-        started_at: (started_file, started_pos),
-        left,
-        attempts: 0,
-        publish,
-        row_file,
-        row_pos,
-        fired_at_stop,
-    })
-}
-
-/// Runs [`gtid2_stop_attempt`] until an attempt really lands the shutdown inside the giant
-/// transaction.
-///
-/// Where the stop is asked for is a guess (see the note where it happens), and the witnesses — key 42
-/// absent from the mock, a set on the row — are what turns the guess into a fact. A miss costs a
-/// fresh attempt instead of a wrong pass: a run that never stood inside the group says nothing about
-/// the settled pair, and accepting one is how a test starts passing without testing. Each miss
-/// doubles the group, because the window the stop has to land in is the engine's read of the
-/// published group and a bigger group is that window made longer.
-async fn gtid2_stop_runs(root: &str, name: &str) -> Gtid2Stop {
-    let mut last = String::from("the attempt never ran");
-    let mut megabytes = 512u64;
-    for attempt in 1..=3u32 {
-        let db = Db::fresh(root, name).await;
-        match gtid2_stop_attempt(db, megabytes).await {
-            Ok(mut s) => {
-                // What the server's binlog said when the stop rode the publish: the number a future
-                // "this leg got flaky" report has to be read against.
-                eprintln!(
-                    "gtid2: attempt {attempt} with a {megabytes} MB group: {}",
-                    s.publish
-                );
-                s.attempts = attempt;
-                return s;
-            }
-            Err(miss) => {
-                eprintln!("gtid2: attempt {attempt} with a {megabytes} MB group missed: {miss}");
-                last = miss;
-                megabytes *= 2;
-            }
-        }
-    }
-    panic!("no attempt landed the save inside the giant transaction (last: {last})");
-}
-
-/// The binlog files the server lists, oldest first.
-async fn binlog_files(db: &Db) -> Vec<String> {
-    let mut c = db.conn().await;
-    let rows: Vec<mysql_async::Row> = c.query("SHOW BINARY LOGS").await.unwrap();
-    c.disconnect().await.ok();
-    rows.iter()
-        .map(|r| r.get::<String, _>(0).unwrap())
-        .collect()
-}
-
-/// Whether binlog position `a` precedes `b`, comparing file names by the server's own order.
-fn bin_pos_lt(files: &[String], a: &(String, u64), b: &(String, u64)) -> bool {
-    let at = |p: &(String, u64)| {
-        files.iter().position(|f| *f == p.0).unwrap_or_else(|| {
-            panic!("binlog position {p:?} is not in the server's files {files:?}")
-        })
-    };
-    (at(a), a.1) < (at(b), b.1)
-}
-
-/// One transaction as the server's own `SHOW BINLOG EVENTS` describes it: the GTID it opened
-/// with (the flavor's own text), the tables its row events mapped, and the position its commit
-/// closed at. This is the server's word on what a transaction touched — the witness the
-/// row-vs-server check reads, independent of everything the engine believes.
-struct BinTxn {
-    gtid: String,
-    tables: Vec<String>,
-    close: (String, u64),
-}
-
-/// The table's own name out of a mapped `schema.table`.
-fn bare_table(t: &str) -> &str {
-    t.rsplit('.').next().unwrap_or(t)
-}
-
-/// The schema a mapped `schema.table` came from, empty when the printing carried none.
-fn table_schema(t: &str) -> &str {
-    match t.find('.') {
-        Some(i) => &t[..i],
-        None => "",
-    }
-}
-
-/// Every transaction the server wrote from `from` (inclusive of its events) to `until`: walking
-/// the event list, opening it on a `Gtid` event (whose info carries the number, in both
-/// flavors' grammar) and closing it on the same events that close a transaction for the engine
-/// — `Xid`, `XA PREPARE`, a bare statement (`Query` that is not `BEGIN`). A transaction still
-/// open when the walk ends is reported with a closing position beyond every real one.
-async fn binlog_txns(db: &Db, from: &(String, u64), until: &(String, u64)) -> Vec<BinTxn> {
-    let files = binlog_files(db).await;
-    let index = |f: &str| {
-        files
-            .iter()
-            .position(|x| x == f)
-            .unwrap_or_else(|| panic!("binlog file {f:?} is not in {files:?}"))
-    };
-    let (mut fi, mut pos) = (index(&from.0), from.1);
-    let last_fi = index(&until.0);
-    let mut out = Vec::new();
-    let mut cur: Option<BinTxn> = None;
-    // The walk's own frontier: the last event folded in, as (file index, its `Pos`). Each batch is
-    // asked to start AT that position, so the first row of a new batch is the last row of the
-    // previous one — `done` is what keeps every event folded in exactly once.
-    let mut done: Option<(usize, u64)> = None;
-    loop {
-        let mut c = db.conn().await;
-        let rows: Vec<mysql_async::Row> = c
-            .query(format!(
-                "SHOW BINLOG EVENTS IN '{}' FROM {} LIMIT 100000",
-                files[fi].replace('\'', "''"),
-                pos
-            ))
-            .await
-            .unwrap_or_else(|e| panic!("SHOW BINLOG EVENTS in {:?} from {}: {e}", files[fi], pos));
-        c.disconnect().await.ok();
-        if rows.is_empty() {
-            // Nothing at or after `pos` here: this file is done with.
-            if fi >= last_fi {
-                break;
-            }
-            fi += 1;
-            pos = 4;
-            continue;
-        }
-        for (ri, row) in rows.iter().enumerate() {
-            // `FROM p` restarts the list AT the event that begins at `p`, so the row the previous
-            // batch ended on comes back: skip what has already been folded in.
-            let start: u64 = row.get(1).expect("Pos");
-            if done.is_some_and(|frontier| frontier >= (fi, start)) {
-                continue;
-            }
-            let kind: String = row.get(2).expect("Event_type");
-            let info: String = row.get(5).unwrap_or_default();
-            let end: u64 = row.get(4).expect("End_log_pos");
-            let up = info.to_uppercase();
-            if kind == "Gtid" {
-                // The two printings of the transaction's own number: MySQL writes
-                // `SET @@SESSION.GTID_NEXT= 'uuid:1-5'`, MariaDB `BEGIN GTID 0-1-46` — the quoted
-                // text on the first, the trailing token on the second. Reading only the quoted
-                // form silently produced nameless transactions on MariaDB.
-                let gtid = match info.split('\'').nth(1) {
-                    Some(q) if !q.trim().is_empty() => q.trim().to_string(),
-                    _ => info
-                        .split_whitespace()
-                        .next_back()
-                        .unwrap_or_default()
-                        .to_string(),
-                };
-                // A number the walk cannot name — an anonymous GTID, a printing none of the
-                // above matches — is not a transaction the row-vs-server check can judge, so it
-                // opens nothing rather than inviting an assertion against a nameless one.
-                let names_a_transaction = gtid.contains(':') || gtid.matches('-').count() >= 2;
-                cur = if names_a_transaction {
-                    Some(BinTxn {
-                        gtid,
-                        tables: Vec::new(),
-                        close: (files[fi].clone(), u64::MAX),
-                    })
-                } else {
-                    None
-                };
-            } else if let Some(t) = cur.as_mut() {
-                if kind.eq_ignore_ascii_case("table_map") {
-                    // Two printings: `table_id: N (schema.table)` on this server, and
-                    // ``Table_map: `db`.`table` mapped to number N`` with back-quoted names. The
-                    // schema is kept: two tests running at once each have their own `bulk_load`, and
-                    // a scan that cannot say which one it saw reads the neighbour's giant transaction
-                    // as this run's own half-read one.
-                    let ticks: Vec<usize> = info.match_indices('`').map(|(i, _)| i).collect();
-                    let name = if ticks.len() >= 4 {
-                        format!(
-                            "{}.{}",
-                            &info[ticks[0] + 1..ticks[1]],
-                            &info[ticks[2] + 1..ticks[3]]
-                        )
-                        .to_lowercase()
-                    } else if let Some(open) = info.find('(') {
-                        info[open + 1..]
-                            .split(')')
-                            .next()
-                            .unwrap_or_default()
-                            .to_lowercase()
-                    } else {
-                        String::new()
-                    };
-                    if !name.is_empty() {
-                        t.tables.push(name);
-                    }
-                }
-                let closes = kind == "Xid"
-                    || kind.starts_with("Xid")
-                    || kind.eq_ignore_ascii_case("XA_prepare")
-                    || kind.eq_ignore_ascii_case("XA_commit")
-                    || kind.eq_ignore_ascii_case("XA_commit_one_phase")
-                    || (kind == "Query" && !up.starts_with("BEGIN"));
-                if closes {
-                    // `End_log_pos` prints as 0 for a row event that continues a SPANNED event,
-                    // which a closing event never is. Should a server ever print one this way, the
-                    // next event's own `Pos` is its true end; guessing anything else would be the
-                    // check inventing a position.
-                    let closed_at = if end > 0 {
-                        end
-                    } else {
-                        rows.get(ri + 1)
-                            .map(|n| n.get::<u64, _>(1).expect("Pos"))
-                            .unwrap_or_else(|| {
-                                panic!(
-                                    "{kind} at {}:{} prints End_log_pos 0 with no next event to \
-                                     read the real end from",
-                                    files[fi], start
-                                )
-                            })
-                    };
-                    let mut t = cur.take().unwrap();
-                    t.close = (files[fi].clone(), closed_at);
-                    out.push(t);
-                }
-            }
-            done = Some((fi, start));
-        }
-        if rows.len() == 100000 {
-            // The batch filled out mid-file, so the next one continues from the last event. Advance
-            // by that event's OWN `Pos`, never by its `End_log_pos`: MariaDB prints that column as
-            // 0 for the continuation of a spanned row event — and a gigabyte of watched rows is
-            // written as one such chain — while `SHOW BINLOG EVENTS ... FROM 0` answers from the
-            // START of the file. Trusting the 0 re-read the same hundred thousand events forever,
-            // which is what pinned the MariaDB 11.4 / 11.8 / 12.3 legs at the 45-minute CI job
-            // limit; the `done` frontier above is what makes this deliberate one-row overlap safe.
-            pos = rows.last().unwrap().get(1).expect("Pos");
-            continue;
-        }
-        if fi >= last_fi {
-            break;
-        }
-        fi += 1;
-        pos = 4;
-    }
-    if let Some(t) = cur {
-        // A transaction that had not committed by the `until` snapshot.
-        out.push(t);
-    }
-    out
-}
-
-/// A GTID set text as each flavor writes it — `uuid:1-5,uuid:7` on the MySQL family,
-/// `0-1-45,0-1-47-60` on MariaDB — read into the source ids it names (`uuid`, or
-/// `domain-server`) and the transaction numbers each covers, overlapping and adjacent intervals
-/// merged. The tests' set checks are made here rather than with the server's `GTID_SUBSET`, which
-/// MariaDB does not implement: the same comparison then runs on every flavor.
-fn parse_gtid_set(text: &str) -> std::collections::BTreeMap<String, Vec<(u64, u64)>> {
-    let mut out: std::collections::BTreeMap<String, Vec<(u64, u64)>> =
-        std::collections::BTreeMap::new();
-    for item in text.split(',').map(str::trim).filter(|i| !i.is_empty()) {
-        // The source id is everything before the numbers: the uuid on the MySQL family (which
-        // itself holds dashes, hence the colon), the domain and server id on MariaDB.
-        let (src, nums): (String, Vec<u64>) = match item.split_once(':') {
-            Some((s, r)) => (
-                s.trim().to_string(),
-                r.split('-').filter_map(|v| v.parse().ok()).collect(),
-            ),
-            None => {
-                let p: Vec<&str> = item.split('-').collect();
-                if p.len() < 3 {
-                    continue;
-                }
-                (
-                    format!("{}-{}", p[0].trim(), p[1].trim()),
-                    p[2..].iter().filter_map(|v| v.parse().ok()).collect(),
-                )
-            }
-        };
-        let span = match nums.as_slice() {
-            [one] => (*one, *one),
-            [first, rest @ ..] => (*first, *rest.last().unwrap()),
-            [] => continue,
-        };
-        if span.1 >= span.0 && !src.is_empty() {
-            out.entry(src).or_default().push(span);
-        }
-    }
-    for spans in out.values_mut() {
-        spans.sort_unstable();
-        let mut merged: Vec<(u64, u64)> = Vec::with_capacity(spans.len());
-        for (a, z) in spans.iter().copied() {
-            match merged.last_mut() {
-                // `a <= last.1 + 1` folds `1-5,6-9` into one interval: adjacency is coverage too.
-                Some(last) if a <= last.1.saturating_add(1) => last.1 = last.1.max(z),
-                _ => merged.push((a, z)),
-            }
-        }
-        *spans = merged;
-    }
-    out
-}
-
-/// Whether the transaction number a `Gtid` event named (`uuid:n` on the MySQL family,
-/// `domain-server-seq` on MariaDB) stands inside the set text of the same flavor.
-fn gtid_set_has(set_text: &str, gtid: &str) -> bool {
-    let (src, seq) = match gtid.split_once(':') {
-        Some((s, n)) => (s.trim().to_string(), n.parse::<u64>().ok()),
-        None => {
-            let p: Vec<&str> = gtid.split('-').collect();
-            if p.len() < 3 {
-                return false;
-            }
-            (
-                format!("{}-{}", p[0].trim(), p[1].trim()),
-                p[2].trim().parse::<u64>().ok(),
-            )
-        }
-    };
-    let Some(seq) = seq else { return false };
-    parse_gtid_set(set_text)
-        .get(&src)
-        .is_some_and(|spans| spans.iter().any(|(a, z)| seq >= *a && seq <= *z))
-}
-
-/// Whether every transaction `small` names is also in `big` — the check `GTID_SUBSET(small, big)`
-/// is on MySQL, written out because MariaDB has no such function.
-fn gtid_subset(small: &str, big: &str) -> bool {
-    let big = parse_gtid_set(big);
-    parse_gtid_set(small)
-        .into_iter()
-        .all(|(src, spans)| match big.get(&src) {
-            Some(in_big) => spans
-                .iter()
-                .all(|(a, z)| in_big.iter().any(|(ba, bz)| a >= ba && z <= bz)),
-            None => false,
-        })
-}
-
-// The set checks above carry the two tests' verdicts, on both flavors, so their own reading of
-// the two texts is pinned here: MySQL's `uuid:interval` lists and MariaDB's `domain-server-seq`
-// lists, single numbers and ranges, and the answers a wrong reading would have produced.
+// The set helpers now live in `common` (the chaos suite's GTID-2 pair reads them as well), so their
+// own reading of the two texts is pinned here, on both flavors: MySQL's `uuid:interval` lists and
+// MariaDB's `domain-server-seq` lists, single numbers and ranges, and the answers a wrong reading
+// would have produced.
 #[test]
 fn the_set_helpers_read_both_flavors_texts() {
     // MySQL: one uuid, ranges that touch and ranges that overlap.
@@ -18635,288 +17652,6 @@ fn the_set_helpers_read_both_flavors_texts() {
     // Two sources in one text, each read on its own.
     assert!(gtid_subset("0-1-5,0-2-3", "0-1-1-9,0-2-1-4"));
     assert!(!gtid_subset("0-1-5,0-2-9", "0-1-1-9,0-2-1-4"));
-}
-
-/// The server's own answer to "what have you executed", in the flavor's own variable, in the
-/// four-field form the set helpers read.
-async fn server_gtid_state(db: &Db) -> String {
-    let mut c = db.conn().await;
-    let version: String = c
-        .query_first("SELECT VERSION()")
-        .await
-        .unwrap()
-        .unwrap_or_default();
-    let state: Option<String> = if version.contains("MariaDB") {
-        let raw: Option<String> = c
-            .query_first("SELECT @@GLOBAL.gtid_binlog_state")
-            .await
-            .unwrap();
-        // MariaDB's own state is a WATERMARK per domain and server id: `0-1-113` says "every
-        // transaction up to 113 is written" (a server that stopped at seq 113 prints exactly
-        // that), while the same three fields name ONE transaction inside the binlog. The set
-        // lazywf writes states its start (`0-1-1-111`), so the watermark is expanded to that form
-        // — `d-s-n` becomes `d-s-1-n` — and the two texts then mean the same thing.
-        raw.map(|text| {
-            text.split(',')
-                .map(str::trim)
-                .filter(|item| !item.is_empty())
-                .map(|item| {
-                    let p: Vec<&str> = item.split('-').map(str::trim).collect();
-                    if p.len() == 3 {
-                        format!("{}-{}-1-{}", p[0], p[1], p[2])
-                    } else {
-                        item.to_string()
-                    }
-                })
-                .collect::<Vec<_>>()
-                .join(",")
-        })
-    } else {
-        c.query_first("SELECT @@GLOBAL.gtid_executed")
-            .await
-            .unwrap()
-    };
-    c.disconnect().await.ok();
-    state.unwrap_or_default()
-}
-
-/// GTID-2: the stop that lands inside a half-read transaction saves the SETTLED pair — the set
-/// the stream proved, at the position the last settled commit closed — where before it saved the
-/// kept pair and left everything the run consumed since that save unattested. The witness: keys
-/// 2 and 3 were consumed by run B and answered, and a start on a "new" server (the forged
-/// identity) that resumes by the row's set must neither deliver them a second time nor lose the
-/// key 42 committed after the stop. On main the row keeps run A's set (the save off the settled
-/// boundary falls back to the kept pair), the resume re-reads 2 and 3 from it, and each key
-/// arrives twice.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_stop_inside_a_transaction_saves_the_settled_pair() {
-    let root = need_db!();
-    if !gtid_resume_available(&root).await {
-        return; // printed by the helper: nothing to save without GTIDs
-    }
-    let Gtid2Stop {
-        db,
-        mock,
-        set_a,
-        started_at: _,
-        left,
-        row_file,
-        row_pos,
-        fired_at_stop,
-        attempts,
-        publish: _,
-    } = gtid2_stop_runs(&root, "g2stop").await;
-    assert!(
-        attempts <= 2,
-        "the stop needed {attempts} attempts to land the save inside the giant transaction: the \
-         window is too narrow for a busy runner"
-    );
-    let set = cursor_set(&left);
-    assert!(
-        left.contains("[g=") && !set.is_empty(),
-        "the stopped instance left no consumed set on its row (cursor reads {left:?}) although \
-         run B consumed two keys' transactions and run A had saved a set: the forced shutdown \
-         save ran off the settled boundary and fell back to a kept pair that a first run never \
-         had"
-    );
-    assert!(
-        set != set_a,
-        "the row still carries run A's set ({set_a:?}) after run B consumed two more keys: the \
-         shutdown save kept the startup pair instead of writing the settled one, leaving every \
-         transaction consumed since that save unattested"
-    );
-    assert!(
-        left.starts_with(&format!("{row_file}:{row_pos}[g=")),
-        "the cursor does not stand at the position its row records: cursor {left:?}, row \
-         {row_file}:{row_pos}"
-    );
-    assert!(
-        !fired_at_stop.iter().any(|k| k == "42"),
-        "key 42 fired although its transaction had not committed while run B was up: \
-         {fired_at_stop:?} — the watched row was meant to ride inside the giant transaction"
-    );
-    // Run A's set stands inside the saved one: the save only ever grows the attestation.
-    assert!(
-        gtid_subset(&set_a, &set),
-        "the set the stop saved does not contain the set run A saved: {set_a:?} vs {set:?}"
-    );
-    // Now the resume the pair is FOR: a start that cannot use the position — a new identity —
-    // reads the set and starts after it. Key 42's transaction committed after the stop (it is
-    // NOT in the set): the resume must read it, and 77 written while the instance was down too.
-    // Keys 2 and 3 ARE in the set: delivering them again is exactly what the settled pair buys
-    // the run its attestation for.
-    db.exec("INSERT INTO orders VALUES (77, 1, 'missed', 77)")
-        .await;
-    let other = "00000000-0000-0000-0000-00000000dead";
-    db.exec(&format!(
-        "UPDATE lazy_wire_fire_status SET server_identity = '{other}' WHERE rule = '*'"
-    ))
-    .await;
-    let base = warn_baselines(
-        &[&db.schema],
-        &["the server changed", "cannot resume by GTID"],
-    );
-    let inst = Instance::ready(config(&db, &[])).await;
-    // The resume starts below the giant transaction: delivering 42 means reading the group
-    // through, and 77 rides behind it.
-    wait_for(
-        Duration::from_secs(120),
-        "the keys committed while the instance was down to be read by the resume",
-        || async {
-            let f = fired(&mock.requests(), "/gto");
-            (f.iter().any(|k| k == "42") && f.iter().any(|k| k == "77")).then_some(())
-        },
-    )
-    .await;
-    let reqs = mock.requests();
-    let f = fired(&reqs, "/gto");
-    assert_eq!(
-        f.iter().filter(|k| k.as_str() == "2").count(),
-        1,
-        "key 2 arrived twice over — the forged start re-read the transaction the settled pair \
-         attests, which means the stop left the kept pair on the row: {f:?}"
-    );
-    assert_eq!(
-        f.iter().filter(|k| k.as_str() == "3").count(),
-        1,
-        "key 3 arrived twice over — the forged start re-read the transaction the settled pair \
-         attests, which means the stop left the kept pair on the row: {f:?}"
-    );
-    assert!(
-        warn_grew(
-            &[&db.schema],
-            &["the server changed", "cannot resume by GTID"],
-            &base
-        )
-        .is_none(),
-        "the start did not resume on the settled pair: {}",
-        status_dump(&db).await
-    );
-    inst.stop().await;
-}
-
-/// The same stop, checked against the SERVER rather than against a restart: the saved set and
-/// the row's position must match what the binlog itself says stands at that position — never
-/// more (a GTID for a transaction past the row may belong ONLY to a transaction that touched
-/// just the tool's own tables or none at all: those no rule can mark, and the settled save rides
-/// them by design), never less (every transaction closed at or before the row's position must
-/// stand in the set, or the next start re-reads something the run already answered). The scan is
-/// the server's own `SHOW BINLOG EVENTS` over run B's window, so the accepted own-table tail is
-/// proven transaction by transaction, and the giant transaction — which the engine never
-/// finished reading — is proven NOT attested.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn the_saved_pair_never_attests_past_its_position() {
-    let root = need_db!();
-    if !gtid_resume_available(&root).await {
-        return; // printed by the helper: nothing to check without GTIDs
-    }
-    let s = gtid2_stop_runs(&root, "g2pair").await;
-    let db = &s.db;
-    assert!(
-        s.attempts <= 2,
-        "the stop needed {} attempts to land the save inside the giant transaction: the window is \
-         too narrow for a busy runner (last: {})",
-        s.attempts,
-        s.publish
-    );
-    let set = cursor_set(&s.left);
-    let until = binlog_end(db).await;
-    let txns = binlog_txns(db, &s.started_at, &until).await;
-    let files = binlog_files(db).await;
-    let row = (s.row_file.clone(), s.row_pos);
-    let (mut behind, mut tail) = (0usize, 0usize);
-    for t in &txns {
-        if bin_pos_lt(&files, &row, &t.close) {
-            // Past the row's position: in the set only if no rule could ever have marked it —
-            // a transaction of the tool's own bookkeeping tables, or one that mapped no table
-            // at all (an empty one, or DDL no trigger watches).
-            if gtid_set_has(&set, &t.gtid) {
-                let own_only = t
-                    .tables
-                    .iter()
-                    .all(|tb| bare_table(tb).starts_with("lazy_wire_fire_"));
-                assert!(
-                    own_only,
-                    "the saved set attests {}, a transaction closed past the row's position \
-                     {}:{} that touched {:?} — a transaction a rule could mark, consumed but \
-                     not flushed: a silent wrong resume",
-                    t.gtid, s.row_file, s.row_pos, t.tables
-                );
-                tail += 1;
-            }
-        } else {
-            assert!(
-                gtid_set_has(&set, &t.gtid),
-                "the saved set is missing {}, a transaction closed at or before the row's \
-                 position {}:{} — the engine consumed and answered it, and a start on another \
-                 server would read it again",
-                t.gtid,
-                s.row_file,
-                s.row_pos
-            );
-            behind += 1;
-        }
-    }
-    assert!(
-        behind >= 3,
-        "the scan of run B's window found only {behind} transactions closed at or before the \
-         row's position (from {:?} to {:?}): the scan is not seeing what the run read",
-        s.started_at,
-        until
-    );
-    // The giant transaction specifically — THIS run's. The neighbouring stop test has a `bulk_load`
-    // of its own, in its own schema, running at the same moment on the same server: to this run that
-    // group is an ordinary foreign transaction it consumed and legitimately attested, and a scan that
-    // cannot name the schema reads it as this run's own half-read giant.
-    fn maps_this_run_bulk_load(t: &BinTxn, schema: &str) -> bool {
-        t.tables
-            .iter()
-            .any(|tb| bare_table(tb) == "bulk_load" && table_schema(tb) == schema)
-    }
-    let giant = txns.iter().any(|t| maps_this_run_bulk_load(t, &db.schema));
-    if !giant {
-        let seen: Vec<(&str, &[String])> = txns
-            .iter()
-            .rev()
-            .take(3)
-            .map(|t| (t.gtid.as_str(), t.tables.as_slice()))
-            .collect();
-        eprintln!(
-            "scan saw {} transactions, last three: {:?}; row {}:{} until {:?}",
-            txns.len(),
-            seen,
-            s.row_file,
-            s.row_pos,
-            until
-        );
-    }
-    assert!(
-        giant,
-        "the scan never saw {}'s giant transaction ({:?}..{:?}): the check below would \
-                    prove nothing",
-        db.schema, s.started_at, until
-    );
-    assert!(
-        !txns
-            .iter()
-            .any(|t| maps_this_run_bulk_load(t, &db.schema) && gtid_set_has(&set, &t.gtid)),
-        "the saved set attests the giant transaction the stop left half-read: {:?}",
-        set
-    );
-    // The server's own answer to "what have you executed", its state must cover the set.
-    let state = server_gtid_state(db).await;
-    assert!(
-        gtid_subset(&set, &state),
-        "the server's own executed state does not cover the saved set: set {set:?}, state {state:?}",
-    );
-    // What the scan settled: transactions attested behind the row, and the accepted own-table
-    // tail past it (legitimately none when the stop read no own write beyond the settled
-    // position — the filter above is the proof, this line is its record).
-    eprintln!(
-        "row-vs-server: {behind} transactions behind {}:{} all attested, {tail} own-table \
-         transactions past it accepted",
-        s.row_file, s.row_pos
-    );
 }
 
 /// An install whose status table predates `binlog_cursor`, run by the account the documentation
