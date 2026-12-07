@@ -1334,6 +1334,71 @@ pub async fn sleep_ms(ms: u64) {
     tokio::time::sleep(Duration::from_millis(ms)).await;
 }
 
+/// The rule's status row, once its position stands strictly past `after`: the write that attests
+/// the engine has READ everything this test committed up to `after`. Asked of a config table's
+/// own write it says more than the position: `apply` arms `config_dirty` in the instant it reads
+/// the row event, and the tick that writes the status rows runs `reload_config` before it
+/// persists (`Engine::tick`'s dirty arm, `src/engine.rs`), so no row can carry a position past a
+/// config edit before the reload that edit armed has run. Waiting for that move instead of
+/// sleeping a fixed time and hoping a poll fell inside it is what makes an assertion about what
+/// the row does NOT carry mean something. Takes the position from [`binlog_end`] in the test,
+/// with a [`Db::tick`] behind it: a rule with nothing pending cannot pass a write of the status
+/// table that slipped in front of it, and the tick is a transaction of a table of its own.
+///
+/// Same helper as the one #284 carried beside the fake-broker tests: when that PR landed on main
+/// its local copy went away and this one, in `common`, stayed — both suites' tests take it from
+/// `common::*`, so there is one reading of "the row moved", not two that can drift.
+pub async fn wait_rule_past(
+    db: &Db,
+    rule: &str,
+    after: &(String, u64),
+) -> (String, u64, String, Option<String>) {
+    let want = after.clone();
+    wait_for(
+        Duration::from_secs(30),
+        &format!("rule {rule}'s row to move on past {}:{}", want.0, want.1),
+        || async {
+            db.status(rule)
+                .await
+                .filter(|(f, p, _, _)| (f.as_str(), *p) > (want.0.as_str(), want.1))
+        },
+    )
+    .await
+}
+
+/// Whether the engine's own `/status` says `rule`'s reset walk is over and the rule has nothing
+/// of its own in flight. The LIVE entry, not the status row: the row's `reset_state` reaches the
+/// table on the status cadence, a beat behind the engine, so a test that reads `done:` there has
+/// read the last walk the persist happened to write. `firing` is the rule's lane, and a reset
+/// step holds that lane while its send is outstanding (`Lane::Reset`, `src/engine.rs`), so
+/// `done:` beside a free lane and no buffered keys is the instant the run object is gone: no
+/// answer is owed for it, no backoff retry of its step is armed, and `update_rule` has no run of
+/// an older fingerprint left to start over. A test that edits the rule's row before this instant
+/// is testing that arm rather than its own edit.
+pub fn reset_walk_over(inst: &Instance, rule: &str) -> bool {
+    let s = inst.health.status();
+    let Some(r) = s.get("rules").and_then(|r| r.get(rule)) else {
+        return false;
+    };
+    r.get("reset")
+        .and_then(serde_json::Value::as_str)
+        .is_some_and(|t| {
+            t.starts_with("done:")
+                && r.get("firing").and_then(serde_json::Value::as_bool) == Some(false)
+                && r.get("pending_keys").and_then(serde_json::Value::as_u64) == Some(0)
+        })
+}
+
+/// [`reset_walk_over`], waited for.
+pub async fn wait_reset_walk_over(inst: &Instance, rule: &str) {
+    wait_for(
+        Duration::from_secs(20),
+        &format!("rule {rule}'s reset walk to be over, by the engine's own report"),
+        || async { reset_walk_over(inst, rule).then_some(()) },
+    )
+    .await
+}
+
 // ---------------------------------------------------------------------------------------------
 // Shared by the e2e and the chaos suites: the GTID-2 stop pair moved to `tests/chaos.rs` and the
 // e2e cases that stayed both read these, so they live here rather than in one suite. A test that
