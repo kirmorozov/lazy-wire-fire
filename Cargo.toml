@@ -70,7 +70,7 @@ rabbitmq-stream-client = "0.11"
 # The super stream partition hash of the `rabbitmq-stream` kind (src/rabbitmq_stream.rs): the
 # same crate the stream client itself hashes with (`superstream.rs`, seed 104729), so the two
 # place a key on the same partition stream. Already in the tree through that client.
-murmur3 = "0.5"
+murmur3 = "0.6"
 # gRPC (src/grpc/): dynamic protobuf messages from a descriptor set, so a schema is
 # configuration: no codegen and no protoc at build time. prost-reflect brings prost and
 # prost-types (the same prost 0.14 both use).
