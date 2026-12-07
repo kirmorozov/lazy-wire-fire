@@ -99,3 +99,10 @@ mod poison;
 #[cfg(test)]
 #[path = "tests/test_dsn.rs"]
 mod test_dsn;
+
+/// The rows decode's cost, measured on the vendored reader's own decode (its file explains the two
+/// arms). It lives here rather than beside the reader because `src/binlog/stream.rs` is a copy this
+/// repo must not edit, and the measurement is lazywf's: what a row costs *this* tool's run.
+#[cfg(test)]
+#[path = "tests/rows_decode_alloc_tests.rs"]
+mod rows_decode_alloc_tests;
