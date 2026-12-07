@@ -919,13 +919,48 @@ async fn t4_target_cut_mid_answer() {
 
 // ---------------------------------------------------------------- T5 target flapping
 
-/// T5 (design §2): the target's port dies and lives again 8 times at 400 ms and then heals
-/// permanently, while 1 000 orders land in 4 phases. The storm counts its own flips inside the
-/// proxy (`FaultProxy::flips`) and every flip writes a fault-log event, so the seed gates on
-/// flips it can observe rather than on a wall-clock guess, and a duplicate inside the window has
-/// the event P4 demands. A refusal resets the connections the proxy was already relaying, so a
-/// keep-alive pool cannot make the outage fictional, and the refusals are counted where the reset
-/// is performed (`FaultProxy::refusals`).
+/// T5 (design §2): the target's port dies and lives again at 400 ms, in rounds of 8 flips, and then
+/// heals permanently while orders keep landing. The storm counts its own flips inside the proxy
+/// (`FaultProxy::flips`) and every flip writes a fault-log event, so the seed gates on flips it can
+/// observe rather than on a wall-clock guess, and a duplicate inside the window has the event P4
+/// demands. A refusal resets the connections the proxy was already relaying, so a keep-alive pool
+/// cannot make the outage fictional, and the refusals are counted where the reset is performed
+/// (`FaultProxy::refusals`).
+///
+/// The rows go in four chunks, and the chunks are paced on the storm's own flips rather than on the
+/// clock: each chunk waits for the next dead half-window to begin, so every one of them has fresh
+/// events to flush. Written as one burst, the engine's queue drained while the storm still had half
+/// its flips to run and a round saw about one request on the wire (measured: 1 000 rows in one burst
+/// gave about one refused connect per storm, and a run of ten needed seven of the eight allowed
+/// rounds).
+///
+/// The rounds exist for one claim: the outage has to have reached a **request**, and the only thing
+/// that proves it is the proxy resetting a connection whose request had no answer byte back
+/// (`FaultProxy::resets_in_flight`, counted where each reset is performed). A round is run again
+/// until that is observed, bounded by `ROUNDS_MAX` storms and not by a longer clock.
+///
+/// What is *not* the gate any more is the row. The old seed waited 60 s for `last_error` to name
+/// `Connection reset by peer`, and that text is not the product's promise to keep: a reset that
+/// lands before the first answer byte is what `src/http.rs` calls a stale keep-alive connection,
+/// and it retries that one on a fresh connection and says nothing —
+///
+///     Err((_, true)) => {} // stale keep-alive connection: retry fresh
+///
+/// while `src/engine.rs` writes `last_error` where a flush gives up and never clears it. A run whose
+/// resets were all absorbed therefore has no reason to ever write the text the seed waited for, and
+/// the retry is the correct product behaviour. Measured on MySQL 8.4.13 with t5 alone in the
+/// process, 3/10 solo runs on main and 4/10 on this file died on that wait with the storm, the
+/// refusals and every key healthy (`tmp/out/lwf-worker-flake18/t5-compare.out`). The row is still
+/// reported, on the fault log and on stdout, because an operator reads it. What the row carries as a
+/// claim is the delivery: every key lands and nothing is given up on (`assert_all_keys`,
+/// `assert_no_undelivered`).
+///
+/// The round's checkpoint is taken *before* its last 12 watched rows rather than after them: a
+/// rule's position is `Engine::settled` (`src/engine.rs:1492`), which the tool's own status writes
+/// are not allowed to move (`src/engine.rs:3979`), while `SHOW MASTER STATUS` counts exactly those
+/// bytes. A checkpoint taken behind the round's last write is a position the row is forbidden to
+/// reach, and the drain waited 120 s for it. The reason, with the measurement, is at the round's
+/// last `bulk_orders`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn t5_target_flapping() {
     let root = need_db!();
@@ -968,81 +1003,171 @@ async fn t5_target_flapping() {
     sp.add_proxy(&tprog);
     sp.add_log(&lazy.log_path);
 
-    tprog.flap_refuse(8, Duration::from_millis(400));
+    // The storm runs in rounds, because the claim is about a request on the wire and only the
+    // engine can put one there. A round arms the 8 flips (4 dead half-windows of 400 ms) and keeps
+    // orders landing in that window; the round is over when the proxy has counted its own 8 flips
+    // and the flip task has retired. Rounds stop as soon as the proxy reports a refusal that landed
+    // on a connection carrying a request the target had not answered
+    // (`FaultProxy::resets_in_flight`) — the event this seed's story rests on. The bound is the
+    // round count, not a longer clock.
+    //
+    // The rows go in four chunks, and the chunks are paced on the storm's own flips rather than on
+    // the clock: each chunk waits for the next dead half-window to begin, so every one of them has
+    // fresh events to flush. Written as one burst, the engine's queue drained while the storm still
+    // had half its flips to run and a round saw about one request on the wire (measured: 1 000 rows
+    // in one burst gave about one refused connect per storm, and a run of ten needed seven of the
+    // eight allowed rounds).
+    const ROUNDS_MAX: u64 = 8;
+    const CHUNKS_PER_ROUND: u32 = 4;
+    const KEYS_PER_CHUNK: u32 = 60;
+    // The 12 watched rows behind the checkpoint (see below): they are what makes the drain's wait
+    // finite, so they are part of the round's key set, not an extra.
+    const KEYS_PER_TAIL: u32 = 12;
+    const KEYS_PER_ROUND: u32 = CHUNKS_PER_ROUND * KEYS_PER_CHUNK + KEYS_PER_TAIL;
     let mut cps: Vec<(String, u64)> = Vec::new();
-    for phase in 0..4u32 {
-        let (from, to) = (1 + phase * 250, (phase + 1) * 250);
-        bulk_orders(&db, from, to).await;
+    let mut rounds: u64 = 0;
+    loop {
+        rounds += 1;
+        let (from, to) = (
+            1 + (rounds - 1) as u32 * KEYS_PER_ROUND,
+            rounds as u32 * KEYS_PER_ROUND,
+        );
+        let base = 8 * (rounds - 1);
+        tprog.flap_refuse(8, Duration::from_millis(400));
+        for i in 0..CHUNKS_PER_ROUND {
+            let lo = from + i * KEYS_PER_CHUNK;
+            bulk_orders(&db, lo, lo + KEYS_PER_CHUNK - 1).await;
+            // The next chunk goes in against the next dead half-window (flip 1, 3, 5, 7 are the
+            // dead ones), which is the only way the outage can meet a request.
+            wait_for(
+                deadline(Duration::from_secs(20)),
+                "T5: the storm's next flip before the next chunk of orders",
+                || async { (tprog.flips() > base + 2 * i as u64).then_some(()) },
+            )
+            .await;
+        }
+        // The round's own storm, counted by the proxy: 8 more flips, and the flip task done with
+        // them. `flipping` has to clear before the next arm: the storm task ends by clearing that
+        // flag, so arming a round while the previous task is still in its last sleep would have it
+        // stop the new storm half-way.
+        wait_for(
+            deadline(Duration::from_secs(20)),
+            "T5: this round's 8 flips counted and its storm task retired",
+            || async { (tprog.flips() >= 8 * rounds && !tprog.flipping()).then_some(()) },
+        )
+        .await;
+        // The checkpoint first, then the round's last watched rows behind it. The order is the
+        // whole reason the drain can finish, and it was the flake.
+        //
+        // What the row carries is `Engine::rule_pos` (`src/engine.rs:2313`): `Engine::settled`,
+        // lowered by the rule's own floors (`buffer.core.pinned()`, `frozen_at`). And `settled` is
+        // "after the last transaction that touched anything but the status table"
+        // (`src/engine.rs:1492`): the tool's own bookkeeping moves no position, by the `own` test
+        // in the `TableMap` arm (`src/engine.rs:3979`), so that a busy instance's status writes
+        // cannot make a rule look like it is reading something it never read.
+        //
+        // `binlog_end` is `SHOW MASTER STATUS`: the position the SOURCE has reached, including the
+        // bytes of those very status writes. So a checkpoint taken after the last watched write
+        // names a position past the last transaction the engine is allowed to publish — and the
+        // row can pass it only if some other session happens to commit in the window. Measured on
+        // the seed that wrote its last rows before the checkpoint: the row, the engine's own
+        // `/status` position and the instance row agreed with each other to the byte and stood
+        // 1 231 to 1 235 bytes short of the checkpoint for the whole 120 s, with every key
+        // delivered, no lane open, nothing pending and nothing pinned
+        // (`tmp/out/lwf-worker-flake18/repeat-t5-dbg6.log`, and the same gap in
+        // `repeat-t5-tail6.log` and `repeat-t5-x3.log`): the size of the engine's own status write
+        // in that window, which is why the gap was near-constant across runs.
+        //
+        // Watched rows committed *behind* the checkpoint are a position the reader has to name:
+        // their commit ends a foreign transaction, `end_txn` moves `settled` to its end, and the
+        // next flush of their own keys closes the generation that pins it. The wait becomes
+        // finite by construction instead of by luck, and the checkpoint is still one taken after
+        // this round's storm ended, which is what the drain exists to prove.
         let cp = binlog_end(&db).await;
+        bulk_orders(&db, from + CHUNKS_PER_ROUND * KEYS_PER_CHUNK, to).await;
         db.tick().await;
         sp.add_phase(
             "flap",
-            &format!("phase {}", phase + 1),
+            &format!("round {rounds}"),
             cp.clone(),
             keyset(from, to),
             &mock,
         );
         cps.push(cp);
+        let flips = tprog.flips();
+        assert_eq!(
+            flips,
+            8 * rounds,
+            "T5: {rounds} rounds of flap_refuse(8) produced {flips} flips: the storm the seed \
+             reports is not the storm the proxy ran"
+        );
+        if tprog.resets_in_flight() >= 1 {
+            break;
+        }
+        let (refusals, conns) = (tprog.refusals(), tprog.conns());
+        assert!(
+            rounds < ROUNDS_MAX,
+            "T5: {rounds} storms of 8 flips each refused {refusals} connections in total and not \
+             one of them landed on a connection carrying a request the target had not answered \
+             (resets_in_flight=0, flips={flips}, conns={conns}): either the engine had nothing to \
+             send while the port was dead, or a refusal does not take down the connection the \
+             proxy was already relaying"
+        );
     }
-
-    // The storm is the gate: 8 flips, half of them the port dead, all of them logged.
-    wait_for(
-        Duration::from_secs(60),
-        "T5: the target port flipping 8 times",
-        || async { (tprog.flips() >= 8).then_some(()) },
-    )
-    .await;
+    let keys = rounds as u32 * KEYS_PER_ROUND;
+    // Half of every round's flips were the port dead, and all of them are logged: that is what
+    // makes a duplicate inside the window a legitimate redelivery (design §1 P4).
+    let flips = tprog.flips();
+    let logged = log.count("flap_refuse flip #");
     assert_eq!(
-        tprog.flips(),
-        8,
-        "T5: flap_refuse(8) flipped {} times: the storm the seed reports is not the storm the \
-         proxy ran",
-        tprog.flips()
-    );
-    assert_eq!(
-        log.count("flap_refuse flip #"),
-        8,
-        "T5: {} of the 8 flips wrote a fault-log event; without them a duplicate in the window \
-         would be an accident of timing rather than a legitimate redelivery (P4)",
-        log.count("flap_refuse flip #")
+        logged,
+        8 * rounds as usize,
+        "T5: {logged} of the {flips} flips wrote a fault-log event; without them a duplicate in \
+         the window would be an accident of timing rather than a legitimate redelivery (P4)"
     );
     // The engine's own pool was held across the flips, so at least one connection had to be
     // refused service: counted where the reset is performed, in the accept loop and in the relay
     // loop alike.
+    let refusals = tprog.refusals();
     assert!(
-        tprog.refusals() >= 1,
-        "T5: the port died 4 times for 400 ms each while the engine kept retrying, and not one \
-         connection was refused (refusals=0): the outage never touched the wire"
+        refusals >= 1,
+        "T5: the port died {} times for 400 ms each while the engine kept retrying, and not one \
+         connection was refused (refusals=0): the outage never touched the wire",
+        rounds * 4
     );
-    // The engine's side of the storm, in the row an operator reads. The harness proxy accepts and
-    // then resets, so a refused connect is `connecting to HOST:PORT: Connection reset by peer`
-    // (src/http.rs) — the message has to name the port this seed took down.
-    let err = wait_rule_error(&db, "flap", "Connection reset by peer", 60).await;
-    assert!(
-        err.contains(&tprog.addr().to_string()),
-        "T5: the rule's last_error is `{err}`: it does not name the target's port ({}) whose \
-         port the storm killed, so nothing here ties the outage the seed made to the outage the \
-         rule reported",
-        tprog.addr()
-    );
+    // The row an operator reads, reported rather than waited for: `src/http.rs` may absorb every
+    // reset as a stale keep-alive connection, and then the rule has no reason to say anything (the
+    // test's doc comment carries the measurement). The delivery below is what the row does promise.
+    let err = db
+        .status("flap")
+        .await
+        .and_then(|(_, _, _, e)| e)
+        .unwrap_or_else(|| "<none>".to_string());
     sp.check();
+    let in_flight = tprog.resets_in_flight();
     log.add(format!(
-        "storm over: {} flips, {} refused connections, last_error={err}",
-        tprog.flips(),
-        tprog.refusals()
+        "storm over: {flips} flips in {rounds} rounds, {refusals} refused connections, {in_flight} \
+         of them with a request in flight, last_error={err}"
     ));
     // `heal()` ends the storm for good (design §2: heals permanently after 8 flips) — a task
     // still flipping would inject a fault nobody asked for into the drain.
     tprog.heal();
-    drain(&sp, &lazy, &db, "flap", cps[3].clone(), 120).await;
+    drain(
+        &sp,
+        &lazy,
+        &db,
+        "flap",
+        cps[rounds as usize - 1].clone(),
+        120,
+    )
+    .await;
     sp.check();
-    assert_all_keys(&mock, 1, 1000, "T5 target");
+    assert_all_keys(&mock, 1, keys, "T5 target");
     let (delivered, repeated) = delivery_report(&mock);
     eprintln!(
-        "T5: 1000 write-once keys, deliveries={delivered} (repeated keys={repeated} inside the \
-         flap window), flips={}, refusals={}, last_error={err}",
-        tprog.flips(),
-        tprog.refusals()
+        "T5: {keys} write-once keys in {rounds} storm rounds, deliveries={delivered} (repeated \
+         keys={repeated} inside the flap window), flips={flips}, refusals={refusals}, \
+         resets_in_flight={in_flight}, last_error={err}"
     );
     assert_no_undelivered(&lazy);
     lazy.kill();
