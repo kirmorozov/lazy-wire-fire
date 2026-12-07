@@ -31,7 +31,13 @@ pub const REFRESH_BEFORE: Duration = Duration::from_secs(300);
 pub fn install_crypto_provider() {
     static ONCE: Once = Once::new();
     ONCE.call_once(|| {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        // The same ring provider as crate::tls::provider, kept deliberately: rustls 0.23.48
+        // deprecates this builder (the note is "no support for post-quantum algorithms") and
+        // offers no non-deprecated way to build this provider — see that function's comment for
+        // the reason ring stays, and lazyview #630 for the post-quantum question.
+        #[allow(deprecated)]
+        let provider = rustls::crypto::ring::default_provider();
+        let _ = provider.install_default();
     });
 }
 

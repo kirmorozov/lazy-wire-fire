@@ -177,6 +177,9 @@ async fn an_existing_kind_handshakes_on_ring_with_aws_lc_in_the_tree() {
 
     crate::gcp::install_crypto_provider();
     let installed = CryptoProvider::get_default().expect("a process default provider");
+    // Ring's own provider, for the comparison below; built the way lazywf builds it, under a
+    // statement allow — src/tls.rs says why ring stays the one provider.
+    #[allow(deprecated)]
     let ring = rustls::crypto::ring::default_provider();
     // The provider of the process is ring's, not the aws-lc one that is compiled in too:
     // the two carry a different randomness source, which is what their `Debug` prints.
