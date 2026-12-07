@@ -1,8 +1,8 @@
 //! The MySQL-family side of a replication source: what the server must be set to
 //! ([`preflight`]), how to ask it for the binlog status ([`status_statements`]), its GTID text
 //! ([`mysql_gtid`]), compressed transactions ([`Payload`]), the QUERY-event and XA
-//! classifications ([`classify_query`], [`xa_prepare_event`]) and the TIME(1)/(2) decode twin
-//! ([`Time2Twin`]). Percona shares every line (it runs the same server); MariaDB reaches the
+//! classifications ([`classify_query`], [`xa_prepare_event`]) and the rows decode twin
+//! ([`DecodeTwin`]). Percona shares every line (it runs the same server); MariaDB reaches the
 //! parts it shares through this module (`xid_string`), never by copy.
 //!
 //! The commit-order fence lives in [`crate::fence`], reached through these lines; per issue #57
@@ -344,24 +344,40 @@ pub(crate) fn status_statements(major: u16, minor: u16) -> [&'static str; 2] {
     }
 }
 
+/// The canonical text of a 16-byte server uuid. The stream's GTID text writes it in place
+/// ([`mysql_gtid`]); this standalone form is what the tests pin it with.
+#[cfg(test)]
 pub(crate) fn format_uuid(b: &[u8; 16]) -> String {
     let mut s = String::with_capacity(36);
+    push_uuid(&mut s, b);
+    s
+}
+
+/// Appends the canonical text of `b` (`8-4-4-4-12` lowercase hex) to `s`.
+fn push_uuid(s: &mut String, b: &[u8; 16]) {
     for (i, x) in b.iter().enumerate() {
         if matches!(i, 4 | 6 | 8 | 10) {
             s.push('-');
         }
         let _ = write!(s, "{x:02x}");
     }
-    s
 }
 
 /// The GTID text of a MySQL/Percona `GtidEvent`: `uuid:gno` (`uuid:tag:gno` for tagged GTIDs).
+/// One allocation per transaction: the text is written into one buffer sized for it.
 pub(crate) fn mysql_gtid(ge: &GtidEvent) -> String {
-    let uuid = format_uuid(&ge.sid());
+    // uuid (36), two colons, a u64 (at most 20 digits) and a tag (at most 32 characters)
+    let mut s = String::with_capacity(36 + 2 + 20 + 32);
+    push_uuid(&mut s, &ge.sid());
     match ge.tag() {
-        Some(tag) => format!("{uuid}:{tag}:{}", ge.gno()),
-        None => format!("{uuid}:{}", ge.gno()),
+        Some(tag) => {
+            let _ = write!(s, ":{tag}:{}", ge.gno());
+        }
+        None => {
+            let _ = write!(s, ":{}", ge.gno());
+        }
     }
+    s
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -380,31 +396,42 @@ pub(crate) enum QueryKind {
 /// Classify the MySQL-family QUERY-event statement text (XA in the stream is MySQL-shaped;
 /// MariaDB marks XA on its GTID event instead).
 pub(crate) fn classify_query(q: &str) -> QueryKind {
+    // Keywords are compared in place, case-insensitively: a `BEGIN` opens every transaction, so
+    // this runs once per transaction and must not copy the words to upper-case them.
+    let is = |w: &str, k: &str| w.eq_ignore_ascii_case(k);
     let t = q.trim_start();
     let (first, rest) = split_word(t);
-    let first = first.to_ascii_uppercase();
     let (second, rest2) = split_word(rest);
-    let second = second.to_ascii_uppercase();
-    match (first.as_str(), second.as_str()) {
-        ("BEGIN", _) | ("SAVEPOINT", _) | ("ROLLBACK", "TO") => QueryKind::InTxn,
-        ("COMMIT", _) | ("ROLLBACK", _) => QueryKind::TxnEnd,
-        ("XA", "START" | "BEGIN") => QueryKind::XaStart(xid_from_sql(rest2).0),
-        ("XA", "END") => QueryKind::InTxn,
-        ("XA", "PREPARE") => QueryKind::XaPrepare(xid_from_sql(rest2).0),
-        ("XA", "COMMIT") => {
-            let (xid, tail) = xid_from_sql(rest2);
-            let tail = tail
-                .split_ascii_whitespace()
-                .map(str::to_ascii_uppercase)
-                .collect::<Vec<_>>();
-            if tail.first().map(String::as_str) == Some("ONE") {
-                QueryKind::TxnEnd
-            } else {
-                QueryKind::XaEnd(xid, true)
-            }
+    if is(first, "BEGIN") || is(first, "SAVEPOINT") || (is(first, "ROLLBACK") && is(second, "TO")) {
+        return QueryKind::InTxn;
+    }
+    if is(first, "COMMIT") || is(first, "ROLLBACK") {
+        return QueryKind::TxnEnd;
+    }
+    if !is(first, "XA") {
+        return QueryKind::Statement;
+    }
+    if is(second, "START") || is(second, "BEGIN") {
+        QueryKind::XaStart(xid_from_sql(rest2).0)
+    } else if is(second, "END") {
+        QueryKind::InTxn
+    } else if is(second, "PREPARE") {
+        QueryKind::XaPrepare(xid_from_sql(rest2).0)
+    } else if is(second, "COMMIT") {
+        let (xid, tail) = xid_from_sql(rest2);
+        if tail
+            .split_ascii_whitespace()
+            .next()
+            .is_some_and(|w| is(w, "ONE"))
+        {
+            QueryKind::TxnEnd
+        } else {
+            QueryKind::XaEnd(xid, true)
         }
-        ("XA", "ROLLBACK") => QueryKind::XaEnd(xid_from_sql(rest2).0, false),
-        _ => QueryKind::Statement,
+    } else if is(second, "ROLLBACK") {
+        QueryKind::XaEnd(xid_from_sql(rest2).0, false)
+    } else {
+        QueryKind::Statement
     }
 }
 
@@ -563,21 +590,32 @@ impl Payload {
     }
 }
 
-/// Decode twin of a table map with TIME(1) / TIME(2) columns. mysql_common 0.37 decodes their
-/// negative values with a fraction wrongly (`frac -= 0x100` on a `u32` in
-/// `my_time_packed_from_binary`: an overflow panic in debug builds, garbage in release builds).
-/// In the twin those columns are 4-byte BIT columns (same width; like TIME2 neither numeric nor
-/// character, so the optional metadata still lines up), whose raw bytes [`Time2Twin::fix`]
-/// decodes as the server does. Applies to both flavors; the bug is in the decoder, not the
-/// server, so this is shared code, not a flavor branch.
+/// Decode twin of a table map: the layout every rows event of the table is decoded with, built
+/// once per TABLE_MAP.
+///
+/// Names: mysql_common builds a whole `Column` for every column of every row it decodes, copying
+/// the schema name twice, the table name three times and the column name (measured: 71
+/// allocations per row of 8 INT columns). Nothing reads a decoded row's schema or table (they come
+/// from the table map itself), so in the twin both are empty and those five copies per column
+/// allocate nothing. Everything else is the table map's, the optional metadata included: the values
+/// decode exactly as from it, and every column keeps its name (`@<ordinal>` where the server logs
+/// none), which embedders pair image columns by.
+///
+/// TIME(1) / TIME(2): mysql_common 0.37 decodes their negative values with a fraction wrongly
+/// (`frac -= 0x100` on a `u32` in `my_time_packed_from_binary`: an overflow panic in debug builds,
+/// garbage in release builds). In the twin those columns are 4-byte BIT columns (same width; like
+/// TIME2 neither numeric nor character, so the optional metadata still lines up), whose raw bytes
+/// [`DecodeTwin::fix`] decodes as the server does. Applies to both flavors; the bug is in the
+/// decoder, not the server, so this is shared code, not a flavor branch.
 #[derive(Debug, Clone)]
-pub(crate) struct Time2Twin {
+pub(crate) struct DecodeTwin {
     tme: TableMapEvent<'static>,
     cols: Vec<usize>,
 }
 
-impl Time2Twin {
-    /// The twin table map to decode rows with: same widths, the TIME(1)/(2) columns typed BIT.
+impl DecodeTwin {
+    /// The twin table map to decode rows with: same widths, empty schema and table names, the
+    /// TIME(1)/(2) columns typed BIT.
     pub(crate) fn tme(&self) -> &TableMapEvent<'static> {
         &self.tme
     }
@@ -596,11 +634,12 @@ impl Time2Twin {
     }
 }
 
-/// The twin (see [`Time2Twin`]) of `tme` from event `ev`, if the table has TIME2 columns with 1
-/// or 2 fractional digits. A table that has them but whose event body does not line up with the
-/// parsed layout is an error rather than a missing twin: reading it without one misreads negative
-/// values with a fraction, silently.
-pub(crate) fn time2_twin(ev: &Event, tme: &TableMapEvent<'_>) -> Result<Option<Time2Twin>> {
+/// The twin (see [`DecodeTwin`]) of `tme` from event `ev`. `None`: its body does not line up with
+/// the parsed layout and no column needs the TIME(1)/(2) fix, so the rows decode with `tme` itself
+/// (the same rows, at the cost of the name copies). A table with such TIME columns whose body does not
+/// line up is an error rather than a missing twin: reading it without one misreads negative values
+/// with a fraction, silently.
+pub(crate) fn decode_twin(ev: &Event, tme: &TableMapEvent<'_>) -> Result<Option<DecodeTwin>> {
     let Ok(n) = usize::try_from(tme.columns_count()) else {
         bail!(
             "the column count of {} does not fit this platform; its TIME(1)/TIME(2) columns \
@@ -616,20 +655,18 @@ pub(crate) fn time2_twin(ev: &Event, tme: &TableMapEvent<'_>) -> Result<Option<T
             ) && matches!(tme.get_column_metadata(i), Some([1 | 2]))
         })
         .collect();
-    if cols.is_empty() {
-        return Ok(None);
-    }
-    let Some(twin) = time2_twin_body(ev, tme, &cols) else {
-        bail!(
+    match decode_twin_body(ev, tme, &cols) {
+        Some(twin) => Ok(Some(DecodeTwin { tme: twin, cols })),
+        None if cols.is_empty() => Ok(None),
+        None => bail!(
             "cannot build the TIME(1)/TIME(2) decode twin of {}; negative values with a fraction \
              would be misread",
             tme_name(tme)
-        );
-    };
-    Ok(Some(Time2Twin { tme: twin, cols }))
+        ),
+    }
 }
 
-fn time2_twin_body(
+fn decode_twin_body(
     ev: &Event,
     tme: &TableMapEvent<'_>,
     cols: &[usize],
@@ -676,7 +713,8 @@ fn time2_twin_body(
                                                  // The default format description expects a 6-byte table id.
     twin.extend_from_slice(&tme.table_id().to_le_bytes()[..6]);
     twin.extend_from_slice(body.get(post - 2..post)?);
-    twin.extend_from_slice(&body[post..types_at]);
+    twin.extend_from_slice(&[0, 0, 0, 0]); // empty schema and table names, each NUL-terminated
+    twin.extend_from_slice(&body[p..types_at]); // column count
     twin.extend(
         body[types_at..types_at + n]
             .iter()
