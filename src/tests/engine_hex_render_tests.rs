@@ -10,7 +10,7 @@
 
 use super::*;
 use crate::model::{On, RawRule, TriggerDef};
-use crate::rows::{col_kind, Charset};
+use crate::rows::{col_kind, Charset, TestImages};
 use mysql_async::binlog::row::BinlogRow;
 use mysql_async::binlog::value::BinlogValue;
 use mysql_async::Value as My;
@@ -216,7 +216,7 @@ impl Drive {
         Engine::on_rows(
             w,
             RowsKind::Insert,
-            || Ok(vec![(None, row())]),
+            || Ok(TestImages::full(vec![(None, row())])),
             &mut RowCtx {
                 marks,
                 rules,

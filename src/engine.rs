@@ -40,7 +40,9 @@ use crate::lock;
 use crate::metrics::{FlushOutcome, Metrics, PairHandle, RuleHandle};
 use crate::model::{self, On, RuleDef, StepKind, TargetDef, TriggerDef};
 use crate::otel;
-use crate::rows::{table_map_names, Catalog, Image, ImageMap, Layout, LayoutMismatch, MapFacts};
+use crate::rows::{
+    table_map_names, Catalog, EventImages, Image, ImageMap, Layout, LayoutMismatch, MapFacts,
+};
 use crate::rule::{self, KeyTemplate, Rule};
 use crate::source::{self, Flavor, Item, Position, RowsKind};
 use crate::status::{self, Saved, INSTANCE_ROW};
@@ -4044,7 +4046,12 @@ impl Engine {
                             short: &mut short,
                             short_refusals,
                         };
-                        Engine::on_rows(&w, kind, || reader.rows(table_id, &event), &mut ctx)?;
+                        Engine::on_rows(
+                            &w,
+                            kind,
+                            || reader.decoded_rows(table_id, &event),
+                            &mut ctx,
+                        )?;
                     }
                     _ => {}
                 }
@@ -4586,23 +4593,17 @@ impl Engine {
 
     /// How the two images of one rows event stand against the table's columns (see [`ImageMap`]).
     ///
-    /// The bitmap of the columns an image carries belongs to the event, not to its rows, so the
-    /// event's first row answers for all of them: two comparisons of counts for the whole event
-    /// when both images are full, and the pairing work — an allocation or two — only when one of
-    /// them is not. An absent image (an insert has no before-image, a delete no after-image) is
-    /// answered `Full`: it is never read.
-    fn image_maps(
-        w: &Watched,
-        rows: &[(Option<BinlogRow>, Option<BinlogRow>)],
-    ) -> (ImageMap, ImageMap) {
-        let (before, after) = match rows.first() {
-            Some(pair) => (pair.0.as_ref(), pair.1.as_ref()),
-            // An event with no rows marks nothing: there is no image to measure.
-            None => return (ImageMap::Full, ImageMap::Full),
-        };
+    /// The bitmap of the columns an image carries belongs to the event, not to its rows, and the
+    /// reader read it once for the whole event: two comparisons of counts for the event when both
+    /// images are full, and the pairing work — an allocation or two — only when one of them is not.
+    /// An absent image (an insert has no before-image, a delete no after-image) is answered
+    /// `Full`: it is never read.
+    fn image_maps<D: EventImages>(w: &Watched, rows: &D) -> (ImageMap, ImageMap) {
         (
-            before.map_or(ImageMap::Full, |r| ImageMap::of(&w.layout, r)),
-            after.map_or(ImageMap::Full, |r| ImageMap::of(&w.layout, r)),
+            rows.before_ordinals()
+                .map_or(ImageMap::Full, |o| ImageMap::of(&w.layout, o)),
+            rows.after_ordinals()
+                .map_or(ImageMap::Full, |o| ImageMap::of(&w.layout, o)),
         )
     }
 
@@ -4613,7 +4614,7 @@ impl Engine {
     /// reports — sits behind the `on` check in `row_keys`, so nothing an unwatched kind does
     /// today is lost by skipping it (the hot-path audit's finding 4; `skip_kinds_tests` proves
     /// the skipped state identical to the decoded one, for a decodable and for an undecodable
-    /// image alike). The skip costs no safety either: `reader.rows` decodes against the
+    /// image alike). The skip costs no safety either: `reader.decoded_rows` decodes against the
     /// TABLE_MAP this transaction's `map_event` already stored and moves no position, its
     /// errors are row-image-vs-table-map mismatches, and the next watched-kind event of this
     /// table decodes against the same map, so a real layout mismatch still surfaces there;
@@ -4622,27 +4623,29 @@ impl Engine {
     /// does not verify the event's CRC32 to begin with — `Event::read` (mysql_common) only
     /// stores the trailing checksum and `calc_checksum` runs on write alone — so the skip
     /// forgoes no checksum. The decode comes in as a closure, so a test can see whether it
-    /// ran without a binlog reader.
-    fn on_rows(
+    /// ran without a binlog reader, and it answers with [`EventImages`]: the rows beside the
+    /// table ordinal of each image value, which is what the copies hand over for an event
+    /// (lazyview #612) and what [`ImageMap::of`] pairs the images by.
+    fn on_rows<D: EventImages>(
         w: &Watched,
         kind: RowsKind,
-        decode: impl FnOnce() -> Result<Vec<(Option<BinlogRow>, Option<BinlogRow>)>>,
+        decode: impl FnOnce() -> Result<D>,
         ctx: &mut RowCtx<'_>,
     ) -> Result<()> {
         if !w.watches(kind) {
             return Ok(());
         }
         let rows = decode()?;
-        // What the event says of its own images: one comparison of a row's value count with the
-        // layout's column count per image of the event's first row — the present-columns bitmap
-        // belongs to the event, so every row it holds has the same shape. Full images, which is
+        // What the event says of its own images: one comparison of an image's value count with the
+        // layout's column count, per image of the event. The present-columns bitmap belongs to the
+        // event, so every row it holds has the same shape and no row is asked. Full images, which is
         // every event of every server that writes them, cost that comparison and nothing else:
         // `ImageMap::Full` carries no data and the row path reads them as it always did.
         let maps = Self::image_maps(w, &rows);
         let short = !(maps.0.is_full() && maps.1.is_full());
         // The pieces borrowed as one bag, re-borrowed per row, so a row's keys are built with
         // no borrow of the whole engine (see `row_keys`).
-        for (before, after) in &rows {
+        for (before, after) in rows.rows() {
             let mut row = RowCtx {
                 marks: &mut *ctx.marks,
                 rules: &mut *ctx.rules,
@@ -4746,17 +4749,27 @@ impl Engine {
         else {
             return out;
         };
-        if let Some(names) = reader.table_map(table_id).and_then(table_map_names) {
+        let Ok(rows) = reader.decoded_rows(table_id, event) else {
+            return out;
+        };
+        // The two columns checked by name as well as by position, against the table map these rows
+        // were decoded under (lazyview #612: the rows carry their own map, so a later TABLE_MAP — a
+        // rotation's, an ALTER's — cannot be what is checked here). Where the server logs no names
+        // there is nothing to check them against and the positions stand alone, which is the
+        // `binlog_row_metadata=MINIMAL` path.
+        let names = rows
+            .after
+            .as_ref()
+            .or(rows.before.as_ref())
+            .and_then(|c| table_map_names(c.map().table_map()));
+        if let Some(names) = names {
             if names.get(name_i).map(String::as_str) != Some("name")
                 || names.get(flag_i).map(String::as_str) != Some("reset_requested")
             {
                 return out;
             }
         }
-        let Ok(rows) = reader.rows(table_id, event) else {
-            return out;
-        };
-        for (before, after) in rows {
+        for (before, after) in rows.rows {
             // An update event carries both images; one missing says nothing about a change.
             let (Some(before), Some(after)) = (before, after) else {
                 continue;
@@ -4875,10 +4888,12 @@ impl Engine {
                         format!(
                             "trigger {}: `{}` {what}; this server's row images of this table came \
                              up short — they hold fewer values than the table has columns, and \
-                             their own column names do not say which ones they leave out — so \
-                             lazy-wire-fire reads nothing of this row and marks nothing for it: no \
-                             key, no `keys_sql` lookup and no delete goes out (write the whole row \
-                             in its images, and the row is readable again)",
+                             their own bitmap leaves out columns other than the generated columns \
+                             this table was told of, and so no value of this row can be read as \
+                             the column it stands in — so lazy-wire-fire reads nothing of this row \
+                             and marks nothing for it: no key, no `keys_sql` lookup and no delete \
+                             goes out (write the whole row in its images, and the row is readable \
+                             again)",
                             t.def.id, w.table,
                         )
                     } else {

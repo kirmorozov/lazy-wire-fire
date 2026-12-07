@@ -16,6 +16,8 @@ use mysql_async::prelude::*;
 use mysql_async::{Conn, Value as My};
 use serde_json::{Map, Value};
 
+use crate::binlog::DecodedRows;
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum ColKind {
     Plain,
@@ -440,28 +442,30 @@ impl Layout {
 /// A rows event carries, besides its values, the bitmap of the columns each image holds, and the
 /// reader decodes an image by that bitmap: the values it keeps are stored one after another, so
 /// `BinlogRow::as_ref(i)` answers the `i`-th value the image CARRIES, not the table's column `i`.
-/// On a server that writes every column that is the same thing, and every read has always been
-/// right. Where an image runs short — a MariaDB 11.4 patch line leaving generated columns out of
-/// its UPDATE and DELETE images (lazyview #7) is the case that was measured, not the only one
-/// such an image can come from — the two stop being the same, and reading positionally hands
-/// every column behind the gap its neighbour's value. This says which of the three situations an
-/// image is in, from the event itself; no version number is asked.
+/// The reader hands that bitmap over as the table ordinal of every value (lazyview #612's
+/// [`crate::binlog::ImageColumns`], which [`EventImages`] carries). On a server that writes every
+/// column that is the same thing, and every read has always been right. Where an image runs short —
+/// a MariaDB 11.4 patch line leaving generated columns out of its UPDATE and DELETE images
+/// (lazyview #7) is the case that was measured, not the only one such an image can come from — the
+/// two stop being the same, and reading positionally hands every column behind the gap its
+/// neighbour's value. This says which of the three situations an image is in, from the event itself;
+/// no version number is asked.
 #[derive(Clone, Debug, PartialEq)]
 pub enum ImageMap {
     /// The image carries the table's every column, in order: column `i`'s value is its `i`-th
     /// value. This is the case every server writes for an INSERT, and the case the servers whose
     /// UPDATE and DELETE images are complete write for those too.
     Full,
-    /// The image is short, and its own column names prove which columns it holds: `slot[i]` is the
+    /// The image is short, and its own bitmap says which columns it holds: `slot[i]` is the
     /// image's own index of column `i`'s value, `None` for a column the image does not carry.
     /// Only built for an image whose gap is exactly the table's generated columns (see
     /// [`GenCols`]), which is what lets its values be read as the columns they are.
     Paired(Arc<[Option<usize>]>),
     /// The image is short and nothing says which columns its values are: no column of it may be
     /// read as a named one. A short image whose gap is not the generated columns, a table whose
-    /// generated columns were never read, and an image whose values the reader could not name are
-    /// the three ways here, and all three are answered the same way — the row is refused, never
-    /// guessed.
+    /// generated columns were never read, and an image whose own ordinals do not describe one
+    /// ascending run of the table's columns are the three ways here, and all three are answered the
+    /// same way — the row is refused, never guessed.
     Blind,
 }
 
@@ -471,37 +475,32 @@ impl ImageMap {
         matches!(self, ImageMap::Full)
     }
 
-    /// What the event says of `row`: the columns its values are, against `layout`.
+    /// What the event says of one of its images: the columns its values are, against `layout`.
     ///
-    /// The count check is the whole cost of a full image — one comparison. Everything below it
-    /// runs only for a short one, and a short image is the exception the engine reports rather
-    /// than routes around: an allocation or two there buys the difference between a value that is
-    /// the row's own and one that is its neighbour's.
-    pub(crate) fn of(layout: &Layout, row: &BinlogRow) -> ImageMap {
-        let (n, p) = (layout.len(), row.len());
+    /// `ordinals` is the image's own present-columns bitmap as the reader reads it: value `j` of
+    /// every row's image is table column `ordinals[j]` (lazyview #612, which builds it once per
+    /// event from the event itself, so a value's column costs no name and no lookup). The count
+    /// check is the whole cost of a full image — one comparison. Everything below it runs only for
+    /// a short one, and a short image is the exception the engine reports rather than routes
+    /// around: an allocation or two there buys the difference between a value that is the row's own
+    /// and one that is its neighbour's.
+    pub(crate) fn of(layout: &Layout, ordinals: &[u16]) -> ImageMap {
+        let (n, p) = (layout.len(), ordinals.len());
         if p == n {
             return ImageMap::Full;
         }
-        // The image's own column names are the proof of what it holds: the reader gives every
-        // value the name of the table column it decoded it from (`@<ordinal>` when the server
-        // logs no names, the ordinal counting every column of the table — the ones the image skips
-        // included). Without names there is nothing to pair by.
+        // The catalog's answer of which columns the server leaves out is the only thing a short
+        // image can be paired against: without it there is nothing to pair by.
         let gen = match layout.generated() {
             Some(g) => g,
             None => return ImageMap::Blind,
         };
-        let cols = row.columns_ref();
-        if cols.len() != p {
-            return ImageMap::Blind;
-        }
         let mut present: Vec<usize> = Vec::with_capacity(p);
-        for c in cols {
-            let Some(i) = image_column(layout, c.name_ref()) else {
-                return ImageMap::Blind;
-            };
-            // The image's values follow the table's order, so a name that does not increase says
-            // these names are not the table's own positions and cannot be trusted.
-            if present.last().is_some_and(|&last| i <= last) {
+        for &o in ordinals {
+            let i = usize::from(o);
+            // The bitmap lists the table's own columns, so these ascend and none stands outside the
+            // table. Either saying otherwise is an event this build cannot trust.
+            if i >= n || present.last().is_some_and(|&last| i <= last) {
                 return ImageMap::Blind;
             }
             present.push(i);
@@ -534,15 +533,137 @@ impl ImageMap {
     }
 }
 
-/// The table column an image's value belongs to, from the name the reader gave it. `None` when the
-/// name says nothing: bytes that are not text, an ordinal outside the table, a name the layout does
-/// not have.
-fn image_column(layout: &Layout, name: &[u8]) -> Option<usize> {
-    let name = std::str::from_utf8(name).ok()?;
-    if let Some(ord) = name.strip_prefix('@') {
-        return ord.parse::<usize>().ok().filter(|&i| i < layout.len());
+/// What the reader hands the row path for one rows event: the decoded rows, and for each image the
+/// event has the table ordinal of every value that image carries — lazyview #612's
+/// [`DecodedRows`], whose [`crate::binlog::ImageColumns`] comes from the event's own
+/// present-columns bitmap.
+///
+/// This is the seam the row path reads through — [`crate::engine::Engine::on_rows`] takes it as a
+/// closure's answer, the way it took the plain rows before #612 — and the copies offer no way to
+/// build an [`crate::binlog::ImageColumns`], so a unit test drives that path with [`TestImages`].
+/// It is kept to the three things the row path reads, and implemented for the real thing.
+pub(crate) trait EventImages {
+    /// The `(before, after)` images, one pair per row of the event.
+    fn rows(&self) -> &[(Option<BinlogRow>, Option<BinlogRow>)];
+
+    /// The table ordinal of each value of the before images, in the images' order; `None`: the
+    /// event has no before image (an insert).
+    fn before_ordinals(&self) -> Option<&[u16]>;
+
+    /// The table ordinal of each value of the after images, in the images' order; `None`: the
+    /// event has no after image (a delete).
+    fn after_ordinals(&self) -> Option<&[u16]>;
+}
+
+impl EventImages for DecodedRows {
+    fn rows(&self) -> &[(Option<BinlogRow>, Option<BinlogRow>)] {
+        &self.rows
     }
-    layout.index(name)
+
+    fn before_ordinals(&self) -> Option<&[u16]> {
+        self.before.as_ref().map(|c| c.ordinals())
+    }
+
+    fn after_ordinals(&self) -> Option<&[u16]> {
+        self.after.as_ref().map(|c| c.ordinals())
+    }
+}
+
+/// A test's [`EventImages`]: the rows of one event beside the table ordinals each of its images
+/// carries (see the trait for why a test cannot hand over the reader's own [`DecodedRows`]).
+#[cfg(test)]
+pub(crate) struct TestImages {
+    rows: Vec<(Option<BinlogRow>, Option<BinlogRow>)>,
+    before: Option<Vec<u16>>,
+    after: Option<Vec<u16>>,
+}
+
+#[cfg(test)]
+impl TestImages {
+    /// The rows of one event whose images are complete: each image carries the table's every
+    /// column in order, so its ordinals are its own `0..n` — the run the copies share from the
+    /// column map for a full image (lazyview #612).
+    pub(crate) fn full(rows: Vec<(Option<BinlogRow>, Option<BinlogRow>)>) -> TestImages {
+        let first = rows.first();
+        let ord = |img: &Option<BinlogRow>| img.as_ref().map(|r| (0..r.len() as u16).collect());
+        TestImages {
+            before: first.and_then(|p| ord(&p.0)),
+            after: first.and_then(|p| ord(&p.1)),
+            rows,
+        }
+    }
+
+    /// The rows of one event with the ordinals of each image's bitmap said by hand: what the reader
+    /// reads off the event, given here so a test can hand over an image whose columns carry no name
+    /// at all (`before`/`after`: `None` for an image the event does not have).
+    pub(crate) fn with_ordinals(
+        rows: Vec<(Option<BinlogRow>, Option<BinlogRow>)>,
+        before: Option<Vec<u16>>,
+        after: Option<Vec<u16>>,
+    ) -> TestImages {
+        TestImages {
+            rows,
+            before,
+            after,
+        }
+    }
+
+    /// The rows of one event, each image's ordinals read from the names the test built it with:
+    /// `@<ordinal>`, the ordinal counting every column of the table, the ones the image leaves out
+    /// included — the same set of columns the event's own present-columns bitmap lists. An image as
+    /// wide as the table is complete, and its ordinals are its own `0..n`, whatever it is named.
+    pub(crate) fn of_event(
+        rows: Vec<(Option<BinlogRow>, Option<BinlogRow>)>,
+        width: usize,
+    ) -> TestImages {
+        let bitmap = |img: &Option<BinlogRow>| -> Option<Vec<u16>> {
+            let row = img.as_ref()?;
+            if row.len() == width {
+                return Some((0..width as u16).collect());
+            }
+            let cols = row.columns_ref();
+            assert_eq!(
+                cols.len(),
+                row.len(),
+                "a test's image carries {} values and {} names",
+                row.len(),
+                cols.len()
+            );
+            let ordinals: Vec<u16> = cols
+                .iter()
+                .map(|c| {
+                    let name = String::from_utf8_lossy(c.name_ref());
+                    let ord = name.strip_prefix('@').unwrap_or_else(|| {
+                        panic!("an image's column {name:?} names no table ordinal")
+                    });
+                    ord.parse::<u16>()
+                        .unwrap_or_else(|e| panic!("an image's column {name:?}: {e}"))
+                })
+                .collect();
+            Some(ordinals)
+        };
+        let first = rows.first();
+        TestImages {
+            before: first.and_then(|p| bitmap(&p.0)),
+            after: first.and_then(|p| bitmap(&p.1)),
+            rows,
+        }
+    }
+}
+
+#[cfg(test)]
+impl EventImages for TestImages {
+    fn rows(&self) -> &[(Option<BinlogRow>, Option<BinlogRow>)] {
+        &self.rows
+    }
+
+    fn before_ordinals(&self) -> Option<&[u16]> {
+        self.before.as_deref()
+    }
+
+    fn after_ordinals(&self) -> Option<&[u16]> {
+        self.after.as_deref()
+    }
 }
 
 /// One row image, read through the layout it belongs to: the value of a column is taken from the

@@ -14,7 +14,7 @@
 
 use super::*;
 use crate::model::{On, RawRule, TriggerDef};
-use crate::rows::{col_kind, Charset};
+use crate::rows::{col_kind, Charset, TestImages};
 use mysql_async::binlog::row::BinlogRow;
 use mysql_async::binlog::value::BinlogValue;
 use mysql_async::Value as My;
@@ -216,7 +216,7 @@ impl Guard {
         Engine::on_rows(
             w,
             kind,
-            || Ok(rows),
+            || Ok(TestImages::full(rows)),
             &mut RowCtx {
                 marks,
                 rules,

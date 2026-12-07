@@ -11,7 +11,7 @@
 use super::*;
 use crate::alloc_measure;
 use crate::model::{On, RawRule};
-use crate::rows::ColKind;
+use crate::rows::{ColKind, TestImages};
 use crate::rule::Trigger;
 use mysql_async::binlog::value::BinlogValue;
 use mysql_async::Value as My;
@@ -125,7 +125,7 @@ const DELETE_ONLY: On = On {
 };
 
 /// One table's worth of the state `on_rows` borrows, with the event's images handed over by
-/// a closure the way `reader.rows` hands them over (so a test sees whether the decode ran).
+/// a closure the way `reader.decoded_rows` hands them over (so a test sees whether the decode ran).
 struct Skip {
     w: Watched,
     marks: HashMap<String, Marks>,
@@ -180,11 +180,12 @@ impl Skip {
         }
     }
 
-    /// One rows event, exactly as the rows arm of `on_item` hands it.
-    fn on_rows(
+    /// One rows event, exactly as the rows arm of `on_item` hands it: the decode's answer is what
+    /// `reader.decoded_rows` answers, the rows beside each image's ordinals.
+    fn on_rows<D: EventImages>(
         &mut self,
         kind: RowsKind,
-        decode: impl FnOnce() -> Result<Vec<(Option<BinlogRow>, Option<BinlogRow>)>>,
+        decode: impl FnOnce() -> Result<D>,
     ) -> Result<()> {
         let Skip {
             w,
@@ -326,7 +327,7 @@ fn an_unwatched_kind_leaves_the_same_state_whether_decoded_or_not() {
         let seen = &seen_u;
         move || {
             seen.set(seen.get() + 1);
-            Ok(u)
+            Ok(TestImages::full(u))
         }
     };
     let ((), n_upd) = alloc_measure::count(|| {
@@ -339,7 +340,7 @@ fn an_unwatched_kind_leaves_the_same_state_whether_decoded_or_not() {
         let seen = &seen_d;
         move || {
             seen.set(seen.get() + 1);
-            Ok(d)
+            Ok(TestImages::full(d))
         }
     };
     let ((), n_del) = alloc_measure::count(|| {
@@ -384,7 +385,7 @@ fn a_rule_watching_updates_still_decodes_and_marks() {
         let seen = &seen;
         move || {
             seen.set(seen.get() + 1);
-            Ok(u)
+            Ok(TestImages::full(u))
         }
     };
     let ((), n) = alloc_measure::count(|| {
@@ -415,7 +416,7 @@ fn a_rule_watching_updates_still_decodes_and_marks() {
         let seen = &seen2;
         move || {
             seen.set(seen.get() + 1);
-            Ok(i)
+            Ok(TestImages::full(i))
         }
     };
     let ((), n) = alloc_measure::count(|| {
@@ -433,12 +434,13 @@ fn a_rule_watching_updates_still_decodes_and_marks() {
 
 #[test]
 fn an_undecodable_image_errors_only_for_a_watched_kind() {
-    // `reader.rows` fails when a row image does not decode against the table map. For an
+    // `reader.decoded_rows` fails when a row image does not decode against the table map.
+    // For an
     // unwatched kind the event is skipped before that can happen: no error, no mark (the
     // rows could not have marked anything — the `on` check drops them). For a watched kind
     // the error propagates as the `?` in the rows arm always made it.
     let mut s = Skip::new(&[(RULE, simple_id("o-"), INSERT_ONLY)]);
-    let bad = || {
+    let bad = || -> Result<TestImages> {
         Err(anyhow!(
             "decoding rows of shop.orders (table id 42): failed to fill whole buffer"
         ))
@@ -453,7 +455,7 @@ fn an_undecodable_image_errors_only_for_a_watched_kind() {
     assert_eq!(s.rules[RULE].last_error, None);
 
     let mut s = Skip::new(&[(RULE, simple_id("o-"), INSERT_ONLY)]);
-    let bad2 = || {
+    let bad2 = || -> Result<TestImages> {
         Err(anyhow!(
             "decoding rows of shop.orders (table id 42): failed to fill whole buffer"
         ))
@@ -488,7 +490,7 @@ fn watched_kinds_is_the_union_over_all_of_a_tables_triggers() {
         let seen = &seen;
         move || {
             seen.set(seen.get() + 1);
-            Ok(u)
+            Ok(TestImages::full(u))
         }
     };
     let ((), n) = alloc_measure::count(|| {
@@ -503,12 +505,12 @@ fn watched_kinds_is_the_union_over_all_of_a_tables_triggers() {
     assert!(s.marks.is_empty());
 
     let ins = vec![(None, row(8, "sku-8", 1))];
-    s.on_rows(RowsKind::Insert, || Ok(ins.clone()))
+    s.on_rows(RowsKind::Insert, || Ok(TestImages::full(ins.clone())))
         .expect("inserts are watched");
     assert_eq!(s.rows(RULE), Some(1));
     assert_eq!(s.rows(OTHER), None);
     let del = vec![(row(8, "sku-8", 1), None)];
-    s.on_rows(RowsKind::Delete, || Ok(del.clone()))
+    s.on_rows(RowsKind::Delete, || Ok(TestImages::full(del.clone())))
         .expect("deletes are watched");
     assert_eq!(s.rows(OTHER), Some(1));
     assert_eq!(
