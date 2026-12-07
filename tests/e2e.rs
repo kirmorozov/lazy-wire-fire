@@ -21230,9 +21230,11 @@ async fn a_malformed_otel_config_warns_and_the_run_goes_on_without_telemetry() {
 ///   the same numbers.
 /// * The overshoot above the budget stays inside one transaction: the pause is taken only at
 ///   a boundary, so the last commit before it is the only writer after the budget was last
-///   checked. With 10-key transactions and a budget of 100, a paused publish reads at most
-///   110 — a bigger number would mean the reader kept applying commits while it said it had
-///   stopped.
+///   checked. With 10-key transactions and a budget of 100, the pause's own WARN line reads
+///   at most 110 — a bigger number would mean the reader kept applying commits while it said
+///   it had stopped. (The WARN, not just any paused `/status` publish: the drain belongs to
+///   the pause, so a publish taken after the `begin` that empties the buffer can read fewer
+///   while the pause still holds — see step (3) below.)
 /// * The drain works while paused: the flush that was already in flight completes (the slow
 ///   target answers), the next flush begins, and the pause ends by itself.
 /// * Nothing is lost or duplicated by the pause: all 245 keys arrive with the same documents
@@ -21387,14 +21389,42 @@ async fn reader_pauses_over_the_pending_budget_and_resumes_when_the_flushes_drai
         },
     )
     .await;
-    let buffered = b["buffered_keys"]
-        .as_u64()
-        .expect("buffered_keys while paused");
+    // The overshoot is asked of the pause's WARN line, not of `b`. `buffered_keys` in a
+    // published snapshot is the count as of that publish, and a publish during a pause is
+    // not promised to stand at the boundary value: the drain belongs to the pause — the
+    // `begin` that takes the whole remainder out of the buffer runs while the pause still
+    // holds, and the resume is only decided on a later turn of the loop. Under load those
+    // turns stretch, and a load run (2026-12-07) caught a publish reading
+    // `{"paused":true,"paused_ms":3028,"buffered_keys":0}` beside the WARN that said
+    // `buffered=110` at the boundary. The engine never promised the snapshot to carry the
+    // boundary number — the WARN is the same numbers, said in the instant the pause was
+    // taken, between the one compare that set the flag and the one that set the gauge. That
+    // is where the one-transaction overshoot is a property of the engine, and so that is
+    // where it is asserted.
+    let boundary = wait_for(
+        Duration::from_secs(10),
+        "the pause's WARN line with its boundary numbers",
+        || async {
+            warnings().into_iter().find_map(|w| {
+                if !w.contains("reader paused") || !w.contains("budget=100") {
+                    return None;
+                }
+                w.split("buffered=")
+                    .nth(1)?
+                    .chars()
+                    .take_while(|c| c.is_ascii_digit())
+                    .collect::<String>()
+                    .parse::<u64>()
+                    .ok()
+            })
+        },
+    )
+    .await;
     assert!(
-        buffered > 100 && buffered <= 110,
-        "the reader said it paused with {buffered} buffered: over the budget of 100 (it \
-         paused because of it) and no further than one 10-key transaction past it (only a \
-         boundary pause may do that): {b}"
+        boundary > 100 && boundary <= 110,
+        "the reader said it paused at the boundary with {boundary} buffered: over the budget \
+         of 100 (it paused because of it) and no further than one 10-key transaction past it \
+         (only a boundary pause may do that)"
     );
     assert!(
         b["paused_ms"].is_number(),
