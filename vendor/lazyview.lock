@@ -1,7 +1,7 @@
 # Files copied byte for byte from lazyview (https://github.com/kirmorozov/lazyview, MIT,
 # Copyright (c) 2026 Kirill Morozov). Written by scripts/sync-lazyview.sh: never edit the files
 # it lists, change lazyview and sync instead.
-commit a4ce8279f1859c5e3344c12af6e67dc7031e766a
+commit 6bc9090ec0a84909cae43e406c9b694316bd2b55
 glob src/access.rs
 glob src/access/**
 glob src/analyze.rs
@@ -58,12 +58,12 @@ file src/analyzer/tests/semi_joins.rs 2ebd81d513be1ad9916639f34e3c6bede77dd82bdb
 file src/analyzer/tests/virtuals.rs 2852246bd63a8ea428949fba5e3a5830aaaf6f67791695e3a35fafa61131f3b5
 file src/analyzer/tests_rename.rs 17fb34cb00df4716e525a4c5829bc4f48c2090f34191a69b7b75d4e803205c24
 file src/analyzer/union.rs 9acd5df87a46c597178cd7b8b167041e797f92684d746d48ac60a8b6ee2c79ab
-file src/binlog.rs 5588577c2f4b09ad5a2c979e777a270cea951421f6918ac6c47751d6e264afdc
+file src/binlog.rs 0a3031cb0ab484d60f5349caabfde0e556027c1d9b54c43dd5e035b7b593fea4
 file src/binlog/ca_tests.rs a43dc08bf0403326ea035549161ae743d53221c4ed3cd7839ff0e7167eb63ad3
 file src/binlog/connect.rs efa6519cd0d00193c7a78e8d56aae31e696a8cbf236617840803167b271c83f2
 file src/binlog/probe.rs cddd8e488ca4ef7a8c622c591e1eba286bd3641092cb70b09aedeb1d39bc6a07
-file src/binlog/stream.rs f002bd9b04fbaf2fb63c944f39180a4dbc2a4a7855c4c51327461080433123c8
-file src/binlog/tests.rs daf35e0755237de8f623ea2b9d4b7d598e17c3ec2a52eb9c3dbbe1c870178028
+file src/binlog/stream.rs 474d06384007824a23e456f8a5e6522c02f4089b3262d9adfc7e9561688df541
+file src/binlog/tests.rs 405ac7a3cbeea917a74aa5771d0d33d00e9d952d0c92c1287cd25cd3ece82844
 file src/cascade.rs 5a794244837c305f9041a62cfb682e377fa83e5007ae8ca47caef787092f6222
 file src/catalog.rs 566d8cf52957c7a54ead0c4383dd43b970a63f9ae4be43a5650a16ad9a527dc5
 file src/catalog/tests.rs c86912eb300a779f3b1a55b4ed335f1db0eb9befaeee4aaf3edb158229646626
@@ -92,6 +92,6 @@ file src/otel/tests.rs 0e490a276fe2bd8a9e1ef610fdb9488c81b2386ea021e23c732c68016
 file src/pgoutput.rs 3ba4b836391ddf5dcc1d364e53aa633a9aa2d4ac8b6bc8e4b78371c600109ebd
 file src/pgoutput/tests.rs de670286a3c1519b38cbc453baf9ecc31f079e59cc7ccd47dfa79ff6951f5882
 file src/source/maria.rs 3e24026e3d23d3441f611f62eb8d3d67b497848e78685974f7650a66e1ad84ec
-file src/source/mod.rs 0981f5dc4e237f37c074727a1fdd54af87ea40886ffdb8f285d79525faf58b29
-file src/source/mysql.rs 404dc2c67f8cbcec0868c975f3909228225765ef69a0a0823a766a9f517f0806
+file src/source/mod.rs 71cce5f9c8e9e49147d4dbaa2a5843a900c3a7bf76e5f7a289081ffce777c455
+file src/source/mysql.rs 6df62565f3053ae2bcce49f0f4a105856f41245ee50987542819caaa6d99b0ad
 file src/source/percona.rs ca04d662a061158a0b040535c4b0ea156985c9524c046f19834d1886a23de157

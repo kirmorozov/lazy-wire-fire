@@ -601,6 +601,11 @@ impl Payload {
 /// decode exactly as from it, and every column keeps its name (`@<ordinal>` where the server logs
 /// none), which embedders pair image columns by.
 ///
+/// The bare twin ([`decode_twin_bare`]) also has an empty name for every column, so a row decoded
+/// through it carries no name at all: the reader's positional path
+/// (`crate::binlog::BinlogReader::decoded_rows`), whose names live once per table map in its
+/// column map.
+///
 /// TIME(1) / TIME(2): mysql_common 0.37 decodes their negative values with a fraction wrongly
 /// (`frac -= 0x100` on a `u32` in `my_time_packed_from_binary`: an overflow panic in debug builds,
 /// garbage in release builds). In the twin those columns are 4-byte BIT columns (same width; like
@@ -640,6 +645,16 @@ impl DecodeTwin {
 /// line up is an error rather than a missing twin: reading it without one misreads negative values
 /// with a fraction, silently.
 pub(crate) fn decode_twin(ev: &Event, tme: &TableMapEvent<'_>) -> Result<Option<DecodeTwin>> {
+    twin_of(ev, tme, false)
+}
+
+/// As [`decode_twin`], with an empty name for every column too (its COLUMN_NAME optional metadata
+/// field rewritten): the twin of the reader's positional path, whose rows carry no name.
+pub(crate) fn decode_twin_bare(ev: &Event, tme: &TableMapEvent<'_>) -> Result<Option<DecodeTwin>> {
+    twin_of(ev, tme, true)
+}
+
+fn twin_of(ev: &Event, tme: &TableMapEvent<'_>, bare: bool) -> Result<Option<DecodeTwin>> {
     let Ok(n) = usize::try_from(tme.columns_count()) else {
         bail!(
             "the column count of {} does not fit this platform; its TIME(1)/TIME(2) columns \
@@ -655,7 +670,7 @@ pub(crate) fn decode_twin(ev: &Event, tme: &TableMapEvent<'_>) -> Result<Option<
             ) && matches!(tme.get_column_metadata(i), Some([1 | 2]))
         })
         .collect();
-    match decode_twin_body(ev, tme, &cols) {
+    match decode_twin_body(ev, tme, &cols, bare) {
         Some(twin) => Ok(Some(DecodeTwin { tme: twin, cols })),
         None if cols.is_empty() => Ok(None),
         None => bail!(
@@ -666,13 +681,18 @@ pub(crate) fn decode_twin(ev: &Event, tme: &TableMapEvent<'_>) -> Result<Option<
     }
 }
 
+/// `COLUMN_NAME`, the optional metadata field of the column names.
+const COLUMN_NAME: u8 = 4;
+
 fn decode_twin_body(
     ev: &Event,
     tme: &TableMapEvent<'_>,
     cols: &[usize],
+    bare: bool,
 ) -> Option<TableMapEvent<'static>> {
     // Body: table id + flags (post-header), schema and table name (length byte, name, NUL),
-    // column count, column types, metadata block, NULL bitmap, optional metadata.
+    // column count, column types, metadata block, NULL bitmap, optional metadata (per field: type
+    // byte, length, value).
     let body = ev.data();
     let post = usize::from(
         ev.fde()
@@ -703,7 +723,7 @@ fn decode_twin_body(
     if off != meta.len() || post < 6 {
         return None;
     }
-    let mut twin = Vec::with_capacity(19 + body.len() + cols.len() + 8);
+    let mut twin = Vec::with_capacity(19 + body.len() + 2 * n + 16);
     twin.extend_from_slice(&0u32.to_le_bytes()); // timestamp
     twin.push(EventType::TABLE_MAP_EVENT as u8);
     twin.extend_from_slice(&ev.header().server_id().to_le_bytes());
@@ -729,7 +749,26 @@ fn decode_twin_body(
     );
     put_lenenc(&mut twin, new_meta.len() as u64);
     twin.extend_from_slice(&new_meta);
-    twin.extend_from_slice(&body[meta_end..]);
+    if bare {
+        // The NULL bitmap, then every optional metadata field but the names and one empty name
+        // per column.
+        let opt_at = meta_end.checked_add(n.div_ceil(8))?;
+        twin.extend_from_slice(body.get(meta_end..opt_at)?);
+        let mut opt = body.get(opt_at..)?;
+        while let Some(&ty) = opt.first() {
+            let (len, w) = lenenc(opt.get(1..)?)?;
+            let end = (1 + w).checked_add(usize::try_from(len).ok()?)?;
+            if ty != COLUMN_NAME {
+                twin.extend_from_slice(opt.get(..end)?);
+            }
+            opt = opt.get(end..)?;
+        }
+        twin.push(COLUMN_NAME);
+        put_lenenc(&mut twin, n as u64);
+        twin.resize(twin.len() + n, 0);
+    } else {
+        twin.extend_from_slice(&body[meta_end..]);
+    }
     let size = u32::try_from(twin.len()).ok()?;
     twin[9..13].copy_from_slice(&size.to_le_bytes());
     let fde = FormatDescriptionEvent::new(BinlogVersion::Version4);
