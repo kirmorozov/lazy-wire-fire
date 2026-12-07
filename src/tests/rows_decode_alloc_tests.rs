@@ -55,7 +55,11 @@ fn event(et: u8, body: &[u8]) -> Event {
     b.extend_from_slice(&0u32.to_le_bytes()); // log pos
     b.extend_from_slice(&0u16.to_le_bytes()); // flags
     b.extend_from_slice(body);
-    Event::read(&FormatDescriptionEvent::new(BinlogVersion::Version4), &b[..]).expect("reads")
+    Event::read(
+        &FormatDescriptionEvent::new(BinlogVersion::Version4),
+        &b[..],
+    )
+    .expect("reads")
 }
 
 /// TABLE_MAP for `shop`.`orders`, `COLS` plain `INT` columns, no optional metadata (what a server
@@ -69,9 +73,7 @@ fn table_map_body(table_id: u64, schema: &str, table: &str) -> Vec<u8> {
         b.push(0);
     }
     b.push(COLS as u8); // column count: one lenenc byte below 251
-    for _ in 0..COLS {
-        b.push(0x03); // MYSQL_TYPE_LONG
-    }
+    b.extend_from_slice(&[0x03; COLS]); // MYSQL_TYPE_LONG, one per column
     b.push(0); // metadata length: an INT needs none
     b.push(0xff); // the NULL bitmap: every column is nullable
     b
@@ -138,9 +140,7 @@ fn the_twin_decodes_the_same_rows_the_table_map_does() {
             .map(|r| {
                 let (_, after) = r.expect("a row");
                 let row = after.expect("an after image");
-                (0..COLS)
-                    .map(|i| format!("{:?}", row.as_ref(i)))
-                    .collect()
+                (0..COLS).map(|i| format!("{:?}", row.as_ref(i))).collect()
             })
             .collect::<Vec<_>>()
     };
@@ -203,7 +203,8 @@ fn a_decoded_row_pays_for_its_columns_not_for_its_names() {
         );
         return;
     };
-    let (per_row_twin, ns_twin) = measure_arm("the reader's twin (today)         ", &re, twin.tme());
+    let (per_row_twin, ns_twin) =
+        measure_arm("the reader's twin (today)         ", &re, twin.tme());
 
     // A guard with room: #609's own measurement is 71 → 31 allocations for this shape, and the
     // five copies it removes are five of the columns' per-column ones, so the twin must stay well
