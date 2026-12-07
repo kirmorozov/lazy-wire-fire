@@ -392,6 +392,79 @@ fn short_fraction_negative_times() {
     }
 }
 
+/// TABLE_MAP for `db.tn (a INT, b INT UNSIGNED, c VARCHAR(10))` with SIGNEDNESS and COLUMN_NAME
+/// optional metadata.
+fn table_map_named(log_pos: u32, table_id: u64) -> Event {
+    let mut b = table_id.to_le_bytes()[..6].to_vec();
+    b.extend_from_slice(&1u16.to_le_bytes());
+    for name in ["db", "tn"] {
+        b.push(name.len() as u8);
+        b.extend_from_slice(name.as_bytes());
+        b.push(0);
+    }
+    b.push(3); // columns
+    b.extend_from_slice(&[0x03, 0x03, 0x0f]); // LONG, LONG, VARCHAR
+    b.extend_from_slice(&[2, 40, 0]); // metadata: VARCHAR max length (LE u16)
+    b.push(0x07); // all nullable
+    b.extend_from_slice(&[1, 1, 0x40]); // SIGNEDNESS: the second numeric column unsigned
+    b.extend_from_slice(&[4, 6, 1, b'a', 1, b'b', 1, b'c']); // COLUMN_NAME
+    ev(ty::TABLE_MAP, log_pos, &b)
+}
+
+/// WRITE_ROWS v1 for [`table_map_named`]: `(-5, 4294967295, 'xy')` and `(7, NULL, NULL)`.
+fn write_rows_named(log_pos: u32, table_id: u64) -> Event {
+    let mut b = table_id.to_le_bytes()[..6].to_vec();
+    b.extend_from_slice(&1u16.to_le_bytes()); // STMT_END
+    b.extend_from_slice(&[3, 0x07]); // 3 columns, all present
+    b.push(0x00); // no NULLs
+    b.extend_from_slice(&(-5i32).to_le_bytes());
+    b.extend_from_slice(&u32::MAX.to_le_bytes());
+    b.extend_from_slice(&[2, b'x', b'y']);
+    b.push(0x06); // b and c NULL
+    b.extend_from_slice(&7i32.to_le_bytes());
+    ev(ty::WRITE_ROWS_V1, log_pos, &b)
+}
+
+/// The decode twin (empty schema and table names, built once per TABLE_MAP) reads every value as
+/// the table map itself does: a signed and an unsigned integer, a string, NULLs. Every column keeps
+/// its name from the server's COLUMN_NAME field (embedders pair image columns by them), and the
+/// reader's own names stay the table map's.
+#[test]
+fn decode_twin_reads_what_the_table_map_reads() {
+    let mut t = Tracker::new(Flavor::MySql, &pos("binlog.000001", 4));
+    t.map_event(table_map_named(100, 9)).unwrap();
+    let e = match t.map_event(write_rows_named(200, 9)).unwrap() {
+        Item::Rows { event, .. } => event,
+        other => panic!("{other:?}"),
+    };
+    let twin = t.rows(9, &e).unwrap();
+    let tme = t.table_map(9).unwrap();
+    assert_eq!(tme.database_name(), "db");
+    assert_eq!(tme.table_name(), "tn");
+    let Some(mysql_async::binlog::events::EventData::RowsEvent(re)) = e.read_data().unwrap() else {
+        panic!("a rows event");
+    };
+    let plain: Vec<_> = re.rows(tme).collect::<std::io::Result<_>>().unwrap();
+    assert_eq!(twin.len(), 2);
+    for ((tb, ta), (pb, pa)) in twin.iter().zip(&plain) {
+        assert!(tb.is_none() && pb.is_none());
+        let (ta, pa) = (ta.as_ref().unwrap(), pa.as_ref().unwrap());
+        assert_eq!(ta.len(), pa.len());
+        for i in 0..pa.len() {
+            assert_eq!(ta.as_ref(i), pa.as_ref(i), "column {i}");
+            let (tc, pc) = (&ta.columns_ref()[i], &pa.columns_ref()[i]);
+            assert_eq!(tc.name_ref(), pc.name_ref(), "column {i}");
+            assert_eq!(tc.schema_ref(), b"", "column {i}");
+        }
+    }
+    let first = twin[0].1.as_ref().unwrap();
+    assert_ne!(
+        first.as_ref(1),
+        Some(&BinlogValue::Value(Value::Int(-1))),
+        "the SIGNEDNESS field reached the twin"
+    );
+}
+
 #[test]
 fn mariadb_events_without_log_pos() {
     // MariaDB 11.4: events inside a transaction have log_pos 0, the last one is real.

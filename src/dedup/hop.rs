@@ -41,6 +41,10 @@ pub struct Hops {
     /// Per hop, the link values in flight; `true`: invalidated since taken.
     flight: Vec<Map<bool>>,
     entries: usize,
+    /// [`Hops::bytes`] per hop and in total, kept as entries come and go (the core's byte bound is
+    /// asked once per read-loop item, so it must not walk the cache).
+    hop_bytes: Vec<usize>,
+    bytes: usize,
     bound: usize,
     /// Times the whole cache was dropped at the bound.
     pub clears: u64,
@@ -54,6 +58,8 @@ impl Hops {
             cache: Vec::new(),
             flight: Vec::new(),
             entries: 0,
+            hop_bytes: Vec::new(),
+            bytes: 0,
             bound,
             clears: 0,
         }
@@ -64,6 +70,7 @@ impl Hops {
         self.plans.push(Some(p));
         self.cache.push(Map::default());
         self.flight.push(Map::default());
+        self.hop_bytes.push(0);
         HopId(i as u32)
     }
 
@@ -73,6 +80,7 @@ impl Hops {
             if self.plans[i].as_ref().is_some_and(|p| p.target == t) {
                 self.plans[i] = None;
                 self.entries -= self.cache[i].len();
+                self.bytes -= std::mem::take(&mut self.hop_bytes[i]);
                 self.cache[i].clear();
                 self.flight[i].clear();
             }
@@ -95,8 +103,11 @@ impl Hops {
 
     /// A partner value changed: its entry goes, and an answer in flight for it is not cached.
     pub fn evict(&mut self, h: HopId, link: &[Datum]) {
-        if self.cache[h.0 as usize].remove(link).is_some() {
+        if let Some(ids) = self.cache[h.0 as usize].remove(link) {
             self.entries -= 1;
+            let b = entry_bytes(link, &ids);
+            self.hop_bytes[h.0 as usize] -= b;
+            self.bytes -= b;
         }
         if let Some(f) = self.flight[h.0 as usize].get_mut(link) {
             *f = true;
@@ -107,6 +118,7 @@ impl Hops {
     pub fn clear(&mut self, h: HopId) {
         let h = h.0 as usize;
         self.entries -= self.cache[h].len();
+        self.bytes -= std::mem::take(&mut self.hop_bytes[h]);
         self.cache[h].clear();
         for f in self.flight[h].values_mut() {
             *f = true;
@@ -118,13 +130,25 @@ impl Hops {
         let h = h.0 as usize;
         match self.flight[h].remove(&link) {
             Some(false) => {
-                self.cache[h].insert(link, ids);
+                let b = entry_bytes(&link, &ids);
+                let parts = link.len();
+                // An entry answered again replaces the old one (same link): count it once.
+                if let Some(old) = self.cache[h].insert(link, ids) {
+                    self.entries -= 1;
+                    let ob = 48 + 40 * parts + 24 * old.len();
+                    self.hop_bytes[h] -= ob;
+                    self.bytes -= ob;
+                }
                 self.entries += 1;
+                self.hop_bytes[h] += b;
+                self.bytes += b;
                 if self.entries > self.bound {
                     for c in &mut self.cache {
                         c.clear();
                     }
                     self.entries = 0;
+                    self.hop_bytes.iter_mut().for_each(|b| *b = 0);
+                    self.bytes = 0;
                     self.clears += 1;
                 }
                 true
@@ -147,14 +171,24 @@ impl Hops {
         self.entries == 0
     }
 
-    /// Estimated heap bytes: 48 plus 40 per link part plus 24 per id.
+    /// Estimated heap bytes: 48 plus 40 per link part plus 24 per id. O(1): kept as entries come
+    /// and go (checked against a full count in debug builds).
     pub fn bytes(&self) -> usize {
-        self.cache
-            .iter()
-            .flat_map(|m| m.iter())
-            .map(|(link, ids)| 48 + 40 * link.len() + 24 * ids.len())
-            .sum()
+        debug_assert_eq!(
+            self.bytes,
+            self.cache
+                .iter()
+                .flat_map(|m| m.iter())
+                .map(|(link, ids)| entry_bytes(link, ids))
+                .sum::<usize>()
+        );
+        self.bytes
     }
+}
+
+/// One cache entry's share of [`Hops::bytes`].
+fn entry_bytes(link: &[Datum], ids: &[Key]) -> usize {
+    48 + 40 * link.len() + 24 * ids.len()
 }
 
 #[cfg(test)]

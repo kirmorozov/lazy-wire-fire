@@ -5,8 +5,8 @@ use std::sync::Arc;
 use crate::binlog::connect::product;
 use crate::otel;
 use crate::source::mysql::{
-    classify_query, dump_sids, mysql_gtid, time2_twin, tme_name, xa_prepare_event, Payload,
-    QueryKind, Time2Twin,
+    classify_query, decode_twin, dump_sids, mysql_gtid, tme_name, xa_prepare_event, DecodeTwin,
+    Payload, QueryKind,
 };
 use crate::source::{
     is_duplicate_server_id_error, maria, missing_binlog_message, position_rule, Skip, Step,
@@ -254,7 +254,7 @@ pub(super) struct Tracker {
     partial: Option<maria::Partial>,
     /// Table maps by id, tagged with the file generation they were seen in. Entries survive one
     /// ROTATE (unlike mysql_common's map), so rows buffered across a rotate still decode.
-    tables: HashMap<u64, (u64, TableMapEvent<'static>, Option<Time2Twin>)>,
+    tables: HashMap<u64, (u64, TableMapEvent<'static>, Option<DecodeTwin>)>,
     /// C-01 (#7): image slot maps keyed by table NAME — a TABLE_MAP event carries
     /// the name, so entries survive a log switch and `xa_committed` (which knows
     /// only names) resolves them. A table absent from this map was never
@@ -1104,7 +1104,8 @@ impl Tracker {
     /// could point into the middle of an event.
     fn boundary_here(&mut self) -> Position {
         if self.pos_exact {
-            self.boundary = self.pos.clone();
+            // reuses the boundary's file-name buffer: one allocation per boundary, the item's
+            self.boundary.clone_from(&self.pos);
         }
         self.boundary.clone()
     }
@@ -1216,7 +1217,7 @@ impl Tracker {
             table: tme.table_name().into_owned(),
             columns: tme.columns_count(),
         };
-        let twin = time2_twin(ev, &tme)?;
+        let twin = decode_twin(ev, &tme)?;
         self.tables
             .insert(tme.table_id(), (self.generation, tme.into_owned(), twin));
         Ok(item)

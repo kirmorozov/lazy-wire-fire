@@ -151,6 +151,13 @@ struct Running<U> {
     ids: Vec<(SpaceId, IdSet)>,
     items: Vec<Item<U>>,
     facts: Option<Vec<(SpaceId, Key, Fact)>>,
+    /// Its share of [`Core::bytes`], counted once when the chunk is taken.
+    bytes: usize,
+}
+
+/// [`Core::bytes`] of a running chunk's copy.
+fn running_bytes<U>(ids: &[(SpaceId, IdSet)], items: &[Item<U>]) -> usize {
+    ids.iter().map(|(_, s)| s.bytes()).sum::<usize>() + items.len() * 64
 }
 
 struct Target<P, U, J> {
@@ -843,18 +850,25 @@ impl<P: Ord + Clone + Debug, U: Hash + Eq + Clone + Debug, J> Core<P, U, J> {
                 tg.touched = false;
             }
         }
-        let boundary = self.stage.boundary().clone();
-        let (start, keep): (Vec<usize>, Vec<usize>) = self.starting.drain(..).partition(|&s| {
-            self.targets[s]
-                .as_ref()
-                .is_some_and(|tg| tg.spec.start <= boundary)
-        });
-        for s in start {
-            if let Some(tg) = self.targets[s].as_mut() {
-                tg.started = true;
-            }
+        // Targets waiting for their start position: none, once every target started — then this
+        // costs one emptiness test, and the boundary is never copied (disjoint field borrows).
+        if !self.starting.is_empty() {
+            let Self {
+                stage,
+                starting,
+                targets,
+                ..
+            } = self;
+            let boundary = stage.boundary();
+            starting.retain(|&s| match targets[s].as_mut() {
+                Some(tg) if tg.spec.start <= *boundary => {
+                    tg.started = true;
+                    false
+                }
+                // not there yet, or gone (remove_target drops it from the list): kept, as before
+                _ => true,
+            });
         }
-        self.starting = keep;
         for (xid, origin) in self.stage.unpin_older(now, self.cfg.max_prepared_age) {
             self.events.push(CoreEvent::PrepareTooOld { xid, origin });
         }
@@ -904,6 +918,7 @@ impl<P: Ord + Clone + Debug, U: Hash + Eq + Clone + Debug, J> Core<P, U, J> {
                         ids: t.ids.clone(),
                         items: t.items.clone(),
                         facts: t.facts.clone(),
+                        bytes: running_bytes(&t.ids, &t.items),
                     });
                     JobKind::Flush(Chunk {
                         ids: t.ids,
@@ -1126,7 +1141,11 @@ impl<P: Ord + Clone + Debug, U: Hash + Eq + Clone + Debug, J> Core<P, U, J> {
             .sum();
         for tg in self.targets.iter().flatten() {
             if let Some(r) = &tg.running {
-                b += r.ids.iter().map(|(_, s)| s.bytes()).sum::<usize>() + r.items.len() * 64;
+                debug_assert_eq!(
+                    r.bytes,
+                    r.ids.iter().map(|(_, s)| s.walk_bytes()).sum::<usize>() + r.items.len() * 64
+                );
+                b += r.bytes;
             }
         }
         b + self.hops.bytes()
@@ -1237,6 +1256,7 @@ mod tests {
         tg.buffer.mark(SpaceId(0), Key::Int(3), &3u64);
         tg.running = Some(Running {
             id: JobId(7),
+            bytes: running_bytes::<NoItem>(&[(SpaceId(0), held.clone())], &[]),
             ids: vec![(SpaceId(0), held)],
             items: Vec::new(),
             facts: None,
@@ -2112,6 +2132,46 @@ mod tests {
         assert!(core.pending_any(), "the ids sit in the buffer");
         assert_eq!(core.pending(t), 100);
         assert!(core.over_bound(), "100 integer ids exceed the bound");
+    }
+
+    /// #607: the byte bound is asked once per read-loop item, so it must not walk the ids it
+    /// estimates. Counted, not timed: at 1k and at 100k tuple ids — a chunk running, the rest of
+    /// its generation in flight, as many again pending behind it — asking `over_bound` walks no
+    /// id at all, so its work per call is the same at both sizes.
+    #[test]
+    fn over_bound_walks_no_id() {
+        use std::hint::black_box;
+        for n in [1_000usize, 100_000] {
+            let mut core = Core::<u64, NoItem, NoJob>::new(0, CoreConfig::direct(1 << 40));
+            let t = core
+                .add_target(spec(vec![testkit::plan("SELECT slug, kind_id FROM slugs")]))
+                .unwrap();
+            let src = core.source(&("db".into(), "slugs".into()), None).unwrap();
+            let mark = |core: &mut Core<u64>, from: usize| {
+                for i in from..from + n {
+                    let slug = format!("s{i:09}");
+                    let row =
+                        testkit::row_typed(&[testkit::Cell::Text(&slug), testkit::Cell::Int(1)]);
+                    core.row(&src, None, Some(RowImage::Binlog(&row)));
+                }
+            };
+            mark(&mut core, 0);
+            core.commit(1, true, Instant::now());
+            assert_eq!(core.due(Instant::now()).len(), 1, "a chunk runs");
+            mark(&mut core, n);
+            core.commit(2, true, Instant::now());
+            assert!(core.pending(t) >= n);
+            assert!(core.bytes() >= 2 * n * 72, "the estimate holds every id");
+            buffer::work::take();
+            for _ in 0..10 {
+                black_box(core.over_bound());
+            }
+            assert_eq!(
+                buffer::work::take(),
+                0,
+                "over_bound walked ids at {n} pending"
+            );
+        }
     }
 
     #[test]

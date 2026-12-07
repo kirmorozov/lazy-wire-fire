@@ -18,13 +18,14 @@
 
 /// The MySQL-family side (MySQL and Percona run the same server): preflight, the status
 /// statement spelling, GTID text, transaction payloads, the QUERY/XA classifications and the
-/// TIME(1)/(2) decode twin. MariaDB reaches what it shares through it, never by copy, and
+/// rows decode twin. MariaDB reaches what it shares through it, never by copy, and
 /// Percona reaches all of it through `percona.rs`.
 pub mod mysql;
 
 use std::cmp::Ordering;
 
 use mysql_async::binlog::events::{BinlogEventHeader, Event};
+use mysql_async::binlog::row::BinlogRow;
 
 pub(crate) mod maria;
 pub(crate) mod percona;
@@ -40,10 +41,27 @@ pub use maria::{dump_state_covers, dump_state_unnamed};
 /// the engine and the metadata tables hold is [`Cursor`], which says nothing about files.
 ///
 /// Embedder seam: the fields, `Ord` and `Display` are read from outside this crate.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, PartialEq, Eq, Hash)]
 pub struct Position {
     pub file: String,
     pub pos: u64,
+}
+
+/// `clone_from` reuses the file name's buffer: the boundaries a reader and the dedup core move
+/// forward once per transaction then allocate nothing (a derived `Clone` would allocate a new
+/// `String` every time).
+impl Clone for Position {
+    fn clone(&self) -> Self {
+        Position {
+            file: self.file.clone(),
+            pos: self.pos,
+        }
+    }
+
+    fn clone_from(&mut self, source: &Self) {
+        self.file.clone_from(&source.file);
+        self.pos = source.pos;
+    }
 }
 
 impl PartialOrd for Position {
@@ -856,6 +874,213 @@ pub enum RowsKind {
     Delete,
 }
 
+/// Which arm of [`Reader`] a stream runs on: the `Copy` tag of the choice [`Reader::connect`]
+/// made once, so the choice is assertable without holding a reader.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReaderArm {
+    /// A MySQL-family stream, read by [`crate::binlog::BinlogReader`].
+    Mysql,
+}
+
+/// The reader of one stream: one arm per source family, opened once by [`Reader::connect`] and
+/// never re-chosen while the stream lives. The PostgreSQL arm arrives with the pgoutput reader
+/// (`S2g`), which is what this shape exists for.
+///
+/// No trait object, on purpose: every method below matches, so adding a family makes the
+/// compiler name every question its reader must answer, and an item costs one tag read. The
+/// engine holds a `Reader` and a [`SourceItem`] and never the driver's pair, so a reader and an
+/// item of another family cannot be handed to each other.
+///
+/// Copy set: it forwards to [`crate::binlog::BinlogReader`] (another copy-set file) and names no
+/// host type. The binlog reader's telemetry parents are that reader's own spans, so the caller
+/// that stamps them takes the arm through [`Reader::mysql`] rather than this enum naming them.
+pub enum Reader {
+    /// A MySQL-family stream (MySQL, MariaDB, Percona).
+    Mysql(crate::binlog::BinlogReader),
+}
+
+/// One item of a stream, from the reader chosen at connect: the same rule as [`Reader`], one arm
+/// per family, matched once per item.
+#[derive(Debug, Clone)]
+pub enum SourceItem {
+    /// An [`Item`] the MySQL-family reader yielded.
+    Mysql(Item),
+}
+
+/// The stream loop's `Send` requirement: an embedder spawns the loop that holds a `Reader`, so
+/// the enum is pinned to the auto traits its arm already has (the twin of the assertion beside
+/// `Tracker` in `binlog/stream.rs`).
+const _: () = {
+    const fn assert_send_sync<T: Send + Sync>() {}
+    assert_send_sync::<Reader>();
+};
+
+impl Reader {
+    /// The arm this reader was built with — the tag of the choice [`Self::arm_of`] made.
+    pub fn arm(&self) -> ReaderArm {
+        match self {
+            Self::Mysql(_) => ReaderArm::Mysql,
+        }
+    }
+
+    /// The arm [`Self::connect`] opens for `family`: the one place a stream's reader is chosen,
+    /// once and from the family alone. A family with no reader yet is refused by name, never
+    /// served by another family's arm (the rule `dialect`'s parse profile keeps too).
+    fn arm_of(family: crate::dialect::Family) -> anyhow::Result<ReaderArm> {
+        match family {
+            crate::dialect::Family::Mysql => Ok(ReaderArm::Mysql),
+            crate::dialect::Family::Postgres => {
+                Err(anyhow::anyhow!("PostgreSQL sources are not supported yet"))
+            }
+        }
+    }
+
+    /// Opens a stream from `from` as replica `server_id`, on the reader of `family`: the same
+    /// call the arm's own reader makes ([`crate::binlog::BinlogReader::connect_gtid`] for the
+    /// MySQL family, with its GTID start and its heartbeat), so this adds no request, no
+    /// allocation and no cost — only the choice, made here and nowhere else.
+    pub async fn connect(
+        family: crate::dialect::Family,
+        opts: mysql_async::Opts,
+        server_id: u32,
+        flavor: Flavor,
+        from: &Position,
+        gtid: Option<&str>,
+        heartbeat: std::time::Duration,
+    ) -> anyhow::Result<Reader> {
+        match Self::arm_of(family)? {
+            ReaderArm::Mysql => Ok(Reader::Mysql(
+                crate::binlog::BinlogReader::connect_gtid(
+                    opts, server_id, flavor, from, gtid, heartbeat,
+                )
+                .await?,
+            )),
+        }
+    }
+
+    /// The stream's single poll point: the next item, as the neutral [`SourceItem`] of the reader
+    /// this stream opened with; `Ok(None)` when the server closed the stream. Cancel-safe, as the
+    /// arm's own `next` is. Cost: one tag read, no allocation (the item is moved, not copied).
+    pub async fn next(&mut self) -> anyhow::Result<Option<SourceItem>> {
+        match self {
+            Self::Mysql(r) => r.next().await.map(|i| i.map(SourceItem::Mysql)),
+        }
+    }
+
+    /// Decodes the rows of a `Rows` item: the arm's own `(before, after)` images. The caller
+    /// holds the item, so a rows event that is routed nowhere decodes nothing (the laziness the
+    /// stream loop relies on). The core's own [`crate::datum::RowImage`] wrap stays where S1b put
+    /// it, at the places that read a value, so this adds no per-row work.
+    pub fn rows(
+        &self,
+        table_id: u64,
+        event: &Event,
+    ) -> anyhow::Result<Vec<(Option<BinlogRow>, Option<BinlogRow>)>> {
+        match self {
+            Self::Mysql(r) => r.rows(table_id, event),
+        }
+    }
+
+    /// The event after the last one read: the position a flush persists as its resume point.
+    pub fn position(&self) -> &Position {
+        match self {
+            Self::Mysql(r) => r.position(),
+        }
+    }
+
+    /// Ends the read batch; the consumer calls it when it flushes (the batch is the unit a flush
+    /// applies), exactly as it calls the arm's own reader today.
+    pub fn end_read_batch(&mut self) {
+        match self {
+            Self::Mysql(r) => r.end_read_batch(),
+        }
+    }
+
+    /// Closes the stream. Consumes the reader, as the arm's `close` does.
+    pub async fn close(self) -> anyhow::Result<()> {
+        match self {
+            Self::Mysql(r) => r.close().await,
+        }
+    }
+
+    // The image-map memo hooks (C-01, #7): the engine reads and reconciles the arm's memo at the
+    // TABLE_MAP and DDL boundaries and reads it per rows event. Delegated, not re-implemented:
+    // the memo lives in the reader that decodes the rows, and one match per call keeps it there.
+
+    /// See [`crate::binlog::BinlogReader::image_map`].
+    pub(crate) fn image_map(
+        &self,
+        table: &crate::catalog::TableRef,
+        width: usize,
+    ) -> crate::binlog::ImageRead {
+        match self {
+            Self::Mysql(r) => r.image_map(table, width),
+        }
+    }
+
+    /// See [`crate::binlog::BinlogReader::set_image_maps`].
+    pub(crate) fn set_image_maps(
+        &mut self,
+        table: crate::catalog::TableRef,
+        info: &crate::catalog::TableInfo,
+        table_map_columns: u64,
+        cands: &[Skip],
+    ) -> Result<(), String> {
+        match self {
+            Self::Mysql(r) => r.set_image_maps(table, info, table_map_columns, cands),
+        }
+    }
+
+    /// See [`crate::binlog::BinlogReader::poison_image_maps`].
+    pub(crate) fn poison_image_maps(&mut self, table: crate::catalog::TableRef) {
+        match self {
+            Self::Mysql(r) => r.poison_image_maps(table),
+        }
+    }
+
+    /// See [`crate::binlog::BinlogReader::forget_image_maps`].
+    pub(crate) fn forget_image_maps(&mut self, table: &crate::catalog::TableRef) {
+        match self {
+            Self::Mysql(r) => r.forget_image_maps(table),
+        }
+    }
+
+    /// See [`crate::binlog::BinlogReader::forget_all_image_maps`].
+    pub(crate) fn forget_all_image_maps(&mut self) {
+        match self {
+            Self::Mysql(r) => r.forget_all_image_maps(),
+        }
+    }
+
+    /// See [`crate::binlog::BinlogReader::image_maps_reconciled`].
+    pub(crate) fn image_maps_reconciled(
+        &self,
+        table: &crate::catalog::TableRef,
+        columns: u64,
+    ) -> bool {
+        match self {
+            Self::Mysql(r) => r.image_maps_reconciled(table, columns),
+        }
+    }
+
+    /// See [`crate::binlog::BinlogReader::image_map_shape`].
+    pub(crate) fn image_map_shape(&self, table: &crate::catalog::TableRef) -> (u64, u64) {
+        match self {
+            Self::Mysql(r) => r.image_map_shape(table),
+        }
+    }
+
+    /// The MySQL arm's own reader: for the two places that stamp a span with the batch's and the
+    /// transaction's telemetry parent, which are the binlog reader's own ([`Reader`]'s doc says
+    /// why the copy-set enum does not name them). It takes no event and holds nothing across an
+    /// `await`, so the loop's `Send` shape is unchanged.
+    pub fn mysql(&self) -> &crate::binlog::BinlogReader {
+        match self {
+            Self::Mysql(r) => r,
+        }
+    }
+}
+
 /// The requested binlog file/position is not (or no longer) available on the server
 /// (typically purged by `binlog_expire_logs_seconds` / `PURGE BINARY LOGS`).
 #[derive(Debug, thiserror::Error)]
@@ -944,7 +1169,7 @@ pub(crate) fn is_duplicate_server_id_error(se: &mysql_async::ServerError) -> boo
 mod tests {
     use std::cmp::Ordering;
 
-    use super::{maria, mysql, Cursor, Flavor};
+    use super::{maria, mysql, Cursor, Flavor, Reader, ReaderArm};
 
     /// parse → cursor → `Display`: the text the metadata tables would hold again.
     fn round_trip(flavor: Flavor, text: &str) -> String {
@@ -1053,6 +1278,27 @@ mod tests {
             i += 1;
         }
         None
+    }
+
+    /// The reader a stream runs on is decided at connect, from the family alone: the same family
+    /// twice is the same arm twice (the `Copy` tag answers without a connection), and the family
+    /// with no reader is refused by name instead of being served by the MySQL arm. That single
+    /// choice is what lets the engine hold a `Reader` and a [`SourceItem`] rather than a driver's
+    /// pair, and it is the shape the PostgreSQL reader arrives into.
+    #[test]
+    fn reader_choice_is_made_once() {
+        use crate::dialect::Family;
+
+        let first = Reader::arm_of(Family::Mysql).expect("the MySQL family has a reader");
+        let again = Reader::arm_of(Family::Mysql).expect("the choice is stable, once per stream");
+        assert_eq!(first, again);
+        assert_eq!(first, ReaderArm::Mysql);
+        let refused = Reader::arm_of(Family::Postgres)
+            .expect_err("no PostgreSQL reader until the pgoutput reader lands");
+        assert!(
+            format!("{refused:#}").contains("PostgreSQL"),
+            "the refusal names the family: {refused:#}"
+        );
     }
 
     /// [`SourceCaps`] is the only behaviour switch of the source seam: none of these files chooses
