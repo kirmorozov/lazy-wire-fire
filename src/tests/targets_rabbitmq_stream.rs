@@ -270,7 +270,10 @@ fn partition_hash_matches_the_rabbitmq_stream_client_vectors() {
     ] {
         let h = murmur3::murmur3_32(&mut std::io::Cursor::new(key), SUPER_STREAM_SEED)
             .expect("hashing a &str cannot fail");
-        assert_eq!(h, hash, "murmur3_32(`{key}`, seed {SUPER_STREAM_SEED}) must be RabbitMQ's");
+        assert_eq!(
+            h, hash,
+            "murmur3_32(`{key}`, seed {SUPER_STREAM_SEED}) must be RabbitMQ's"
+        );
     }
     let parts: Vec<String> = ["invoices-01", "invoices-02", "invoices-03"]
         .map(str::to_string)
@@ -288,7 +291,11 @@ fn partition_hash_matches_the_rabbitmq_stream_client_vectors() {
         ("hello10", "invoices-03"),
     ] {
         let i = partition_of(&parts, key).expect("a partition");
-        assert_eq!(parts[i].as_str(), want, "`{key}` must land where the clients land it");
+        assert_eq!(
+            parts[i].as_str(),
+            want,
+            "`{key}` must land where the clients land it"
+        );
     }
 }
 
