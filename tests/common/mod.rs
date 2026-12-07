@@ -1215,11 +1215,21 @@ pub fn db_rtt() -> Option<Duration> {
 /// target's HTTP call, the mock's accept task. A host that is busy with other work delays all of
 /// it, and a fixed deadline turns that into a flake that says nothing about the product. So the
 /// deadlines are the ones of an idle box multiplied by a factor: `LAZYWF_TEST_WAIT_SCALE` when it
-/// is set (the shared runner raises it while the box is loaded), otherwise the slower of the
-/// server's round trip and the host's own run-queue depth per core. It never drops below 1, so on
-/// a quiet machine and on CI these are exactly the old deadlines, and it never goes above 8, so a
-/// condition that really never comes still fails — minutes later at the worst, with the allowance
-/// it used in the message.
+/// is set (the shared runner raises it while the box is loaded), otherwise the slowest of three
+/// probes of the moment — the server's round trip, the host's own run-queue depth per core, and
+/// the host's IO stall share (PSI). It never drops below 1, so on a quiet machine and on CI these
+/// are exactly the old deadlines, and it never goes above 8, so a condition that really never
+/// comes still fails — minutes later at the worst, with the allowance it used in the message.
+///
+/// The IO term exists because the other two are blind to a stall that is not visible in the
+/// run queue or in the query path: on 2026-12-06 a heavy IO stall read loadavg 11 on 16 cores
+/// (0.69 per core) with a round trip under 5 ms — scale 1.0, idle-box budgets — while
+/// `/proc/pressure/io` `some avg10` stood at 37 and `full` at 30, and two timing tests failed
+/// for the box, not the product (FLAKE-22). `some avg10` is the share of the last 10 s during
+/// which some task was stalled on IO: a quiet box reads 0 there and the term is exactly 1.0,
+/// and it grows linearly — 25 % stalled asks for 2, a fully stalled box for 5 — bounded by the
+/// same clamp as the rest. No PSI file (a kernel without it, or a container that hides it): no
+/// opinion, the other two probes decide as before.
 ///
 /// The measurement is taken *while the suite runs*, not once at its start: a suite is one process
 /// of several minutes, and the work of other projects can arrive long after the first wait (that
@@ -1275,7 +1285,22 @@ pub fn wait_scale() -> f64 {
             .zip(std::thread::available_parallelism().ok())
             .map(|(load, cores)| load / cores.get() as f64)
             .unwrap_or(1.0);
-        g.samples.push_back((now, from_server.max(from_host)));
+        // The stall share the load average and the round trip can both hide (see the doc above):
+        // `some avg10` of PSI's io line, `avg10=<p>` on the line that starts with `some`. The
+        // file exists and is readable on every kernel with PSI; anything else reads as no
+        // opinion (1.0), which is exactly the behaviour of the probe before FLAKE-22.
+        let psi_avg10 = std::fs::read_to_string("/proc/pressure/io")
+            .ok()
+            .and_then(|s| {
+                s.lines().find(|l| l.starts_with("some")).and_then(|l| {
+                    l.split_whitespace()
+                        .find_map(|t| t.strip_prefix("avg10="))
+                        .and_then(|v| v.parse::<f64>().ok())
+                })
+            });
+        let from_psi = psi_avg10.map_or(1.0, |p| 1.0 + p / 25.0);
+        g.samples
+            .push_back((now, from_server.max(from_host).max(from_psi)));
         while g
             .samples
             .front()
@@ -1284,7 +1309,8 @@ pub fn wait_scale() -> f64 {
             g.samples.pop_front();
         }
         probe = Some(format!(
-            "server round trip {rtt:?}, host load per core {from_host:.2}"
+            "server round trip {rtt:?}, host load per core {from_host:.2}, io stall {}",
+            psi_avg10.map_or_else(|| "n/a".to_string(), |p| format!("{p:.0}%"))
         ));
     }
     let s = g

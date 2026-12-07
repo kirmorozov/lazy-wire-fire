@@ -21230,9 +21230,11 @@ async fn a_malformed_otel_config_warns_and_the_run_goes_on_without_telemetry() {
 ///   the same numbers.
 /// * The overshoot above the budget stays inside one transaction: the pause is taken only at
 ///   a boundary, so the last commit before it is the only writer after the budget was last
-///   checked. With 10-key transactions and a budget of 100, a paused publish reads at most
-///   110 — a bigger number would mean the reader kept applying commits while it said it had
-///   stopped.
+///   checked. With 10-key transactions and a budget of 100, the pause's own WARN line reads
+///   at most 110 — a bigger number would mean the reader kept applying commits while it said
+///   it had stopped. (The WARN, not just any paused `/status` publish: the drain belongs to
+///   the pause, so a publish taken after the `begin` that empties the buffer can read fewer
+///   while the pause still holds — see step (3) below.)
 /// * The drain works while paused: the flush that was already in flight completes (the slow
 ///   target answers), the next flush begins, and the pause ends by itself.
 /// * Nothing is lost or duplicated by the pause: all 245 keys arrive with the same documents
@@ -21290,11 +21292,63 @@ async fn reader_pauses_over_the_pending_budget_and_resumes_when_the_flushes_drai
     );
     assert_eq!(gauge(), 0);
 
-    // The target is slow — late but in time (the rule's own `timeout_ms` is 3000): every
-    // flush spends seconds in flight, which is what lets the buffer stand full while one
-    // lane carries it. `delay` is armed before the first row so the very first flush of the
-    // test is the slow one.
-    mock.delay(2500, 3000);
+    // The target is slow — late but in time: every flush spends seconds in flight, which is
+    // what lets the buffer stand full while one lane carries it. Both halves of that were
+    // idle-box numbers (FLAKE-22). `delay(2500, 3000)` fixed the flush window at 2.5 s under a
+    // 3000 ms client timeout with 500 ms of margin, while the burst that has to out-fill the
+    // window costs whatever the host charges for a commit: under an IO stall (the two recorded
+    // failures ran in one; the scale that should have covered it did not see IO pressure — see
+    // `wait_scale`) a 10-row write here takes hundreds of ms to seconds, the flushes — one
+    // lane, each `begin` taking the whole buffer — then drain faster than the writes arrive,
+    // the count never crosses the budget at a boundary, no pause ever starts, and wait (3)
+    // below dies on its timeout without the engine having done anything wrong. So the flush
+    // window is derived from the write cost it must outrun, the idiom
+    // `bounded_delay_while_keys_keep_changing introduced: four burst-shaped transactions (ten
+    // rows each) into a table no trigger of this rule watches — `items` is nobody's trigger
+    // here, so these rows queue no key and answer none of the rule's selects — the widest kept.
+    db.exec("CREATE TABLE items (id INT PRIMARY KEY, name VARCHAR(20))")
+        .await;
+    let mut write = Duration::ZERO;
+    for t in 0..4u32 {
+        let rows: Vec<String> = ((t * 10)..(t * 10 + 10))
+            .map(|i| format!("({i}, 'p')"))
+            .collect();
+        let since = std::time::Instant::now();
+        db.exec(&format!("INSERT INTO items VALUES {}", rows.join(",")))
+            .await;
+        write = write.max(since.elapsed());
+    }
+    // One flush must last long enough that a whole burst's worth of transactions lands between
+    // two `begin`s at any load. The pause itself starts at the boundary that crosses the
+    // budget — the 11th transaction's 110 over the budget of 100 — so at 18 writes per flush
+    // the pause holds for at least the remaining 7/18 of the flush: many status ticks (this
+    // harness publishes `/status` every 200 ms) and poll rounds at any measurement, which is
+    // what makes waiting for the published flag in (3) a wait on a state the engine promises
+    // to publish, not on the luck of a tick landing inside a pause that may have been shorter
+    // than the cadence. Never under the 2.5 s the test always had — on an idle host these are
+    // the same numbers as before.
+    let delay_ms = (18 * write.as_millis() as u64).max(2500);
+    // And late but in time at any load: the client's clock runs from its own send, the mock's
+    // from arrival, and a stalled box stretches the way between them. A slip past the timeout
+    // would make the flush a failure whose keys go back into the buffer — and the published
+    // `buffered_keys` that (3) reads against the one-transaction overshoot bound would then
+    // stand further past the budget than the engine ever promised at a boundary, for a reason
+    // the assertion says nothing about. Margin: four measured writes, never under 2.5 s.
+    let timeout_ms = delay_ms + (4 * write.as_millis() as u64).max(2500);
+    db.exec(&format!(
+        "UPDATE lazy_wire_fire_target SET timeout_ms = {timeout_ms} WHERE name = 'search'"
+    ))
+    .await;
+    // The engine must hold the new timeout before the first flush exists: the rule's own row
+    // moved past the edit, which is the proof the reload that edit armed has run (the
+    // `wait_rule_past` note; a target-row edit arms it exactly as a rule-row edit does).
+    let edited_at = binlog_end(&db).await;
+    db.tick().await;
+    wait_rule_past(&db, "orders", &edited_at).await;
+    // `delay` is armed before the first row so the very first flush of the test is the slow
+    // one; the second argument is the number the target row now carries, so the mock's
+    // late-answer ledger classifies exactly as the engine's own client will.
+    mock.delay(delay_ms, timeout_ms);
 
     // (1) One small transaction first, and the wait for its flush to reach the target: the
     // rule's lane is its own, so a generation in flight is exactly the state in which new
@@ -21335,14 +21389,42 @@ async fn reader_pauses_over_the_pending_budget_and_resumes_when_the_flushes_drai
         },
     )
     .await;
-    let buffered = b["buffered_keys"]
-        .as_u64()
-        .expect("buffered_keys while paused");
+    // The overshoot is asked of the pause's WARN line, not of `b`. `buffered_keys` in a
+    // published snapshot is the count as of that publish, and a publish during a pause is
+    // not promised to stand at the boundary value: the drain belongs to the pause — the
+    // `begin` that takes the whole remainder out of the buffer runs while the pause still
+    // holds, and the resume is only decided on a later turn of the loop. Under load those
+    // turns stretch, and a load run (2026-12-07) caught a publish reading
+    // `{"paused":true,"paused_ms":3028,"buffered_keys":0}` beside the WARN that said
+    // `buffered=110` at the boundary. The engine never promised the snapshot to carry the
+    // boundary number — the WARN is the same numbers, said in the instant the pause was
+    // taken, between the one compare that set the flag and the one that set the gauge. That
+    // is where the one-transaction overshoot is a property of the engine, and so that is
+    // where it is asserted.
+    let boundary = wait_for(
+        Duration::from_secs(10),
+        "the pause's WARN line with its boundary numbers",
+        || async {
+            warnings().into_iter().find_map(|w| {
+                if !w.contains("reader paused") || !w.contains("budget=100") {
+                    return None;
+                }
+                w.split("buffered=")
+                    .nth(1)?
+                    .chars()
+                    .take_while(|c| c.is_ascii_digit())
+                    .collect::<String>()
+                    .parse::<u64>()
+                    .ok()
+            })
+        },
+    )
+    .await;
     assert!(
-        buffered > 100 && buffered <= 110,
-        "the reader said it paused with {buffered} buffered: over the budget of 100 (it \
-         paused because of it) and no further than one 10-key transaction past it (only a \
-         boundary pause may do that): {b}"
+        boundary > 100 && boundary <= 110,
+        "the reader said it paused at the boundary with {boundary} buffered: over the budget \
+         of 100 (it paused because of it) and no further than one 10-key transaction past it \
+         (only a boundary pause may do that)"
     );
     assert!(
         b["paused_ms"].is_number(),
