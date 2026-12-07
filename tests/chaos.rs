@@ -955,12 +955,20 @@ async fn t4_target_cut_mid_answer() {
 /// claim is the delivery: every key lands and nothing is given up on (`assert_all_keys`,
 /// `assert_no_undelivered`).
 ///
-/// The round's checkpoint is taken *before* its last 12 watched rows rather than after them: a
-/// rule's position is `Engine::settled` (`src/engine.rs:1492`), which the tool's own status writes
+/// The round's drain checkpoint is taken *before* its last 12 watched rows rather than after them:
+/// a rule's position is `Engine::settled` (`src/engine.rs:1492`), which the tool's own status writes
 /// are not allowed to move (`src/engine.rs:3979`), while `SHOW MASTER STATUS` counts exactly those
 /// bytes. A checkpoint taken behind the round's last write is a position the row is forbidden to
 /// reach, and the drain waited 120 s for it. The reason, with the measurement, is at the round's
 /// last `bulk_orders`.
+///
+/// Those 12 rows are claimed by a phase of their own, behind a checkpoint taken after them, and not
+/// by the round's phase. A phase may only claim rows committed at or before its own checkpoint: P2
+/// says a rule's position stays below a phase's checkpoint *while that phase's keys are missing*,
+/// and rows written behind the checkpoint are not what that position is accountable for. The seed
+/// claimed them anyway and the run became a race — see the note at the round's `add_phase` calls.
+/// The tail stays owed either way: `drain` will not return with the phase open, and
+/// `assert_all_keys` counts every key of every round.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn t5_target_flapping() {
     let root = need_db!();
@@ -1020,8 +1028,9 @@ async fn t5_target_flapping() {
     const ROUNDS_MAX: u64 = 8;
     const CHUNKS_PER_ROUND: u32 = 4;
     const KEYS_PER_CHUNK: u32 = 60;
-    // The 12 watched rows behind the checkpoint (see below): they are what makes the drain's wait
-    // finite, so they are part of the round's key set, not an extra.
+    // The 12 watched rows behind the round's checkpoint (see below): they are what makes the drain's
+    // wait finite, so they are part of the round's keys, not an extra — and they are claimed by a
+    // phase of their own, behind a checkpoint taken after them.
     const KEYS_PER_TAIL: u32 = 12;
     const KEYS_PER_ROUND: u32 = CHUNKS_PER_ROUND * KEYS_PER_CHUNK + KEYS_PER_TAIL;
     let mut cps: Vec<(String, u64)> = Vec::new();
@@ -1084,13 +1093,43 @@ async fn t5_target_flapping() {
         // finite by construction instead of by luck, and the checkpoint is still one taken after
         // this round's storm ended, which is what the drain exists to prove.
         let cp = binlog_end(&db).await;
-        bulk_orders(&db, from + CHUNKS_PER_ROUND * KEYS_PER_CHUNK, to).await;
+        let tail_from = from + CHUNKS_PER_ROUND * KEYS_PER_CHUNK;
+        bulk_orders(&db, tail_from, to).await;
         db.tick().await;
+        // Two phases per round, because the round straddles its own checkpoint and one phase makes
+        // one claim about one side of a position.
+        //
+        // P2 reads a phase as "these keys are committed at or before this checkpoint, so the rule
+        // may not publish that checkpoint until every one of them is at the target". The 240 chunk
+        // rows are that claim, and `cp` is theirs. The 12 tail rows are not: they commit behind `cp`
+        // by the paragraph above, so the reader may reach `cp` while their flush is still on its
+        // way, and a phase that claims them at `cp` turns the seed into a race against the engine
+        // being faster than the tail's own flush. That is what #293 shipped and what the sampler
+        // then reported (CI run 47870377537, attempt 1: `rule flap reached
+        // binlog.000003:565121889 while round 1 is open (checkpoint binlog.000003:565121889),
+        // 12 keys still missing at the mock (e.g. ["241" .. "248"])` — exactly the tail, the row at
+        // the checkpoint to the byte).
+        //
+        // So the tail gets its own phase behind its own checkpoint, taken after the tail and its
+        // tick: `cp_tail` names a boundary past every one of the 12 writes, and P2 holds the
+        // position below it until they are all delivered. They stay owed to the run, not just to the
+        // end-of-test count: `drain` waits for every phase to close, so a tail that never landed
+        // times the drain out with the phase named in the message, and `assert_all_keys` below still
+        // counts them. Both claims go in behind the one await, so the sampler never sees a round
+        // whose tail has no claim yet.
+        let cp_tail = binlog_end(&db).await;
         sp.add_phase(
             "flap",
             &format!("round {rounds}"),
             cp.clone(),
-            keyset(from, to),
+            keyset(from, tail_from - 1),
+            &mock,
+        );
+        sp.add_phase(
+            "flap",
+            &format!("round {rounds} tail"),
+            cp_tail,
+            keyset(tail_from, to),
             &mock,
         );
         cps.push(cp);
@@ -1165,9 +1204,10 @@ async fn t5_target_flapping() {
     assert_all_keys(&mock, 1, keys, "T5 target");
     let (delivered, repeated) = delivery_report(&mock);
     eprintln!(
-        "T5: {keys} write-once keys in {rounds} storm rounds, deliveries={delivered} (repeated \
-         keys={repeated} inside the flap window), flips={flips}, refusals={refusals}, \
-         resets_in_flight={in_flight}, last_error={err}"
+        "T5: {keys} write-once keys in {rounds} storm rounds (two phases per round: the rows \
+         before the checkpoint at the round's checkpoint, the tail's keys at one taken behind \
+         them), deliveries={delivered} (repeated keys={repeated} inside the flap window), \
+         flips={flips}, refusals={refusals}, resets_in_flight={in_flight}, last_error={err}"
     );
     assert_no_undelivered(&lazy);
     lazy.kill();
