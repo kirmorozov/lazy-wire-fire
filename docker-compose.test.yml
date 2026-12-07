@@ -449,7 +449,7 @@ services:
   # paths every other flavor uses pinned explicitly. TCP health check (only the real server
   # listens on TCP).
   mariadb132-pre:
-    image: mariadb:13.2.1-rc@sha256:7875e0274e26706550ed6de2e2571931bc517c237f1ff5c105a8a3c099d34f3f
+    image: mariadb:13.2.1-rc@sha256:d2a7bf6433b6424ce91f34b98810f8c4c75170ce27819948b487d184aaa685a3
     network_mode: bridge
     profiles: ["prerelease"]
     command: ["--server-id=1", "--socket=/run/mysqld/mysqld.sock", "--pid-file=/run/mysqld/mysqld.pid",
