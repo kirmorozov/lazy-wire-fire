@@ -21290,11 +21290,63 @@ async fn reader_pauses_over_the_pending_budget_and_resumes_when_the_flushes_drai
     );
     assert_eq!(gauge(), 0);
 
-    // The target is slow — late but in time (the rule's own `timeout_ms` is 3000): every
-    // flush spends seconds in flight, which is what lets the buffer stand full while one
-    // lane carries it. `delay` is armed before the first row so the very first flush of the
-    // test is the slow one.
-    mock.delay(2500, 3000);
+    // The target is slow — late but in time: every flush spends seconds in flight, which is
+    // what lets the buffer stand full while one lane carries it. Both halves of that were
+    // idle-box numbers (FLAKE-22). `delay(2500, 3000)` fixed the flush window at 2.5 s under a
+    // 3000 ms client timeout with 500 ms of margin, while the burst that has to out-fill the
+    // window costs whatever the host charges for a commit: under an IO stall (the two recorded
+    // failures ran in one; the scale that should have covered it did not see IO pressure — see
+    // `wait_scale`) a 10-row write here takes hundreds of ms to seconds, the flushes — one
+    // lane, each `begin` taking the whole buffer — then drain faster than the writes arrive,
+    // the count never crosses the budget at a boundary, no pause ever starts, and wait (3)
+    // below dies on its timeout without the engine having done anything wrong. So the flush
+    // window is derived from the write cost it must outrun, the idiom
+    // `bounded_delay_while_keys_keep_changing introduced: four burst-shaped transactions (ten
+    // rows each) into a table no trigger of this rule watches — `items` is nobody's trigger
+    // here, so these rows queue no key and answer none of the rule's selects — the widest kept.
+    db.exec("CREATE TABLE items (id INT PRIMARY KEY, name VARCHAR(20))")
+        .await;
+    let mut write = Duration::ZERO;
+    for t in 0..4u32 {
+        let rows: Vec<String> = ((t * 10)..(t * 10 + 10))
+            .map(|i| format!("({i}, 'p')"))
+            .collect();
+        let since = std::time::Instant::now();
+        db.exec(&format!("INSERT INTO items VALUES {}", rows.join(",")))
+            .await;
+        write = write.max(since.elapsed());
+    }
+    // One flush must last long enough that a whole burst's worth of transactions lands between
+    // two `begin`s at any load. The pause itself starts at the boundary that crosses the
+    // budget — the 11th transaction's 110 over the budget of 100 — so at 18 writes per flush
+    // the pause holds for at least the remaining 7/18 of the flush: many status ticks (this
+    // harness publishes `/status` every 200 ms) and poll rounds at any measurement, which is
+    // what makes waiting for the published flag in (3) a wait on a state the engine promises
+    // to publish, not on the luck of a tick landing inside a pause that may have been shorter
+    // than the cadence. Never under the 2.5 s the test always had — on an idle host these are
+    // the same numbers as before.
+    let delay_ms = (18 * write.as_millis() as u64).max(2500);
+    // And late but in time at any load: the client's clock runs from its own send, the mock's
+    // from arrival, and a stalled box stretches the way between them. A slip past the timeout
+    // would make the flush a failure whose keys go back into the buffer — and the published
+    // `buffered_keys` that (3) reads against the one-transaction overshoot bound would then
+    // stand further past the budget than the engine ever promised at a boundary, for a reason
+    // the assertion says nothing about. Margin: four measured writes, never under 2.5 s.
+    let timeout_ms = delay_ms + (4 * write.as_millis() as u64).max(2500);
+    db.exec(&format!(
+        "UPDATE lazy_wire_fire_target SET timeout_ms = {timeout_ms} WHERE name = 'search'"
+    ))
+    .await;
+    // The engine must hold the new timeout before the first flush exists: the rule's own row
+    // moved past the edit, which is the proof the reload that edit armed has run (the
+    // `wait_rule_past` note; a target-row edit arms it exactly as a rule-row edit does).
+    let edited_at = binlog_end(&db).await;
+    db.tick().await;
+    wait_rule_past(&db, "orders", &edited_at).await;
+    // `delay` is armed before the first row so the very first flush of the test is the slow
+    // one; the second argument is the number the target row now carries, so the mock's
+    // late-answer ledger classifies exactly as the engine's own client will.
+    mock.delay(delay_ms, timeout_ms);
 
     // (1) One small transaction first, and the wait for its flush to reach the target: the
     // rule's lane is its own, so a generation in flight is exactly the state in which new
