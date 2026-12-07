@@ -2388,7 +2388,7 @@ dependencies = [
  "indexmap 2.14.2",
  "lapin",
  "lettre",
- "murmur3",
+ "murmur3 0.6.1",
  "mysql_async",
  "opentelemetry",
  "opentelemetry-otlp",
@@ -2663,6 +2663,12 @@ name = "murmur3"
 version = "0.5.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9252111cf132ba0929b6f8e030cac2a24b507f3a4d6db6fb2896f27b354c714b"
+
+[[package]]
+name = "murmur3"
+version = "0.6.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "dd853d0889dbf1fad6095692319333d0291a259e9ba4c5dde5cd4ac753e2f6e8"
 
 [[package]]
 name = "mysql_async"
@@ -3393,7 +3399,7 @@ dependencies = [
  "bytes",
  "dashmap",
  "futures",
- "murmur3",
+ "murmur3 0.5.2",
  "pin-project",
  "rabbitmq-stream-protocol",
  "rand 0.10.3",
