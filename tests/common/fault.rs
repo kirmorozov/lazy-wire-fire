@@ -127,6 +127,18 @@ pub struct ProxyStat {
     /// claims an endpoint was down has to say what the port did about it, and "the mode was set"
     /// is not that answer (the lesson of PR 2's mutation M2, applied to the target class).
     pub refusals: u64,
+    /// Of those refusals, the ones that took down a connection carrying a request the client had
+    /// already sent and the server had not yet answered. Counted where the reset is performed, at
+    /// both sites: the accept loop probes the connect's socket buffer for request bytes before the
+    /// reset (`probe_request`), and the relay counts a connection it hard-closes whose bytes had
+    /// gone upstream with no answer byte back (`pending`). `refusals` counts every connect the dead
+    /// port answered with an RST, request in flight or not, so it is satisfied even by an outage that
+    /// never touched a request — and a reset that lands before the first answer byte is what
+    /// `src/http.rs` calls a stale keep-alive connection: `send_to` retries it on a fresh connection
+    /// and says nothing, so the rule's `last_error` may never name it. A seed that claims "the outage
+    /// reached a request the engine had committed to the wire" gates here rather than on `refusals`
+    /// or on the row (T5).
+    pub resets_in_flight: u64,
     /// Times `flap_refuse` has flipped the port (T5: the storm counts itself, so the seed gates
     /// on flips it can see instead of on its own clock).
     pub flips: u64,
@@ -180,6 +192,10 @@ struct Core {
     /// Connections answered with an RST while the proxy was `refuse`/`cut_all` (see
     /// [`ProxyStat::refusals`]): counted where the reset is performed, like `flap_resets`.
     refusals: AtomicU64,
+    /// Refusals that landed on a connection with a request in flight (see
+    /// [`ProxyStat::resets_in_flight`]): counted where each reset is performed, at the accept loop's
+    /// refusal and at the relay loop's, and nowhere else.
+    resets_in_flight: AtomicU64,
     /// Times `flap_refuse` has flipped the port (see [`ProxyStat::flips`]).
     flips: AtomicU64,
     /// `flap_refuse` is still running: `heal()` clears it, which is how "the test heals
@@ -226,6 +242,7 @@ impl FaultProxy {
             flap_resets: AtomicU64::new(0),
             byte_cuts: AtomicU64::new(0),
             refusals: AtomicU64::new(0),
+            resets_in_flight: AtomicU64::new(0),
             flips: AtomicU64::new(0),
             flipping: AtomicBool::new(false),
             last_cut_at: AtomicU64::new(0),
@@ -269,14 +286,41 @@ impl FaultProxy {
                     // The refusal is a fault event only for `refuse`: `cut_all` is a source-class
                     // cut whose own command line already opens that window.
                     Kind::CutAll | Kind::Refuse => {
-                        if hard_close_counted(cli) {
-                            c.refusals.fetch_add(1, Ordering::Relaxed);
-                        }
-                        if kind == Kind::Refuse {
-                            if let Some(l) = &c.log {
-                                l.add(format!("proxy {} refused a connection", c.label));
+                        // A refusal that swallowed a request is a different event from a refusal
+                        // that only took down an idle connection, and the first is what a target
+                        // seed's "the outage reached the engine's work" claim rests on: request bytes
+                        // were already committed to the wire and their answer never came, which is
+                        // the case `src/http.rs` absorbs as a stale keep-alive connection. A connect
+                        // to a target port is dialled *to send a request*, so those bytes are usually
+                        // in the socket buffer already; `probe_request` looks for them before the
+                        // reset. It relays nothing (a dead port delivers nothing) and the reset drops
+                        // them for the client whether they were read or not, so what the engine
+                        // observes is unchanged. The counter is taken only where the reset was
+                        // performed, like `refusals` and `flap_resets`. Spawned, because the accept
+                        // loop serves one connection at a time and a probe must not hold up the port.
+                        let c = c.clone();
+                        tokio::spawn(async move {
+                            let in_flight = probe_request(&cli).await;
+                            if hard_close_counted(cli) {
+                                c.refusals.fetch_add(1, Ordering::Relaxed);
+                                if in_flight {
+                                    c.resets_in_flight.fetch_add(1, Ordering::Relaxed);
+                                }
                             }
-                        }
+                            if kind == Kind::Refuse {
+                                if let Some(l) = &c.log {
+                                    l.add(format!(
+                                        "proxy {} refused a connection{}",
+                                        c.label,
+                                        if in_flight {
+                                            " with a request in flight"
+                                        } else {
+                                            " (idle)"
+                                        }
+                                    ));
+                                }
+                            }
+                        });
                     }
                     // The flapping dump port: reset this connection and count it; when the last
                     // one of the storm has been reset the mode ends by itself, so the next
@@ -362,6 +406,21 @@ impl FaultProxy {
     /// target seed gives when it claims an endpoint was down.
     pub fn refusals(&self) -> u64 {
         self.core.refusals.load(Ordering::Relaxed)
+    }
+
+    /// Of the refusals, those that landed on a connection with a request the client had sent and
+    /// the server had not answered (see [`ProxyStat::resets_in_flight`]). Where `refusals` says
+    /// the port was dead, this says the outage reached a request.
+    pub fn resets_in_flight(&self) -> u64 {
+        self.core.resets_in_flight.load(Ordering::Relaxed)
+    }
+
+    /// A `flap_refuse` storm is still running its flips (`heal()` clears it). A seed that wants to
+    /// arm the next round has to wait for the previous storm's task to retire: the flag is what
+    /// that task ends on, so arming over a task that has not exited yet lets its exit stop the new
+    /// storm half-way.
+    pub fn flipping(&self) -> bool {
+        self.core.flipping.load(Ordering::Relaxed)
     }
 
     /// Flips performed by `flap_refuse` so far.
@@ -546,6 +605,7 @@ impl FaultProxy {
             byte_cuts: self.core.byte_cuts.load(Ordering::Relaxed),
             bytes_at_cut: self.core.last_cut_at.load(Ordering::Relaxed),
             refusals: self.core.refusals.load(Ordering::Relaxed),
+            resets_in_flight: self.core.resets_in_flight.load(Ordering::Relaxed),
             flips: self.core.flips.load(Ordering::Relaxed),
         }
     }
@@ -594,6 +654,33 @@ fn hard_close_counted(s: TcpStream) -> bool {
     ok
 }
 
+/// How long a refused connect is given to produce its first byte: the way a refusal tells "this
+/// connection was carrying a request" from "this was an idle keep-alive dial". A client dials a
+/// target port *to send a request* and writes it immediately, so the bytes are normally in the
+/// socket buffer by the time `accept` returns; the bound is only for the peer that never writes.
+/// It classifies an event, it does not gate one — a seed that wants the event gates on the count
+/// ([`ProxyStat::resets_in_flight`]) and repeats its fault, so a probe that comes up empty costs a
+/// round, never a false pass.
+const REQUEST_PROBE: Duration = Duration::from_millis(100);
+
+/// Did this connection already carry request bytes when the port was taken down? Read into a
+/// throwaway buffer: a refused port relays nothing, and the reset drops those bytes for the client
+/// whether they were looked at or not, so what the engine observes is unchanged.
+async fn probe_request(cli: &TcpStream) -> bool {
+    let mut buf = [0u8; 64];
+    if let Ok(n) = cli.try_read(&mut buf) {
+        return n > 0;
+    }
+    // Nothing written yet: give the peer its bound to produce a byte, then look once more.
+    if tokio::time::timeout(REQUEST_PROBE, cli.readable())
+        .await
+        .is_err()
+    {
+        return false;
+    }
+    matches!(cli.try_read(&mut buf), Ok(n) if n > 0)
+}
+
 async fn relay(cli: TcpStream, core: Arc<Core>, my_gen: u64) {
     let (mut cli, mut up) = match tokio::time::timeout(
         Duration::from_secs(5),
@@ -627,6 +714,13 @@ async fn relay(cli: TcpStream, core: Arc<Core>, my_gen: u64) {
     // it is held in order and flushed before anything newer.
     let mut held_s2c: Vec<u8> = Vec::new();
     let mut held_c2s: Vec<u8> = Vec::new();
+    // A request the client has committed to the wire that the server has not answered yet: set
+    // when bytes go upstream, cleared by the first byte of the answer coming back. It is what tells
+    // a refusal that killed an idle keep-alive connection (harmless to the caller) from one that
+    // swallowed a request — `src/http.rs` reads the latter as a stale pooled connection and retries
+    // it silently, so a seed cannot see that case in the rule's `last_error` and has to be given the
+    // proxy's own count of it (`ProxyStat::resets_in_flight`).
+    let mut pending = false;
     loop {
         let mode = *core.mode.lock().unwrap();
         if mode.kind == Kind::CutAll
@@ -641,10 +735,42 @@ async fn relay(cli: TcpStream, core: Arc<Core>, my_gen: u64) {
             // to sit behind an event, which is what T6's duplicate rule rests on).
             if mode.kind == Kind::Refuse {
                 core.refusals.fetch_add(1, Ordering::Relaxed);
-                if let Some(l) = &core.log {
+            }
+            // The fault took this connection down. Two claims are counted here and they are not the
+            // same claim. `refusals` is a target seed's evidence that the port was dead, and its
+            // meaning is tied to the mode being `refuse` (T6 and P4 read it), so it stays exactly
+            // where it was. `resets_in_flight` is the claim about the wire: a request the engine had
+            // already committed to this connection is being swallowed by the reset. It does not care
+            // which mode the port is in *now*: a keep-alive relay is parked in `select!` between
+            // requests, so it reaches this check only when the next request arrives, and by then the
+            // flap may have moved the port back to its alive half-window — the reset is still the
+            // dead window's, and it is the case `src/http.rs` absorbs as a stale keep-alive
+            // connection, which is the event a seed cannot gate on in the rule's row.
+            let in_flight = pending;
+            if in_flight {
+                core.resets_in_flight.fetch_add(1, Ordering::Relaxed);
+            }
+            if let Some(l) = &core.log {
+                if mode.kind == Kind::Refuse {
                     l.add(format!(
-                        "proxy {} refused a connection it was already relaying",
-                        core.label
+                        "proxy {} refused a connection it was already relaying{}",
+                        core.label,
+                        if in_flight {
+                            " with a request in flight"
+                        } else {
+                            " (idle)"
+                        }
+                    ));
+                } else if in_flight {
+                    l.add(format!(
+                        "proxy {} reset a connection it was relaying with a request in flight \
+                         (the port is {} again)",
+                        core.label,
+                        if mode.kind == Kind::CutAll {
+                            "cut"
+                        } else {
+                            "alive"
+                        }
                     ));
                 }
             }
@@ -668,6 +794,7 @@ async fn relay(cli: TcpStream, core: Arc<Core>, my_gen: u64) {
                 return;
             }
             held_c2s.clear();
+            pending = true;
         }
         if core.cut_arm.load(Ordering::Relaxed) > my_cut_arm {
             my_cut_arm = core.cut_arm.load(Ordering::Relaxed);
@@ -690,6 +817,8 @@ async fn relay(cli: TcpStream, core: Arc<Core>, my_gen: u64) {
                     if up.write_all(&buf_c2s[..n]).await.is_err() {
                         return;
                     }
+                    // The request is the upstream's now; the answer has not started.
+                    pending = true;
                 }
             },
             r = up.read(&mut buf_s2c) => match r {
@@ -698,6 +827,10 @@ async fn relay(cli: TcpStream, core: Arc<Core>, my_gen: u64) {
                     core.bytes.fetch_add(n as u64, Ordering::Relaxed);
                     core.bytes_s2c.fetch_add(n as u64, Ordering::Relaxed);
                     s2c += n as u64;
+                    // The answer has begun: whatever the client asked for on this connection is
+                    // being served, so a reset from here on is the non-retryable kind the client
+                    // reports, not the one `src/http.rs` absorbs with a fresh connection.
+                    pending = false;
                     if let Some(bound) = mode.cut_after_bytes {
                         if s2c - cut_base >= bound {
                             // One shot: the bound is cleared here, so the re-read of the partial
@@ -2656,11 +2789,24 @@ pub async fn drain(
         }
         if Instant::now() > deadline {
             sp.check();
+            // A drain that times out has to say which of its two claims failed to hold: the row's
+            // position, or the engine's own memory of where it read to. The row alone cannot tell
+            // "the reader never got there" from "it read past and the row was not written", and
+            // those are different bugs in different places. `/status` carries the whole per-rule
+            // view (`position`, `pending_keys`, `firing`, `reset`, `error`, `last_error`, the
+            // action counters), which is what narrowed T5's hold to the rule's position floor.
+            let row = rule_pos(&db.dsn, rule, &mut conn).await;
+            let s = lazy.status().await;
             panic!(
                 "drain timed out after {secs} s (open phases: {:?}, busy={busy}, \
-                 status row of {rule} past checkpoint: {row_ok})\n{}",
+                 status row of {rule} past checkpoint: {row_ok})\n\
+                 rule row: {row:?}, checkpoint: {last_cp:?}\n\
+                 engine's /status view of {rule}: {}\n\
+                 engine's backpressure: {}\n{}",
                 sp.open_phases(),
-                sp.context().await
+                s["rules"][rule],
+                s["backpressure"],
+                sp.context().await,
             );
         }
         tokio::time::sleep(Duration::from_millis(150)).await;
