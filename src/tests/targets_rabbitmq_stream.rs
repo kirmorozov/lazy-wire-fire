@@ -244,6 +244,61 @@ fn super_stream_partition_of_a_routing_key() {
     assert_eq!(partition_of(&[], "any"), None, "no partitions, no answer");
 }
 
+/// The partition hash is RabbitMQ's own, not just "a murmur3 that spreads": the values are
+/// taken verbatim from the stream clients' test suite, so a dependency bump that changed the
+/// hash — keys silently moving to other partitions across an upgrade, which the spread-and-
+/// determinism test above cannot see — fails here instead of in production.
+///
+/// Sources (RabbitMQ's stream Java client, whose `HashUtils.Murmur3` is the shared
+/// reference — a port of Apache Commons Codec 1.15 `MurmurHash3.hash32x86` over the UTF-8
+/// bytes with seed 104729, `DEFAULT_SEED`; the Rust client's `superstream.rs` hashes the
+/// same way, and both place with the unsigned hash modulo the broker's ordered partitions):
+/// - the raw hashes: `HashUtilsTest.murmur3WithDefaultSeed`
+///   (<https://github.com/rabbitmq/rabbitmq-stream-java-client>,
+///   src/test/java/com/rabbitmq/stream/impl/HashUtilsTest.java), the unsigned 32-bit values;
+/// - the key to partition mapping:
+///   `HashRoutingStrategyTest.routeShouldComputeAppropriatePartitions` (same repo,
+///   src/test/java/com/rabbitmq/stream/impl/HashRoutingStrategyTest.java), where Java's
+///   `Integer.remainderUnsigned(hash, size)` is this module's `u32 % len`.
+#[test]
+fn partition_hash_matches_the_rabbitmq_stream_client_vectors() {
+    for (key, hash) in [
+        ("hello", 1_321_743_225u32),
+        ("brave", 3_825_276_426),
+        ("new", 2_970_740_106),
+        ("world", 2_453_398_188),
+    ] {
+        let h = murmur3::murmur3_32(&mut std::io::Cursor::new(key), SUPER_STREAM_SEED)
+            .expect("hashing a &str cannot fail");
+        assert_eq!(
+            h, hash,
+            "murmur3_32(`{key}`, seed {SUPER_STREAM_SEED}) must be RabbitMQ's"
+        );
+    }
+    let parts: Vec<String> = ["invoices-01", "invoices-02", "invoices-03"]
+        .map(str::to_string)
+        .to_vec();
+    for (key, want) in [
+        ("hello1", "invoices-02"),
+        ("hello2", "invoices-01"),
+        ("hello3", "invoices-02"),
+        ("hello4", "invoices-03"),
+        ("hello5", "invoices-01"),
+        ("hello6", "invoices-03"),
+        ("hello7", "invoices-01"),
+        ("hello8", "invoices-02"),
+        ("hello9", "invoices-01"),
+        ("hello10", "invoices-03"),
+    ] {
+        let i = partition_of(&parts, key).expect("a partition");
+        assert_eq!(
+            parts[i].as_str(),
+            want,
+            "`{key}` must land where the clients land it"
+        );
+    }
+}
+
 #[test]
 fn publish_error_codes() {
     // The one code that speaks about this record alone refuses it; its neighbours of the
