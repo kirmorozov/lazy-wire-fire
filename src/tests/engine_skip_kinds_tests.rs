@@ -8,10 +8,11 @@
 //! must. An undecodable image of an unwatched kind is skipped without error; the watched
 //! kind's decode error still propagates, exactly as the `?` in the rows arm did.
 
+use super::test_images::TestImages;
 use super::*;
 use crate::alloc_measure;
 use crate::model::{On, RawRule};
-use crate::rows::{ColKind, TestImages};
+use crate::rows::ColKind;
 use crate::rule::Trigger;
 use mysql_async::binlog::value::BinlogValue;
 use mysql_async::Value as My;

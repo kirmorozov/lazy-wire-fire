@@ -8,9 +8,10 @@
 //! [`Layout::key_is_hex`] is the single predicate, asked once per column by all of them; the
 //! e2e `binary_columns_render_hex_in_documents` holds the same line against a real server.
 
+use super::test_images::TestImages;
 use super::*;
 use crate::model::{On, RawRule, TriggerDef};
-use crate::rows::{col_kind, Charset, TestImages};
+use crate::rows::{col_kind, Charset};
 use mysql_async::binlog::row::BinlogRow;
 use mysql_async::binlog::value::BinlogValue;
 use mysql_async::Value as My;

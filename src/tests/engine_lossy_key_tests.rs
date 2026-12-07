@@ -12,9 +12,10 @@
 //! server's latin2 bytes to a mock that sees no request at all; these pin which rows the guard
 //! drops and which it leaves alone, per key form, without a server.
 
+use super::test_images::TestImages;
 use super::*;
 use crate::model::{On, RawRule, TriggerDef};
-use crate::rows::{col_kind, Charset, TestImages};
+use crate::rows::{col_kind, Charset};
 use mysql_async::binlog::row::BinlogRow;
 use mysql_async::binlog::value::BinlogValue;
 use mysql_async::Value as My;

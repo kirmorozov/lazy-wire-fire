@@ -17,9 +17,10 @@
 //! The e2e suite holds the server side of this (`virtual_generated_column_between_real_columns` and
 //! its two companions); these pin the row path's three answers per key form without a server.
 
+use super::test_images::TestImages;
 use super::*;
 use crate::model::{On, RawRule, TriggerDef};
-use crate::rows::{col_kind, Charset, GenCols, TestImages};
+use crate::rows::{col_kind, Charset, GenCols};
 use mysql_async::binlog::row::BinlogRow;
 use mysql_async::binlog::value::BinlogValue;
 use mysql_async::consts::ColumnType;

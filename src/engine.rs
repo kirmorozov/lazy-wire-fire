@@ -7178,6 +7178,13 @@ async fn flush_job(
     }
 }
 
+/// The rows event a test hands `on_rows`: the test implementation of the [`EventImages`]
+/// seam, shared by the tests that drive the row path (the copies build no `ImageColumns`,
+/// so a test says what an image holds itself).
+#[cfg(test)]
+#[path = "tests/test_images.rs"]
+mod test_images;
+
 #[cfg(test)]
 #[path = "tests/engine.rs"]
 mod tests;

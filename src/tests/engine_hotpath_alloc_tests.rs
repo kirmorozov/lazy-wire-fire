@@ -3,10 +3,11 @@
 //! paid for its first row (the hot-path audit's findings 3, 6 and 7). What a row still pays is
 //! one column value per watched column, which is finding 2 (`Layout::value`, another PR).
 
+use super::test_images::TestImages;
 use super::*;
 use crate::alloc_measure;
 use crate::model::{On, RawRule};
-use crate::rows::{col_kind, Charset, ColKind, GenCols, TestImages};
+use crate::rows::{col_kind, Charset, ColKind, GenCols};
 use crate::rule::Trigger;
 use mysql_async::binlog::value::BinlogValue;
 use mysql_async::Value as My;
