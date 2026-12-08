@@ -1458,6 +1458,79 @@ impl Consumed {
     }
 }
 
+/// How many distinct catalog-error kinds are named for one table before the latch stops naming
+/// new ones (mirrors lazyview #517's `MAX_CATALOG_WARN_KINDS`). One catalog outage is a handful
+/// of messages per table — a broken connection, a revoked right, a control statement that
+/// stalled — so the cap is never reached in practice; it only bounds the latch against a source
+/// that would otherwise mint a fresh message at every `TABLE_MAP`. Past it the event is still
+/// re-read exactly the same way (that decision is the loop's, see [`on_item_failure`], and this
+/// latch gates nothing but the line); only new messages go unnamed — the one that mattered is
+/// already on the log.
+const MAX_CATALOG_WARN_KINDS: usize = 16;
+
+/// The catalog-lookup-failure WARN latch (mirrors lazyview #517's `CatalogFailures`). When the
+/// catalog fails to answer at the [`Engine::on_table_map`] boundary — the control connection
+/// died, a right was revoked, a statement stalled ([`ControlStalled`]) — the error goes to the
+/// stream loop, [`on_item_failure`] classes it `Retry`, and the round ends there: the reader is
+/// dialed again at the boundary and this same `TABLE_MAP` is asked again, until the fault heals
+/// or the [`ITEM_FAILURE_ATTEMPTS`] attempts are spent. The loop's own WARN of the error names
+/// the error and the position but not which table was being asked. This latch is what lets the
+/// reason reach the operator once per (table, error kind) instead of once per re-read, while the
+/// re-reads pay nothing for it: a named (table, kind) answers on two hash probes, and the key is
+/// cloned only where the line is actually written. A table's latch is dropped when the catalog
+/// answers it again (see [`Engine::on_table_map`]), so a later outage of the same kind is a
+/// fresh line, not silence. It gates nothing but the line — the re-read and the exit are the
+/// loop's — and a table the catalog will not answer stays unrouted meanwhile, its rows unmarked.
+#[derive(Default)]
+struct CatalogFailures {
+    /// Normalized `(schema, table)` — the key space [`Engine::mismatched`] uses — to the error
+    /// kinds already named for it.
+    warned: HashMap<(String, String), HashSet<String>>,
+}
+
+impl CatalogFailures {
+    /// Writes the WARN naming `key` and the error `kind` the first time this (table, kind) is
+    /// seen and answers whether a line was written. A kind already named for the table answers
+    /// `false` and writes nothing — the round re-reads the failed event whether or not this line
+    /// was ever written (the re-read is the loop's own, see [`OnFail::Reread`]), and this decides
+    /// only the logging. Past the per-table cap, new kinds are likewise silent.
+    fn report(&mut self, key: &(String, String), kind: &str) -> bool {
+        // The silent path is taken before anything is cloned: a (table, kind) already named —
+        // or a table whose cap is full — costs two hash probes and no allocation of the latch's
+        // own, which is the only path a continuing outage reaches round after round.
+        if self
+            .warned
+            .get(key)
+            .is_some_and(|kinds| kinds.contains(kind) || kinds.len() >= MAX_CATALOG_WARN_KINDS)
+        {
+            return false;
+        }
+        // Beyond the guard the line is new (the table, or this table's this kind, has not been
+        // seen) — the key clone and the kind's String belong to a line the operator is about to
+        // read, on a path that has just paid a failed database round trip.
+        let kinds = self.warned.entry(key.clone()).or_default();
+        if kinds.len() >= MAX_CATALOG_WARN_KINDS || !kinds.insert(kind.to_string()) {
+            return false;
+        }
+        warn!(
+            "catalog lookup for `{}`.`{}` failed: {kind}: the table cannot route until the \
+             catalog answers, so its transaction is read again from the boundary",
+            key.0, key.1
+        );
+        true
+    }
+
+    /// The catalog answered `key` — its layout came back, even where the column-count check
+    /// later refused it, which is still an answer: the table is reachable again. Drop its latch,
+    /// so a later failure of the very same kind is named again rather than silenced by the last
+    /// outage. Free while no table is latched: one `is_empty`, no hashing, no borrow of the map.
+    fn answered(&mut self, key: &(String, String)) {
+        if !self.warned.is_empty() {
+            self.warned.remove(key);
+        }
+    }
+}
+
 pub struct Engine {
     cfg: Config,
     lock: String,
@@ -1552,6 +1625,12 @@ pub struct Engine {
     target_backoff: HashMap<String, Backoff>,
     /// Tables whose binlog layout does not match (reported once).
     mismatched: HashSet<(String, String)>,
+    /// The catalog-lookup failures already named per table, so a table whose `TABLE_MAP` read
+    /// keeps failing costs one WARN per (table, error kind) across the re-reads of the outage,
+    /// not one per re-read (see [`CatalogFailures`] and the `Err` arm of
+    /// [`Engine::on_table_map`]). Empty, and on the answering path one `is_empty` check, outside
+    /// a catalog outage.
+    catalog_failures: CatalogFailures,
     column_warnings: HashSet<(String, u64, String)>,
     /// Triggers already reported as reading a row image the server left short (see
     /// [`Engine::on_rows`]), warned about once.
@@ -2218,6 +2297,7 @@ pub async fn run(
         runs: 0,
         target_backoff: HashMap::new(),
         mismatched: HashSet::new(),
+        catalog_failures: CatalogFailures::default(),
         column_warnings: HashSet::new(),
         short_refusals: HashSet::new(),
         binary_refusals: HashSet::new(),
@@ -4225,6 +4305,10 @@ impl Engine {
         {
             Ok(layout) => {
                 self.mismatched.remove(&nkey);
+                // The catalog answered the layout: the table is reachable again, so a later
+                // failure of this table is a fresh question (see [`CatalogFailures::answered`]).
+                // Free while nothing is latched.
+                self.catalog_failures.answered(&nkey);
                 let triggers: Vec<(String, Arc<Rule>, usize)> = list
                     .iter()
                     .filter_map(|(n, i)| self.rules.get(n).map(|s| (n.clone(), s.rule.clone(), *i)))
@@ -4295,6 +4379,10 @@ impl Engine {
             }
             Err(e) if e.downcast_ref::<LayoutMismatch>().is_some() => {
                 self.forget_columns(&key.0, &key.1);
+                // The catalog answered — the read came back, and it is the column-count
+                // comparison that refused it — so this is an answer for the latch too; the
+                // mismatch itself keeps its own once-per-mismatch latch below.
+                self.catalog_failures.answered(&nkey);
                 // Once per mismatch, not for every transaction read before the DDL.
                 if self.mismatched.insert(nkey) {
                     warn!("{e:#}");
@@ -4305,7 +4393,17 @@ impl Engine {
                 self.table_ids.insert(table_id, Route::Ignore);
                 Ok(())
             }
-            Err(e) => Err(e),
+            Err(e) => {
+                // The catalog itself failed to answer (a broken control connection, a revoked
+                // right, a statement that stalled). Name the table and the error once per
+                // (table, kind) — the loop's own WARN of this error names the error and the
+                // position, not the table — and hand the error on: the Retry/GiveUp decision is
+                // [`on_item_failure`]'s, this latch gates nothing but the line, and the round
+                // ends on the error either way (see [`OnFail::Reread`]), so the rows of this
+                // transaction are read again rather than passed unmarked.
+                self.catalog_failures.report(&nkey, &format!("{e:#}"));
+                Err(e)
+            }
         }
     }
 
