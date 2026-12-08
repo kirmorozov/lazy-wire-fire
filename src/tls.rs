@@ -115,7 +115,17 @@ impl TlsSpec {
 }
 
 fn provider() -> Arc<CryptoProvider> {
-    Arc::new(rustls::crypto::ring::default_provider())
+    // `ring::default_provider` was deprecated in rustls 0.23.48 with the single note "no support
+    // for post-quantum algorithms", and there is no non-deprecated way to build THIS provider:
+    // its ring `WebPkiSupportedAlgorithms` table and its SecureRandom/KeyProvider impls are
+    // private, and rustls itself silences the lint at every ring call site. lazywf keeps ring
+    // deliberately — one provider, and the process default (`gcp::install_crypto_provider`;
+    // `tests/tls.rs` asserts it). aws-lc-rs is allowed in this tree (it compiles with rustls'
+    // default features) but stays unused. Post-quantum key exchange (X25519MLKEM768) would need
+    // aws-lc-rs or an ML-KEM-capable ring: an owner decision, tracked in lazyview #630.
+    #[allow(deprecated)]
+    let provider = rustls::crypto::ring::default_provider();
+    Arc::new(provider)
 }
 
 fn roots(ca: &[String]) -> Result<RootCertStore> {
