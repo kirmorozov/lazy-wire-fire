@@ -20,7 +20,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::task::JoinHandle;
 
-use super::{test_server_id, Db, Mock};
+use super::{quit, test_server_id, Db, Mock};
 
 /// The monotonic, in-memory record of every fault the harness injected: proxy commands, mock
 /// fault-mode firings and child kills, each with the instant it happened. P4's duplicate
@@ -992,7 +992,7 @@ fn crash_signal(sig: i32) -> bool {
 /// Host load and the cgroup's memory counters, as one line. Read at spawn and again on the
 /// failure path, so the report shows the move rather than asking the next reader to guess
 /// whether it was memory (the finding's second ask).
-fn host_pressure() -> String {
+pub(crate) fn host_pressure() -> String {
     let load = std::fs::read_to_string("/proc/loadavg")
         .map(|s| s.split_whitespace().take(3).collect::<Vec<_>>().join(" "))
         .unwrap_or_else(|e| format!("loadavg unreadable: {e}"));
@@ -1008,6 +1008,110 @@ fn host_pressure() -> String {
         })
         .unwrap_or_default();
     format!("load {load} on {cores} cores, MemAvailable {mem}")
+}
+
+/// The host's own IO pressure (`/proc/pressure/io`), collapsed to one line: what a boot the box
+/// took should be reported with, so the line says whether the box or the code was at fault.
+pub(crate) fn psi_io() -> String {
+    std::fs::read_to_string("/proc/pressure/io")
+        .map(|s| s.split_whitespace().collect::<Vec<_>>().join(" "))
+        .unwrap_or_else(|e| format!("unreadable: {e}"))
+}
+
+/// The name of the control statement in a `ControlStalled` fatal — the text the shipped binary
+/// writes (`control statement \`CREATE TABLE if-needed\` did not answer within 10s`, from
+/// `CONTROL_STATEMENT_TIMEOUT` in `src/engine.rs`) — or `None` when the text says nothing of the
+/// kind. Callers feed it only text that already stands for a fatal exit: the child's `fatal:` line,
+/// or the in-process engine's own returned error. A name that is not a plausible statement name
+/// (nothing between the backticks, or a runaway one) is no match either: a harness that restarts
+/// on a loose match stops reporting real boot failures.
+///
+/// #228 made a startup statement that does not answer within the bound a failed start ON PURPOSE
+/// — "a control connection that hangs after connecting must leave a failed start (the supervisor
+/// restarts)". This is the harness being that supervisor (FLAKE-24): the boot that timed out on a
+/// stalled box is retried, and any other boot failure is still the test's own failure.
+pub(crate) fn control_stalled_statement(text: &str) -> Option<String> {
+    const MARK: &str = "control statement `";
+    let at = text.find(MARK)?;
+    if !text[at..].contains("did not answer within") {
+        return None;
+    }
+    let name = text[at + MARK.len()..].split('`').next()?;
+    (!name.is_empty() && name.len() <= 64).then(|| name.to_string())
+}
+
+/// The wall-clock bound the shipped binary puts on one control statement, the boot's included
+/// (`CONTROL_STATEMENT_TIMEOUT` in `src/engine.rs`, `pub(crate)` there, so the harness names the
+/// number instead of importing it — and the seeds that drive a stalled boot assert against it,
+/// which is what notices if the two ever drift).
+pub(crate) const CONTROL_BOUND: Duration = Duration::from_secs(10);
+
+/// How many extra boots the start helpers will give a child that died at boot on a
+/// [`control_stalled_statement`] fatal before the test fails as it always did: the supervisor's
+/// restarts, not an endless retry loop, and not a third stall on the same box.
+pub(crate) const BOOT_CONTROL_RESTARTS: usize = 2;
+
+/// Closes the sessions another boot of the engine left in `dsn`'s schema and returns the ids it
+/// killed, so a restart made by the start helpers can meet the fault again instead of waiting on
+/// its predecessor. The restart branch of [`Lazy::ready`] and of `Instance::ready_inner` call it;
+/// the `h5` chaos seed and its in-process twin in `e2e` are what drove it here.
+///
+/// Why a restart needs it: a boot that dies with a statement in flight leaves that statement where
+/// the server put it. Its session keeps its place in the metadata-lock queue *and* the instance
+/// `GET_LOCK` it took earlier in the same session — measured here: the next child stood by for that
+/// lock for 143 s (`tmp/out/chaos/h5_boot_stall_twice.6.log`) while the child that held it had been
+/// gone the whole time. Neither MySQL nor MariaDB notices a closed socket while a session sits
+/// queued for a lock, so "the OS closed it" does not happen on its own; the harness closes it the
+/// way the OS would, which is what a restart relies on.
+///
+/// `queued_only`, which the start helpers use, limits the sweep to sessions the server itself
+/// reports as a query that has been waiting at least a second: the ones stuck on a lock. The child
+/// that is *about* to boot is not one of them yet, and killing a live engine's queued session would
+/// replace the timeout under test with an interrupt that is not the same fault. A seed that is done
+/// with its engines uses [`kill_schema_sessions`] instead, because a session that got its lock and
+/// finished its statement afterwards is idle, not queued, and its `GET_LOCK` would outlive the run.
+///
+/// Best effort like the rest of the harness's bookkeeping: a server that will not answer this query
+/// leaves the restart to its own deadline rather than making the test fail here.
+pub(crate) async fn kill_queued_sessions(dsn: &str) -> Vec<u64> {
+    kill_sessions(dsn, true).await
+}
+
+/// Every session of `dsn`'s schema but this connection: for a seed that has stopped its last
+/// engine and does not want a corpse's instance lock to be the next run's mystery stall.
+pub(crate) async fn kill_schema_sessions(dsn: &str) -> Vec<u64> {
+    kill_sessions(dsn, false).await
+}
+
+async fn kill_sessions(dsn: &str, queued_only: bool) -> Vec<u64> {
+    let Ok(opts) = mysql_async::Opts::from_url(dsn) else {
+        return Vec::new();
+    };
+    let bound = tokio::time::timeout(Duration::from_secs(10), mysql_async::Conn::new(opts));
+    let Ok(Ok(mut c)) = bound.await else {
+        return Vec::new();
+    };
+    // `COMMAND` is what the server calls the state of a session: a statement the engine sent as a
+    // prepared statement shows as `Execute`, not `Query`, and a boot stalled on a lock was observed
+    // sitting there as `Execute` + `Waiting for table metadata lock` (`tmp/out/lwf-worker-t5-p2/
+    // proc-diag-mysql84.log`), so matching only `Query` would sweep nothing while a corpse held the
+    // instance lock. `Sleep` stays out of the queued sweep: that is the shape of the session holding
+    // the `LOCK TABLES` the fault is made of.
+    let stuck = "COMMAND IN ('Query', 'Execute') AND TIME >= 1 \
+                 AND (STATE LIKE '%metadata lock%' OR INFO LIKE '%lazy_wire_fire_status%')";
+    let any = "COMMAND <> 'Sleep' OR TIME >= 1";
+    let sql = format!(
+        "SELECT ID FROM information_schema.PROCESSLIST \
+         WHERE DB = DATABASE() AND ID <> CONNECTION_ID() AND ({})",
+        if queued_only { stuck } else { any }
+    );
+    let queued: Vec<(u64,)> = c.query(sql.as_str()).await.unwrap_or_default();
+    let ids: Vec<u64> = queued.into_iter().map(|(id,)| id).collect();
+    for id in &ids {
+        let _ = c.query_drop(format!("KILL {id}")).await;
+    }
+    quit(c).await;
+    ids
 }
 
 /// The cgroup's own out-of-memory counters (v2 `memory.events`, then the v1 file), raw: the
@@ -1232,14 +1336,17 @@ impl Lazy {
 
     /// GET /readyz == 200. The deadline is generous: 60 s at the first start, >= 30 s after a
     /// kill (lock release rides on MySQL noticing the dead GET_LOCK client). A child that lost
-    /// its health port to a race re-probes once on a fresh port with a fresh child.
+    /// its health port to a race re-probes once on a fresh port with a fresh child, and a child
+    /// that exited at boot on the engine's control-statement fatal gets [`BOOT_CONTROL_RESTARTS`]
+    /// restarts — the supervisor's own answer to that fault (see [`control_stalled_statement`]).
     ///
     /// `false`: the environment took the child before it was ever ready (the same classifier
     /// `term` uses, so an OOM kill is not read as a product failure) — the seed returns. Every
     /// other way it fails to start is a panic.
     pub async fn ready(&mut self, secs: u64) -> bool {
-        let deadline = Instant::now() + Duration::from_secs(secs);
+        let mut deadline = Instant::now() + Duration::from_secs(secs);
         let mut respawned = false;
+        let mut control_restarts = 0usize;
         loop {
             if let Ok((200, _)) = http_get(self.health, "/readyz").await {
                 return true;
@@ -1264,6 +1371,69 @@ impl Lazy {
                     respawned = true;
                     self.spawn();
                     continue;
+                }
+                // The boot the box took (FLAKE-24). #228 made a startup control statement that
+                // does not answer within `CONTROL_STATEMENT_TIMEOUT` a failed start ON PURPOSE:
+                // a control connection that hangs after connecting is the fault the supervisor
+                // exists to answer by restarting the child. On an IO-stalled box a boot-time DDL
+                // can sit past that bound with nothing wrong in the engine — observed here as
+                // `c1_target_down_while_source_flaps`'s child exiting 1 on `fatal: control
+                // statement `CREATE TABLE if-needed` did not answer within 10s`, a seed that
+                // passes on a quiet box. So the harness plays the supervisor here: restart the
+                // child, name the attempt, the statement and the host's own pressure, and give
+                // the new child its own start deadline (the one that expires now was sized for
+                // one boot). A third stall, or any other way the child fails to start, is judged
+                // below exactly as it always was. It has to come before `judge_stop`, which
+                // turns any non-zero exit into a panic.
+                if control_restarts < BOOT_CONTROL_RESTARTS
+                    && st.code() == Some(1)
+                    && !self.harness_killed.load(Ordering::Relaxed)
+                {
+                    let fatal = self.log_lines_matching("fatal:").pop().unwrap_or_default();
+                    if let Some(stmt) = control_stalled_statement(&fatal) {
+                        control_restarts += 1;
+                        // The dead boot's sessions go before the new child is spawned: a statement
+                        // the server is still queueing holds the instance `GET_LOCK` with it, and
+                        // the next child would spend its start standing by for the lock of a process
+                        // that is already gone instead of meeting the fault again.
+                        let dsn = self
+                            .vars
+                            .iter()
+                            .find(|(k, _)| k == "LAZYWF_DSN")
+                            .map(|(_, v)| v.clone())
+                            .unwrap_or_default();
+                        let closed = kill_queued_sessions(&dsn).await;
+                        let left = if closed.is_empty() {
+                            "nothing of its own left queued".to_string()
+                        } else {
+                            format!(
+                                "closed {} session(s) it left queued: {:?}",
+                                closed.len(),
+                                closed
+                            )
+                        };
+                        let line = format!(
+                            "child {} died at boot before ready: control statement `{stmt}` did \
+                             not answer within {CONTROL_BOUND:?} — restart {} of {}, the \
+                             supervisor's answer to this fatal (#228), {left}. PSI io: {}; host \
+                             at spawn: {}",
+                            self.name,
+                            control_restarts,
+                            BOOT_CONTROL_RESTARTS,
+                            psi_io(),
+                            self.pressure_at_spawn,
+                        );
+                        // In the fault log as well as on the console: the seed that armed the
+                        // stall, and the run report, then carry the restarts as evidence instead
+                        // of only as a green line.
+                        if let Some(l) = &self.log {
+                            l.add(line.clone());
+                        }
+                        eprintln!("lazy> WARN: {line}");
+                        deadline = Instant::now() + Duration::from_secs(secs.max(30));
+                        self.spawn();
+                        continue;
+                    }
                 }
                 // Same classifier as `term`: the child that vanished before it was ever ready
                 // can have been taken by the kernel too, and that is an environment fact, not a

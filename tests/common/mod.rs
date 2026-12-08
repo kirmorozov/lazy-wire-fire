@@ -429,6 +429,92 @@ impl tracing::field::Visit for Collect<'_> {
     }
 }
 
+/// FLAKE-24's one answer to a boot the box took, for the start paths whose engine is a task of this
+/// process: [`Instance::ready_inner`], [`run_until_start_fails`], and the hand-driven `Direct` of
+/// `tests/e2e.rs`. `true` means *that answer was the host talking, not the engine's own fault — ask
+/// it again*, and the asking is already on the record (the `WARN` a seed counts) and the server
+/// cleaned: [`fault::kill_queued_sessions`], without which the next attempt stands behind the
+/// metadata-lock queue and the instance `GET_LOCK` of an engine that no longer exists.
+///
+/// Two things keep this from becoming a retry that hides a boot that never comes back. Only a death
+/// *before ready* qualifies: a `Direct` engine the seed is watching die after it got ready is the
+/// seed's own subject and is reported exactly as it is. And only the engine's own
+/// [`fault::control_stalled_statement`] fatal, [`fault::BOOT_CONTROL_RESTARTS`] times — after that
+/// the answer comes back as written, which is what the seed asserts on.
+///
+/// The child path (`fault::Lazy::ready`) makes the same decision and cannot share this function,
+/// because its engine is a process it has to respawn; the two share the matcher, the bound and the
+/// budget.
+pub(crate) async fn boot_again(
+    asked: usize,
+    before_ready: bool,
+    cfg: &Config,
+    answer: &str,
+) -> bool {
+    if !before_ready || asked >= fault::BOOT_CONTROL_RESTARTS {
+        return false;
+    }
+    let Some(stmt) = fault::control_stalled_statement(answer) else {
+        return false;
+    };
+    let closed = fault::kill_queued_sessions(&cfg.dsn).await;
+    let swept = if closed.is_empty() {
+        "nothing of its own left queued".to_string()
+    } else {
+        format!(
+            "closed {} session(s) it left queued: {:?}",
+            closed.len(),
+            closed
+        )
+    };
+    // A `WARN` through the harness's own subscriber rather than `eprintln!`: the lines at WARN and
+    // above are captured (`common::warnings`), so a seed can require the restart it armed — and
+    // whoever reads the test output sees the statement, the bound, the attempt and the box's
+    // pressure.
+    tracing::warn!(
+        "the engine died at boot before ready (instance {}): control statement `{stmt}` did not \
+         answer within {:?} — restart {} of {}, the supervisor's answer to this fatal (#228), \
+         {swept}. PSI io: {}; host: {}",
+        cfg.instance,
+        fault::CONTROL_BOUND,
+        asked + 1,
+        fault::BOOT_CONTROL_RESTARTS,
+        fault::psi_io(),
+        fault::host_pressure(),
+    );
+    true
+}
+
+/// The engine's own answer, as text, for a seed whose subject is the *start failing*: a bad account,
+/// a setting the engine refuses, a table that is not there. With FLAKE-24's answer to a boot the box
+/// took, because a seed that awaits `engine::run` itself never passes through [`Instance::ready`] and
+/// the policy would otherwise stop at the helper.
+///
+/// This is what `query_account_that_cannot_connect_stops_the_start` needs: on a box with IO pressure
+/// it failed on `control statement \`CREATE TABLE if-needed\` did not answer within 10s` where it
+/// wanted the account's own refusal (`tmp/out/lwf-worker-t5-p2/e2e-mysql84-f24.log`) — the box's
+/// answer, reported as the seed's verdict. Asking again is what the supervisor does; any other
+/// answer, and a third such one, comes back exactly as the engine gave it.
+pub(crate) async fn run_until_start_fails(cfg: Config) -> String {
+    logs();
+    let mut asked = 0usize;
+    loop {
+        let (_tx, rx) = watch::channel(false);
+        let health = Arc::new(Health::new(cfg.health_token.clone()));
+        let answer =
+            match lazy_wire_fire::engine::run(cfg.clone(), health.clone(), None, rx).await {
+                Ok(()) => "the engine came up and ran to completion, it did not fail the start"
+                    .to_string(),
+                Err(e) => format!("{e:#}"),
+            };
+        if boot_again(asked, !health.is_ready(), &cfg, &answer).await {
+            asked += 1;
+            continue;
+        }
+        return answer;
+    }
+}
+
 impl Instance {
     pub fn start(cfg: Config) -> Instance {
         Instance::with(cfg, None)
@@ -474,24 +560,55 @@ impl Instance {
     }
 
     async fn ready_inner(cfg: Config, metrics: Option<Arc<Metrics>>) -> Instance {
-        let i = Instance::with(cfg, metrics);
-        let allowed = deadline(Duration::from_secs(20));
-        let until = Instant::now() + allowed;
-        while !i.health.is_ready() {
-            if i.task.is_finished() {
-                let r = i.done.lock().unwrap().take();
-                panic!("the engine did not get ready: {r:?}");
+        let mut restarts = 0usize;
+        loop {
+            let i = Instance::with(cfg.clone(), metrics.clone());
+            // The first attempt keeps the budget every start has always had. A restarted one gets
+            // a generous one, for the same reason `fault::Lazy::ready` re-arms its deadline on a
+            // respawn: before the new engine can answer anything it may have to wait out the
+            // instance lock of the attempt whose statement is still in flight on the server, and
+            // the takeover is the product's own schedule, measured in tens of seconds. A start
+            // helper that cut that short would report a boot that was on its way as a failed one.
+            let budget = if restarts == 0 {
+                Duration::from_secs(20)
+            } else {
+                Duration::from_secs(120)
+            };
+            let allowed = deadline(budget);
+            let until = Instant::now() + allowed;
+            let failed = loop {
+                if i.health.is_ready() {
+                    return i;
+                }
+                if i.task.is_finished() {
+                    break i.done.lock().unwrap().take();
+                }
+                if Instant::now() > until {
+                    panic!(
+                        "the engine did not get ready in {allowed:?} (it is still running; an \
+                         idle box allows {budget:?})"
+                    );
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            };
+            // The boot the box took (FLAKE-24), the in-process twin of `fault::Lazy::ready`'s
+            // restart. #228 made a startup control statement that does not answer within
+            // `CONTROL_STATEMENT_TIMEOUT` a failed start ON PURPOSE, because a hung control
+            // connection is the fault the supervisor answers by restarting the child; here the
+            // child is this task, so this start helper is the supervisor. Observed on the shared
+            // host in the query-account seeds: `run()` returned the `CREATE TABLE if-needed`
+            // stall, and the seed died for the box's IO instead of its own subject. The engine is
+            // built from the same configuration as a fresh process would be, so a restart is the
+            // same question twice — and [`boot_again`] is the one place that decides it is. Any
+            // other reason it did not get ready, and a third stall, panics with the engine's own
+            // answer, exactly as before.
+            if boot_again(restarts, true, &cfg, &format!("{failed:?}")).await {
+                restarts += 1;
+                drop(i);
+                continue;
             }
-            if Instant::now() > until {
-                panic!(
-                    "the engine did not get ready in {allowed:?} (it is still running; an idle \
-                     box allows {:?})",
-                    Duration::from_secs(20)
-                );
-            }
-            tokio::time::sleep(Duration::from_millis(20)).await;
+            panic!("the engine did not get ready: {failed:?}");
         }
-        i
     }
 
     /// Waits until no rule has keys pending or an action in flight (twice in a row, a status

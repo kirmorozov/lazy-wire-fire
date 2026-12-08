@@ -28,7 +28,11 @@
 //! that owed the keys stands finished — and requires the refusal. `h4` forges the other side as
 //! well: the same row while the reset says `running:`, which the sampler must accept *out loud*
 //! (a line in `Sampler::reset_exemptions`, not silence). An
-//! invariant nobody has seen fail is not an invariant. The pair
+//! invariant nobody has seen fail is not an invariant. Neither is a rule about the harness's own
+//! child: `h5` holds the tool's status table behind a second session's metadata lock so that a
+//! child's startup control statement sits past the shipped per-statement bound, and requires the
+//! start helper to restart that child twice, as the supervisor would (#228), and to fail the seed
+//! on a third stall. The pair
 //! `a_stop_inside_a_transaction_saves_the_settled_pair` and
 //! `the_saved_pair_never_attests_past_its_position` is the shutdown class, and it belongs here for the
 //! same reason: its verdict depends on WHERE the shutdown landed, so the stop is asked for only once
@@ -48,7 +52,7 @@ use std::time::{Duration, Instant};
 
 use common::fault::{
     drain, environment_aborts, sweep_ran, sweep_xa_once, xa_recover_lwf, FaultLog, FaultProxy,
-    Lazy, Sampler, Stop, XaGuard, XaPin,
+    Lazy, Sampler, Stop, XaGuard, XaPin, CONTROL_BOUND,
 };
 use common::*;
 use mysql_async::prelude::*;
@@ -3960,6 +3964,175 @@ async fn h3_environment_kill_is_not_a_product_failure() {
         "h3: foreign SIGKILL -> EnvironmentKilled, harness SIGKILL -> HarnessSignalled, SIGSEGV \
          -> panic naming the signal ({} abort recorded for this seed)",
         aborts_for("h3_environment_kill")
+    );
+}
+
+// -------------------------------------------------------------------- h5 harness self-test
+
+/// How many boots the harness has recorded restarting because the box took them — the line
+/// `fault::Lazy::ready` writes beside each restart. The seed counts its own fault out of the
+/// harness's record rather than out of the clock, because what it is waiting for is the harness's
+/// decision, not a duration.
+fn boot_restarts(log: &FaultLog) -> usize {
+    log.tail(200)
+        .iter()
+        .filter(|l| l.contains("died at boot before ready"))
+        .count()
+}
+
+/// h5, the harness self-test for the answer the suite gives a boot the box took. #228 made a
+/// startup control statement that does not answer within [`CONTROL_BOUND`] a failed start ON
+/// PURPOSE — "a control connection that hangs after connecting must leave a failed start (the
+/// supervisor restarts)" — and on an IO-stalled box that fatal is the *box* talking, not the
+/// engine: it is how `c1_target_down_while_source_flaps` died on the shared host (`fatal: control
+/// statement \`CREATE TABLE if-needed\` did not answer within 10s`, exit 1, before ready) and how
+/// three of the query-account e2e seeds died for lwf-worker-rustls. The start helpers answer it
+/// the way the supervisor does: restart the child, twice, naming the attempt, the statement and
+/// the host's own pressure (`fault::BOOT_CONTROL_RESTARTS`).
+///
+/// The seed is about the harness, so it makes the engine's own fatal happen on purpose: it holds
+/// `LOCK TABLES ... WRITE` on the tool's status table from a second session, and the boot's next
+/// control statement — the read of `lazy_wire_fire_status`, and the `CREATE TABLE IF NOT EXISTS`
+/// of `model::ensure` behind it — queues behind that lock and sits past the bound with nothing
+/// wrong anywhere else. Both halves are asserted,
+/// because a retry that never ends is as useless as one that never starts:
+///
+/// * two stalls and then a box that answers: the child comes up ready, and the lock is only
+///   released once the harness has written the two restart lines it is being tested for — so a
+///   fault that never landed cannot let the seed pass on a fast boot (the clock is a second
+///   witness, not the first);
+/// * a third stall: the seed fails with the child's own verdict, exactly as it did before the
+///   restart existed. `h3` is the reason the first half needs the second: a classifier (here, a
+///   retry) that excuses everything also stops reporting anything.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn h5_a_boot_the_box_took_is_restarted_and_a_third_stall_fails() {
+    let root = need_db!();
+    let db = Db::fresh(&root, "chaos_h5").await;
+    let log = FaultLog::new();
+    // No corpse of an earlier run of this seed may be connected: a session the server is queueing
+    // for a lock is not one it drops when its client goes away (see `kill_queued_sessions`), and the
+    // lock it took before it queued is the instance `GET_LOCK` — this seed's first boot then stands
+    // by for a child that does not exist instead of meeting the fault (measured: a corpse from the
+    // run before still queued at 171 s, `tmp/out/lwf-worker-t5-p2/proc-diag-mysql84.log`).
+    common::fault::kill_schema_sessions(&db.dsn).await;
+
+    // One clean boot first: the tool's tables have to exist for the fault to be a stall on a real
+    // startup statement rather than on a schema that was never built.
+    let mut made = Lazy::start("h5_boot_stall_setup", &db, &[], Some(log.clone()));
+    ready_or_skip!(made, 60);
+    made.kill();
+
+    // ---- (a) two stalls, then a box that answers --------------------------------------------
+    let mut blocker = db.conn().await;
+    // The text protocol, as `Db::exec` uses it: `LOCK TABLES` is one of the statements the
+    // prepared-statement protocol refuses (1295).
+    blocker
+        .query_drop("LOCK TABLES lazy_wire_fire_status WRITE")
+        .await
+        .expect("h5: LOCK TABLES WRITE on the tool's own status table");
+    log.add(format!(
+        "h5: the status table is held from another session; the next boot waits on it at its first \
+         control statement ({CONTROL_BOUND:?} is the bound the shipped binary puts on one)"
+    ));
+    // The lock goes when the harness has said twice that it is restarting a boot the box took —
+    // the event that proves both stalls landed — and not on a clock: how long a boot waits on a
+    // held lock, and how long a new child then takes to come up, is the product's own schedule.
+    // (The first attempt at this seed released at a fixed 24 s; the takeover of the dead boot's
+    // instance lock alone ate 18 s of that window, so the second stall never happened and the seed
+    // failed on its own premise. `ready` closes the dead boot's queued sessions as it restarts.)
+    let before = boot_restarts(&log);
+    let watch = log.clone();
+    let releaser = tokio::spawn(async move {
+        let until = Instant::now() + Duration::from_secs(240);
+        while boot_restarts(&watch) < before + 2 && Instant::now() < until {
+            sleep_ms(200).await;
+        }
+        blocker
+            .query_drop("UNLOCK TABLES")
+            .await
+            .expect("h5: releasing the metadata lock");
+        quit(blocker).await;
+    });
+    let at = Instant::now();
+    let mut twice = Lazy::start("h5_boot_stall_twice", &db, &[], Some(log.clone()));
+    ready_or_skip!(twice, 300);
+    let up = at.elapsed();
+    releaser
+        .await
+        .expect("h5: the task that releases the lock panicked");
+    assert!(
+        up >= CONTROL_BOUND * 2,
+        "h5: the stalled child was ready in {up:?}, shorter than two control bounds: the lock \
+         never held that boot, so the restarts this seed exists for never happened and the seed \
+         has no verdict to report"
+    );
+    // And the same fact from the harness's own record: two restarts, each naming the statement it
+    // gave up on and the box's pressure at the time.
+    let restarts = boot_restarts(&log) - before;
+    assert_eq!(
+        restarts, 2,
+        "h5: the stalled boot left {restarts} `died at boot before ready` lines in the fault log \
+         instead of the two the policy grants before the third stall is the test's own failure"
+    );
+    twice.kill();
+
+    // ---- (b) a third stall: the test's own failure -------------------------------------------
+    let mut holder = db.conn().await;
+    holder
+        .query_drop("LOCK TABLES lazy_wire_fire_status WRITE")
+        .await
+        .expect("h5: LOCK TABLES WRITE for the third stall");
+    log.add("h5: the status table is held for good; the boot must fail after the retries");
+    // In a task, because the verdict this half wants is the panic `ready` raises once the restarts
+    // are spent — and a panic in this task would take the seed down before its second half could
+    // be reported as what it is.
+    let before_third = boot_restarts(&log);
+    let mut third = Lazy::start("h5_boot_stall_third", &db, &[], Some(log.clone()));
+    let verdict = tokio::spawn(async move { third.ready(300).await }).await;
+    holder
+        .query_drop("UNLOCK TABLES")
+        .await
+        .expect("h5: releasing the lock after the third stall");
+    quit(holder).await;
+    // Nothing of this seed's own engines stays connected: the last boot died with its statement in
+    // flight, and a session queued on a lock is not one the server drops by itself.
+    common::fault::kill_schema_sessions(&db.dsn).await;
+    match verdict {
+        // The kernel took that child before its third boot could be judged: an environment fact,
+        // not this seed's verdict (see `h3` for why the two must not be conflated).
+        Ok(false) => {
+            eprintln!("h5: the environment took the third child; its verdict is not this seed's");
+            return;
+        }
+        Ok(true) => panic!(
+            "h5: a child whose boot stalled three times came up ready: the start helper is the \
+             supervisor for this fatal, and the supervisor restarts twice. A retry with no end is \
+             how a suite hides a boot that never comes back"
+        ),
+        Err(e) => {
+            let msg = e
+                .into_panic()
+                .downcast_ref::<String>()
+                .cloned()
+                .unwrap_or_default();
+            assert!(
+                msg.contains("before ready") && msg.contains("did not answer within"),
+                "h5: the third stall ended without the child's own verdict that its boot's \
+                 control statement did not answer: {msg}"
+            );
+            // The two restarts came first, so the failure is the third stall and not a boot that
+            // never reached the bound at all.
+            let restarts = boot_restarts(&log) - before_third;
+            assert_eq!(
+                restarts, 2,
+                "h5: the child that had to fail on a third stall restarted {restarts} times first: \
+                 the policy is two restarts and then the child's own verdict"
+            );
+        }
+    }
+    eprintln!(
+        "h5: two stalled boots came up ready in {up:?} ({CONTROL_BOUND:?} per control statement, \
+         the third stalled boot failed the seed as it did before the restarts existed)"
     );
 }
 
