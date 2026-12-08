@@ -18261,6 +18261,170 @@ async fn the_binlog_stream_recovers_from_wire_faults() {
     inst.stop().await;
 }
 
+/// The catalog-lookup fault end to end: the round ends at the boundary, and the WARN of it
+/// names the table once per (table, error kind). Mirrors lazyview #517's operator-facing half
+/// (its unit half is `a_failing_catalog_lookup_names_the_table_once_per_error_kind` in
+/// `src/tests/engine.rs`, and the loop's re-read is
+/// `a_failed_item_ends_the_round_and_rereads_from_the_boundary` in
+/// `src/tests/engine_undecodable_tests.rs`).
+///
+/// A watched table whose `TABLE_MAP` catalog read cannot answer — here a stalled control
+/// connection, the suite's standard fault — earns exactly one WARN per (table, error kind)
+/// naming both, and costs the table nothing but the wait: the round ends where the failed item
+/// stands, the reader is dialed again at the boundary, and the rows behind that `TABLE_MAP` are
+/// marked on the round that finally gets its answer. Rows 2 and 3 below are the point of the
+/// test: written while the fault stood, they arrive at the target only after the heal, which is
+/// what a re-read means. (What they used to cost: the round carried on reading, the commit moved
+/// the position past rows that had no route to mark, and no re-read ever came — see
+/// `OnFail::Reread` (src/engine.rs).)
+///
+/// The witness that the same transaction really was read again is the loop's own retry WARN,
+/// which stays exactly as it is: it carries no schema and no rule, so attribution rides on its
+/// `what`, "reading the columns of the watched table" — the catalog read's own timeout text,
+/// which no other test in this binary stalls. Between the re-reads the latch's line must stay at
+/// one; a read that answers the table drops the latch, so the next outage of the very same kind
+/// is a fresh line — round two here.
+///
+/// Only the control DSN goes through the proxy: the binlog stream stays direct so the events
+/// still arrive (and the DDL that invalidates the cached layouts still lands through the stall),
+/// and the query pool stays direct so the fired action is not itself the stalled thing. The
+/// stall therefore catches exactly one question: the columns read at the `TABLE_MAP` boundary.
+/// Every attempt stacks the timeouts it owns — the statement's, and the bounded heal behind an
+/// unanswering connection — which is why the waits below are generous; none of them comes near
+/// the ten attempts that would end the run.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_failed_catalog_lookup_names_the_table_once_per_error_kind() {
+    let root = need_db!();
+    let db = Db::fresh(&root, "catwarn").await;
+    shop(&db).await;
+    db.exec("CREATE TABLE items (id INT PRIMARY KEY, name VARCHAR(50))")
+        .await;
+    let mock = Mock::start().await;
+    db.target("hook", "http", &mock.url(), None, "{}").await;
+    db.exec("INSERT INTO lazy_wire_fire_rule (name, target, template, debounce_ms) VALUES ('catw', 'hook', 'POST /catw HTTP/1.1\n\n{{join keys \",\"}}', 50)")
+        .await;
+    db.trigger("catw", "items", Some("{{new.id}}"), None).await;
+
+    let mainp = common::fault::FaultProxy::start(&server_host(&root), "main", None).await;
+    let mut cfg = config(&db, &[]);
+    cfg.dsn = via(&root, mainp.addr(), &db.schema);
+    let inst = Instance::ready(cfg).await;
+
+    // Warm the route: the columns read answers (directly, before any fault) and the table's
+    // latch — nothing latched yet — sits on its free path.
+    db.exec("INSERT INTO items VALUES (1, 'a')").await;
+    wait_for(
+        Duration::from_secs(30),
+        "the first key through a healthy catalog",
+        || async { (fired(&mock.requests(), "/catw") == ["1"]).then_some(()) },
+    )
+    .await;
+    assert!(
+        warn_lines_in(&db, &["catalog lookup for"]).is_empty(),
+        "a healthy read writes no catalog-failure line"
+    );
+
+    let retry_warns = || {
+        warn_lines(&[
+            "processing a binlog event",
+            "reading the columns of the watched table",
+        ])
+    };
+    let catalog_line = || warn_lines_in(&db, &["catalog lookup for", "`items`"]);
+
+    // Round 1. The stall parks every control statement; the ALTER arrives through the direct
+    // binlog and drops the cached layout and route, so the TABLE_MAP of the transaction behind it
+    // asks the catalog again — and that is the question the stall catches.
+    mainp.stall(true);
+    db.exec("ALTER TABLE items ADD COLUMN note VARCHAR(16) NULL")
+        .await;
+    db.exec("INSERT INTO items VALUES (2, 'b', NULL)").await;
+    let line = wait_for(
+        Duration::from_secs(90),
+        "the catalog-failure WARN (one control timeout is 10 s)",
+        || async { catalog_line().first().cloned() },
+    )
+    .await;
+    assert!(
+        line.contains(&format!("`{}`.`items`", db.schema)),
+        "the line names the table: {line}"
+    );
+    assert!(
+        line.contains("did not answer within"),
+        "the line names the kind: {line}"
+    );
+    // The transaction is read again at the boundary: the loop's second WARN of the same fault is
+    // the witness. The unit test pins the 200-repeat case; this is the same latch across the
+    // rounds a real outage forces.
+    wait_for(
+        Duration::from_secs(150),
+        "the second round read from the same boundary",
+        || async { (retry_warns().len() >= 2).then_some(()) },
+    )
+    .await;
+    assert_eq!(
+        catalog_line().len(),
+        1,
+        "one line per (table, kind), not one per re-read: {:?}",
+        catalog_line()
+    );
+    // And the rows behind the failed TABLE_MAP are held, not passed: nothing of theirs has
+    // reached the target while the fault stands, which is the half that was broken.
+    assert!(
+        !fired(&mock.requests(), "/catw").contains(&"2".to_string()),
+        "an unread transaction marks nothing: {:?}",
+        fired(&mock.requests(), "/catw")
+    );
+    mainp.heal();
+    // Every key behind the failed TABLE_MAP arrives, because the round is read again: these are
+    // the keys the old continue-without-re-read lost.
+    wait_for(
+        Duration::from_secs(120),
+        "the key written behind the failed TABLE_MAP",
+        || async { (fired(&mock.requests(), "/catw").contains(&"2".to_string())).then_some(()) },
+    )
+    .await;
+
+    // Round 2. The answered read above dropped the table's latch, so when the SAME kind returns
+    // the operator must hear about it again rather than inherit silence from the last outage.
+    // Stall first, then invalidate, so the TABLE_MAP behind the ALTER is the one that asks the
+    // stalled question.
+    mainp.stall(true);
+    db.exec("ALTER TABLE items ADD COLUMN note2 VARCHAR(16) NULL")
+        .await;
+    db.exec("INSERT INTO items VALUES (3, 'c', NULL, NULL)")
+        .await;
+    let second = wait_for(
+        Duration::from_secs(150),
+        "a second line for the same (table, kind) — re-armed by the answer",
+        || async {
+            let lines = catalog_line();
+            (lines.len() == 2).then(|| lines[1].clone())
+        },
+    )
+    .await;
+    assert!(
+        second.contains(&format!("`{}`.`items`", db.schema))
+            && second.contains("did not answer within"),
+        "the re-armed line names the same table and kind: {second}"
+    );
+    mainp.heal();
+    wait_for(
+        Duration::from_secs(120),
+        "the key behind the second fault",
+        || async { (fired(&mock.requests(), "/catw").contains(&"3".to_string())).then_some(()) },
+    )
+    .await;
+    assert_eq!(
+        catalog_line().len(),
+        2,
+        "two faults, two lines: one per (table, kind) per outage, never per re-read"
+    );
+
+    inst.quiet().await;
+    inst.stop().await;
+}
+
 // Two more tests of this section were written, run, and removed on what the servers answered —
 // not on doubt about the product, and not on the assertion being inconvenient. They asked a
 // replica question of the *server*: that a second dump thread registering a `server_id` an
