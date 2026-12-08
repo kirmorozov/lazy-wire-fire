@@ -1468,9 +1468,10 @@ has columns**: some MariaDB patch lines leave generated columns of either kind (
 `STORED`) out of those images while the table map still names them, and a session that sets its own
 `binlog_row_image=MINIMAL`, or a partial-JSON image, comes up short for reasons that have nothing to
 do with generated columns. Which of these an image is gets decided from the event, never from the
-server's version string — its value count against the layout, and its **own column names** for the
-pairing. Where those names prove the columns it omits are exactly the table's generated ones, in
-column order, every value the image holds is read as the column it belongs to and the trigger marks
+server's version string — its value count against the layout, and the **present-columns bitmap** the
+event itself carries, which says the table column every one of its values stands in. Where that bitmap
+proves the columns it omits are exactly the table's generated ones, in column order, every value the
+image holds is read as the column it belongs to and the trigger marks
 its keys as usual, including a plain column standing behind the first generated one, whose value the
 image does carry. Any other short image says nothing about what it left out, and none of its values
 is read as a named column.
@@ -1484,9 +1485,9 @@ unreadable key's bytes
 are, and the rule carries the reason as its `last_error` (so on `/status` and in
 `lazy_wire_fire_status`):
 
-- a column the image leaves out, where its own names say the gap is the generated columns: `trigger <id>: \`<schema>\`.\`<table>\` reads \`<column>\`; this server's row images of this table came up short — they hold fewer values than the table has columns, and the generated column \`<generated>\` (VIRTUAL or STORED) is what they leave out — so lazy-wire-fire cannot read that column of this row and marks nothing for it: no key, no \`keys_sql\` lookup and no delete goes out (move \`<generated>\` after every column this trigger reads, and the row is readable again)`
+- a column the image leaves out, where its own bitmap says the gap is the generated columns: `trigger <id>: \`<schema>\`.\`<table>\` reads \`<column>\`; this server's row images of this table came up short — they hold fewer values than the table has columns, and the generated column \`<generated>\` (VIRTUAL or STORED) is what they leave out — so lazy-wire-fire cannot read that column of this row and marks nothing for it: no key, no \`keys_sql\` lookup and no delete goes out (move \`<generated>\` after every column this trigger reads, and the row is readable again)`
 - the same sentence for a key that reaches for the row as a whole, which says `renders the whole row, so it may read any of its columns` where the one above says `reads \`<column>\`` — a bare `this`, `new`, `old` or `row` can name any column, so the whole row is what it cannot be given;
-- an image that cannot be accounted for at all — a `MINIMAL` image's subset, a partial update's changed columns, a table map that no longer matches the layout — which blames no generated column it was never told about: `… and their own column names do not say which ones they leave out — so lazy-wire-fire reads nothing of this row and marks nothing for it: no key, no \`keys_sql\` lookup and no delete goes out (write the whole row in its images, and the row is readable again)`
+- an image that cannot be accounted for at all — a `MINIMAL` image's subset, a partial update's changed columns, a table map that no longer matches the layout — which blames no generated column it was never told about: `… and their own bitmap leaves out columns other than the generated columns this table was told of, and so no value of this row can be read as the column it stands in — so lazy-wire-fire reads nothing of this row and marks nothing for it: no key, no \`keys_sql\` lookup and no delete goes out (write the whole row in its images, and the row is readable again)`
 
 The two ways out are the ones those sentences name: stand the generated column after every column the
 rule reads, or write the whole row in its images. Making it `STORED` is not one of them, since a
@@ -1807,7 +1808,7 @@ matches (constant-time compare, 401 with `WWW-Authenticate: Bearer` otherwise), 
 | `statement_events_ignored` | instance only, not per rule: the DML that reached this build as a **statement-format** `QUERY` event since the start — an `INSERT` / `REPLACE` / `UPDATE` / `DELETE` logged by a session that set its own `binlog_format` away from `ROW`, so its rows are not in the binlog at all and the rules on that table missed those changes until the target is rebuilt. Nothing is marked and no reset starts: the engine cannot see the rows. One WARN per table per minute names it (`DML logged in statement format: its rows are not in the binlog, the rules on this table missed this change`, with the kind, schema, table and position and never the statement text, which in this format carries the row values) and counts the events folded into it; past 1000 such tables the lines stop and only the count goes on |
 | `undecodable` | instance only, not per rule: the binlog events this build could not decode since the start, counted at both sites — the refused event a round backs off from (a reader that comes back to the same bytes counts it again each round), and the refused rows of a watched table, which exit the process. Non-zero with the stream's `position` not moving and a non-null `stream_error` is a reader stuck on bytes this build cannot read: it waits for a new build, not for the source; the number standing back at 0 after every restart, next to that ERROR line, is the crash loop itself; [Reset steps](#reset-steps) |
 | `binlog_filtered_schemas` | instance only, not per rule: the checked schemas the server's binlog filters drop (sorted); [Binlog filters](server-setup.md#binlog-filters) |
-| `backpressure` | instance only, not per rule: the reader's budget state as `{"paused": …, "paused_ms": …, "buffered_keys": …, "budget_keys": …}` — `buffered_keys` the keys buffered across all rules (what `lazywf_pending_keys` sums), `budget_keys` the `LAZYWF_PENDING_BUDGET` that governs them (`null` when it is `0`, so a disabled backpressure reads differently from a run that is merely not paused), `paused` whether the reader is standing still by choice and `paused_ms` how long this pause has held (`null` while it runs). A pause is chosen, not a fault: over the budget the reader stops pulling at the next transaction boundary, the flushes keep draining through it, and it resumes on its own at 90 % of the budget; the count can stand one transaction's keys above the budget, because the pause is only ever taken at a boundary. A reader at one `position` with `paused: true` is waiting for its own flushes, not for the source; the same numbers the pause's WARN line names ([the reader's pause](#the-readers-pause), [Prometheus metrics](#prometheus-metrics)) |
+| `backpressure` | instance only, not per rule: the reader's budget state as `{"paused": …, "paused_ms": …, "buffered_keys": …, "budget_keys": …}` — `buffered_keys` the keys buffered across all rules (what `lazywf_pending_keys` sums), `budget_keys` the `LAZYWF_PENDING_BUDGET` that governs them (`null` when it is `0`, so a disabled backpressure reads differently from a run that is merely not paused), `paused` whether the reader is standing still by choice and `paused_ms` how long this pause has held (`null` while it runs). A pause is chosen, not a fault: over the budget the reader stops pulling at the next transaction boundary, the flushes keep draining through it, and it resumes on its own at 90 % of the budget; the count can stand one transaction's keys above the budget, because the pause is only ever taken at a boundary. A reader at one `position` with `paused: true` is waiting for its own flushes, not for the source. The four fields are **one snapshot**, taken at the last status publish (`LAZYWF_STATUS_MS`) and served until the next one, not a live read: the same publish carries `buffered_keys` as it stood when housekeeping ran, while the pause's WARN line carries the count as it stood at the boundary the pause began at, and a snapshot taken later in the same pause can read `buffered_keys` lower — even `0`, the flushes having drained meanwhile — with `paused` still `true`, because the resume is decided on the loop's turn after the drain. `lazywf_backpressure_paused` flips at the pause and the resume themselves, so for up to one status publish it can lead this object ([the reader's pause](#the-readers-pause), [Prometheus metrics](#prometheus-metrics)) |
 
 The counters are in memory only: they start at 0 at each start and are not written to
 `lazy_wire_fire_status`, which keeps only what a restart needs.
@@ -1840,12 +1841,17 @@ the source's head either, so the lag figures keep aging. The count can therefore
 transaction's keys above the budget: the marks of a half-read transaction reach the buffers only at its
 commit, so pausing inside one could wait forever on keys still unread in the reader. One `WARN` per
 pause names both numbers (`reader paused: the buffered keys are over the budget, waiting for the
-flushes to drain`, with `budget` and `buffered`) and one `INFO` per resume says how long it held
-(`reader resumed: the buffered keys drained below the resume mark`, with `held_ms` and `buffered`);
-while a pause stands, `/status` `backpressure` and `lazywf_backpressure_paused` carry the same figures
-([Status](#status)). For an operator this is the difference between a source that has gone quiet and a
-run applying its own backlog: lag growing with `paused: true` is the second one, and the slow side is
-the delivering one — a target refusing, a lane held, a target in backoff — which
+flushes to drain`, with `budget` and `buffered` — the second being the count as it stood at the
+boundary the pause began at, over the budget by that one committing transaction and no more) and one
+`INFO` per resume says how long it held (`reader resumed: the buffered keys drained below the resume
+mark`, with `held_ms` and `buffered`); while a pause stands, `/status` `backpressure` reports those
+figures as of its **last status publish** and `lazywf_backpressure_paused` as of the transition
+itself, so the two can differ for up to one `LAZYWF_STATUS_MS`, and a `/status` snapshot from partway
+through a pause can show `buffered_keys` far below the WARN's count — even `0`, the flushes having
+drained — with `paused` still `true`, the resume being decided on the loop's turn after the drain
+([Status](#status)). For an operator this is the difference between a source that has gone quiet and
+a run applying its own backlog: lag growing with `paused: true` is the second one, and the slow side
+is the delivering one — a target refusing, a lane held, a target in backoff — which
 `lazywf_pending_keys{rule}` names. Restarting a paused instance is never the fix: the buffered keys
 are memory only, so the restart drops them and the stream replays them
 ([What to alert on](deployment.md#what-to-alert-on)).
@@ -1955,7 +1961,10 @@ as a hang:
   that seems to answer proves nothing there);
 * the stream loop, which runs this work inline, keeps streaming in the gaps between the bounded
   retries (they repeat every 5 s), so a control connection the server holds open without answering
-  costs a slice of each window instead of the node. `/livez` reads the main loop's own heartbeat and
+  costs a slice of each window instead of the node — one statement excepted: the catalog read of a
+  watched table's columns, which a round cannot route rows without, ends its round at that event and
+  reads the same transaction again once the connection heals, and ten attempts at one position end
+  the run (the line it logs is in the table below). `/livez` reads the main loop's own heartbeat and
   never a control round-trip, so it stays green while the stream keeps going and
   `lazywf healthcheck` keeps the container healthy;
 * **a timed-out status write marks nothing**: the write is one transaction and a rule's position
@@ -1997,10 +2006,11 @@ The lines an operator sees, the first once per episode and the last when the wai
 
 | line | meaning |
 |---|---|
-| `control statement \`…\` did not answer within 10s: treating it as a broken control connection (the stream loop keeps streaming; the connection is replaced on the heal path)` | one of the statements above hit its bound; the connection is being replaced |
+| `control statement \`…\` did not answer within 10s: treating it as a broken control connection (the connection is replaced on the heal path, and an item that needed the answer ends its round at the boundary rather than reading on)` | one of the statements above hit its bound; the connection is being replaced |
 | `the control connection is stalled: firing waits for the heal path to confirm this node still holds the lock` | a flush parked — before its fence, or before its first send: its keys stay in the buffer, nothing is sent, no position moves |
 | `the instance lock is still held and the holder is no peer this node knows: streaming without firing until the take succeeds` (fields `denies`, `of`, `holder`, `own`) | a refusal that names no peer is being waited out; the node streams and fires nothing |
 | `the instance lock is taken again: deliveries resume` | the take succeeded: the parked keys fire and deliveries go on |
+| `catalog lookup for \`<schema>\`.\`<table>\` failed: <error>: the table cannot route until the catalog answers, so its transaction is read again from the boundary` | the read of a watched table's columns, asked on the control connection when its `TABLE_MAP` arrives, failed — a connection that died, a right revoked from the account, a statement that never answered: that table has no route yet, so the round ends at that event, the connection is healed and the same transaction is read again from its start — no row of it is skipped, and no position passes it. This line names the **table**, once per table and error; the loop's own line names the **error and the position** it dials back to (`processing a binlog event: <error>; re-reading from <position>`, one per attempt), and a table the catalog has answered again is a fresh latch: the next outage of it is named again. Ten attempts at one position are the exit ([Deployment](deployment.md#timeouts-and-what-a-half-open-session-costs)) |
 
 ### Prometheus metrics
 
@@ -2022,7 +2032,7 @@ rendered by hand and the hot-path state is plain atomics.
 | `lazywf_statement_events_ignored_total` | counter | — (DML that arrived as a statement-format QUERY event: a session switched its own `binlog_format` away from `ROW`, so its rows are not in the binlog and the rules on its table missed those changes until they are rebuilt. The same source as the `/status` `statement_events_ignored` field; the table belongs to the WARN line, not to a label) |
 | `lazywf_binlog_undecodable_total` | counter | — (binlog events this build could not decode: the reader keeps coming back to the position one of them sits at until a build that decodes it ships. The same source as the `/status` `undecodable` field; the position and the decoder's words stay in the log line) |
 | `lazywf_pending_keys` | gauge | `rule` |
-| `lazywf_backpressure_paused` | gauge | — (1 while the reader is paused on the pending-key budget `LAZYWF_PENDING_BUDGET`: the buffered keys are over it and the engine waits for its flushes to drain below the resume mark. The when and the numbers are `/status` `backpressure` and the pause's `WARN` line, so the gauge carries no labels) |
+| `lazywf_backpressure_paused` | gauge | — (1 while the reader is paused on the pending-key budget `LAZYWF_PENDING_BUDGET`: the buffered keys are over it and the engine waits for its flushes to drain below the resume mark. The when and the numbers are `/status` `backpressure` and the pause's `WARN` line, so the gauge carries no labels. It is written at the two transitions themselves, so it is the fresher of the two surfaces: for up to one status publish (`LAZYWF_STATUS_MS`) it can read paused where `/status` still says running, and the other way round) |
 | `lazywf_source_lag_seconds` | gauge | `rule` (how far behind the source the rule is, on the source's own clock; the same source as the `/status` `source_lag_seconds` field, and deliberately **not** `lazywf_binlog_lag_seconds`, which is the reader's own distance) |
 | `lazywf_flush_total` | counter | `rule`, `target`, `outcome` (`success`: expect met, `retry`: transient, kept pending, `refused`: permanent refusal) |
 | `lazywf_dropped_keys_total` | counter | `rule`, `target` (keys dropped after the fifth refusal) |

@@ -152,7 +152,7 @@ Environment variables:
 | `OTEL_CONFIG_FILE` | — (off) | the standard OpenTelemetry declarative-configuration variable, and the **only** telemetry setting: there is no `LAZYWF_*` name for it and no other `OTEL_*` variable is read. Unset or blank: off, silently; a path that is not an existing readable regular file: off with one WARN naming the variable and the path, and a normal start; a file: the whole config, and the standard `OTEL_*` names reach it only through its own `${…}` substitution. Traces only, over OTLP/gRPC: the binlog reader's spans (one per read batch, one per source transaction). `GET /metrics` above is untouched by any of it ([Telemetry](docs/reference.md#telemetry)) |
 | `LAZYWF_HEARTBEAT_MS` | `5000` | binlog heartbeat (a silent connection is dropped after 3×) |
 | `LAZYWF_VISIBILITY_DELAY_MS` | `20` | the last-resort visibility fence, when GTIDs, a consistent-snapshot position and the commit fence are all unavailable ([server setup](docs/server-setup.md#binlog-settings)) |
-| `LAZYWF_PENDING_BUDGET` | `1000000` | the largest number of keys this instance may hold buffered across its rules at once (the sum of the rules' `pending_keys`). Over it the binlog **reader** pauses at the next transaction boundary — the flushes keep draining and the stream keeps its savepoints — and resumes on its own once the count falls to 90 % of the budget, so the buffer can stand one transaction's keys above it: the pause is taken only at a boundary, and the commit that crossed it is the last writer. One WARN when it starts, one INFO when it ends. `0` disables it (and `/status` then shows `budget_keys: null`); at the default a million buffered keys is about 20 MB of heap with integer keys and about 70 MB with text keys. A value that is not a number is a startup error naming the variable ([Status](docs/reference.md#status), [Prometheus metrics](docs/reference.md#prometheus-metrics)) |
+| `LAZYWF_PENDING_BUDGET` | `1000000` | the largest number of keys this instance may hold buffered across its rules at once (the sum of the rules' `pending_keys`). Over it the binlog **reader** pauses at the next transaction boundary — the flushes keep draining and the stream keeps its savepoints — and resumes on its own once the count falls to 90 % of the budget, so the buffer can stand one transaction's keys above it: the pause is taken only at a boundary, and the commit that crossed it is the last writer. One WARN when it starts — `budget` and `buffered`, the second being the count **as it stood at that boundary** (over the budget by that one transaction and no more) — and one INFO when it ends. `/status`'s `backpressure` object is the snapshot of the last status publish (`LAZYWF_STATUS_MS`), not a live read: the flushes keep draining through a pause, so its `buffered_keys` can read lower than the WARN's — even `0` — while `paused` stays `true`, because the reader resumes only once the count is at or below 90 % of the budget and that is decided on the loop's next turn. The `lazywf_backpressure_paused` gauge flips at the pause and the resume themselves, so for a moment it can lead `/status`. `0` disables it (and `/status` then shows `budget_keys: null`); at the default a million buffered keys is about 20 MB of heap with integer keys and about 70 MB with text keys. A value that is not a number is a startup error naming the variable ([Status](docs/reference.md#status), [Prometheus metrics](docs/reference.md#prometheus-metrics)) |
 | `LAZYWF_POOL_SIZE` | `16` | query connections (selects run concurrently) |
 | `LAZYWF_SEND_CONCURRENCY` | `16` | concurrent actions of a `fire_per: key` flush |
 | `LAZYWF_STATUS_MS` | `5000` | status rows are written at most this often |
@@ -282,12 +282,13 @@ reads as a URL the next config reload delivers that target's pending keys with n
   in every status statement, so they ignore it: a rollback needs nothing
   ([reference → Status](docs/reference.md#status),
   [deployment](docs/deployment.md#how-a-standby-takes-over)).
-* **row images are read by their own column names, and a row that cannot be paired is refused instead
-  of read by position.** Where an event's image holds fewer values than the table has columns — a
-  server that leaves generated columns out of its `UPDATE` and `DELETE` images, or a session running
-  `binlog_row_image=MINIMAL` or a partial-JSON image — lazywf pairs the values it holds with the
-  columns they belong to and reads those. Rows it cannot pair get **no key, no `keys_sql` lookup and
-  no delete**, and the reason appears once on the rule's `last_error` and in the log. An installation
+* **row images are paired with the table's columns by what the event itself says of them, and a row
+  that cannot be paired is refused instead of read by position.** Where an event's image holds fewer
+  values than the table has columns — a server that leaves generated columns out of its `UPDATE` and
+  `DELETE` images, or a session running `binlog_row_image=MINIMAL` or a partial-JSON image — lazywf
+  pairs the values it holds with the columns they belong to and reads those. Rows it cannot pair get
+  **no key, no `keys_sql` lookup and no delete**, and the reason appears once on the rule's
+  `last_error` and in the log. An installation
   that ran a short-image server before may therefore see refusals where it previously saw keys built
   from a neighbouring column — and the refusals are the correct outcome, since a row read by position
   could key a document on its neighbour's value and a `DELETE` could carry another row's key. The fix
@@ -486,9 +487,10 @@ their `UPDATE` and `DELETE` row images — the server's own behaviour — while 
 names them,
 so such an image holds fewer values than the table has columns. What lazywf does with one is decided
 from the event, never from the server's version: the values are paired with the columns by the image's
-**own column names**, so where they say the omitted columns are exactly the table's generated ones,
-every value is read as its own column and the trigger marks as usual — including a column standing
-behind the first generated one. A trigger that reads one of the omitted columns, or whose key is a
+**own present-columns bitmap** (the table column the event says each value stands in), so where it says
+the omitted columns are exactly the table's generated ones, every value is read as its own column and
+the trigger marks as usual — including a column standing behind the first generated one.
+A trigger that reads one of the omitted columns, or whose key is a
 Handlebars template that can render the whole row, has that **row** refused for that trigger — no key,
 no `keys_sql` lookup and no delete — warned about once per rule and trigger and carried as the rule's
 `last_error`; the rows the server did describe are untouched. Any other short image (a session running
@@ -609,6 +611,32 @@ themselves. The moto emulator the EventBridge and SNS tests use has a compose **
 `up -d --wait moto` returns when it *answers* rather than when its process started (its import of
 botocore is what takes the seconds), and the suite's in-test wait carries the same 120 s budget as the
 fallback for a server started without `--wait`.
+
+A wait in either suite is never a fixed timeout: `common::deadline` multiplies an idle box's
+allowance by a factor the harness measures **while the suite runs** — the slowest of the server's
+round trip, the host's load per core, and the host's IO stall share (`/proc/pressure/io`'s
+`some avg10`, which is the one the first two can hide: a box stalled on a disk can answer queries in
+milliseconds and look idle), the highest sample of the last 45 s, clamped to 1..8;
+`LAZYWF_TEST_WAIT_SCALE` states the factor instead of measuring it (`tests/common/mod.rs`'s
+`wait_scale`). And a round that waits for a rule's status row to reach a drain checkpoint takes that
+checkpoint from `SHOW MASTER STATUS` **before** its last watched write, not after it: the checkpoint
+counts every byte the server has written since, the bytes of the tool's own status writes included,
+while a rule's position stops at the last transaction that touched anything but the status table —
+so a checkpoint taken behind the round's last write names a position the row is forbidden to
+publish, and the drain waits for it until it times out with every key delivered and nothing pending.
+
+A test's other harness choices follow the same rule of asking the host rather than a constant. A
+sampler phase may claim only the rows committed at or before **its own** checkpoint, so a seed whose
+writes straddle one registers a phase per side. A bound compared against the cost of a write is
+measured by `common::measured_write_cost` — the widest of `txns` commits of `rows` rows, into a table
+no rule of the test watches, with the historical constant kept as the floor — so a burst gates on
+what the host charges for a commit at that moment. And a boot that died before it was ready on the
+engine's own `control statement \`…\` did not answer within 10s` fatal is restarted **twice** by the
+start helpers (`fault::BOOT_CONTROL_RESTARTS`), because that fatal is the supervisor's answer to a
+stalled startup rather than the subject of a test; each restart first closes the sessions the dead
+boot left queued (`fault::kill_queued_sessions`), or the next attempt stands behind the metadata-lock
+queue of an engine that no longer exists. A death after the instance was ready is never restarted:
+that one is the seed's own subject and is reported as it is.
 
 CI ([ci.yml](.github/workflows/ci.yml)) runs on every push and pull request, weekly and on demand:
 lint, unit tests (with the grpc streaming suite: `make test` runs `make test-grpc`), the integration
