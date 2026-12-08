@@ -21319,21 +21319,13 @@ async fn reader_pauses_over_the_pending_budget_and_resumes_when_the_flushes_drai
     // the count never crosses the budget at a boundary, no pause ever starts, and wait (3)
     // below dies on its timeout without the engine having done anything wrong. So the flush
     // window is derived from the write cost it must outrun, the idiom
-    // `bounded_delay_while_keys_keep_changing introduced: four burst-shaped transactions (ten
-    // rows each) into a table no trigger of this rule watches — `items` is nobody's trigger
-    // here, so these rows queue no key and answer none of the rule's selects — the widest kept.
+    // [`measured_write_cost`] carries for both twins of this premise: four burst-shaped
+    // transactions (ten rows each) into a table no trigger of this rule watches — `items` is
+    // nobody's trigger here, so these rows queue no key and answer none of the rule's selects
+    // — the widest kept.
     db.exec("CREATE TABLE items (id INT PRIMARY KEY, name VARCHAR(20))")
         .await;
-    let mut write = Duration::ZERO;
-    for t in 0..4u32 {
-        let rows: Vec<String> = ((t * 10)..(t * 10 + 10))
-            .map(|i| format!("({i}, 'p')"))
-            .collect();
-        let since = std::time::Instant::now();
-        db.exec(&format!("INSERT INTO items VALUES {}", rows.join(",")))
-            .await;
-        write = write.max(since.elapsed());
-    }
+    let write = measured_write_cost(&db, "items", 4, 10, |i| format!("({i}, 'p')")).await;
     // One flush must last long enough that a whole burst's worth of transactions lands between
     // two `begin`s at any load. The pause itself starts at the boundary that crosses the
     // budget — the 11th transaction's 110 over the budget of 100 — so at 18 writes per flush

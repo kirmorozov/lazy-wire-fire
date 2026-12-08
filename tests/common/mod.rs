@@ -1360,6 +1360,40 @@ pub async fn sleep_ms(ms: u64) {
     tokio::time::sleep(Duration::from_millis(ms)).await;
 }
 
+/// The widest wall-clock cost of one transaction of `rows` rows among `txns` commits into
+/// `table`, measured now, by this harness's own connection.
+///
+/// The idiom FLAKE-22 left, in one place instead of one copy per test. A timing bound a test
+/// sets against the cost of a write — the flush window a burst has to out-fill (B1 and its e2e
+/// twin), the debounce window a changing key has to outrun (`bounded_delay_while_keys_keep_changing`)
+/// — is an idle-box number the moment the box is IO-stalled: `delay(2500, 3000)` on a box where
+/// a 10-row commit costs a second is a window three times too short, and what it gates on then
+/// never happens at all. So the test that needs such a bound measures the write first and derives
+/// the bound from what the host charges for it *at this moment*, with its historical constant kept
+/// as the floor (an idle host therefore sees exactly the numbers it always saw).
+///
+/// `row` builds one row's value list from its ordinal, so each caller keeps its own table's shape.
+/// `table` must be one no trigger of the test's rules watches: the point is to pay for a commit
+/// without queueing a key or answering a select. Measure with the engine already up and polling —
+/// the load the writes under test will run under is this one, not the load of an empty box.
+pub async fn measured_write_cost(
+    db: &Db,
+    table: &str,
+    txns: u32,
+    rows: u32,
+    row: impl Fn(u32) -> String,
+) -> Duration {
+    let mut worst = Duration::ZERO;
+    for t in 0..txns {
+        let vals: Vec<String> = ((t * rows)..(t * rows + rows)).map(&row).collect();
+        let since = Instant::now();
+        db.exec(&format!("INSERT INTO {table} VALUES {}", vals.join(",")))
+            .await;
+        worst = worst.max(since.elapsed());
+    }
+    worst
+}
+
 /// The rule's status row, once its position stands strictly past `after`: the write that attests
 /// the engine has READ everything this test committed up to `after`. Asked of a config table's
 /// own write it says more than the position: `apply` arms `config_dirty` in the instant it reads

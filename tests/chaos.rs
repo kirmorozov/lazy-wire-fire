@@ -5878,8 +5878,11 @@ async fn e1_control_stall_keeps_the_stream() {
 /// below touches only this engine's own connection through its own proxy). The claims, each
 /// gated on an observed event:
 ///
-/// * the pause really happens (the child's `/status` says so, and its own log line with the
-///   same numbers is the proof the shipped binary — not just the in-process test — logs it);
+/// * the pause really happens, and where it was taken is asked of the shipped binary rather
+///   than of a published snapshot: `/status` says the reader is paused, and the child's own
+///   WARN line of that instant carries the boundary count, which is held to one 10-key
+///   transaction past the budget (a `/status` publish may be younger than the `begin` that
+///   emptied the buffer while the pause still held, so it is no witness for that number);
 /// * the engine keeps making real progress while paused *with the dump connection already
 ///   gone*: the in-flight flush completes and the pause ends by itself (the drain arms are
 ///   not gated by the pause — only the reader's poll is);
@@ -5889,6 +5892,11 @@ async fn e1_control_stall_keeps_the_stream() {
 /// * duplicates stay inside the fault window (the sampler's P4) — re-reading from the
 ///   applied position re-marks what the buffer forgot, which is the at-least-once price of
 ///   the design and is reported, not hidden.
+///
+/// What makes the premise — 24 commits landing while one flush is in flight — a fact at any
+/// load rather than a race against a fixed 2.5 s window is [`measured_write_cost`], the same
+/// FLAKE-22 idiom this seed's in-process twin uses: the flush window and the target's own
+/// timeout are derived from the cost of a commit measured with this child already running.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn b1_backpressure_pause_outlives_a_dump_cut() {
     let root = need_db!();
@@ -5927,8 +5935,42 @@ async fn b1_backpressure_pause_outlives_a_dump_cut() {
     // A slow target makes one generation stay in flight for seconds; while it is out, the
     // rule's one lane cannot take the next generation and every commit only feeds the
     // buffer — which is what the budget is measured on. The delay is inside the target's
-    // own timeout, so every answer is a delivery.
-    mock.delay(2500, 3000);
+    // own timeout, so every answer is a delivery. Both of those numbers used to be idle-box
+    // constants (`delay(2500, 3000)`), and that is what made this seed's premise a coin flip
+    // on a loaded box (the FLAKE-22 class, and the chaos twin of what #294 fixed in the e2e
+    // pause test): one lane drains the whole buffer at each `begin`, so when the 24 commits
+    // arrive more slowly than a fixed 2.5 s window answers — a 10-row commit costs hundreds
+    // of ms to seconds under an IO stall — the count never crosses the budget at a boundary,
+    // the pause never starts, and the wait below dies with its timeout without the engine
+    // having done anything wrong. So the flush window is derived from the write cost it has
+    // to outrun, measured here with this child already up and polling; `items` is no
+    // trigger of rule `o`, so these 40 rows queue no key and answer none of its selects.
+    let write = measured_write_cost(&db, "items", 4, 10, |i| format!("({i}, 1, 'p', 1)")).await;
+    // One flush has to outlast a whole burst's worth of transactions. The pause starts at the
+    // boundary that crosses the budget — the 11th transaction's 110 over 100 — so at 18 writes
+    // per flush the pause holds for at least the remaining 7/18 of the window: several of the
+    // 200 ms status ticks, at any measurement. Never under the 2.5 s this seed always had.
+    let delay_ms = (18 * write.as_millis() as u64).max(2500);
+    // And late but in time at any load: the child's clock runs from its own send, the mock's
+    // from arrival, and a stalled box stretches the way between them. An answer that lands
+    // past the target's `timeout_ms` is a failed flush whose keys go back into the buffer —
+    // and then the one-transaction overshoot asserted below would be measuring a position no
+    // boundary ever promised. Margin: four measured writes, never under 2.5 s.
+    let timeout_ms = delay_ms + (4 * write.as_millis() as u64).max(2500);
+    db.exec(&format!(
+        "UPDATE lazy_wire_fire_target SET timeout_ms = {timeout_ms} WHERE name = 'hook'"
+    ))
+    .await;
+    // The child must hold the new timeout before the first flush exists: the rule's own row
+    // moved past the edit, which is the proof the reload that edit armed has run (the
+    // `wait_rule_past` note; a target-row edit arms it exactly as a rule-row edit does).
+    let edited_at = binlog_end(&db).await;
+    db.tick().await;
+    wait_rule_past(&db, "o", &edited_at).await;
+    // `delay` is armed before the first row so the very first flush of the seed is the slow
+    // one; the second argument is the number the target row now carries, so the mock's
+    // late-answer ledger classifies exactly as the child's own client will.
+    mock.delay(delay_ms, timeout_ms);
     bulk_orders(&db, 1, 5).await;
     wait_for(
         Duration::from_secs(30),
@@ -5950,13 +5992,35 @@ async fn b1_backpressure_pause_outlives_a_dump_cut() {
         },
     )
     .await;
-    let buffered = s["backpressure"]["buffered_keys"]
-        .as_u64()
-        .expect("buffered_keys while paused");
+    // The overshoot is asked of the pause's own WARN line, not of `s`. `buffered_keys` in a
+    // published snapshot is the count as of that publish, and the drain belongs to the pause:
+    // the `begin` that takes the whole remainder out of the buffer runs while the pause still
+    // holds, and the resume is only decided on a later turn of the loop. Under load those turns
+    // stretch, and the load run that caught this seed's e2e twin published
+    // `{"paused":true,"buffered_keys":0}` beside the WARN that said `buffered=110`. The WARN is
+    // the same numbers, said in the instant the pause was taken, between the one compare that
+    // set the flag and the one that set the gauge: that is where the one-transaction overshoot
+    // is a property of the engine, and so that is where it is asserted.
+    let buffered = wait_for(
+        Duration::from_secs(10),
+        "the pause's WARN line with its boundary numbers",
+        || async {
+            lazy.log_lines_matching("reader paused")
+                .into_iter()
+                .find_map(|l| {
+                    let v: serde_json::Value = serde_json::from_str(&l).ok()?;
+                    let budget = v["fields"]["budget"].as_u64()?;
+                    let buffered = v["fields"]["buffered"].as_u64()?;
+                    (budget == 100).then_some(buffered)
+                })
+        },
+    )
+    .await;
     assert!(
         buffered > 100 && buffered <= 110,
-        "B1: paused at {buffered} keys — over the budget (that is why it paused) and at \
-         most one 10-key transaction past it (the boundary rule): {s}"
+        "B1: the reader paused at the boundary with {buffered} keys — over the budget (that \
+         is why it paused) and no further than one 10-key transaction past it (the boundary \
+         rule); the published snapshot beside it: {s}"
     );
 
     // The dump connection dies while the reader stands still by choice. (Issued the moment
@@ -6021,9 +6085,11 @@ async fn b1_backpressure_pause_outlives_a_dump_cut() {
     let (delivered, repeated) = delivery_report(&mock);
     eprintln!(
         "B1: 245 keys through an engine-chosen pause and a dump cut taken during it: the \
-         reader paused at {buffered} against the 100-key budget, the drain ended the pause \
-         with the dump role still cut, the reconnect came from the saved applied position \
-         (deliveries={delivered}, repeated={repeated} — P4's window is the sampler's)"
+         reader paused at {buffered} against the 100-key budget (flush window {delay_ms} ms \
+         derived from a measured {write:?} per 10-row commit, target timeout {timeout_ms} ms), \
+         the drain ended the pause with the dump role still cut, the reconnect came from the \
+         saved applied position (deliveries={delivered}, repeated={repeated} — P4's window is \
+         the sampler's)"
     );
     lazy.kill();
     sp.stop();
