@@ -1109,6 +1109,7 @@ async fn xa_engine(fence_flavor: Option<crate::source::Flavor>) -> Option<XaEngi
         runs: 0,
         target_backoff: HashMap::new(),
         mismatched: HashSet::new(),
+        catalog_failures: CatalogFailures::default(),
         column_warnings: HashSet::new(),
         binary_refusals: HashSet::new(),
         key_kinds: HashMap::new(),
@@ -1420,5 +1421,123 @@ async fn an_xa_commit_fences_at_its_own_position() {
         x.buffer().core.pinned(),
         Some(&start),
         "and the floor stayed at the branch's start while it waited"
+    );
+}
+
+/// Mirrors lazyview's `a_failing_catalog_lookup_names_the_table_once_per_error_kind` (#517) for
+/// lazywf's [`CatalogFailures`]. A catalog lookup that fails to answer at the
+/// [`Engine::on_table_map`] boundary hands the error to the stream loop, which ends the round and
+/// dials the reader again at the boundary — the same `TABLE_MAP` is asked again once per round,
+/// until the fault heals or the attempts are spent (that half of the loop is
+/// `a_failed_item_ends_the_round_and_rereads_from_the_boundary`). So what the operator needs is
+/// the reason on the log: the loop's own WARN names the error and the position, this latch's
+/// line names the table and the kind, once per `(table, kind)`. The first failure of a kind
+/// writes one line naming both; the re-reads of that kind write no further line; a different
+/// kind for the same table is a new question and earns one more line, then silence; a different
+/// table is its own question; and once the catalog answers the table again the same kind is a
+/// fresh line. The round's fate never depended on any of this — the caller hands the error on
+/// whatever `report` returns.
+#[test]
+fn a_failing_catalog_lookup_names_the_table_once_per_error_kind() {
+    let items = ("db".to_string(), "items".to_string());
+    let other = ("db".to_string(), "orders".to_string());
+    let reset = "reading the columns of `db`.`items`: connection reset by peer (os error 104)";
+    let timeout = "control statement `reading the columns of the watched table` did not answer \
+                   within 10s";
+
+    // Runs `f` under a WARN subscriber and returns the lines it wrote.
+    let capture = |f: &mut dyn FnMut()| {
+        let out = Captured::default();
+        let sub = tracing_subscriber::fmt()
+            .with_writer(out.clone())
+            .with_max_level(tracing::Level::WARN)
+            .finish();
+        tracing::subscriber::with_default(sub, f);
+        let text = String::from_utf8(out.0.lock().unwrap().clone())
+            .unwrap()
+            .lines()
+            .map(str::to_string)
+            .collect::<Vec<String>>();
+        text
+    };
+
+    let mut l = CatalogFailures::default();
+
+    // The first failure of a table is one line, naming both the table and the error.
+    let lines = capture(&mut || {
+        assert!(l.report(&items, reset), "the first failure is named");
+    });
+    assert_eq!(lines.len(), 1, "one line for one new failure: {lines:?}");
+    assert!(
+        lines[0].contains("`db`.`items`"),
+        "the line names the table: {:?}",
+        lines[0]
+    );
+    assert!(
+        lines[0].contains(reset),
+        "the line names the error: {:?}",
+        lines[0]
+    );
+
+    // The round ends at the failed `TABLE_MAP` and the reader dials again at the same boundary:
+    // 200 re-reads of the SAME kind cost no further line (each re-read happens on its own,
+    // whether or not this latch ever answered).
+    let lines = capture(&mut || {
+        for _ in 0..200 {
+            assert!(!l.report(&items, reset));
+        }
+    });
+    assert!(
+        lines.is_empty(),
+        "a repeat of a named kind is silent: {lines:?}"
+    );
+
+    // A different kind for the same table is a new question — named, once, then silent.
+    let lines = capture(&mut || {
+        assert!(l.report(&items, timeout), "a new kind is a new question");
+        assert!(!l.report(&items, timeout));
+    });
+    assert_eq!(lines.len(), 1, "a new kind earns one line: {lines:?}");
+    assert!(lines[0].contains(timeout), "and names it: {:?}", lines[0]);
+
+    // A different table is its own question, even under a kind named for another.
+    let lines = capture(&mut || {
+        assert!(l.report(&other, reset));
+    });
+    assert_eq!(lines.len(), 1);
+    assert!(
+        lines[0].contains("`db`.`orders`"),
+        "by its own table: {:?}",
+        lines[0]
+    );
+
+    // The catalog answered the table again: its latch is dropped, so a later outage of the very
+    // same kind is a fresh line, not silence.
+    l.answered(&items);
+    let lines = capture(&mut || {
+        assert!(
+            l.report(&items, reset),
+            "re-armed once the catalog answered"
+        );
+    });
+    assert_eq!(lines.len(), 1);
+
+    // Answering a table nothing was latched for changes nothing (and is the free path: the map
+    // is not even hashed).
+    l.answered(&("db".to_string(), "never_failed".to_string()));
+    let lines = capture(&mut || {
+        assert!(!l.report(&items, reset), "still named, still silent");
+    });
+    assert!(lines.is_empty());
+
+    // The latch is bounded: a source minting a fresh message every re-ask is named up to the
+    // cap, then silent. The re-asks never depended on this, so a faulted table keeps asking.
+    let mut big = CatalogFailures::default();
+    let named = (0..(MAX_CATALOG_WARN_KINDS + 50))
+        .filter(|i| big.report(&items, &format!("catalog fault {i}")))
+        .count();
+    assert_eq!(
+        named, MAX_CATALOG_WARN_KINDS,
+        "at most the cap are named for one table, however many distinct kinds arrive"
     );
 }
