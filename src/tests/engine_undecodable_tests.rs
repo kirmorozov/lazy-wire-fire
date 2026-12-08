@@ -4,7 +4,9 @@
 //! classification itself is the copy set's own test, `src/binlog/tests.rs` 1018-1130); what these
 //! tests hold the *engine* to is what it then does: back off instead of reconnecting every 200 ms,
 //! say the stuck position once, never skip the event, and exit at once (not after ten re-reads)
-//! when the refused bytes are the rows of a watched table.
+//! when the refused bytes are the rows of a watched table. The generic arm is here beside it —
+//! anything the decoder did not refuse — and it ends its round at the boundary, so a transaction
+//! with an unread item is read again rather than read past.
 
 use super::*;
 use crate::source::Undecodable;
@@ -338,6 +340,92 @@ fn a_refused_rows_event_gives_up_and_a_network_fault_retries() {
         message: "purged".into(),
     });
     assert!(matches!(on_item_failure(&gone), ItemFailure::Retry));
+}
+
+// ---- the generic arm: the round ends at the boundary --------------------------------------
+
+/// The other half of the item-failure ruling, and the half the loop lost when its failure arm
+/// moved into the `on_fail` closure (f50f515): a `Retry` item neither ends the run nor is read
+/// past. The round ENDS at the boundary and the reader is dialed again there, so the transaction
+/// the failed item belongs to is read from its start once the fault heals — which is the whole
+/// difference between an outage that costs minutes and one that costs keys: a `TABLE_MAP` whose
+/// catalog read failed left its table with no route, and reading on let the commit move the
+/// position past rows that marked nothing (the WARN of the arm claimed the re-read all along).
+/// The keys side of this is the e2e
+/// `a_failed_catalog_lookup_names_the_table_once_per_error_kind`, which after a stalled control
+/// connection waits for every key behind the failed `TABLE_MAP`, not just the ones that came
+/// after the heal.
+#[test]
+fn a_failed_item_ends_the_round_and_rereads_from_the_boundary() {
+    // The catalog of a watched table is what fails here. The class is the generic one — a
+    // statement that did not answer, not bytes the decoder refused — so it is the loop's budget
+    // that decides, and this is the decision the loop applies to it.
+    let catalog = || {
+        anyhow!(
+            "control statement `reading the columns of the watched table` did not answer \
+             within 10s"
+        )
+    };
+    // The transaction's start: where the reader must come back to. `end_txn` is what moves the
+    // boundary, and no failed item reaches it.
+    let start = pos(1_000);
+
+    let mut failures = 0u32;
+    let mut failed_at = None;
+    let (first, lines) = logged(|| budget_retry(catalog(), &mut failures, &mut failed_at, &start));
+    assert!(
+        matches!(first, OnFail::Reread),
+        "the round ends; the run does not"
+    );
+    assert_eq!(failures, 1, "one item, one attempt spent");
+    assert_eq!(
+        failed_at.as_ref(),
+        Some(&start),
+        "the failure is booked at the transaction's start"
+    );
+    assert_eq!(lines.len(), 1, "one WARN for one failed item: {lines:?}");
+    assert!(
+        lines[0]["fields"]["message"]
+            .as_str()
+            .is_some_and(|m| m.contains("re-reading from") && m.contains("1000")),
+        "the WARN names the position the round will be re-read at: {:?}",
+        lines[0]["fields"]["message"]
+    );
+    assert_eq!(start, pos(1_000), "failing an item moved no position");
+
+    // Eight more of the same, every one of them ending at the SAME boundary (that is what makes
+    // the ten a bound rather than a wait), and the tenth ending the run.
+    for _ in 1..ITEM_FAILURE_ATTEMPTS - 1 {
+        let v = logged(|| budget_retry(catalog(), &mut failures, &mut failed_at, &start)).0;
+        assert!(matches!(v, OnFail::Reread), "attempt {failures} re-reads");
+    }
+    assert_eq!(failures, ITEM_FAILURE_ATTEMPTS - 1);
+    match budget_retry(catalog(), &mut failures, &mut failed_at, &start) {
+        OnFail::GiveUp(e) => assert!(
+            format!("{e:#}").contains("processing binlog events keeps failing"),
+            "the last attempt says so: {e:#}"
+        ),
+        OnFail::Reread => panic!("attempt {ITEM_FAILURE_ATTEMPTS} must end the run, not wait"),
+    }
+    assert_eq!(failures, ITEM_FAILURE_ATTEMPTS);
+
+    // The budget resets on PROGRESS, and only on progress: a round that ends again at the same
+    // boundary is not progress, so a catalog that keeps refusing reaches the exit rather than
+    // streaming past the table; the round whose commit moves the boundary beyond the failure is.
+    budget_progress(&mut failures, &mut failed_at, &start);
+    assert_eq!(
+        failures, ITEM_FAILURE_ATTEMPTS,
+        "re-reading the same position is not progress"
+    );
+    budget_progress(&mut failures, &mut failed_at, &pos(1_050));
+    assert_eq!(failures, 0, "past the failure, the budget starts over");
+    assert_eq!(failed_at, None);
+
+    // An engine that never failed has nothing to reset and nothing to wait for.
+    let (mut f, mut at) = (0u32, None);
+    budget_progress(&mut f, &mut at, &pos(9));
+    assert_eq!(f, 0);
+    assert_eq!(at, None);
 }
 
 // ---- visibility ---------------------------------------------------------------------------

@@ -225,7 +225,8 @@ fn ctl_note(stalled: &AtomicBool, what: &str) {
         warn!(
             "control statement `{what}` did not answer within \
              {CONTROL_STATEMENT_TIMEOUT:?}: treating it as a broken control connection (the \
-             stream loop keeps streaming; the connection is replaced on the heal path)"
+             connection is replaced on the heal path, and an item that needed the answer ends \
+             its round at the boundary rather than reading on)"
         );
     }
     stalled.store(true, Ordering::Relaxed);
@@ -3684,11 +3685,13 @@ impl Engine {
                                 // `break`, `return` and the healing await stay here, where the
                                 // loop owns them. The closure takes the engine as a parameter and
                                 // captures nothing of `self`, so it stays an `Fn` and the caller
-                                // keeps `self` free to move. `Err(Some(e))` gives up with `e`,
-                                // `Err(None)` asks for the reconnect, `Ok(())` carries on.
+                                // keeps `self` free to move. `GiveUp(e)` ends the run with `e`;
+                                // `Reread` ends the round and dials the stream again from the
+                                // boundary: an item that failed left its transaction unread, so
+                                // no outcome here may carry on reading past it.
                                 let mut on_fail = |e: anyhow::Error,
                                                    engine: &mut Self|
-                                 -> Result<(), Option<anyhow::Error>> {
+                                 -> OnFail {
                                     match on_item_failure(&e) {
                                         ItemFailure::GiveUp => {
                                             // The rows of a watched table, refused by the decoder:
@@ -3696,19 +3699,14 @@ impl Engine {
                                             // ten re-reads that used to precede the same exit each
                                             // failed on the same bytes.
                                             engine.on_undecodable_rows(&e);
-                                            Err(Some(e))
+                                            OnFail::GiveUp(e)
                                         }
-                                        ItemFailure::Retry => {
-                                            item_failures += 1;
-                                            failed_at = Some(engine.boundary.clone());
-                                            if item_failures >= 10 {
-                                                return Err(Some(e.context(
-                                                    "processing binlog events keeps failing",
-                                                )));
-                                            }
-                                            warn!("processing a binlog event: {e:#}; re-reading from {}", engine.boundary);
-                                            Ok(())
-                                        }
+                                        ItemFailure::Retry => budget_retry(
+                                            e,
+                                            &mut item_failures,
+                                            &mut failed_at,
+                                            &engine.boundary,
+                                        ),
                                     }
                                 };
                                 // The item, applied synchronously; the TABLE_MAP's route lookup
@@ -3722,29 +3720,26 @@ impl Engine {
                                         table,
                                         tme,
                                     }) => Some((table_id, schema, table, tme)),
-                                    Err(e) => {
-                                        match on_fail(e, &mut *self) {
-                                            Err(Some(e)) => return Err(e),
-                                            Err(None) => {
-                                                self.heal_control().await?;
-                                                break;
-                                            }
-                                            Ok(()) => {}
+                                    // Both outcomes end the round or the run: nothing here reads
+                                    // on, so there is no plan to carry (see [`OnFail`]).
+                                    Err(e) => match on_fail(e, &mut *self) {
+                                        OnFail::GiveUp(e) => return Err(e),
+                                        OnFail::Reread => {
+                                            self.heal_control().await?;
+                                            break;
                                         }
-                                        None
-                                    }
+                                    },
                                 };
                                 if let Some((table_id, schema, table, tme)) = plan {
                                     if let Err(e) =
                                         self.on_table_map(table_id, schema, table, tme).await
                                     {
                                         match on_fail(e, &mut *self) {
-                                            Err(Some(e)) => return Err(e),
-                                            Err(None) => {
+                                            OnFail::GiveUp(e) => return Err(e),
+                                            OnFail::Reread => {
                                                 self.heal_control().await?;
                                                 break;
                                             }
-                                            Ok(()) => {}
                                         }
                                     }
                                 }
@@ -3798,10 +3793,7 @@ impl Engine {
                     // span of its own, and with telemetry off this is one relaxed load.
                     reader.end_read_batch();
                 }
-                if failed_at.as_ref().is_some_and(|p| self.boundary > *p) {
-                    item_failures = 0;
-                    failed_at = None;
-                }
+                budget_progress(&mut item_failures, &mut failed_at, &self.boundary);
                 // A flush started here applies what the reader has already handed over, so this is
                 // the other half of the copy's contract (`src/binlog/stream.rs`: the consumer ends
                 // the read batch when it flushes, because the batch is the unit a flush applies).
@@ -6837,9 +6829,27 @@ enum ItemFailure {
     /// The rows this build cannot decode: the ruling `source::Undecodable` carries keeps a decode
     /// failure fatal, so the process exits now.
     GiveUp,
-    /// Anything else — a source that went away, a control connection that flapped: re-read from the
-    /// boundary, on the generic budget of attempts the loop already keeps.
+    /// Anything else — a source that went away, a control connection that flapped, a catalog that
+    /// did not answer: the round ends and the reader dials the stream again from the boundary, on
+    /// the generic budget of attempts the loop keeps (see [`OnFail::Reread`]).
     Retry,
+}
+
+/// What the loop does with a failed item, once the class is known (the verdict of its `on_fail`).
+/// Both outcomes END the round: an item that failed leaves its transaction unread — no route for
+/// the table whose catalog did not answer, no marks for the rows that could not be decoded — and
+/// the position must not pass rows that were never marked. Carrying on reading was the bug this
+/// type's existence makes impossible: the round continued, the commit moved the boundary past
+/// those rows, and their keys were lost while the WARN claimed a re-read that never happened
+/// (the arm's `heal_control` + `break` were dropped when it moved into the loop's `on_fail`
+/// closure at f50f515; the two call sites below are what they came back to).
+enum OnFail {
+    /// Ends the run with this error.
+    GiveUp(anyhow::Error),
+    /// Ends the round: the control connection is healed and the stream dialed again from
+    /// [`Engine::boundary`], so the transaction the failed item belongs to is read again from its
+    /// start (the tail of [`Engine::stream`] is what drops the half-read transaction's state).
+    Reread,
 }
 
 /// The class of a failed `on_item`. The classification is the copy's own (`is_undecodable` answers
@@ -6852,6 +6862,43 @@ fn on_item_failure(e: &anyhow::Error) -> ItemFailure {
         ItemFailure::GiveUp
     } else {
         ItemFailure::Retry
+    }
+}
+
+/// How many failed items the loop may end a round on before it says so and stops: enough to ride
+/// out a reconnect or a control connection that is on its way back, few enough that a source the
+/// engine cannot read is minutes, not an uptime with lost keys. Every one of these attempts ends
+/// at the SAME boundary (see [`OnFail::Reread`]), so the count is a real bound and not a wait.
+const ITEM_FAILURE_ATTEMPTS: u32 = 10;
+
+/// Counts one `Retry` item against the loop's budget and says what the round does next: the
+/// attempt is logged with the position it re-reads from, and the [`ITEM_FAILURE_ATTEMPTS`]th ends
+/// the run. `boundary` is the transaction's start — the position the reader will be dialed at —
+/// and this never moves it: an item that failed has not been read, and the boundary moves only at
+/// a commit (see [`Engine::end_txn`]). Free, so the unit test drives the decision without a live
+/// engine or a stream (the [`on_item_failure`] idiom).
+fn budget_retry(
+    e: anyhow::Error,
+    failures: &mut u32,
+    failed_at: &mut Option<Position>,
+    boundary: &Position,
+) -> OnFail {
+    *failures += 1;
+    *failed_at = Some(boundary.clone());
+    if *failures >= ITEM_FAILURE_ATTEMPTS {
+        return OnFail::GiveUp(e.context("processing binlog events keeps failing"));
+    }
+    warn!("processing a binlog event: {e:#}; re-reading from {boundary}");
+    OnFail::Reread
+}
+
+/// The other half of the budget: what counts as progress is the boundary moving PAST the position
+/// the first failure of this run ended at, not another event arriving — while a catalog refuses to
+/// answer, every round ends at that same position and the count keeps growing toward the exit.
+fn budget_progress(failures: &mut u32, failed_at: &mut Option<Position>, boundary: &Position) {
+    if failed_at.as_ref().is_some_and(|p| *boundary > *p) {
+        *failures = 0;
+        *failed_at = None;
     }
 }
 
