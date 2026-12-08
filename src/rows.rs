@@ -16,8 +16,6 @@ use mysql_async::prelude::*;
 use mysql_async::{Conn, Value as My};
 use serde_json::{Map, Value};
 
-use crate::binlog::DecodedRows;
-
 #[derive(Debug, Clone, PartialEq)]
 pub enum ColKind {
     Plain,
@@ -81,18 +79,18 @@ pub fn col_charset(name: Option<&str>) -> Charset {
 /// The bytes of a `binary`-family column as the text that names them: UPPERCASE hex, exactly
 /// what SQL's `HEX()` returns — `0xF09F9880` is `"F09F9880"`. The key of such a column, the
 /// value bound to the user's statement (whose placeholder is `UNHEX(?)`, see
-/// [`crate::catalog::HEX_PARAM`]) and the `_key` the statement returns are all this one text,
+/// [`lazyview::catalog::HEX_PARAM`]) and the `_key` the statement returns are all this one text,
 /// so the bytes survive every character set and every server: they never pass through a
 /// charset on the way, which is what #394 fixed in lazyview and #232 refused here.
 ///
-/// A mirror of `src/catalog.rs`'s private `hex_text` — that file is a vendored copy of lazyview
-/// and may not be edited, and the helper is not visible outside its module, so this is the one
-/// copy lazywf's own sites share (all of them: [`convert`]'s hex arm and
+/// A mirror of lazyview's private `hex_text` in its `catalog` module — the helper is not
+/// visible outside that module, so this is the one copy lazywf's own sites share (all of them:
+/// [`convert`]'s hex arm and
 /// [`crate::docs::key_text`] and [`crate::docs::to_json_ref`]'s hex arm). It returns `String`
 /// rather than `Vec<u8>` because all three want text and `Value::String` takes this same buffer
 /// through `into_string`. One allocation per binary value rendered; a text column never calls
-/// it. Delete this when lazyview makes its helper `pub(crate)` (asked 2026-11-30) and use the
-/// copy's.
+/// it. Delete this when lazyview exports its helper (asked 2026-11-30: `pub`, or behind `testkit`)
+/// and call that.
 pub(crate) fn hex_text(b: &[u8]) -> String {
     const DIGITS: &[u8; 16] = b"0123456789ABCDEF";
     let mut s = String::with_capacity(2 * b.len());
@@ -258,7 +256,7 @@ impl Layout {
     /// `VECTOR`. They come through the binlog as bytes and render through
     /// `String::from_utf8_lossy`, which turns every impossible byte into U+FFFD: two rows can
     /// then share a key, and a DELETE can carry another row's key. Nor can they be bound back
-    /// as a parameter at all — the catalog's [`ColKind::Opaque`](crate::catalog::ColKind) says
+    /// as a parameter at all — the catalog's [`ColKind::Opaque`](lazyview::catalog::ColKind) says
     /// the server compares them as a different value — so they are neither keys nor images, and
     /// hex would not help: the bytes themselves do not survive the round trip.
     ///
@@ -284,7 +282,7 @@ impl Layout {
     /// not text in any charset, so the only text that says them exactly is their hex: asked
     /// once per column, it is how the key over them, their value in a row image (see
     /// [`Layout::value`]), the `?` of the user's statement (bound through [`hex_text`]'s
-    /// counterpart `UNHEX(?)`, see [`crate::catalog::HEX_PARAM`]) and the `_key` the statement
+    /// counterpart `UNHEX(?)`, see [`lazyview::catalog::HEX_PARAM`]) and the `_key` the statement
     /// returns all spell themselves — one column, one spelling.
     ///
     /// A text column with the `BINARY` *attribute* is not one of them: on both servers
@@ -443,7 +441,8 @@ impl Layout {
 /// reader decodes an image by that bitmap: the values it keeps are stored one after another, so
 /// `BinlogRow::as_ref(i)` answers the `i`-th value the image CARRIES, not the table's column `i`.
 /// The reader hands that bitmap over as the table ordinal of every value (lazyview #612's
-/// [`crate::binlog::ImageColumns`], which [`EventImages`] carries). On a server that writes every
+/// [`lazyview::binlog::ImageColumns`], which the event's
+/// [`DecodedRows`](lazyview::binlog::DecodedRows) carries). On a server that writes every
 /// column that is the same thing, and every read has always been right. Where an image runs short —
 /// a MariaDB 11.4 patch line leaving generated columns out of its UPDATE and DELETE images
 /// (lazyview #7) is the case that was measured, not the only one such an image can come from — the
@@ -530,43 +529,6 @@ impl ImageMap {
             }
         }
         ImageMap::Paired(slot.into())
-    }
-}
-
-/// What the reader hands the row path for one rows event: the decoded rows, and for each image the
-/// event has the table ordinal of every value that image carries — lazyview #612's
-/// [`DecodedRows`], whose [`crate::binlog::ImageColumns`] comes from the event's own
-/// present-columns bitmap.
-///
-/// This is the seam the row path reads through — [`crate::engine::Engine::on_rows`] takes it as a
-/// closure's answer, the way it took the plain rows before #612 — and the copies offer no way to
-/// build an [`crate::binlog::ImageColumns`], so a unit test drives that path with its own
-/// implementation (`TestImages`, in `src/tests/test_images.rs`). It is kept to the three things
-/// the row path reads, and implemented for the real thing.
-pub(crate) trait EventImages {
-    /// The `(before, after)` images, one pair per row of the event.
-    fn rows(&self) -> &[(Option<BinlogRow>, Option<BinlogRow>)];
-
-    /// The table ordinal of each value of the before images, in the images' order; `None`: the
-    /// event has no before image (an insert).
-    fn before_ordinals(&self) -> Option<&[u16]>;
-
-    /// The table ordinal of each value of the after images, in the images' order; `None`: the
-    /// event has no after image (a delete).
-    fn after_ordinals(&self) -> Option<&[u16]>;
-}
-
-impl EventImages for DecodedRows {
-    fn rows(&self) -> &[(Option<BinlogRow>, Option<BinlogRow>)] {
-        &self.rows
-    }
-
-    fn before_ordinals(&self) -> Option<&[u16]> {
-        self.before.as_ref().map(|c| c.ordinals())
-    }
-
-    fn after_ordinals(&self) -> Option<&[u16]> {
-        self.after.as_ref().map(|c| c.ordinals())
     }
 }
 
@@ -826,7 +788,7 @@ pub fn table_map_names(tme: &TableMapEvent<'_>) -> Option<Vec<String>> {
 /// layout from exactly two facts of the event — how many columns it declares, and the names it
 /// carries when it carries any — and the stream loop takes them synchronously where the event is
 /// still in hand, so the async half of the TABLE_MAP arm needs nothing of the reader across its
-/// await (see `Engine::on_item`). The copy's reader is `Send + Sync` again since lazyview #492
+/// await (see `Engine::on_item`). lazyview's reader is `Send + Sync` again since #492
 /// (#497), so this is what the loop's future carries by choice, not a compiler rule: an event is
 /// applied without one, and only a table never routed before reaches for the catalog.
 pub struct MapFacts {

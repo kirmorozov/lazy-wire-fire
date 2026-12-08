@@ -1,19 +1,20 @@
-//! "Off is free" as an executed claim, not a comment (`src/otel.rs`'s header).
+//! "Off is free" as an executed claim, not a comment (lazyview's `src/otel.rs` header).
 //!
 //! The lazywf mirror of lazyview's `tests/otel_off_free.rs`: the same four claims, the same test
-//! names (the CI step in `.github/workflows/ci.yml` pins them by name), written here because the
-//! suite is host code and lives outside the copy set. Three things are proved, from outside the
-//! crate and through `lazy_wire_fire::otel`'s public API only:
+//! names (the CI step in `.github/workflows/ci.yml` pins them by name), kept here because the
+//! suite is host code, in this repo. Three things are proved, from outside this crate and through
+//! the tracing seam the host's hot paths actually call — lazyview's `otel` public API, which is the
+//! only otel API there is now that the shared code is a git dependency rather than a copy here:
 //!
 //! 1. for each of the three ways telemetry is off, there is provably no tracer provider and no
 //!    exporter in this process — nothing ever created one;
 //! 2. the calls the instrumented hot paths make (`otel::span` with its attribute closure, the
-//!    seam's `TraceParent`, the span handle's methods, and the vendored reader's
+//!    seam's `TraceParent`, the span handle's methods, and lazyview's reader's
 //!    `end_read_batch`/`tx_parent` seam) allocate **zero** while the switch is off, counted by the
 //!    process's own allocator; and
 //! 3. the per-entry half of the agreement — nothing added to a pending-key entry, wherever it
 //!    lives — which is what `TraceParent`'s being `Copy` and inline keeps true structurally: this
-//!    is how lazywf's ~19 B/key dedup budget survives the vendored `src/binlog/stream.rs`.
+//!    is how lazywf's ~19 B/key dedup budget survives lazyview's `src/binlog/stream.rs`.
 //!
 //! The switch is `OTEL_CONFIG_FILE`: one standard declarative-config file, named by the standard
 //! variable, is the whole of the on state. The three off reasons are the two the host's gate
@@ -31,7 +32,7 @@
 //! read and no server is asked: that is what makes the zero mean the hot path's cost and nothing
 //! else's.
 
-use lazy_wire_fire::otel::{self, TraceParent};
+use lazyview::otel::{self, TraceParent};
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 use std::hint::black_box;
@@ -106,7 +107,7 @@ fn host<'a>(config_file: Option<&'a std::path::Path>) -> otel::Host<'a> {
     }
 }
 
-/// One pass of what the vendored binlog reader's hot path does per source transaction and per read
+/// One pass of what lazyview's binlog reader's hot path does per source transaction and per read
 /// batch — *unguarded*: the helpers themselves must be free with the switch off, not only the call
 /// sites that test for it first. `span` runs its attribute closure only when tracing is on, so the
 /// builder below is not even called, and `src/binlog/stream.rs` opens and ends exactly these spans.

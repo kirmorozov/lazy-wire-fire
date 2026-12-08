@@ -26,7 +26,7 @@ fn schema(tag: &str) -> String {
 /// The same dsn-to-options conversion the engine itself uses, so the client here is the client
 /// the flush uses.
 fn opts(dsn: &str) -> mysql_async::Opts {
-    crate::binlog::replica_opts(dsn).expect("parses the dsn")
+    lazyview::binlog::replica_opts(dsn).expect("parses the dsn")
 }
 
 fn runtime() -> tokio::runtime::Runtime {
@@ -80,7 +80,7 @@ async fn server(dsn: &str, tag: &str, n_rows: usize) -> (Env, Rule) {
     let env = Env::new(
         pool.clone(),
         pool,
-        crate::source::Flavor::MySql,
+        lazyview::source::Flavor::MySql,
         std::time::Duration::ZERO,
         4,
     );

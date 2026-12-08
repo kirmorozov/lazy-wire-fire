@@ -10,11 +10,13 @@ The repository is public: it names no project that uses the tool and no local pa
   or key ledgers in tables (counters may appear on `/status` only).
 - A rule's position advances only after its actions met `expect`. One lane per rule (a flush or a
   reset batch at a time); rules and targets never wait for each other.
-- The files in `vendor/lazyview.lock` are byte-for-byte copies of lazyview
-  (https://github.com/kirmorozov/lazyview): `src/binlog.rs` (the reader) and the view planner
-  (`src/analyze.rs`, `src/analyzer/`, `src/catalog.rs`, `src/datum.rs`; not used by the engine yet).
-  Never edit them and never modify lazyview: fixes land in lazyview, then
-  `scripts/sync-lazyview.sh <commit>`. `make lint` checks the copies.
+- lazyview (https://github.com/kirmorozov/lazyview) is a git dependency: `Cargo.toml` pins one rev
+  and takes it with `default-features = false` plus the features named there. The shared code —
+  the binlog reader, the source seam, the dedup core, both planners, the catalog, the datum, the
+  fence, the int set, the tracing seam — lives in lazyview, not in this repo. Its shape is decided
+  in lazyview and lazywf bumps the rev; lazywf never vendors, patches or forks the dependency, so
+  a fix to shared code lands in lazyview first. `make lint` and `make test` are what prove the
+  pinned rev builds and links here.
 
 ## Files and the host
 - Scratch files and outputs: `tmp/` and `tmp/out/` in this repo (git-ignored), not `/tmp`.

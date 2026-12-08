@@ -19,10 +19,8 @@
 #     removes a second region;
 #   the NEGATIVE cases: a file with no gated code, and a `#[cfg(test)] mod tests;` DECLARATION,
 #     both report exactly the numbers llvm-cov gave, and `src/tests/` stays out of own code;
-#   the vendored bucket is not ours to change: a vendored file keeps llvm-cov's numbers, tests
-#     included;
 #   FAIL CLOSED: an unreadable source, a missing scripts/panic-sites.py, a gated item whose
-#     braces never close, a subtraction that would go negative and a missing lock all exit non-zero.
+#     braces never close and a subtraction that would go negative all exit non-zero.
 #
 # --no-gated is the pre-fix behaviour, so the fixture proves, in permanent CI, that these numbers
 # depend on the fix: it asserts BOTH rows, and a script that stopped subtracting goes red.
@@ -59,11 +57,10 @@ tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 
 root=
-new_root() { # a fresh fixture tree: the shipped scripts, fixture sources, a vendored lock
+new_root() { # a fresh fixture tree: the shipped scripts and the fixture sources
   root=$tmp/root
-  rm -rf "$root"; mkdir -p "$root/scripts" "$root/src/tests" "$root/vendor" "$root/cov"
+  rm -rf "$root"; mkdir -p "$root/scripts" "$root/src/tests" "$root/cov"
   cp "$dir/coverage-summary.py" "$dir/panic-sites.py" "$root/scripts/"
-  printf 'commit 0000000\nglob src/vendored/**\nfile src/vendored_copy.rs\n' > "$root/vendor/lazyview.lock"
 
   # the fixture that decides the boundary: a gated module and a gated fn whose bodies hold a
   # brace in a string, an escaped quote, a char literal and a `//` comment that looks like the
@@ -208,21 +205,6 @@ pub fn is_empty(items: &[u32]) -> bool {
 }
 EOF
 
-  # a vendored file with an inline test module: the lock lists it, tests included
-  cat > "$root/src/vendored_copy.rs" <<'EOF'
-pub fn copied(items: &[u32]) -> u32 {
-    items.len() as u32
-}
-
-#[cfg(test)]
-mod tests {
-    #[test]
-    fn copied_works() {
-        assert_eq!(super::copied(&[1]), 1);
-    }
-}
-EOF
-
   # a region whose ENTRY opens on a production line and whose CONTINUATION segment carries a
   # count on a gated line: lines follow both (that is llvm's own per-line rule), regions follow
   # only the entry (the conservative rule — see region_delta)
@@ -293,11 +275,7 @@ EOF
  {"filename":"$root/src/tests/unit.rs",
   "segments":[[2,1,1,1,1,0],[4,2,0,0,0,0]],
   "summary":{"lines":{"count":40,"covered":40},"regions":{"count":30,"covered":30},
-             "functions":{"count":20,"covered":20}}},
- {"filename":"$root/src/vendored_copy.rs",
-  "segments":[[1,1,9,1,1,0],[3,2,0,0,0,0]],
-  "summary":{"lines":{"count":20,"covered":15},"regions":{"count":5,"covered":4},
-             "functions":{"count":4,"covered":3}}}
+             "functions":{"count":20,"covered":20}}}
 ],
  "functions":[
   {"name":"widgets::total","count":5,"filenames":["$root/src/widgets.rs"],"regions":[[3,1,9,6,5,1,1,0]]},
@@ -321,9 +299,7 @@ EOF
   {"name":"gated::audit","count":0,"filenames":["$root/src/gated_items.rs"],"regions":[[27,1,29,2,0,1,1,0]]},
   {"name":"gated::one::t","count":0,"filenames":["$root/src/gated_items.rs"],"regions":[[31,1,31,24,0,1,1,0]]},
   {"name":"gated::empty","count":1,"filenames":["$root/src/gated_items.rs"],"regions":[[33,1,35,2,1,1,1,0]]},
-  {"name":"gated::is_empty","count":0,"filenames":["$root/src/gated_items.rs"],"regions":[[37,1,39,2,0,1,1,0]]},
-  {"name":"vendored_copy::copied","count":9,"filenames":["$root/src/vendored_copy.rs"],"regions":[[1,1,3,2,9,1,1,0]]},
-  {"name":"vendored_copy::tests::copied_works","count":3,"filenames":["$root/src/vendored_copy.rs"],"regions":[[6,1,8,6,3,1,1,0]]}
+  {"name":"gated::is_empty","count":0,"filenames":["$root/src/gated_items.rs"],"regions":[[37,1,39,2,0,1,1,0]]}
 ]}]}
 EOF
 
@@ -365,7 +341,7 @@ PY
 }
 
 cov() { # cov <json> [flag…]: the shipped script, from the tree root, as `make coverage` runs it
-  (cd "$root" && python3 scripts/coverage-summary.py "cov/$1.json" vendor/lazyview.lock "${@:2}")
+  (cd "$root" && python3 scripts/coverage-summary.py "cov/$1.json" "${@:2}")
 }
 same_fixed_and_raw() { # the table must not move at all, fix on or off
   local case=$1 json=$2
@@ -403,37 +379,32 @@ want_grep "gated_items ranges" "gated .*src/gated_items.rs 5-6,8-9,11-17,19-24,2
 want_grep "declonly ranges" "gated .*src/declonly.rs 5-6$"
 want_no_grep "plain has no gated code" "src/plain.rs"
 
-# 4. vendored is not ours to change: the lock's file keeps llvm-cov's numbers, inline tests and
-#    all — its module sits at lines 5-10, exactly what would come off if it were own code.
-want_grep "vendored row" '| `src/vendored_copy.rs` | 75.00% (15/20) | 80.00% (4/5) | 75.00% (3/4) |'
-want_grep "total row" "| total | 71.67% (43/60) | 68.75% (11/16) | 68.75% (11/16) |"
-
-# 5. the negative cases: no gated code at all, and a bare `mod tests;` declaration — with the
+# 4. the negative cases: no gated code at all, and a bare `mod tests;` declaration — with the
 #    fix on and off the tables are byte-identical, and the numbers are llvm-cov's own.
 same_fixed_and_raw "plain, no gated code" plain-only
 same_fixed_and_raw "mod tests; declaration" declonly-only
 expect "declonly row" 0 cov declonly-only
 want_grep "declonly production numbers" "| lazywf's own code | 100.00% (3/3) | 100.00% (1/1) | 100.00% (1/1) |"
 
-# 6. a nested #[cfg(test)] inside a gated module is taken out once: 6 lines left, not 14-8-8.
+# 5. a nested #[cfg(test)] inside a gated module is taken out once: 6 lines left, not 14-8-8.
 expect "nested row" 0 cov nested-only
 want_grep "nested subtracted once" "| lazywf's own code | 50.00% (3/6) | 50.00% (1/2) | 50.00% (1/2) |"
 expect "nested raw row" 0 cov nested-only --no-gated
 want_grep "nested raw" "| lazywf's own code | 78.57% (11/14) | 75.00% (3/4) | 75.00% (3/4) |"
 
-# 7. every single-item form at once: const, static, impl, an attribute line between them,
+# 6. every single-item form at once: const, static, impl, an attribute line between them,
 #    #[cfg(all(test, …))] and the one-line mod come off; the three production functions do not.
 expect "gated_items row" 0 cov gated-items-only
 want_grep "gated_items subtracted" "| lazywf's own code | 66.67% (6/9) | 66.67% (2/3) | 66.67% (2/3) |"
 
-# 7b. the two per-item rules are different on purpose: a gated line holding a count-carrying
+# 6b. the two per-item rules are different on purpose: a gated line holding a count-carrying
 #     CONTINUATION segment takes its lines off but not a second region.
 expect "continuation row" 0 cov cont
 want_grep "continuation subtracted" "| lazywf's own code | 50.00% (3/6) | 50.00% (1/2) | 50.00% (1/2) |"
 expect "continuation raw row" 0 cov cont --no-gated
 want_grep "continuation raw" "| lazywf's own code | 70.00% (7/10) | 66.67% (2/3) | 66.67% (2/3) |"
 
-# 8. fail closed: a report that could not measure the gated lines must not print a number.
+# 7. fail closed: a report that could not measure the gated lines must not print a number.
 new_root
 rm "$root/src/widgets.rs"
 expect "unreadable source fails" 1 cov main
@@ -442,10 +413,6 @@ new_root
 rm "$root/scripts/panic-sites.py"
 expect "missing scanner fails" 1 cov main
 want_grep "missing scanner fails" "panic-sites.py is missing"
-new_root
-rm "$root/vendor/lazyview.lock"
-expect "missing lock fails" 1 cov main
-want_grep "missing lock fails" "is missing"
 new_root
 printf '\n#[cfg(test)]\nmod unclosed {\n    fn a() {\n' > "$root/src/broken.rs"
 python3 - "$root" <<'PY'

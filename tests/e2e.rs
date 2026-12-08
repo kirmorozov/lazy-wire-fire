@@ -2457,18 +2457,18 @@ where
     Fut: std::future::Future<Output = ()>,
 {
     use lazy_wire_fire::rows::Catalog;
-    use lazy_wire_fire::source::Item;
+    use lazyview::source::Item;
 
     let mut out = Vec::new();
     let mut control = db.conn().await;
-    let info = lazy_wire_fire::binlog::server_info(&mut control)
+    let info = lazyview::binlog::server_info(&mut control)
         .await
         .unwrap();
     let meta: Option<String> = control
         .query_first("SELECT @@GLOBAL.binlog_row_metadata")
         .await
         .unwrap();
-    let from = lazy_wire_fire::binlog::current_position(&mut control)
+    let from = lazyview::binlog::current_position(&mut control)
         .await
         .unwrap();
     let listed: Vec<(String,)> = control
@@ -2495,8 +2495,8 @@ where
 
     // The start position is the one read above, so the writes happen after it and their events
     // are streamed back from the file: no timing involved.
-    let mut reader = lazy_wire_fire::binlog::BinlogReader::connect(
-        lazy_wire_fire::binlog::replica_opts(&db.dsn).unwrap(),
+    let mut reader = lazyview::binlog::BinlogReader::connect(
+        lazyview::binlog::replica_opts(&db.dsn).unwrap(),
         test_server_id(),
         info.flavor,
         &from,
@@ -2581,7 +2581,7 @@ where
 
 /// A `VIRTUAL` generated column is stored nowhere, and some servers leave it out of the UPDATE and
 /// DELETE row images while the table map and `information_schema` still list it (measured: MariaDB
-/// 11.4.13, 11.8.9, 12.3.3 omit it and 11.4.14 onward writes it; the vendored reader learning to
+/// 11.4.13, 11.8.9, 12.3.3 omit it and 11.4.14 onward writes it; lazyview's reader learning to
 /// decode those images is lazyview #7). Which of the two worlds a run is in comes from the printed
 /// wire facts, never from the version string, and the engine decides the same way — from the image's
 /// own column names. So on BOTH servers:
@@ -9979,7 +9979,7 @@ async fn commit_fence_writes_per_flush_and_moves_no_position() {
 /// set the same name, so the order of an engine test and a direct call in one process cannot
 /// matter.
 fn fence_table() {
-    lazy_wire_fire::fence::set_table(lazy_wire_fire::model::FENCE);
+    lazyview::fence::set_table(lazy_wire_fire::model::FENCE);
 }
 
 /// An `action::Env` for a direct `action::fence` call on `dsn`: the five arguments the engine
@@ -9987,7 +9987,7 @@ fn fence_table() {
 /// state and its own table). The caller is done with it: `pool.disconnect().await`.
 fn fence_env(
     dsn: &str,
-    flavor: lazy_wire_fire::source::Flavor,
+    flavor: lazyview::source::Flavor,
     delay: Duration,
 ) -> lazy_wire_fire::action::Env {
     fence_table();
@@ -10010,7 +10010,7 @@ async fn fence_call(
         env,
         &lazy_wire_fire::action::FenceSpec {
             gtid,
-            pos: lazy_wire_fire::source::Position {
+            pos: lazyview::source::Position {
                 file: file.to_string(),
                 pos,
             },
@@ -10022,7 +10022,7 @@ async fn fence_call(
 
 /// The flavor of the server behind `db`, as the engine detects it at connect: `VERSION()` plus
 /// `@@GLOBAL.version_comment`, which is how Percona tells itself from MySQL.
-async fn server_flavor(db: &Db) -> lazy_wire_fire::source::Flavor {
+async fn server_flavor(db: &Db) -> lazyview::source::Flavor {
     let mut c = db.conn().await;
     let version: String = c.query_first("SELECT VERSION()").await.unwrap().unwrap();
     let comment: Option<String> = c
@@ -10030,7 +10030,7 @@ async fn server_flavor(db: &Db) -> lazy_wire_fire::source::Flavor {
         .await
         .unwrap_or(None);
     quit(c).await;
-    lazy_wire_fire::source::Flavor::from_version_comment(&version, comment.as_deref().unwrap_or(""))
+    lazyview::source::Flavor::from_version_comment(&version, comment.as_deref().unwrap_or(""))
 }
 
 /// A root DSN for `port` on the same host the run's server is on: the fence variants are compose
@@ -10048,7 +10048,7 @@ fn root_at(root: &str, port: u16) -> String {
 /// skips rather than asserting against a server it did not start.
 struct Variant {
     root: String,
-    flavor: lazy_wire_fire::source::Flavor,
+    flavor: lazyview::source::Flavor,
     log_bin: String,
     gtid_mode: String,
     order_commits: String,
@@ -10098,7 +10098,7 @@ async fn variant(root: &str, port: u16, mariadb: bool) -> Option<Variant> {
     }
     Some(Variant {
         root: cand,
-        flavor: lazy_wire_fire::source::Flavor::from_version_comment(
+        flavor: lazyview::source::Flavor::from_version_comment(
             &version,
             comment.as_deref().unwrap_or(""),
         ),
@@ -10464,7 +10464,7 @@ async fn mariadb_snapshot_fence_waits_and_bails() {
     };
     let db = Db::fresh(&mari, "fesnap").await;
     let flavor = server_flavor(&db).await;
-    if flavor != lazy_wire_fire::source::Flavor::MariaDb {
+    if flavor != lazyview::source::Flavor::MariaDb {
         eprintln!("{flavor:?} at {mari}: the snapshot fence is MariaDB's: skipping");
         return;
     }
@@ -13538,14 +13538,14 @@ async fn pg_peek(pg: &tokio_postgres::Client) -> Vec<tokio_postgres::Row> {
     pg.query(&sql, &[&slot]).await.unwrap()
 }
 
-/// The message kinds of the peeked payloads decoded by the vendored reader: every payload
+/// The message kinds of the peeked payloads decoded by lazyview's reader: every payload
 /// must parse, and a parse error here is a decoder bug found against a real PostgreSQL
 /// publisher — report it (issue #57), never loosen this.
-fn pg_decode(rows: &[tokio_postgres::Row]) -> Vec<lazy_wire_fire::pgoutput::Message<'_>> {
+fn pg_decode(rows: &[tokio_postgres::Row]) -> Vec<lazyview::pgoutput::Message<'_>> {
     rows.iter()
         .map(|r| {
             let data = r.get::<_, &[u8]>(2);
-            lazy_wire_fire::pgoutput::parse(data).unwrap_or_else(|e| {
+            lazyview::pgoutput::parse(data).unwrap_or_else(|e| {
                 panic!("the decoder refused a real publisher's payload ({e}): {data:?}")
             })
         })
@@ -13553,11 +13553,11 @@ fn pg_decode(rows: &[tokio_postgres::Row]) -> Vec<lazy_wire_fire::pgoutput::Mess
 }
 
 /// The cells of a tuple as text (an INSERT of plain columns sends only `'t'` values).
-fn pg_tuple(t: &lazy_wire_fire::pgoutput::Tuple) -> Vec<String> {
+fn pg_tuple(t: &lazyview::pgoutput::Tuple) -> Vec<String> {
     t.columns()
         .map(
             |c| match c.expect("the tuple cells of a parsed message decode") {
-                lazy_wire_fire::pgoutput::Column::Text(v) => {
+                lazyview::pgoutput::Column::Text(v) => {
                     String::from_utf8_lossy(v).into_owned()
                 }
                 other => panic!("a non-text cell in an INSERT: {other:?}"),
@@ -13653,9 +13653,9 @@ async fn pg_slot_peek_yields_begin_insert_commit() {
     .await
     .unwrap();
 
-    use lazy_wire_fire::pgoutput::{replica_identity, Message};
+    use lazyview::pgoutput::{replica_identity, Message};
 
-    // Not the kind bytes: the payloads through the vendored decoder, so the assertions are on
+    // Not the kind bytes: the payloads through lazyview's decoder, so the assertions are on
     // what the reader will actually consume. An Err from `parse` is a decoder bug found against
     // a real PostgreSQL 17 publisher (issue #57) — report it, never loosen this.
     let rows = pg_peek(&pg).await;
@@ -20514,7 +20514,7 @@ async fn a_health_port_held_by_another_process_stops_the_child_before_the_binlog
 // --------------------------------------------------------------------------- OpenTelemetry
 
 /// Where the two otel tests put the declarative-config file a run is pointed at: under the target
-/// directory, never `/tmp` and never beside the sources (the rule the copy's own tests follow in
+/// directory, never `/tmp` and never beside the sources (the rule lazyview's own tests follow in
 /// `src/otel/tests.rs`).
 fn otel_config_path(name: &str) -> std::path::PathBuf {
     let mut dir = std::env::temp_dir();
@@ -20527,7 +20527,7 @@ fn otel_config_path(name: &str) -> std::path::PathBuf {
 }
 
 /// Writes one of the config consts above where the child will read it. The parse check is the point
-/// of this helper: the copies' own rule for a bad file is one `WARN` and a NORMAL START, so a brace
+/// of this helper: lazyview's own rule for a bad file is one `WARN` and a NORMAL START, so a brace
 /// out of place here would not fail the test — it would run the child with telemetry off and leave a
 /// "no spans arrived" failure for someone else to misread. (Observed: a batch config with one `}` too
 /// many, an hour of drains, and a `the file is not valid JSON` line in the child's log the test never
@@ -20559,16 +20559,16 @@ async fn otel_shop(db: &Db, rule: &str) -> Mock {
 }
 
 /// `OTEL_CONFIG_FILE` on a real run: the standard variable is the switch *and* the config, and the
-/// spans the copied `src/binlog/stream.rs` opens leave the process. The child is the real binary
+/// spans lazyview's `src/binlog/stream.rs` opens leave the process. The child is the real binary
 /// (not the in-process engine) because that is the thing an operator turns on: `src/config.rs`
 /// gates the file, `src/engine.rs` hands it to `otel::init` with lazywf's own identity, and the
 /// exporter the file names sends `ExportTraceServiceRequest` to the collector in
 /// [`common::otlp`], which keeps the bytes and answers grpc-status 0.
 ///
-/// What is asserted is what the copies put on the wire: the two span names they define (one per
+/// What is asserted is what lazyview puts on the wire: the two span names it defines (one per
 /// read batch, one per source transaction) with the attributes of each — the position and flavor of
 /// a batch, the position, event count and row count of a transaction — exported over gRPC to the
-/// endpoint *the file's* `${OTEL_EXPORTER_OTLP_ENDPOINT}` substitution names (the copy installs no
+/// endpoint *the file's* `${OTEL_EXPORTER_OTLP_ENDPOINT}` substitution names (lazyview installs no
 /// SDK environment detector, so an export reaching this collector at all is the file having been the
 /// config source). Since lazyview #466 the span names carry *this* host's prefix, `scope` of
 /// `otel::Host` (which `src/engine.rs` passes as `lazy-wire-fire`): the names here are
@@ -20576,13 +20576,13 @@ async fn otel_shop(db: &Db, rule: &str) -> Mock {
 /// other direction — an attribute the OTel semantic conventions own keeps their name verbatim (the
 /// source's product is `db.system.name`), and every other key is this host's own
 /// `lazy-wire-fire.<suffix>`, so a real export of this tool names no lazyview anywhere. Both halves
-/// are asserted: the keys out of the spans themselves, and the absence over the whole message (the
-/// copy set's own `each_host_names_its_own_scope_and_spans` proves the foreign-host half).
+/// are asserted: the keys out of the spans themselves, and the absence over the whole message (lazyview's
+/// own `each_host_names_its_own_scope_and_spans` proves the foreign-host half).
 ///
-/// The resource is asserted now, on both sides of its one rule. The copies' exporter wrappers
+/// The resource is asserted now, on both sides of its one rule. lazyview's exporter wrappers
 /// (`RateLimited` and `Built` in `src/otel.rs`) did not forward `SpanExporter::set_resource`, so
 /// the SDK's no-op default ran and no resource — neither `service.name` nor `telemetry.sdk.*` —
-/// ever reached a collector (lazyview #465, fixed upstream in e927495 and re-synced here). What
+/// ever reached a collector (lazyview #465, fixed upstream in e927495). What
 /// goes out from this run is therefore the resource `otel::init` built: the host's
 /// `service.name` (`lazy-wire-fire`) under the file's own attributes, and the file wins where it
 /// names one of those keys itself. The first child here sets no `service.name` and the exported
@@ -20593,7 +20593,7 @@ async fn otel_shop(db: &Db, rule: &str) -> Mock {
 /// scope of all three children is asserted to be `lazy-wire-fire` anyway, since that is the half
 /// the file cannot override. The host's own half of the seam (the file is the gate and the source,
 /// and the name given to `init` is lazywf's) is likewise proven by `src/tests/config_otel_tests.rs`
-/// and the copy's tests.
+/// and lazyview's tests.
 ///
 /// Three children, one job each, because the third's load would slow the two that only read a
 /// resource:
@@ -20667,9 +20667,9 @@ async fn otel_config_file_exports_the_binlog_spans_of_a_run() {
 
     // Condition-based, as everywhere in this suite: the spans arrive when the reader ends a
     // transaction, and a batch's span when the read loop goes quiet outside one. With #490 the
-    // processors below (`simple`, which the copy installs as batch) export on their own thread on
+    // processors below (`simple`, which lazyview installs as batch) export on their own thread on
     // the batch schedule, so these waits are the export timer, not the span end: 30 s is several
-    // ticks of the copy's `BATCH_SCHEDULE_DELAY`.
+    // ticks of lazyview's `BATCH_SCHEDULE_DELAY`.
     let sent = || collector.body_text();
     wait_for(
         Duration::from_secs(30),
@@ -20813,7 +20813,7 @@ async fn otel_config_file_exports_the_binlog_spans_of_a_run() {
         "db.system.name carries {flavor:?}, which is not a flavor the reader can name"
     );
     // The GTID of a transaction, when the server runs with GTIDs at all: MySQL without GTIDs (the
-    // `mysql80*` legs, as in RDS's default parameter group) has none to carry, and the copy sets the
+    // `mysql80*` legs, as in RDS's default parameter group) has none to carry, and lazyview sets the
     // key only where a GTID log event named one.
     let mut control = db.conn().await;
     let gtid_mode: Option<String> = control
@@ -20879,7 +20879,7 @@ async fn otel_config_file_exports_the_binlog_spans_of_a_run() {
          not in it: {resource:?}"
     );
     // The namespace every span was opened under, which is the half of #466 an operator's file
-    // cannot move: the host's own, never the one the copy set came from.
+    // cannot move: the host's own, never the one inherited from lazyview.
     let scopes = collector.scope_names();
     assert!(
         !scopes.is_empty() && scopes.iter().all(|s| s == "lazy-wire-fire"),
@@ -20905,15 +20905,15 @@ async fn otel_config_file_exports_the_binlog_spans_of_a_run() {
         collector.header("content-type")
     );
 
-    // #490's promise, read where an operator reads it. This file names `simple`, and the copy
+    // #490's promise, read where an operator reads it. This file names `simple`, and lazyview
     // installs it as a batch processor with exactly one `WARN` saying so. The in-process proof is
-    // the copy's own `a_files_simple_processor_becomes_a_batch_processor_with_one_warn`
+    // lazyview's own `a_files_simple_processor_becomes_a_batch_processor_with_one_warn`
     // (src/otel/tests.rs), which asserts the note against `seen_notes()` — the module's record of
     // what `warn_once` has said; what is asserted here is the same note surviving into a real run's
     // log, once, because a per-span version of it would be a log flood and silence would leave an
     // operator running a config that does not say what it does. `config_file_label` (src/otel.rs)
     // is what puts the operator's own path in the line, the same as #466 did for the malformed-file
-    // WARN (whose in-process proof is the copy's `a_malformed_config_file_warns_naming_its_path`).
+    // WARN (whose in-process proof is lazyview's `a_malformed_config_file_warns_naming_its_path`).
     let log1 = std::fs::read_to_string(&inst.log_path)
         .unwrap_or_else(|e| panic!("read {}: {e}", inst.log_path.display()));
     let tail1 = || log1.lines().rev().take(30).collect::<Vec<_>>().join("\n");
@@ -21159,7 +21159,7 @@ async fn otel_config_file_exports_the_binlog_spans_of_a_run() {
 /// opposite of an error: the child becomes ready, its action fires, the collector is asked for
 /// nothing, and the log says once what went wrong *and where*: since lazyview #466 `read_file`
 /// prefixes the reason with the path, which is what makes one WARN line actionable when
-/// `OTEL_CONFIG_FILE` can name any file (`config::read_file`'s own tests and the copy's
+/// `OTEL_CONFIG_FILE` can name any file (`config::read_file`'s own tests and lazyview's
 /// `a_malformed_config_file_warns_naming_its_path` cover the module; this is the same line seen
 /// from a real run's log).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

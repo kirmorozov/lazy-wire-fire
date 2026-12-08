@@ -7,7 +7,7 @@ use anyhow::{bail, Context, Result};
 use mysql_async::prelude::*;
 use mysql_async::{Conn, Row};
 
-use crate::source::Position;
+use lazyview::source::Position;
 
 /// The instance's own row: where the stream resumes, and the server it belongs to.
 pub const INSTANCE_ROW: &str = "*";
@@ -56,7 +56,7 @@ pub struct Saved {
     pub pos: Option<Position>,
     pub reset_state: String,
     pub server_identity: Option<String>,
-    /// The instance row's cursor text, `file:pos[g=…]` ([`crate::source::Cursor`]): the position
+    /// The instance row's cursor text, `file:pos[g=…]` ([`lazyview::source::Cursor`]): the position
     /// plus the GTID set this instance consumed through it. `None` on every rule row, on a row
     /// written before the set existed, and on an instance the engine could not prove a set for:
     /// the same reading as "no set at all", which is exactly the pre-GTID resume (file and

@@ -259,7 +259,7 @@ pub fn expand(sql: &str, count: impl Fn(&str) -> usize) -> (String, Vec<String>)
 }
 
 /// [`expand`] with the placeholder text chosen per name: `"?"` for a value the server reads as
-/// it is, [`crate::catalog::HEX_PARAM`] (`UNHEX(?)`) for one whose bytes travel as hex text
+/// it is, [`lazyview::catalog::HEX_PARAM`] (`UNHEX(?)`) for one whose bytes travel as hex text
 /// (see [`crate::rows::hex_text`]), which the server then decodes back to those bytes. The
 /// parameters stay positional and in the same order either way.
 pub fn expand_with(

@@ -12,9 +12,11 @@
 #   scripts/check-panic-sites.sh --prune    rewrite the allowlist from the current scan
 #
 # FAIL CLOSED: a gate that could not run must look like a gate that found a violation. A
-# missing python3, a missing or malformed allowlist, a missing vendor/lazyview.lock, or a scan
-# that found no files or no sites all exit non-zero — never "could not scan" as "nothing to
-# report". scripts/test-check-panic-sites.sh (also in make lint) is the fixture test that
+# missing python3, a missing or malformed allowlist, or a scan that found no files or no sites
+# all exit non-zero — never "could not scan" as "nothing to report". What the scan covers is
+# own code only: test paths are excluded, and there is no vendored bucket to mask any more,
+# because the lazyview code this repo once copied under `src/` is a git dependency.
+# scripts/test-check-panic-sites.sh (also in make lint) is the fixture test that
 # proves the gate fails on a new site and cannot go vacuous.
 #
 # PANIC_SITES_ROOT / PANIC_SITES_ALLOW override the tree and the allowlist (fixture test).

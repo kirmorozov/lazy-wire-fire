@@ -10,9 +10,9 @@
 #   a removed site passes with a warning  moved code (a site pushed to another line by an
 #                                         unrelated edit above it) passes — entries are keyed
 #                                         by content, never by line number
-#   missing/empty/malformed allowlist, missing lock, a crashed scanner all FAIL (fail closed)
-#   vendored files, src/tests/, *_tests.rs, #[cfg(test)] modules, comments and string
-#   literals are not own code and never count as sites
+#   missing/empty/malformed allowlist, a crashed scanner all FAIL (fail closed)
+#   src/tests/, *_tests.rs, #[cfg(test)] modules, comments and string literals are not own code
+#   and never count as sites (there is no vendored bucket to mask: lazyview is a dependency now)
 set -uo pipefail
 dir=$(cd "$(dirname "$0")" && pwd)
 
@@ -50,11 +50,10 @@ want_no_grep() { # want_no_grep <case> <pattern>: the last expect's output must 
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 
-new_root() { # a fresh fixture tree: the shipped scripts, fixture sources, a vendored lock
+new_root() { # a fresh fixture tree: the shipped scripts and the fixture sources
   root=$tmp/root
-  rm -rf "$root"; mkdir -p "$root/scripts" "$root/src/tests" "$root/src/vendored" "$root/vendor"
+  rm -rf "$root"; mkdir -p "$root/scripts" "$root/src/tests"
   cp "$dir/check-panic-sites.sh" "$dir/panic-sites.py" "$root/scripts/"
-  printf 'commit 0000000\nglob src/vendored/**\nglob src/vendored.rs\n' > "$root/vendor/lazyview.lock"
   cat > "$root/src/good.rs" <<'EOF'
 // the `unwrap()` in this comment is not a site
 fn sum(orders: &[u64]) -> u64 {
@@ -82,8 +81,6 @@ mod tests {
     }
 }
 EOF
-  printf 'fn v() -> u64 {\n    let _ = Some(1).unwrap();\n    [1][0]\n}\n' > "$root/src/vendored/keep.rs"
-  printf 'fn v() -> u64 {\n    Some(1).unwrap()\n}\n' > "$root/src/vendored.rs"
   printf 'fn t() { let _ = Some(1).unwrap(); }\n' > "$root/src/tests/inside.rs"
   printf 'fn t() { let _ = Some(1).unwrap(); }\n' > "$root/src/fixture_tests.rs"
   export PANIC_SITES_ROOT=$root
@@ -143,7 +140,7 @@ expect "extra occurrence fails" 1 check
 want_grep "extra occurrence fails" "NEW occurrence"
 
 # 8. fail closed: every way of not scanning must fail, never pass — missing allowlist, empty
-#    allowlist, malformed entries, missing lock, a crashed scanner.
+#    allowlist, malformed entries, a crashed scanner.
 new_root
 check --prune >/dev/null 2>&1
 rm "$PANIC_SITES_ALLOW"
@@ -159,13 +156,11 @@ printf 'src/good.rs\tlet a = orders[0];\tnotanumber\n' >> "$PANIC_SITES_ALLOW"
 expect "bad count fails" 1 check
 printf 'src/good.rs\tlet a  = orders[0];\n' >> "$PANIC_SITES_ALLOW" # not whitespace-normalized
 expect "unnormalized entry fails" 1 check
-rm "$root/vendor/lazyview.lock"
-expect "missing lock fails" 1 check
 new_root
 printf 'raise RuntimeError("the scanner crashed")\n' >> "$root/scripts/panic-sites.py"
 expect "crashed scanner fails" 1 check
 
-# 9. non-vacuous the other way too: vendored files, src/tests/, *_tests.rs, #[cfg(test)]
+# 9. non-vacuous the other way too: src/tests/, *_tests.rs, #[cfg(test)]
 #    modules, comments and strings are not own sites — the seed tree holds one of each; the
 #    seeded allowlist covers the real sites and none of the excluded ones.
 new_root
@@ -175,7 +170,6 @@ want_grep "excluded seeded out" "wrote 4 entries"
 expect "excluded code passes" 0 check
 want_grep "excluded code passes" "ok —"
 OUT_FILE=$PANIC_SITES_ALLOW
-want_no_grep "excluded code passes" "vendored"
 want_no_grep "excluded code passes" "tests/inside"
 want_no_grep "excluded code passes" "fixture_tests"
 want_no_grep "excluded code passes" "Some(1).unwrap"

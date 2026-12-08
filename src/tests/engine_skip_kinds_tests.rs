@@ -8,12 +8,13 @@
 //! must. An undecodable image of an unwatched kind is skipped without error; the watched
 //! kind's decode error still propagates, exactly as the `?` in the rows arm did.
 
-use super::test_images::TestImages;
+use super::test_images::TestRows;
 use super::*;
 use crate::alloc_measure;
 use crate::model::{On, RawRule};
 use crate::rows::ColKind;
 use crate::rule::Trigger;
+use lazyview::binlog::DecodedRows;
 use mysql_async::binlog::value::BinlogValue;
 use mysql_async::Value as My;
 use std::cell::Cell;
@@ -181,12 +182,18 @@ impl Skip {
         }
     }
 
+    /// The events of this table, as the reader would hand them over: the rows of an event beside
+    /// the ordinals each image carries (lazyview's `testkit` seam, see `TestRows`).
+    fn events(&self) -> TestRows {
+        TestRows::for_watched(&self.w)
+    }
+
     /// One rows event, exactly as the rows arm of `on_item` hands it: the decode's answer is what
     /// `reader.decoded_rows` answers, the rows beside each image's ordinals.
-    fn on_rows<D: EventImages>(
+    fn on_rows(
         &mut self,
         kind: RowsKind,
-        decode: impl FnOnce() -> Result<D>,
+        decode: impl FnOnce() -> Result<DecodedRows>,
     ) -> Result<()> {
         let Skip {
             w,
@@ -326,9 +333,10 @@ fn an_unwatched_kind_leaves_the_same_state_whether_decoded_or_not() {
     let dec_u = {
         let u = upd.clone();
         let seen = &seen_u;
+        let tr = skipped.events();
         move || {
             seen.set(seen.get() + 1);
-            Ok(TestImages::full(u))
+            Ok(tr.full(u))
         }
     };
     let ((), n_upd) = alloc_measure::count(|| {
@@ -339,9 +347,10 @@ fn an_unwatched_kind_leaves_the_same_state_whether_decoded_or_not() {
     let dec_d = {
         let d = del.clone();
         let seen = &seen_d;
+        let tr = skipped.events();
         move || {
             seen.set(seen.get() + 1);
-            Ok(TestImages::full(d))
+            Ok(tr.full(d))
         }
     };
     let ((), n_del) = alloc_measure::count(|| {
@@ -384,9 +393,10 @@ fn a_rule_watching_updates_still_decodes_and_marks() {
     let dec = {
         let u = upd.clone();
         let seen = &seen;
+        let tr = s.events();
         move || {
             seen.set(seen.get() + 1);
-            Ok(TestImages::full(u))
+            Ok(tr.full(u))
         }
     };
     let ((), n) = alloc_measure::count(|| {
@@ -415,9 +425,10 @@ fn a_rule_watching_updates_still_decodes_and_marks() {
     let dec_ins = {
         let i = ins.clone();
         let seen = &seen2;
+        let tr = s.events();
         move || {
             seen.set(seen.get() + 1);
-            Ok(TestImages::full(i))
+            Ok(tr.full(i))
         }
     };
     let ((), n) = alloc_measure::count(|| {
@@ -441,7 +452,7 @@ fn an_undecodable_image_errors_only_for_a_watched_kind() {
     // rows could not have marked anything — the `on` check drops them). For a watched kind
     // the error propagates as the `?` in the rows arm always made it.
     let mut s = Skip::new(&[(RULE, simple_id("o-"), INSERT_ONLY)]);
-    let bad = || -> Result<TestImages> {
+    let bad = || -> Result<DecodedRows> {
         Err(anyhow!(
             "decoding rows of shop.orders (table id 42): failed to fill whole buffer"
         ))
@@ -456,7 +467,7 @@ fn an_undecodable_image_errors_only_for_a_watched_kind() {
     assert_eq!(s.rules[RULE].last_error, None);
 
     let mut s = Skip::new(&[(RULE, simple_id("o-"), INSERT_ONLY)]);
-    let bad2 = || -> Result<TestImages> {
+    let bad2 = || -> Result<DecodedRows> {
         Err(anyhow!(
             "decoding rows of shop.orders (table id 42): failed to fill whole buffer"
         ))
@@ -489,9 +500,10 @@ fn watched_kinds_is_the_union_over_all_of_a_tables_triggers() {
     let dec_upd = {
         let u = upd.clone();
         let seen = &seen;
+        let tr = s.events();
         move || {
             seen.set(seen.get() + 1);
-            Ok(TestImages::full(u))
+            Ok(tr.full(u))
         }
     };
     let ((), n) = alloc_measure::count(|| {
@@ -506,12 +518,14 @@ fn watched_kinds_is_the_union_over_all_of_a_tables_triggers() {
     assert!(s.marks.is_empty());
 
     let ins = vec![(None, row(8, "sku-8", 1))];
-    s.on_rows(RowsKind::Insert, || Ok(TestImages::full(ins.clone())))
+    let tr = s.events();
+    s.on_rows(RowsKind::Insert, || Ok(tr.full(ins.clone())))
         .expect("inserts are watched");
     assert_eq!(s.rows(RULE), Some(1));
     assert_eq!(s.rows(OTHER), None);
     let del = vec![(row(8, "sku-8", 1), None)];
-    s.on_rows(RowsKind::Delete, || Ok(TestImages::full(del.clone())))
+    let tr = s.events();
+    s.on_rows(RowsKind::Delete, || Ok(tr.full(del.clone())))
         .expect("deletes are watched");
     assert_eq!(s.rows(OTHER), Some(1));
     assert_eq!(

@@ -2373,7 +2373,6 @@ dependencies = [
  "bytes",
  "fe2o3-amqp",
  "flate2",
- "foldhash",
  "futures-util",
  "google-cloud-auth",
  "h2",
@@ -2387,13 +2386,10 @@ dependencies = [
  "hyper-util",
  "indexmap 2.14.2",
  "lapin",
+ "lazyview",
  "lettre",
  "murmur3 0.6.1",
  "mysql_async",
- "opentelemetry",
- "opentelemetry-otlp",
- "opentelemetry-semantic-conventions",
- "opentelemetry_sdk",
  "prost",
  "prost-reflect",
  "protox",
@@ -2401,12 +2397,10 @@ dependencies = [
  "rcgen",
  "regex",
  "ring",
- "roaring",
  "rskafka",
  "rustls",
  "serde_json",
  "sha2 0.11.3",
- "sqlparser",
  "thiserror 2.0.21",
  "tokio",
  "tokio-postgres",
@@ -2428,6 +2422,30 @@ name = "lazy_static"
 version = "1.5.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "20870f649af7073d53e38067b2a84312175d56ea15217e1b15bc83506ec50afb"
+
+[[package]]
+name = "lazyview"
+version = "0.1.0"
+source = "git+https://github.com/kirmorozov/lazyview?rev=15bfb54be2e317ccba8b0ec44ede5a0dc77ff3d9#15bfb54be2e317ccba8b0ec44ede5a0dc77ff3d9"
+dependencies = [
+ "anyhow",
+ "foldhash",
+ "futures-util",
+ "hex",
+ "mysql_async",
+ "opentelemetry",
+ "opentelemetry-otlp",
+ "opentelemetry-semantic-conventions",
+ "opentelemetry_sdk",
+ "roaring",
+ "serde_json",
+ "sha2 0.11.3",
+ "sqlparser",
+ "thiserror 2.0.21",
+ "tokio",
+ "tonic",
+ "tracing",
+]
 
 [[package]]
 name = "lettre"

@@ -15,10 +15,20 @@ name = "lazywf"
 path = "src/main.rs"
 
 [features]
-# Integer key sets (src/intset.rs) use roaring bitmaps instead of a hash set. Off by default.
-roaring = ["dep:roaring"]
+# Integer key sets (lazyview's `intset`) use roaring bitmaps instead of a hash set. Off by
+# default. The feature is lazyview's own: `IntSet` comes from the dependency, so this forwards
+# to it and names no crate here (the same switch lazyview builds its copy set with).
+roaring = ["lazyview/roaring"]
 
 [dependencies]
+# The shared code: the binlog reader, the source seam (GTID sets, percona), the dedup core, both
+# SQL planners, the catalog, the datum, the fence, the int set and the tracing seam. A git
+# dependency pinned to one rev, taken with no default features (lazyview's `service` half — the
+# run loop, the CLI, the metrics — is lazywf's own engine here) plus `otel-otlp`, which is how the
+# tracing seam reaches the OTLP exporter the host configures. lazyview is MIT, the same license
+# and the same author as this repo; nothing here is vendored, patched or forked: a fix to shared
+# code lands in lazyview first and lazywf bumps the rev.
+lazyview = { git = "https://github.com/kirmorozov/lazyview", rev = "15bfb54be2e317ccba8b0ec44ede5a0dc77ff3d9", default-features = false, features = ["otel-otlp"] }
 mysql_async = { version = "0.37", default-features = false, features = ["minimal-rust", "rustls-tls", "ring", "tls12", "binlog"] }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "signal", "sync", "net", "io-util", "fs"] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12", "logging"] }
@@ -40,9 +50,6 @@ base64 = "0.23"
 google-cloud-auth = { version = "1.18", default-features = false }
 httparse = "1"
 indexmap = "2"
-foldhash = "0.2"
-roaring = { version = "0.12", optional = true }
-sqlparser = { version = "0.64", features = ["visitor"] }
 tokio-postgres = { version = "0.7", default-features = false, features = ["runtime"] }
 lapin = { version = "4.12", default-features = false, features = ["tokio", "rustls--ring", "rustls-webpki-roots-certs"] }
 # SMTP (src/smtp.rs). Default features off: they pull native-tls (OpenSSL); the rustls backend
@@ -92,11 +99,10 @@ fe2o3-amqp = { version = "0.18", default-features = false, features = ["rustls"]
 # through a connector on src/tls.rs (so lazywf's CA, verify mode and server name apply, and
 # ring stays the only libcrypto here): tonic's own tls-* stay unneeded. `gzip` and `zstd`
 # are for reading a server that compresses its answers; lazywf's own compression is applied
-# per message above the size threshold (see stream.rs). The pin is lazyview's (0.14.9): the
-# vendored `src/otel.rs` names `tonic::metadata` directly (`WithTonicConfig::with_metadata`),
-# and 0.14.9 is what `opentelemetry-otlp`'s `grpc-tonic` already resolves here, so the lock
-# graph does not move; `channel`/`gzip`/`zstd` are lazywf's own, and feature unification
-# builds the one tonic the whole tree uses.
+# per message above the size threshold (see stream.rs). The version is lazyview's pin (0.14.9),
+# which is also what lazyview's `otel-otlp` exporter resolves through `opentelemetry-otlp`'s
+# `grpc-tonic`, so the lock graph holds one tonic: `channel`/`gzip`/`zstd` are lazywf's own for the
+# client here, and feature unification builds the one tonic the whole tree uses.
 tonic = { version = "0.14.9", default-features = false, features = [
     "channel",
     "gzip",
@@ -118,10 +124,6 @@ hyper-util = { version = "0.1", default-features = false, features = ["tokio"] }
 tokio-stream = "0.1"
 flate2 = "1"
 zstd = { version = "0.14", default-features = false }
-# Tests only: the gRPC e2e (tests/grpc_stream.rs) answers with a hand-rolled h2
-# server, so it can reply plain HTTP statuses, drop trailers and reset streams
-# mid-call, none of which a real gRPC framework server lets you do.
-h2 = "0.4"
 # AWS credentials and SigV4 (src/aws.rs). Default features off: aws-config's defaults bring
 # aws-lc and cmake; the HTTP client is the rustls-ring one, passed in.
 aws-config = { version = "1", default-features = false, features = ["behavior-version-latest", "rt-tokio"] }
@@ -129,22 +131,14 @@ aws-credential-types = "1"
 aws-sigv4 = { version = "1", default-features = false, features = ["sign-http"] }
 aws-smithy-http-client = { version = "1", default-features = false, features = ["rustls-ring"] }
 aws-smithy-runtime-api = "1"
-# OpenTelemetry (src/otel.rs, src/otel/): opt-in traces, off until `OTEL_CONFIG_FILE` names a
-# declarative-config file. The official SDK, the versions and features pinned verbatim as lazyview
-# pins them (the otel files are copy-set code, built against lazyview's own pins): `default-features
-# = false` everywhere, the OTLP http/* transports (reqwest + prost) are not taken on — a file that
-# asks for `otlp_http` is refused with one WARN — and `metrics` / `logs` arrive with their own
-# change. `rt-tokio` is not needed: the SDK's batch processor runs on its own thread
-# (`futures_executor::block_on`) and the provider is built inside the engine's runtime, as tonic
-# requires. There is no `otel` cargo feature: the switch is the runtime `OTEL_CONFIG_FILE`, so these
-# crates compile in every build (lazyview's owner ruling of 2026-11-25 for the same copy set). The
-# gRPC export rides the tonic and prost below, so no second HTTP/2 stack enters the tree.
-opentelemetry = { version = "0.33.1", default-features = false, features = ["trace"] }
-opentelemetry_sdk = { version = "0.33.1", default-features = false, features = ["trace"] }
-opentelemetry-otlp = { version = "0.33.1", default-features = false, features = ["trace", "grpc-tonic"] }
-opentelemetry-semantic-conventions = { version = "0.33.1", default-features = false }
 
 [dev-dependencies]
+# Tests only: the row tests hand `on_rows` the reader's own `DecodedRows`, and the two builders
+# that make one (`ColumnMap::for_test_table`, `ImageColumns::from_ordinals`) live behind lazyview's
+# `testkit` feature, so the semver surface a shipping build of the dependency promises stays free
+# of fixture builders. Same rev, same default-features: feature unification builds the one
+# lazyview the tests see, and no new crate enters the tree.
+lazyview = { git = "https://github.com/kirmorozov/lazyview", rev = "15bfb54be2e317ccba8b0ec44ede5a0dc77ff3d9", default-features = false, features = ["otel-otlp", "testkit"] }
 rcgen = { version = "0.14.10", default-features = false, features = ["ring", "pem"] }
 # Tests only: verifies the RS256 assertion of `vars.oauth=jwt_bearer` (the oauth tests of
 # `src/oauth.rs` and `src/target.rs`). The same ring the lock already carries through rustls:
@@ -156,6 +150,11 @@ yaml_serde = "0.10"
 # Tests only: compiles a .proto with no protoc (pure Rust), so the tests build the descriptor
 # sets they need and check the one shipped for lazywf's own contract against its .proto.
 protox = "0.10"
+# Tests only: the gRPC e2e (tests/grpc_stream.rs) and the fake OTLP collector
+# (tests/common/otlp.rs) answer with hand-rolled h2 servers, so they can reply plain HTTP statuses,
+# drop trailers and reset streams mid-call, none of which a real gRPC framework server lets you do.
+# The product's HTTP/2 rides tonic and hyper, so h2 belongs to the test side of the manifest.
+h2 = "0.4"
 # Tests only: the fake broker of `tests/common/kafka_broker.rs` needs `rskafka::protocol` (the wire
 # codec) to read a produce and write an answer; `unstable-fuzzing` is rskafka's own switch for
 # publishing that module. Dev-only, and the same version and `default-features` as the product

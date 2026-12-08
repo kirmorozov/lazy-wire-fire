@@ -1,9 +1,13 @@
 #!/usr/bin/env python3
 # The coverage summary of `make coverage` (the CI step summary reads it): lines, regions and
-# functions for lazywf's own code and, separately, the vendored files listed in
-# vendor/lazyview.lock, from the llvm-cov JSON export.
+# functions for lazywf's own code, from the llvm-cov JSON export.
 #
-#   scripts/coverage-summary.py COV_JSON LOCK
+#   scripts/coverage-summary.py COV_JSON
+#
+# The lazyview code is not in this table any more: it is a git dependency (Cargo.toml pins the
+# rev), so it is not compiled into this package's coverage data and its numbers are lazyview's own
+# report's business. Until the crate switch (2026-12-07) this script read a second bucket, the
+# files `vendor/lazyview.lock` listed, beside the own-code one; that bucket and the lock are gone.
 #
 # Two things are kept out of the own-code numbers, because a test is not production code
 # (lazyview's convention 5):
@@ -45,12 +49,14 @@
 # CI tables differ by is that 1688 plus the 4 `src/target.rs` lines the runs' trees differ by. The
 # "63 own files — some 5.9K lines" of commit 0ab830c1 is neither, and no measurement of this
 # subtraction reproduces it: the only figure in that range is all of `src/` together — these own
-# files AND the vendored lazyview copies under `src/`, which this script deliberately leaves alone
+# files AND the vendored lazyview copies `src/` then held, which this script left out of own code
 # (5876 raw gated lines, 65 files). So 5.9K is a raw whole-tree count and 1688/1692 the counted
 # lines that actually leave the own-code bucket; they do not contradict each other.
 #
-# The vendored section keeps whatever the lock lists, tests included — that copy is lazyview's
-# and its numbers are meant to read the same as lazyview's own report.
+# Until the crate switch (2026-12-07) a second row and a per-file table reported the files
+# `vendor/lazyview.lock` listed, with whatever numbers llvm-cov gave them, tests included: that
+# copy was lazyview's and its numbers were meant to read the same as lazyview's own report. The
+# dependency is not this package's coverage data any more, so the row and the table are gone.
 #
 # WHERE A GATED ITEM ENDS is decided by brace matching over the MASKED source: comment and
 # string/char-literal contents are blanked first by scripts/panic-sites.py's `mask`, the very
@@ -97,7 +103,7 @@ def is_own_test(filename):
     """lazywf's own unit-test files (all of them under src/tests/, some reached through a
     `#[path = "../tests/…"]` module, which llvm-cov records un-normalized): test modules never
     count as production lines (lazyview's convention 5), so they are excluded from the own-code
-    numbers. The vendored section keeps whatever the lock lists, tests included."""
+    numbers."""
     p = os.path.normpath(filename)
     return p.startswith("src/tests/") or "/src/tests/" in p
 
@@ -343,9 +349,8 @@ def ranges(lines):
 def main():
     ap = argparse.ArgumentParser(
         prog="coverage-summary.py",
-        description="The own-code and vendored coverage table of `make coverage`.")
+        description="The own-code coverage table of `make coverage`.")
     ap.add_argument("cov_json", metavar="COV_JSON")
-    ap.add_argument("lock", metavar="LOCK")
     ap.add_argument("--no-gated", action="store_true",
                     help="count inline #[cfg(test)] code as production lines (the pre-fix "
                          "behaviour: the fixture test uses it to prove it can go red)")
@@ -354,22 +359,11 @@ def main():
     args = ap.parse_args()
 
     data = json.load(open(args.cov_json))["data"][0]
-    if not os.path.isfile(args.lock):
-        die("%s is missing: the vendored copy list would go unmasked, refusing to report"
-            % args.lock)
-    vendored = []
-    for line in open(args.lock):
-        parts = line.split()
-        if len(parts) >= 2 and parts[0] == "file":
-            vendored.append(parts[1])
     root = os.getcwd()
     functions = data.get("functions") or []
-    own, ven, shown = [], [], []
+    own, shown = [], []
     for f in data["files"]:
-        hit = next((v for v in vendored if f["filename"].endswith("/" + v)), None)
-        if hit:
-            ven.append(f)  # the lock's list, as llvm-cov reported it, inline tests included
-        elif not is_own_test(f["filename"]):
+        if not is_own_test(f["filename"]):
             if args.no_gated:
                 own.append(f)
             else:
@@ -382,20 +376,8 @@ def main():
             print("gated %s %s" % (filename, ranges(gated)), file=sys.stderr)
     print("| scope | lines | regions | functions |")
     print("|---|---:|---:|---:|")
-    for label, items in (("lazywf's own code", own),
-                         (f"vendored lazyview files ({len(vendored)})", ven),
-                         ("total", own + ven)):
-        a = aggregate(items)
-        print(f"| {label} | " + " | ".join(cell(a[k]) for k in ("lines", "regions", "functions")) + " |")
-    print()
-    print("| vendored file | lines | regions | functions |")
-    print("|---|---:|---:|---:|")
-    for v in vendored:
-        f = next((x for x in ven if x["filename"].endswith("/" + v)), None)
-        if f is None:
-            print(f"| `{v}` | not in the coverage data | | |")
-            continue
-        print(f"| `{v}` | " + " | ".join(cell(f["summary"][k]) for k in ("lines", "regions", "functions")) + " |")
+    a = aggregate(own)
+    print("| lazywf's own code | " + " | ".join(cell(a[k]) for k in ("lines", "regions", "functions")) + " |")
 
 
 if __name__ == "__main__":

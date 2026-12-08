@@ -923,7 +923,7 @@ impl XaEngine {
 }
 
 const XA_RULE: &str = "orders_sync";
-/// An xid as the reader formats it (`crate::binlog::xid_string`).
+/// An xid as the reader formats it (`lazyview::binlog::xid_string`).
 const XA_ID: &str = "x'7431',x'',1";
 /// The keys one branch marks: two, so "both marked" is told from "one marked".
 const XA_KEYS: [&str; 2] = ["order-00001", "order-00002"];
@@ -941,19 +941,19 @@ fn xa_server_id() -> u32 {
 ///
 /// `fence_flavor` is the flavor whose fence arm the test observes: the fence waits for a **GTID**
 /// on the MySQL family and for a **consistent-snapshot position** on the flavors whose snapshot
-/// position is a watermark ([`crate::source::Flavor::snapshot_position_is_watermark`]), so which
+/// position is a watermark ([`lazyview::source::snapshot_position_is_watermark`]), so which
 /// half a server can answer is the server's own fact. The server is asked its product and a test
 /// whose flavor it is not says so and skips — the suite's other server runs it. `None`: the test
 /// observes no fence arm and runs on either server. The dump connection speaks the server's
 /// flavor (it exists only to satisfy `on_item`'s signature).
-async fn xa_engine(fence_flavor: Option<crate::source::Flavor>) -> Option<XaEngine> {
+async fn xa_engine(fence_flavor: Option<lazyview::source::Flavor>) -> Option<XaEngine> {
     let dsn = crate::test_dsn::dsn_or_skip("the XA commit-fence tests")?;
-    let opts = crate::binlog::replica_opts(&dsn).expect("replica opts");
+    let opts = lazyview::binlog::replica_opts(&dsn).expect("replica opts");
     let server_id = xa_server_id();
     let mut probe = mysql_async::Conn::new(opts.clone())
         .await
         .expect("connects (the suite's server)");
-    let info = crate::binlog::server_info(&mut probe)
+    let info = lazyview::binlog::server_info(&mut probe)
         .await
         .expect("the server reports its version and binlog settings");
     if let Some(need) = fence_flavor {
@@ -968,7 +968,7 @@ async fn xa_engine(fence_flavor: Option<crate::source::Flavor>) -> Option<XaEngi
         }
     }
     let flavor = fence_flavor.unwrap_or(info.flavor);
-    let head = crate::binlog::current_position(&mut probe)
+    let head = lazyview::binlog::current_position(&mut probe)
         .await
         .expect("the server's binlog position");
     drop(probe);
@@ -1149,7 +1149,7 @@ async fn xa_engine(fence_flavor: Option<crate::source::Flavor>) -> Option<XaEngi
 /// prepare.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_xa_commit_fences_on_its_own_gtid() {
-    let Some(mut x) = xa_engine(Some(crate::source::Flavor::MySql)).await else {
+    let Some(mut x) = xa_engine(Some(lazyview::source::Flavor::MySql)).await else {
         return;
     };
     let (g1, g2) = (
@@ -1301,7 +1301,7 @@ async fn an_xa_rollback_marks_no_keys_and_waits_for_nothing() {
 }
 
 /// (c) A one-phase XA (`XA COMMIT … ONE PHASE`) behaves exactly like an ordinary commit. The
-/// vendored reader has no XA item for it at all: on MySQL/Percona the branch opens with
+/// reader has no XA item for it at all: on MySQL/Percona the branch opens with
 /// `Item::XaStart` (the `XA START` query) and the one-phase commit is `Item::Commit { pos }` —
 /// the `XA_PREPARE` event whose `one_phase` flag is set maps to `Commit`
 /// (`ty::XA_PREPARE` in `src/binlog/stream.rs`), and the statement form
@@ -1313,7 +1313,7 @@ async fn an_xa_rollback_marks_no_keys_and_waits_for_nothing() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_one_phase_xa_commit_fences_like_an_ordinary_commit() {
     for with_xa_start in [true, false] {
-        let Some(mut x) = xa_engine(Some(crate::source::Flavor::MySql)).await else {
+        let Some(mut x) = xa_engine(Some(lazyview::source::Flavor::MySql)).await else {
             return;
         };
         let gtid = "44444444-4444-4444-8444-444444444444:4";
@@ -1375,7 +1375,7 @@ async fn a_one_phase_xa_commit_fences_like_an_ordinary_commit() {
 /// on the suite's MariaDB and says so on the other server.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_xa_commit_fences_at_its_own_position() {
-    let Some(mut x) = xa_engine(Some(crate::source::Flavor::MariaDb)).await else {
+    let Some(mut x) = xa_engine(Some(lazyview::source::Flavor::MariaDb)).await else {
         return;
     };
     // A GTID is of no use on this arm (it waits by position); the offset is what the wait is

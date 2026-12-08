@@ -116,7 +116,7 @@ fn the_probe_memo_answers_on_a_poisoned_lock() {
     let env = super::Env::new(
         pool.clone(),
         pool,
-        crate::source::Flavor::MySql,
+        lazyview::source::Flavor::MySql,
         std::time::Duration::ZERO,
         1,
     );

@@ -1,13 +1,13 @@
 //! The `undecodable` arm of the stream loop (backlog V-0 (c), designed in
 //! `tmp/out/lwf-worker-resync-followups/report.md` §(c)): an event the reader cannot decode is not
-//! a network fault. The copies classify it (`source::Undecodable`, `source::is_undecodable` — the
-//! classification itself is the copy set's own test, `src/binlog/tests.rs` 1018-1130); what these
+//! a network fault. lazyview classifies it (`source::Undecodable`, `source::is_undecodable` — the
+//! classification is its own test, `src/binlog/tests.rs` 1018-1130); what these
 //! tests hold the *engine* to is what it then does: back off instead of reconnecting every 200 ms,
 //! say the stuck position once, never skip the event, and exit at once (not after ten re-reads)
 //! when the refused bytes are the rows of a watched table.
 
 use super::*;
-use crate::source::Undecodable;
+use lazyview::source::Undecodable;
 
 /// A `MakeWriter` into a shared buffer, for reading back what a subscriber wrote (the same device
 /// `tests/engine.rs` uses for its log lines).
@@ -78,7 +78,7 @@ fn tagged_mapping(at: &Position) -> anyhow::Error {
     )
 }
 
-/// The error class the copies leave to `is_transient`: a read cut short is the source going away,
+/// The error class lazyview leaves to `is_transient`: a read cut short is the source going away,
 /// and the stream keeps the fast reconnect schedule for it.
 fn truncated() -> anyhow::Error {
     anyhow::Error::new(mysql_async::Error::Io(mysql_async::IoError::Io(
@@ -207,7 +207,7 @@ fn one_line_per_stuck_position_and_one_again_for_the_next() {
 }
 
 /// The line an operator of a stuck reader gets: the position the reader keeps coming back to, how
-/// long until it comes back, that the event is neither skipped nor lost, and the copy's own words
+/// long until it comes back, that the event is neither skipped nor lost, and lazyview's own words
 /// for what the event was (kind, table when the bytes name one, position, and what the decoder
 /// said). The `stream_error` it sets is what `/status` shows meanwhile.
 #[test]
@@ -252,7 +252,7 @@ fn the_mapping_line_names_the_position_and_quotes_the_decoder() {
     assert!(m.contains("binlog_commit_order_support"), "{m}");
 }
 
-/// The one ERROR line of a refused rows event: the owner's ruling the copy carries
+/// The one ERROR line of a refused rows event: the owner's ruling lazyview carries
 /// (`source/mod.rs`: a decode failure that exits the process stays fatal) makes this line the whole
 /// record the operator gets before the process dies, so it names kind, table, position and the
 /// decoder's own words — as fields an alert can filter on, and verbatim in the message.
@@ -271,7 +271,7 @@ fn the_rows_line_is_the_whole_record() {
         m,
         "cannot decode rows(UPDATE_ROWS_V1)(31) at binlog.000001:31: table shop.orders, \
          no TABLE_MAP for the id",
-        "the copy's own line, word for word"
+        "lazyview's own line, word for word"
     );
 
     // An undecodable failure the mapper raised names no table: the field says so rather than
@@ -306,14 +306,14 @@ fn a_refused_rows_event_gives_up_and_a_network_fault_retries() {
         on_item_failure(&tagged_mapping(&pos(512))),
         ItemFailure::GiveUp
     ));
-    // A dump packet that is not a readable event at all is the decoder's too (the copy's own rule).
+    // A dump packet that is not a readable event at all is the decoder's too (lazyview's own rule).
     let packet = anyhow::Error::new(std::io::Error::new(
         std::io::ErrorKind::InvalidData,
         "not a binlog event",
     ));
     assert!(matches!(on_item_failure(&packet), ItemFailure::GiveUp));
 
-    // Transient stays transient: the class the copy deliberately leaves to `is_transient`.
+    // Transient stays transient: the class lazyview deliberately leaves to `is_transient`.
     assert!(matches!(on_item_failure(&truncated()), ItemFailure::Retry));
     for kind in [
         std::io::ErrorKind::ConnectionReset,

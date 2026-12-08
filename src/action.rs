@@ -15,15 +15,15 @@ use serde_json::{json, Map, Value};
 use tokio::sync::Mutex as TokioMutex;
 use tracing::warn;
 
-use crate::dedup::buffer::IdSet;
-use crate::dedup::key::Key;
 use crate::docs::{self, Doc, Merger, Plan};
-use crate::fence;
 use crate::keyspace::text_set;
 use crate::model::{FirePer, StepKind};
 use crate::rule::{self, Rule};
-use crate::source::{Flavor, Position};
 use crate::target::{Item, Sent, Target};
+use lazyview::dedup::buffer::IdSet;
+use lazyview::dedup::key::Key;
+use lazyview::fence;
+use lazyview::source::{Flavor, Position};
 
 /// The commit fence's row id: one row, changed by every commit.
 const FENCE_ID: &str = "lazywf";
@@ -449,7 +449,7 @@ fn padded(n: usize) -> usize {
 ///
 /// `keys_hex` says these keys are the hex text of a `binary`-family column, as the route that
 /// marked them answered (see [`crate::rows::Layout::key_is_hex`]): every `:keys` parameter then
-/// goes out as [`crate::catalog::HEX_PARAM`], so the user's `WHERE code IN (:keys)` matches the
+/// goes out as [`lazyview::catalog::HEX_PARAM`], so the user's `WHERE code IN (:keys)` matches the
 /// binary column the key came from. The bytes travel as ASCII hex, which no character set can
 /// shorten or mangle on the way (lazyview #394 measured what binding them as text costs on
 /// MariaDB); the `_key` the statement answers is read back as hex text too, by its own column's
@@ -493,7 +493,7 @@ pub async fn load_docs(
                         |_| n,
                         |_| {
                             if keys_hex {
-                                crate::catalog::HEX_PARAM
+                                lazyview::catalog::HEX_PARAM
                             } else {
                                 "?"
                             }
@@ -1305,7 +1305,7 @@ mod tests {
     #[test]
     fn only_a_watermark_flavor_waits_on_the_snapshot_position() {
         // What `fence` asks before the consistent-snapshot wait. The flavor answers it
-        // (`Flavor::snapshot_position_is_watermark`, a vendored copy of lazyview's): MariaDB's
+        // (`Flavor::snapshot_position_is_watermark`, lazyview's own): MariaDB's
         // `binlog_snapshot_%` names the point of the stream its snapshot reads as of, so waiting
         // for it to reach the boundary is an exact fence.
         assert!(Flavor::MariaDb.snapshot_position_is_watermark());
