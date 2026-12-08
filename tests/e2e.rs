@@ -21288,13 +21288,18 @@ async fn reader_pauses_over_the_pending_budget_and_resumes_when_the_flushes_drai
             .expect("the backpressure gauge is on the exposition")
     };
     // The health status starts empty and fills only with the first `persist` (one status
-    // tick): the first publish that carries the object must carry it whole.
+    // tick): the first publish that carries the object must carry it whole. The gauge is read
+    // in the same poll as that first object, so the quiet-start agreement is one instant and
+    // not two reads that a pause could slip between (nothing is written yet here, so today no
+    // transition could occur — but the gauge-vs-/status comparison is made the same way as
+    // every other one in this test, so it cannot become the next two-instant flake).
     let b0 = wait_for(
         Duration::from_secs(30),
-        "the first /status publish to carry the backpressure object",
+        "the first /status publish to carry the backpressure object, with the gauge \
+         agreeing on running in the same poll",
         || async {
             let b = bp();
-            (b.get("paused").is_some()).then_some(b)
+            (b.get("paused").is_some() && gauge() == 0).then_some(b)
         },
     )
     .await;
@@ -21306,7 +21311,6 @@ async fn reader_pauses_over_the_pending_budget_and_resumes_when_the_flushes_drai
         b0["paused"], false,
         "quiet at the start: nothing is buffered"
     );
-    assert_eq!(gauge(), 0);
 
     // The target is slow — late but in time: every flush spends seconds in flight, which is
     // what lets the buffer stand full while one lane carries it. Both halves of that were
@@ -21387,10 +21391,15 @@ async fn reader_pauses_over_the_pending_budget_and_resumes_when_the_flushes_drai
 
     // (3) The pause, as `/status` publishes it: waited for, never slept toward. The gauge
     // is read in the same condition — a later read could race the resume itself, and the
-    // point of the gauge is that it agrees with the published status.
+    // point of the gauge is that it agrees with the published status. Requiring both in one
+    // poll is what makes it the assertion too: a broken engine whose gauge stayed 0 while
+    // /status said paused would never satisfy this wait and would fail on its timeout, so the
+    // agreement is not re-read below (a separate `gauge()` read there is the two-instant race
+    // this whole change removes — a resume landing after this poll would drop it to 0).
     let b = wait_for(
         Duration::from_secs(30),
-        "the reader to pause over the pending budget",
+        "the reader to pause over the pending budget, the exposition saying paused while \
+         /status does (the gauge reads 1 in the same poll)",
         || async {
             let b = bp();
             (b["paused"] == true && gauge() == 1).then_some(b)
@@ -21438,11 +21447,9 @@ async fn reader_pauses_over_the_pending_budget_and_resumes_when_the_flushes_drai
         b["paused_ms"].is_number(),
         "the operator sees how long the pause has held: {b}"
     );
-    assert_eq!(
-        gauge(),
-        1,
-        "the exposition says paused while /status says paused"
-    );
+    // No `gauge()` re-read here: the wait above already accepted `paused == true && gauge == 1`
+    // in one poll, and reading the gauge again at a separate instant would race the resume the
+    // drain is about to trigger (this is the mirror of the step (4) flake main's CI caught).
     assert!(
         warnings()
             .iter()
@@ -21460,14 +21467,24 @@ async fn reader_pauses_over_the_pending_budget_and_resumes_when_the_flushes_drai
     // whole rest (the counter falls to zero and then below the 90 % resume mark — the
     // hysteresis cannot strand a reader with an empty buffer), and the rest of the burst is
     // read. A second, shorter pause may follow as the rest crosses the budget; what is
-    // asserted here is that the engine does not need a push to leave the pause.
+    // asserted here is that the engine does not need a push to leave the pause. The gauge and
+    // /status are read in the SAME poll and the pair is accepted only when both say running:
+    // reading the gauge at a separate instant after this wait can catch a second pause that
+    // began after the /status snapshot the wait already accepted (the gauge flips to 1 at the
+    // transition while /status still says running because its snapshot predates that pause —
+    // main's CI: resume at +0 ms, a second pause at +7 ms, the standalone `gauge()` read then
+    // saw 1). That is a race between the test's two reads, not in the engine: inside the engine
+    // the flag and the gauge are set in one arm (the BpEvent arms in src/engine.rs) and never
+    // disagree inside a transition. Accepting the pair in one poll keeps the claim exactly as
+    // strong as the old assert: if the gauge stayed 1 while /status said running for the whole
+    // wait, no poll would ever accept it and wait_for fails on its timeout.
     wait_for(
         Duration::from_secs(90),
-        "the reader to resume once the flushes drained the buffer",
-        || async { (bp()["paused"] == false).then_some(()) },
+        "the reader to resume once the flushes drained the buffer and the exposition to say \
+         running once /status does (the gauge reads 0 while /status says running, same poll)",
+        || async { (bp()["paused"] == false && gauge() == 0).then_some(()) },
     )
     .await;
-    assert_eq!(gauge(), 0, "the exposition says running once /status does");
 
     // (5) The pause cost nothing: every key arrived with the document it would have had
     // without a budget, each exactly once.
