@@ -568,16 +568,14 @@ async fn query_account_that_cannot_connect_stops_the_start() {
             ("LAZYWF_QUERY_PASSWORD", "NOPE-query-7"),
         ],
     );
-    let (_tx, rx) = watch::channel(false);
-    let health = Arc::new(lazy_wire_fire::health::Health::default());
-    let err = lazy_wire_fire::engine::run(cfg, health, None, rx)
-        .await
-        .expect_err("the start must fail");
-    let shown = format!("{err:#}");
+    // Not `engine::run` awaited directly: this seed's verdict belongs to the query account, and on a
+    // box with IO pressure the boot was taken by a stalled control statement instead — the host's
+    // answer read as the seed's failure (`tmp/out/lwf-worker-t5-p2/e2e-mysql84-f24.log`, FLAKE-24).
+    // `run_until_start_fails` asks the supervisor's question again in that case and only that case.
+    let shown = common::run_until_start_fails(cfg).await;
     assert!(shown.contains("LAZYWF_QUERY_"), "{shown}");
     assert!(!shown.contains("NOPE-query-7"), "{shown}");
 }
-
 /// `expect` is SQL over the response row: a condition on the body and a header holds the key
 /// (and the rule's position) until the target's answer meets it; a condition naming `status`
 /// replaces the 2xx default.
@@ -14229,6 +14227,10 @@ struct Direct {
     stop: watch::Sender<bool>,
     health: Arc<lazy_wire_fire::health::Health>,
     done: Arc<Mutex<Option<anyhow::Result<()>>>>,
+    /// How many boots of this engine the harness has restarted because the box took them
+    /// (`common::boot_again`). `ready` re-arms its start deadline from it, the way
+    /// `fault::Lazy::ready` does on a respawn: the budget a seed was given covers one boot.
+    restarts: Arc<std::sync::atomic::AtomicUsize>,
     task: tokio::task::JoinHandle<()>,
 }
 
@@ -14239,21 +14241,40 @@ fn start_direct(cfg: lazy_wire_fire::config::Config) -> Direct {
     let h = health.clone();
     let done: Arc<Mutex<Option<anyhow::Result<()>>>> = Arc::new(Mutex::new(None));
     let d = done.clone();
+    let restarts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counted = restarts.clone();
     let task = tokio::spawn(async move {
-        let r = lazy_wire_fire::engine::run(cfg, h, None, rx).await;
-        *d.lock().unwrap() = Some(r);
+        // FLAKE-24, and the reason the loop is here rather than in `ready`: this is the third way a
+        // test starts the engine, and a boot the box took would otherwise be reported by `ready` as
+        // the engine dying, with the box's IO as the seed's verdict. `boot_again` is the one decision
+        // all three paths make, and its "before ready" guard is what keeps this from swallowing a
+        // death the seed is watching for — an engine that got ready and died afterwards writes `done`
+        // as it always did.
+        let mut asked = 0usize;
+        loop {
+            let r = lazy_wire_fire::engine::run(cfg.clone(), h.clone(), None, rx.clone()).await;
+            if common::boot_again(asked, !h.is_ready(), &cfg, &format!("{r:?}")).await {
+                asked += 1;
+                counted.store(asked, std::sync::atomic::Ordering::Relaxed);
+                continue;
+            }
+            *d.lock().unwrap() = Some(r);
+            break;
+        }
     });
     Direct {
         stop: tx,
         health,
         done,
+        restarts,
         task,
     }
 }
 
 impl Direct {
     async fn ready(&self) {
-        let until = std::time::Instant::now() + Duration::from_secs(30);
+        let mut until = std::time::Instant::now() + Duration::from_secs(30);
+        let mut seen = 0;
         while !self.health.is_ready() {
             if self.died() {
                 panic!(
@@ -14261,9 +14282,18 @@ impl Direct {
                     self.done.lock().unwrap()
                 );
             }
+            // A restart is a new boot, so it gets the start budget again — as `fault::Lazy::ready`
+            // re-arms its deadline on a respawn. Without this the seed is charged for the stall the
+            // harness already answered.
+            let now = self.restarts.load(std::sync::atomic::Ordering::Relaxed);
+            if now != seen {
+                seen = now;
+                until = std::time::Instant::now() + Duration::from_secs(30);
+            }
             assert!(
                 std::time::Instant::now() < until,
-                "the engine did not get ready in 30 s"
+                "the engine did not get ready in 30 s ({} restart(s) of a boot the box took so far)",
+                seen
             );
             sleep_ms(20).await;
         }
@@ -20509,6 +20539,154 @@ async fn a_health_port_held_by_another_process_stops_the_child_before_the_binlog
         tables
     );
     let _ = std::fs::remove_file(&log_path);
+}
+
+/// The in-process twin of chaos's
+/// `h5_a_boot_the_box_took_is_restarted_and_a_third_stall_fails`, for the start helper the seeds
+/// in this file actually use: [`Instance::ready`], which runs the engine in a task of this
+/// process. #228 left a startup control statement that does not answer within
+/// [`common::fault::CONTROL_BOUND`] a failed start ON PURPOSE — a control connection that hangs
+/// after connecting must leave a failed start, because that is the fault the supervisor answers by
+/// restarting — and on an IO-stalled box that fatal is the box talking: three of the query-account
+/// seeds died on it here for lwf-worker-rustls, with `run()` handing back the
+/// `CREATE TABLE if-needed` stall as the reason the engine never got ready. So this start helper
+/// restarts the engine task up to [`common::fault::BOOT_CONTROL_RESTARTS`] times and then reports
+/// the engine's own answer, as it always did.
+///
+/// The fault is the one h5 drives, because it needs no product cooperation: a second session holds
+/// `LOCK TABLES ... WRITE` on the tool's status table, and the boot's next control statement — the
+/// read of `lazy_wire_fire_status`, and the `CREATE TABLE IF NOT EXISTS` of `model::ensure` behind
+/// it — queues behind that metadata lock. Both halves again: two stalls and the engine comes up,
+/// with the lock released only once the harness has written the two restart lines it is being
+/// tested for; and a third stall is the test's own failure. A restart that never ends reports
+/// nothing, which is the lesson `h3` learned the hard way.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_boot_the_box_took_is_restarted_and_a_third_stall_fails_in_process() {
+    use common::fault::CONTROL_BOUND;
+    // The engine's own name for this test, so the restart lines it counts below are the ones this
+    // test armed and not another seed's stall on a bad box.
+    const INSTANCE: &str = "bootstall_seed";
+    let restarts = || {
+        warnings()
+            .iter()
+            .filter(|l| l.contains("the engine died at boot before ready") && l.contains(INSTANCE))
+            .count()
+    };
+    let root = need_db!();
+    let db = Db::fresh(&root, "bootstall").await;
+    // No corpse of an earlier run of this seed may be connected: the server keeps a session it is
+    // queueing for a lock even after its client is gone, and the lock it took first is the instance
+    // `GET_LOCK` — the next engine then waits for a lock whose owner does not exist instead of
+    // meeting the fault (measured: 171 s, `tmp/out/lwf-worker-t5-p2/proc-diag-mysql84.log`).
+    common::fault::kill_schema_sessions(&db.dsn).await;
+    let cfg = || config(&db, &[("LAZYWF_INSTANCE", INSTANCE)]);
+    // One clean start first, so the fault below is a stall on a real startup statement and not on
+    // a schema that was never built.
+    Instance::ready(cfg()).await.stop().await;
+
+    // ---- (a) two stalls, then a box that answers -------------------------------------------
+    let mut blocker = db.conn().await;
+    // The text protocol, as `Db::exec` uses it: `LOCK TABLES` is one of the statements the
+    // prepared-statement protocol refuses (1295).
+    blocker
+        .query_drop("LOCK TABLES lazy_wire_fire_status WRITE")
+        .await
+        .expect("a second session holding the tool's status table");
+    // Released from the session that took it (`UNLOCK TABLES` is session-scoped) when the harness
+    // has recorded restarting this engine twice — the event that proves both stalls landed, and
+    // not a clock: how long a boot waits on the held lock is the product's own schedule. The
+    // restart itself closes the dead attempt's queued sessions (`fault::kill_queued_sessions`),
+    // which is what lets the next attempt meet the fault instead of standing by for a lock whose
+    // owner no longer exists.
+    let before = restarts();
+    let releaser = tokio::spawn(async move {
+        let until = std::time::Instant::now() + Duration::from_secs(240);
+        while restarts() < before + 2 && std::time::Instant::now() < until {
+            sleep_ms(200).await;
+        }
+        blocker
+            .query_drop("UNLOCK TABLES")
+            .await
+            .expect("releasing the metadata lock");
+        quit(blocker).await;
+    });
+    let at = std::time::Instant::now();
+    let up = Instance::ready(cfg()).await;
+    let took = at.elapsed();
+    releaser
+        .await
+        .expect("the task that releases the lock panicked");
+    assert!(
+        took >= CONTROL_BOUND * 2,
+        "the stalled engine was ready in {took:?}, shorter than two control bounds: the lock never \
+         held that boot, so the restarts this seed exists for never happened"
+    );
+    // The same fact from the harness's own record: two restarts, each naming the statement it gave
+    // up on, the bound, the attempt and the box's pressure.
+    assert_eq!(
+        restarts() - before,
+        2,
+        "the stalled boot left {} `the engine died at boot before ready` lines in the captured log \
+         instead of the two the policy grants before the third stall becomes the test's own failure",
+        restarts() - before
+    );
+    up.stop().await;
+
+    // ---- (b) a third stall: the test's own failure ------------------------------------------
+    let mut holder = db.conn().await;
+    holder
+        .query_drop("LOCK TABLES lazy_wire_fire_status WRITE")
+        .await
+        .expect("a second session holding the tool's status table, for good");
+    // In a task: the verdict this half wants is the panic `ready` raises once the restarts are
+    // spent, and a panic here would take the seed down before its own summary could be read.
+    let before_third = restarts();
+    let stalled = cfg();
+    let verdict = tokio::spawn(async move { Instance::ready(stalled).await }).await;
+    holder
+        .query_drop("UNLOCK TABLES")
+        .await
+        .expect("releasing the lock after the third stall");
+    quit(holder).await;
+    // Nothing of this seed's own engines stays connected: the last attempt died with its statement
+    // in flight, and a session queued on a lock is not one the server drops by itself.
+    common::fault::kill_schema_sessions(&db.dsn).await;
+    match verdict {
+        Ok(inst) => {
+            inst.stop().await;
+            panic!(
+                "an engine whose boot stalled three times came up ready: this start helper is the \
+                 supervisor for that fatal, and the supervisor restarts twice — a retry with no \
+                 end is how a suite hides a boot that never comes back"
+            );
+        }
+        Err(e) => {
+            let msg = e
+                .into_panic()
+                .downcast_ref::<String>()
+                .cloned()
+                .unwrap_or_default();
+            assert!(
+                msg.contains("the engine did not get ready")
+                    && msg.contains("did not answer within"),
+                "the third stall ended without the engine's own answer that its boot's control \
+                 statement did not answer: {msg}"
+            );
+            // The two restarts came first, so what failed is the third stall and not a boot that
+            // never reached the bound at all.
+            assert_eq!(
+                restarts() - before_third,
+                2,
+                "the engine that had to fail on a third stall restarted {} times first: the policy \
+                 is two restarts and then the engine's own answer",
+                restarts() - before_third
+            );
+        }
+    }
+    eprintln!(
+        "boot stall: two stalled in-process boots came up ready in {took:?} ({CONTROL_BOUND:?} per \
+         control statement), the third failed the test with the engine's own answer"
+    );
 }
 
 // --------------------------------------------------------------------------- OpenTelemetry
