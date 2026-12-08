@@ -39,7 +39,7 @@ defaults:
 
 env:
   # Keep in step with the rust image in the Dockerfile, as in ci.yml.
-  RUST_TOOLCHAIN: "1.100.0"
+  RUST_TOOLCHAIN: "1.100.1"
   CARGO_TERM_COLOR: always
   CARGO_INCREMENTAL: "0"
   RUST_BACKTRACE: "1"
