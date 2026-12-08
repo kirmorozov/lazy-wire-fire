@@ -12,6 +12,7 @@
 //! server's latin2 bytes to a mock that sees no request at all; these pin which rows the guard
 //! drops and which it leaves alone, per key form, without a server.
 
+use super::test_images::TestImages;
 use super::*;
 use crate::model::{On, RawRule, TriggerDef};
 use crate::rows::{col_kind, Charset};
@@ -216,7 +217,7 @@ impl Guard {
         Engine::on_rows(
             w,
             kind,
-            || Ok(rows),
+            || Ok(TestImages::full(rows)),
             &mut RowCtx {
                 marks,
                 rules,

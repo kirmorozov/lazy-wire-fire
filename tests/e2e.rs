@@ -2530,9 +2530,20 @@ where
             continue; // another session's table on this shared server
         }
         seen += 1;
-        let rows = reader.rows(table_id, &event).unwrap();
-        let (before, after) = rows[0].clone();
+        let rows = reader.decoded_rows(table_id, &event).unwrap();
+        let (before, after) = rows.rows[0].clone();
         let image = after.as_ref().or(before.as_ref());
+        // The event's own answer of which column each value of the image is (lazyview #612): the
+        // table ordinals its present-columns bitmap sets, which is what `ImageMap::of` pairs by. An
+        // image that runs short lists them with the gap in it, so the canary line below says which
+        // column this server left out of it.
+        let ordinals = if after.is_some() {
+            rows.after.as_ref()
+        } else {
+            rows.before.as_ref()
+        }
+        .map(|c| c.ordinals().to_vec())
+        .unwrap_or_default();
         let names = lazy_wire_fire::rows::table_map_names(tme);
         let facts = lazy_wire_fire::rows::MapFacts::of(tme);
         let mut control = db.conn().await;
@@ -2542,10 +2553,15 @@ where
         control.disconnect().await.ok();
         out.push(format!(
             "{kind:?}: table map {} columns, metadata names [{}], row image {} value(s), \
-             layout {}",
+             image ordinals [{}], layout {}",
             tme.columns_count(),
             names.unwrap_or_default().join(","),
             image.map(|r| r.len()).unwrap_or(0),
+            ordinals
+                .iter()
+                .map(u16::to_string)
+                .collect::<Vec<_>>()
+                .join(","),
             match &layout {
                 Ok(l) => format!("[{}]", l.names.join(",")),
                 Err(e) => format!("ERROR {e:#}"),
@@ -20270,14 +20286,14 @@ async fn a_minimal_row_image_refuses_its_rows() {
     println!("minimal last_error: {err}");
     for want in [
         "came up short",
-        "do not say which ones they leave out",
+        "their own bitmap leaves out columns other than",
         "reads `tag`",
     ] {
         assert!(err.contains(want), "the refusal says {err:?}, not `{want}`");
     }
-    // It does not blame a generated column: this table has none, and an image that cannot say is not
-    // the generated columns' story.
-    assert!(!err.contains("generated column"), "{err}");
+    // It does not name a generated column: this table has none, and an image whose bitmap cannot be
+    // accounted for is not the generated columns' story.
+    assert!(!err.contains("generated column `"), "{err}");
     // Nothing of the refused row reached the target: no document under the value it could not read.
     sleep_ms(1_000).await;
     assert!(

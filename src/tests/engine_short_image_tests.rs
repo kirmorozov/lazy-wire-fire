@@ -17,6 +17,7 @@
 //! The e2e suite holds the server side of this (`virtual_generated_column_between_real_columns` and
 //! its two companions); these pin the row path's three answers per key form without a server.
 
+use super::test_images::TestImages;
 use super::*;
 use crate::model::{On, RawRule, TriggerDef};
 use crate::rows::{col_kind, Charset, GenCols};
@@ -245,7 +246,13 @@ impl Short {
         }
     }
 
+    /// One rows event, exactly as the rows arm of `on_item` hands it: the decoded rows beside the
+    /// table ordinal of every value each image carries. The `@<ordinal>` names these tests build an
+    /// image with list exactly the columns the event's own present-columns bitmap would set, so
+    /// [`TestImages`] reads the image's shape off them and a test still says what an image holds by
+    /// naming its columns (lazyview #612).
     fn rows(&mut self, kind: RowsKind, rows: Vec<(Option<BinlogRow>, Option<BinlogRow>)>) {
+        let width = self.w.layout.len();
         let Self {
             w,
             marks,
@@ -262,7 +269,7 @@ impl Short {
         Engine::on_rows(
             w,
             kind,
-            || Ok(rows),
+            || Ok(TestImages::of_event(rows, width)),
             &mut RowCtx {
                 marks,
                 rules,
@@ -552,10 +559,14 @@ fn an_unaccountable_short_image_refuses_its_row() {
     println!("unaccountable refusal: {msg}");
     assert!(msg.contains("came up short"), "{msg}");
     assert!(
-        msg.contains("do not say which ones they leave out"),
-        "the refusal must not name a generated column for an image that is not about one: {msg}"
+        msg.contains("their own bitmap leaves out columns other than"),
+        "the refusal must say the event's bitmap is what cannot be accounted for, and must not \
+         name a column for an image that is not about one: {msg}"
     );
-    assert!(!msg.contains("generated column"), "{msg}");
+    assert!(
+        !msg.contains("generated column `"),
+        "the refusal names a generated column for an image that is not about one: {msg}"
+    );
 }
 
 /// A `keys_sql` lookup is a read too: the row whose image cannot give the bound column goes, so the

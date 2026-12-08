@@ -8,11 +8,11 @@
 //! leaving generated columns out of UPDATE and DELETE images, which is lazyview #7 — the columns
 //! behind the gap would be read as their neighbour's value.
 //!
-//! [`ImageMap::of`] is the decision, [`Image`] the read that honours it: an image whose own column
-//! names prove that its gap is exactly the table's generated columns is paired, and any other short
-//! image is answered `Blind`, which the engine refuses to read. No version number is asked anywhere
-//! in this file, and nothing here guesses at a column: `None`, not a plausible value, is what an
-//! image that cannot say yields.
+//! [`ImageMap::of`] is the decision, [`Image`] the read that honours it: an image whose own ordinals
+//! prove that its gap is exactly the table's generated columns is paired, and any other short image
+//! is answered `Blind`, which the engine refuses to read. No version number is asked anywhere in
+//! this file, and nothing here guesses at a column: `None`, not a plausible value, is what an image
+//! that cannot say yields.
 //!
 //! Each test therefore holds its map as a local and its image beside it, the way `on_rows` does:
 //! the answer is worked out once for the event and every row of it reads through that one answer.
@@ -64,6 +64,8 @@ fn read(rows: &[(&str, &str)]) -> Layout {
 /// One row image: `vals` as the values it carries, `names` as the names the reader gave them —
 /// `@<ordinal>` when the server logs no names (the ordinal counts every column of the table, the
 /// ones the image skips included), the real names when it logs them (`binlog_row_metadata=FULL`).
+/// What an image HOLDs is said twice in these tests and in the event: here by its names, and to
+/// [`ImageMap::of`] as the table ordinals the event's own bitmap lists (lazyview #612).
 fn image(names: &[&str], vals: &[i64]) -> BinlogRow {
     raw_image(
         vals.iter()
@@ -161,7 +163,7 @@ fn generated_columns_are_the_ones_extra_marks() {
 fn a_complete_image_needs_no_pairing() {
     let layout = parts(Some(&["widget"]));
     let row = image(&["@0", "@1", "@2", "@3"], &[11, 22, 33, 44]);
-    let map = ImageMap::of(&layout, &row);
+    let map = ImageMap::of(&layout, &[0, 1, 2, 3]);
     assert_eq!(map, ImageMap::Full, "no pairing, so nothing to allocate");
     let img = Image::new(&row, &map);
     for (i, v) in [(0, 11), (1, 22), (2, 33), (3, 44)] {
@@ -175,11 +177,11 @@ fn a_complete_image_needs_no_pairing() {
 /// A short image whose names say exactly which columns it holds: what it does hold is read as itself,
 /// and the column that is gone yields nothing.
 #[test]
-fn a_short_image_is_paired_by_its_own_names() {
+fn a_short_image_is_paired_by_its_own_ordinals() {
     let layout = parts(Some(&["widget"]));
     // 11, 22, 44: `widget` (column 3) is the one the server left out.
     let row = image(&["@0", "@1", "@2"], &[11, 22, 44]);
-    let map = ImageMap::of(&layout, &row);
+    let map = ImageMap::of(&layout, &[0, 1, 2]);
     assert!(matches!(map, ImageMap::Paired(_)), "{map:?}");
     let img = Image::new(&row, &map);
     assert_eq!(img.value(&layout, 0), json!(11));
@@ -192,12 +194,32 @@ fn a_short_image_is_paired_by_its_own_names() {
         "nothing is invented for a column the image does not carry"
     );
 
-    // The same image as a FULL-metadata event hands it over: the real names, the same answer.
+    // The same image as a FULL-metadata event hands it over: the reader named its values from the
+    // metadata, and the answer is the same one — the pairing asks the bitmap, never the names.
     let named = image(&["id", "gadget", "bolt"], &[11, 22, 44]);
-    let map = ImageMap::of(&layout, &named);
+    let map = ImageMap::of(&layout, &[0, 1, 2]);
     assert!(matches!(map, ImageMap::Paired(_)), "{map:?}");
     let img = Image::new(&named, &map);
     assert_eq!(img.value(&layout, 2), json!(44));
+
+    // A value the reader did not give reads as nothing, never as the value beside it: the map says
+    // where the column's value sits, and an empty seat stays empty.
+    let hole = raw_image(
+        vec![
+            Some(BinlogValue::Value(My::Int(11))),
+            Some(BinlogValue::Value(My::Int(22))),
+            None,
+        ],
+        &["@0", "@1", "@2"],
+    );
+    let map = ImageMap::of(&layout, &[0, 1, 2]);
+    let img = Image::new(&hole, &map);
+    assert!(img.carries(2), "the image claims the column");
+    assert_eq!(
+        img.value(&layout, 2),
+        json!(null),
+        "and nothing stands in the seat the reader left empty"
+    );
 }
 
 /// The bug the pairing answers, stated once: read positionally, the image's second value belongs to
@@ -207,7 +229,7 @@ fn a_column_behind_the_gap_keeps_its_own_value() {
     let layout = parts(Some(&["bolt"]));
     // `bolt` (column 2) is the generated one, so `widget` moves from the image's 3rd place to its 2nd.
     let row = image(&["@0", "@1", "@3"], &[11, 22, 44]);
-    let map = ImageMap::of(&layout, &row);
+    let map = ImageMap::of(&layout, &[0, 1, 3]);
     let img = Image::new(&row, &map);
     assert_eq!(
         img.value(&layout, 3),
@@ -223,7 +245,7 @@ fn a_column_behind_the_gap_keeps_its_own_value() {
 fn several_generated_columns_leave_one_gap() {
     let layout = parts(Some(&["gadget", "widget"]));
     let row = image(&["@0", "@2"], &[11, 33]);
-    let map = ImageMap::of(&layout, &row);
+    let map = ImageMap::of(&layout, &[0, 2]);
     assert!(matches!(map, ImageMap::Paired(_)), "{map:?}");
     let img = Image::new(&row, &map);
     assert_eq!(img.value(&layout, 0), json!(11));
@@ -231,9 +253,9 @@ fn several_generated_columns_leave_one_gap() {
     assert!(!img.carries(1) && !img.carries(3));
 
     // A plain column missing in addition to the generated ones is enough to make it somebody else's
-    // gap: `want` is the table without its generated columns, and these names are not that.
-    let wrong = image(&["@0", "@1", "@2"], &[11, 22, 33]);
-    assert_eq!(ImageMap::of(&layout, &wrong), ImageMap::Blind);
+    // gap: `want` is the table without its generated columns, and these ordinals are not that. (The
+    // event that left three columns out would carry a value for each of @0, @1 and @2.)
+    assert_eq!(ImageMap::of(&layout, &[0, 1, 2]), ImageMap::Blind);
 }
 
 /// The ways an image is short with nothing to say about it, and the one answer all of them get: no
@@ -241,8 +263,8 @@ fn several_generated_columns_leave_one_gap() {
 #[test]
 fn a_short_image_nobody_can_account_for_is_blind() {
     let layout = parts(Some(&["widget"]));
-    let blind = |row: &BinlogRow, why: &str| {
-        let map = ImageMap::of(&layout, row);
+    let blind = |ordinals: &[u16], row: &BinlogRow, why: &str| {
+        let map = ImageMap::of(&layout, ordinals);
         assert_eq!(map, ImageMap::Blind, "{why}");
         let img = Image::new(row, &map);
         for i in 0..4 {
@@ -258,42 +280,30 @@ fn a_short_image_nobody_can_account_for_is_blind() {
     // A gap that is not the generated columns: a MINIMAL image's subset, a partial update's changed
     // columns, a table map that no longer matches the layout. Here `gadget` is gone as well.
     blind(
+        &[0, 2, 3],
         &image(&["@0", "@2", "@3"], &[11, 33, 44]),
         "the gap holds a plain column too",
     );
-    // An image whose values the reader could not name.
+    // An image whose bitmap sets no column: it claims three values and says nothing of them.
+    blind(&[], &image(&[], &[]), "an image that claims no column");
+    // An ordinal outside the table: the bitmap counts a table the layout does not describe.
     blind(
-        &image(&["", "@1", "@3"], &[11, 22, 44]),
-        "a value with no name",
-    );
-    // A name outside the table: the ordinal counts a table the layout does not describe.
-    blind(
+        &[0, 1, 9],
         &image(&["@0", "@1", "@9"], &[11, 22, 44]),
         "an ordinal past the table",
     );
-    // Names that do not increase: the image's values follow the table's order, so these are not the
-    // table's own positions.
+    // Ordinals that do not ascend: the image's values follow the table's order, so these are not
+    // the table's own positions.
     blind(
+        &[3, 1, 0],
         &image(&["@3", "@1", "@0"], &[44, 22, 11]),
-        "names out of order",
-    );
-    // More values than names: the reader's own answer is inconsistent, so it is not trusted.
-    blind(
-        &raw_image(
-            vec![
-                Some(BinlogValue::Value(My::Int(11))),
-                Some(BinlogValue::Value(My::Int(22))),
-                None,
-            ],
-            &["@0", "@1"],
-        ),
-        "a value with no name behind it",
+        "ordinals out of order",
     );
 
     // A table whose generated columns were never read says nothing, so nothing is claimed.
     let unread = parts(None);
     assert_eq!(
-        ImageMap::of(&unread, &image(&["@0", "@1", "@2"], &[11, 22, 33])),
+        ImageMap::of(&unread, &[0, 1, 2]),
         ImageMap::Blind,
         "no generated columns read"
     );
@@ -306,7 +316,7 @@ fn a_short_image_nobody_can_account_for_is_blind() {
 fn an_object_names_the_columns_the_image_holds() {
     let layout = parts(Some(&["bolt"]));
     let row = image(&["@0", "@1", "@3"], &[11, 22, 44]);
-    let map = ImageMap::of(&layout, &row);
+    let map = ImageMap::of(&layout, &[0, 1, 3]);
     let img = Image::new(&row, &map);
     assert_eq!(
         img.object(&layout),
@@ -316,7 +326,7 @@ fn an_object_names_the_columns_the_image_holds() {
     );
     // The complete image keeps the object the layout has always built.
     let full = image(&["@0", "@1", "@2", "@3"], &[11, 22, 33, 44]);
-    let map = ImageMap::of(&layout, &full);
+    let map = ImageMap::of(&layout, &[0, 1, 2, 3]);
     let img = Image::new(&full, &map);
     assert_eq!(
         img.object(&layout),
@@ -335,13 +345,13 @@ fn a_short_pair_compares_each_image_by_its_own_slots() {
     let moved = image(&["@0", "@1", "@3"], &[11, 22, 99]);
     let dropped = image(&["@0", "@1", "@2"], &[11, 22, 33]);
 
-    let b_map = ImageMap::of(&layout, &before);
+    let b_map = ImageMap::of(&layout, &[0, 1, 3]);
     let b = Image::new(&before, &b_map);
-    let same_map = ImageMap::of(&layout, &same);
+    let same_map = ImageMap::of(&layout, &[0, 1, 3]);
     let same = Image::new(&same, &same_map);
-    let moved_map = ImageMap::of(&layout, &moved);
+    let moved_map = ImageMap::of(&layout, &[0, 1, 3]);
     let moved = Image::new(&moved, &moved_map);
-    let dropped_map = ImageMap::of(&layout, &dropped);
+    let dropped_map = ImageMap::of(&layout, &[0, 1, 2]);
     let dropped = Image::new(&dropped, &dropped_map);
 
     assert!(!b.changed(&same, &layout, 3), "the same value in both");
@@ -388,7 +398,7 @@ fn a_layout_from_the_events_names_carries_the_generated_columns() {
         Some(vec!["gadget".to_string()])
     );
     let row = image(&["@0", "@2", "@3"], &[11, 33, 44]);
-    let map = ImageMap::of(&all, &row);
+    let map = ImageMap::of(&all, &[0, 2, 3]);
     assert!(matches!(map, ImageMap::Paired(_)), "{map:?}");
     let img = Image::new(&row, &map);
     assert_eq!(img.value(&all, 3), json!(44));
@@ -400,14 +410,14 @@ fn a_layout_from_the_events_names_carries_the_generated_columns() {
     let some = layout_from_names(&table, &names(&["id", "bolt", "widget"]));
     assert_eq!(some.generated(), None);
     assert_eq!(
-        ImageMap::of(&some, &image(&["@0", "@2"], &[11, 33])),
+        ImageMap::of(&some, &[0, 2]),
         ImageMap::Blind,
         "a layout that cannot name the missing column reads nothing of a short image"
     );
     // The image that does have a value for every column of that layout needs no pairing at all:
-    // named columns and named values, each read where it stands.
+    // every column of the read layout is there, each read where it stands.
     assert_eq!(
-        ImageMap::of(&some, &image(&["@0", "@2", "@3"], &[11, 33, 44])),
+        ImageMap::of(&some, &[0, 1, 2]),
         ImageMap::Full,
         "a complete image is the read this path has always made"
     );

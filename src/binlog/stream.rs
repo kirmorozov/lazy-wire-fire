@@ -5,13 +5,14 @@ use std::sync::Arc;
 use crate::binlog::connect::product;
 use crate::otel;
 use crate::source::mysql::{
-    classify_query, decode_twin, dump_sids, mysql_gtid, tme_name, xa_prepare_event, DecodeTwin,
-    Payload, QueryKind,
+    classify_query, decode_twin, decode_twin_bare, dump_sids, mysql_gtid, tme_name,
+    xa_prepare_event, DecodeTwin, Payload, QueryKind,
 };
 use crate::source::{
     is_duplicate_server_id_error, maria, missing_binlog_message, position_rule, Skip, Step,
     Undecodable, ACCESS_DENIED_CODES,
 };
+use mysql_async::binlog::events::OptionalMetadataField;
 
 // Raw event type codes (MariaDB's are not in mysql_common's `EventType`).
 pub(super) mod ty {
@@ -239,6 +240,195 @@ impl TableMaps {
     }
 }
 
+/// The columns of one table map, by ordinal: the TABLE_MAP's own order, every column of the table,
+/// the ones an image leaves out included.
+///
+/// Built once per table map (an unchanged TABLE_MAP, which the server re-sends with every
+/// transaction, keeps it), never per row, and handed out with the rows decoded under it
+/// ([`DecodedRows`]): a row's columns are resolved through its OWN table map, never through a
+/// (table id, ordinal) lookup that a later TABLE_MAP — a rotation's, an ALTER's — could have
+/// repointed. The rows [`BinlogReader::decoded_rows`] decodes carry no names themselves (it decodes
+/// them through a bare twin of the table map, `crate::source::mysql::decode_twin_bare`): a name is
+/// read here, by reference, as often as it is asked for and copied never.
+#[derive(Debug)]
+pub struct ColumnMap {
+    /// The table map as the server sent it: the types and metadata by ordinal.
+    tme: TableMapEvent<'static>,
+    /// The TABLE_MAP body it was built from: an identical one keeps this map.
+    body: Box<[u8]>,
+    /// Every column's name, one after another: the server's (`binlog_row_metadata=FULL`) or
+    /// `@<ordinal>` (`MINIMAL`), the name mysql_common gives a value of a table map without names.
+    names: String,
+    /// Where each column's name ends in `names`.
+    ends: Box<[u32]>,
+    /// `0..len`: the ordinals of a full image, shared by every full image decoded under this map.
+    full: Arc<[u16]>,
+}
+
+impl ColumnMap {
+    fn new(tme: TableMapEvent<'static>, body: &[u8]) -> Result<ColumnMap> {
+        use std::fmt::Write as _;
+        let n = usize::try_from(tme.columns_count())
+            .ok()
+            .filter(|&n| n <= usize::from(u16::MAX) + 1)
+            .ok_or_else(|| {
+                anyhow!(
+                    "{} declares more columns than a table holds",
+                    tme_name(&tme)
+                )
+            })?;
+        let mut names = String::new();
+        let mut ends = Vec::with_capacity(n);
+        {
+            let server = tme.iter_optional_meta().find_map(|f| match f {
+                Ok(OptionalMetadataField::ColumnName(names)) => Some(names),
+                _ => None,
+            });
+            let mut logged = server.as_ref().map(|c| c.iter_names());
+            for i in 0..n {
+                match logged.as_mut().and_then(Iterator::next) {
+                    Some(Ok(name)) => names.push_str(&String::from_utf8_lossy(name.name_raw())),
+                    _ => {
+                        let _ = write!(names, "@{i}");
+                    }
+                }
+                ends.push(u32::try_from(names.len()).unwrap_or(u32::MAX));
+            }
+        }
+        Ok(ColumnMap {
+            tme,
+            body: body.into(),
+            names,
+            ends: ends.into(),
+            full: (0..n).map(|o| o as u16).collect(),
+        })
+    }
+
+    /// The number of columns of the table.
+    pub fn len(&self) -> usize {
+        self.ends.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.ends.is_empty()
+    }
+
+    /// The name of column `ordinal`: the server's, or `@<ordinal>` where the table map carries
+    /// none (`binlog_row_metadata=MINIMAL`). `None` past the last column.
+    pub fn name(&self, ordinal: usize) -> Option<&str> {
+        let end = *self.ends.get(ordinal)? as usize;
+        let start = match ordinal.checked_sub(1) {
+            Some(p) => self.ends[p] as usize,
+            None => 0,
+        };
+        self.names.get(start..end)
+    }
+
+    /// The type of column `ordinal`, as the table map declares it.
+    pub fn column_type(&self, ordinal: usize) -> Option<mysql_async::consts::ColumnType> {
+        self.tme.get_column_type(ordinal).ok().flatten()
+    }
+
+    /// The metadata bytes of column `ordinal`, as the table map declares them.
+    pub fn metadata(&self, ordinal: usize) -> Option<&[u8]> {
+        self.tme.get_column_metadata(ordinal)
+    }
+
+    /// The table map itself.
+    pub fn table_map(&self) -> &TableMapEvent<'static> {
+        &self.tme
+    }
+}
+
+/// The table columns one image of a rows event carries, read from the event's own
+/// present-columns bitmap: value `j` of every row's image is table column `ordinal(j)`.
+///
+/// A full image carries `0..len`, shared with its [`ColumnMap`] (nothing is allocated for it); a
+/// short one — a server that leaves generated columns out of its UPDATE and DELETE images
+/// (lazyview #7) — carries fewer values than the table has columns, and only these ordinals say
+/// which: the value's index within the image does not. One `u16` per value, built once per rows
+/// event and shared by all of its rows.
+#[derive(Debug, Clone)]
+pub struct ImageColumns {
+    ordinals: Arc<[u16]>,
+    map: Arc<ColumnMap>,
+}
+
+impl ImageColumns {
+    fn new(
+        map: &Arc<ColumnMap>,
+        width: usize,
+        present: usize,
+        ones: impl Iterator<Item = usize>,
+    ) -> ImageColumns {
+        let ordinals = if width == map.len() && present == width {
+            map.full.clone()
+        } else {
+            ones.map(|o| u16::try_from(o).unwrap_or(u16::MAX)).collect()
+        };
+        ImageColumns {
+            ordinals,
+            map: map.clone(),
+        }
+    }
+
+    /// The table ordinal of each value, in the image's order (ascending).
+    pub fn ordinals(&self) -> &[u16] {
+        &self.ordinals
+    }
+
+    /// The table ordinal of the image's value `value`.
+    pub fn ordinal(&self, value: usize) -> Option<usize> {
+        self.ordinals.get(value).map(|&o| usize::from(o))
+    }
+
+    /// The number of values the image carries.
+    pub fn len(&self) -> usize {
+        self.ordinals.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.ordinals.is_empty()
+    }
+
+    /// Whether the image carries every column of the table, in order.
+    pub fn is_full(&self) -> bool {
+        self.ordinals.len() == self.map.len()
+    }
+
+    /// The table map the rows were decoded under.
+    pub fn map(&self) -> &ColumnMap {
+        &self.map
+    }
+
+    /// The name of the column the image's value `value` belongs to.
+    pub fn name(&self, value: usize) -> Option<&str> {
+        self.map.name(self.ordinal(value)?)
+    }
+}
+
+/// The rows of one rows event, decoded, with the columns each image carries: the rows and the
+/// table map they were decoded under travel together (see [`ColumnMap`]).
+#[derive(Debug)]
+pub struct DecodedRows {
+    /// `(before, after)` images, one pair per row of the event.
+    pub rows: Vec<(Option<BinlogRow>, Option<BinlogRow>)>,
+    /// The columns of the before images; `None`: the event has none (an insert).
+    pub before: Option<ImageColumns>,
+    /// The columns of the after images; `None`: the event has none (a delete).
+    pub after: Option<ImageColumns>,
+}
+
+/// One table map of [`Tracker::tables`]: the file generation it was last seen in, its columns
+/// and its two decode twins — names kept ([`BinlogReader::rows`]) and bare
+/// ([`BinlogReader::decoded_rows`]).
+struct TableEntry {
+    gen: u64,
+    map: Arc<ColumnMap>,
+    twin: Option<DecodeTwin>,
+    bare: Option<DecodeTwin>,
+}
+
 /// Position bookkeeping and event → [`Item`] mapping, independent of the connection.
 pub(super) struct Tracker {
     flavor: Flavor,
@@ -254,7 +444,7 @@ pub(super) struct Tracker {
     partial: Option<maria::Partial>,
     /// Table maps by id, tagged with the file generation they were seen in. Entries survive one
     /// ROTATE (unlike mysql_common's map), so rows buffered across a rotate still decode.
-    tables: HashMap<u64, (u64, TableMapEvent<'static>, Option<DecodeTwin>)>,
+    tables: HashMap<u64, TableEntry>,
     /// C-01 (#7): image slot maps keyed by table NAME — a TABLE_MAP event carries
     /// the name, so entries survive a log switch and `xa_committed` (which knows
     /// only names) resolves them. A table absent from this map was never
@@ -327,7 +517,7 @@ impl Tracker {
     }
 
     pub(super) fn table_map(&self, table_id: u64) -> Option<&TableMapEvent<'static>> {
-        self.tables.get(&table_id).map(|(_, t, _)| t)
+        self.tables.get(&table_id).map(|e| &e.map.tme)
     }
 
     /// How a decoded image of `table`, `width` slots wide, is to be read — see
@@ -786,12 +976,25 @@ impl BinlogReader {
     /// `binlog_row_metadata=NO_LOG`) unsigned integers come back as signed values of the column
     /// width; TIMESTAMP is `Bytes("<epoch>[.<usec>]")`, ENUM its index, SET its bitmap bytes;
     /// `PARTIAL_UPDATE_ROWS` after images may hold `BinlogValue::JsonDiff`.
+    ///
+    /// Embedder seam: the name-carrying path — every value's `Column` carries its column's name —
+    /// kept for embedders until they move to [`BinlogReader::decoded_rows`], and removed only
+    /// after they confirm. New code calls `decoded_rows`.
     pub fn rows(
         &self,
         table_id: u64,
         event: &Event,
     ) -> Result<Vec<(Option<BinlogRow>, Option<BinlogRow>)>> {
         self.t.rows(table_id, event)
+    }
+
+    /// Decodes the rows of a `Rows` item as [`BinlogReader::rows`] does, with the table columns
+    /// each image carries and the table map they were decoded under ([`DecodedRows`]). The rows
+    /// carry no names (no copy of a schema, table or column name per value): a value's column is
+    /// its image's ordinal (`before` / `after`), from the event's own bitmap, and its name that
+    /// ordinal's in the map.
+    pub fn decoded_rows(&self, table_id: u64, event: &Event) -> Result<DecodedRows> {
+        self.t.decoded_rows(table_id, event)
     }
 
     // The image-map hooks below answer a caller that lives in `engine.rs`, outside
@@ -1039,11 +1242,21 @@ impl Tracker {
         table_id: u64,
         event: &Event,
     ) -> Result<Vec<(Option<BinlogRow>, Option<BinlogRow>)>> {
-        self.rows_inner(table_id, event).map_err(|e| {
-            let table = self.tables.get(&table_id).map_or_else(
-                || format!("table id {table_id}"),
-                |(_, tme, _)| tme_name(tme),
-            );
+        self.decode(table_id, event, false).map(|d| d.rows)
+    }
+
+    /// [`Tracker::rows`] through the bare twin, with the images' columns: see
+    /// [`BinlogReader::decoded_rows`].
+    pub(super) fn decoded_rows(&self, table_id: u64, event: &Event) -> Result<DecodedRows> {
+        self.decode(table_id, event, true)
+    }
+
+    fn decode(&self, table_id: u64, event: &Event, bare: bool) -> Result<DecodedRows> {
+        self.rows_inner(table_id, event, bare).map_err(|e| {
+            let table = self
+                .tables
+                .get(&table_id)
+                .map_or_else(|| format!("table id {table_id}"), |e| tme_name(&e.map.tme));
             // The event's own end position, not the tracker's: a rows event is decoded at the
             // flush, by which time the reader has read past it.
             let at = Position {
@@ -1059,14 +1272,14 @@ impl Tracker {
         })
     }
 
-    fn rows_inner(
-        &self,
-        table_id: u64,
-        event: &Event,
-    ) -> Result<Vec<(Option<BinlogRow>, Option<BinlogRow>)>> {
-        let (_, tme, twin) = self.tables.get(&table_id).ok_or_else(|| {
+    fn rows_inner(&self, table_id: u64, event: &Event, bare: bool) -> Result<DecodedRows> {
+        let TableEntry {
+            map, twin, bare: b, ..
+        } = self.tables.get(&table_id).ok_or_else(|| {
             anyhow!("cannot decode rows event: no TABLE_MAP seen for table id {table_id}")
         })?;
+        let tme = &map.tme;
+        let twin = if bare { b } else { twin };
         let data = event
             .read_data()
             .with_context(|| format!("parsing rows event for {}", tme_name(tme)))?;
@@ -1093,7 +1306,23 @@ impl Tracker {
                 }
             }
         }
-        Ok(rows)
+        // Once per event, never per row: the bitmaps belong to the event (and only the positional
+        // path asks for them).
+        let (before, after) = if bare {
+            (
+                re.columns_before_image()
+                    .map(|b| ImageColumns::new(map, b.len(), b.count_ones(), b.iter_ones())),
+                re.columns_after_image()
+                    .map(|b| ImageColumns::new(map, b.len(), b.count_ones(), b.iter_ones())),
+            )
+        } else {
+            (None, None)
+        };
+        Ok(DecodedRows {
+            rows,
+            before,
+            after,
+        })
     }
 }
 
@@ -1198,7 +1427,7 @@ impl Tracker {
         if real {
             // Keep table maps of the file just finished, drop older ones.
             let g = self.generation;
-            self.tables.retain(|_, (gen, _, _)| *gen >= g);
+            self.tables.retain(|_, e| e.gen >= g);
             self.generation += 1;
         }
         self.pos = Position {
@@ -1217,9 +1446,28 @@ impl Tracker {
             table: tme.table_name().into_owned(),
             columns: tme.columns_count(),
         };
+        // Every transaction re-sends the maps of the tables it writes: a body identical to the
+        // entry's keeps the entry — its column map and its decode twins — so what a transaction
+        // pays here is this comparison, and the build below runs once per change of the table.
+        if let Some(e) = self.tables.get_mut(&tme.table_id()) {
+            if *e.map.body == *ev.data() {
+                e.gen = self.generation;
+                return Ok(item);
+            }
+        }
         let twin = decode_twin(ev, &tme)?;
-        self.tables
-            .insert(tme.table_id(), (self.generation, tme.into_owned(), twin));
+        let bare = decode_twin_bare(ev, &tme)?;
+        let map = Arc::new(ColumnMap::new(tme.into_owned(), ev.data())?);
+        let table_id = map.tme.table_id();
+        self.tables.insert(
+            table_id,
+            TableEntry {
+                gen: self.generation,
+                map,
+                twin,
+                bare,
+            },
+        );
         Ok(item)
     }
 

@@ -61,7 +61,7 @@ mod stream;
 // compiling; new code names them in `crate::source`.
 pub use self::connect::{replica_opts, server_info, set_product};
 pub use self::probe::{binlog_exists, binlog_filters, current_position, schema_filtered};
-pub use self::stream::BinlogReader;
+pub use self::stream::{BinlogReader, ColumnMap, DecodedRows, ImageColumns};
 pub use crate::source::{
     is_access_denied, is_duplicate_server_id, is_missing_binlog, is_transient, Flavor, Item,
     MissingBinlog, Position, RowsKind, ServerInfo,

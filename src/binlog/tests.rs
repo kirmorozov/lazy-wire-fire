@@ -392,9 +392,9 @@ fn short_fraction_negative_times() {
     }
 }
 
-/// TABLE_MAP for `db.tn (a INT, b INT UNSIGNED, c VARCHAR(10))` with SIGNEDNESS and COLUMN_NAME
-/// optional metadata.
-fn table_map_named(log_pos: u32, table_id: u64) -> Event {
+/// TABLE_MAP for `db.tn (a INT, b INT UNSIGNED, c VARCHAR(10))` with SIGNEDNESS and, when
+/// `names`, COLUMN_NAME optional metadata (`binlog_row_metadata=FULL`; without: `MINIMAL`).
+fn table_map_named(log_pos: u32, table_id: u64, names: bool) -> Event {
     let mut b = table_id.to_le_bytes()[..6].to_vec();
     b.extend_from_slice(&1u16.to_le_bytes());
     for name in ["db", "tn"] {
@@ -407,7 +407,9 @@ fn table_map_named(log_pos: u32, table_id: u64) -> Event {
     b.extend_from_slice(&[2, 40, 0]); // metadata: VARCHAR max length (LE u16)
     b.push(0x07); // all nullable
     b.extend_from_slice(&[1, 1, 0x40]); // SIGNEDNESS: the second numeric column unsigned
-    b.extend_from_slice(&[4, 6, 1, b'a', 1, b'b', 1, b'c']); // COLUMN_NAME
+    if names {
+        b.extend_from_slice(&[4, 6, 1, b'a', 1, b'b', 1, b'c']); // COLUMN_NAME
+    }
     ev(ty::TABLE_MAP, log_pos, &b)
 }
 
@@ -425,6 +427,25 @@ fn write_rows_named(log_pos: u32, table_id: u64) -> Event {
     ev(ty::WRITE_ROWS_V1, log_pos, &b)
 }
 
+/// DELETE_ROWS v1 for [`table_map_named`] whose image leaves `b` out (its present bit cleared, as
+/// a server that leaves a generated column out writes it): one row `(-5, 'xy')`.
+fn delete_rows_short(log_pos: u32, table_id: u64) -> Event {
+    let mut b = table_id.to_le_bytes()[..6].to_vec();
+    b.extend_from_slice(&1u16.to_le_bytes()); // STMT_END
+    b.extend_from_slice(&[3, 0x05]); // 3 columns, a and c present
+    b.push(0x00); // no NULLs
+    b.extend_from_slice(&(-5i32).to_le_bytes());
+    b.extend_from_slice(&[2, b'x', b'y']);
+    ev(ty::DELETE_ROWS_V1, log_pos, &b)
+}
+
+fn rows_of(t: &mut Tracker, e: Event, table_id: u64) -> DecodedRows {
+    match t.map_event(e).unwrap() {
+        Item::Rows { event, .. } => t.decoded_rows(table_id, &event).unwrap(),
+        other => panic!("{other:?}"),
+    }
+}
+
 /// The decode twin (empty schema and table names, built once per TABLE_MAP) reads every value as
 /// the table map itself does: a signed and an unsigned integer, a string, NULLs. Every column keeps
 /// its name from the server's COLUMN_NAME field (embedders pair image columns by them), and the
@@ -432,7 +453,7 @@ fn write_rows_named(log_pos: u32, table_id: u64) -> Event {
 #[test]
 fn decode_twin_reads_what_the_table_map_reads() {
     let mut t = Tracker::new(Flavor::MySql, &pos("binlog.000001", 4));
-    t.map_event(table_map_named(100, 9)).unwrap();
+    t.map_event(table_map_named(100, 9, true)).unwrap();
     let e = match t.map_event(write_rows_named(200, 9)).unwrap() {
         Item::Rows { event, .. } => event,
         other => panic!("{other:?}"),
@@ -463,6 +484,108 @@ fn decode_twin_reads_what_the_table_map_reads() {
         Some(&BinlogValue::Value(Value::Int(-1))),
         "the SIGNEDNESS field reached the twin"
     );
+}
+
+/// The bare decode twin (no names, built once per table map) reads every value as the table map itself
+/// does — a signed and an unsigned integer, a string, NULLs — while the decoded rows carry no name
+/// at all: the names are the column map's, the server's own here.
+#[test]
+fn decoded_rows_carry_values_and_no_names() {
+    let mut t = Tracker::new(Flavor::MySql, &pos("binlog.000001", 4));
+    t.map_event(table_map_named(100, 9, true)).unwrap();
+    let e = match t.map_event(write_rows_named(200, 9)).unwrap() {
+        Item::Rows { event, .. } => event,
+        other => panic!("{other:?}"),
+    };
+    let decoded = t.decoded_rows(9, &e).unwrap();
+    let tme = t.table_map(9).unwrap();
+    assert_eq!(tme.database_name(), "db");
+    assert_eq!(tme.table_name(), "tn");
+    let Some(mysql_async::binlog::events::EventData::RowsEvent(re)) = e.read_data().unwrap() else {
+        panic!("a rows event");
+    };
+    let plain: Vec<_> = re.rows(tme).collect::<std::io::Result<_>>().unwrap();
+    assert_eq!(decoded.rows.len(), 2);
+    for ((tb, ta), (pb, pa)) in decoded.rows.iter().zip(&plain) {
+        assert!(tb.is_none() && pb.is_none());
+        let (ta, pa) = (ta.as_ref().unwrap(), pa.as_ref().unwrap());
+        assert_eq!(ta.len(), pa.len());
+        for i in 0..pa.len() {
+            assert_eq!(ta.as_ref(i), pa.as_ref(i), "column {i}");
+            let c = &ta.columns_ref()[i];
+            assert!(
+                c.name_ref().is_empty() && c.schema_ref().is_empty() && c.table_ref().is_empty()
+            );
+        }
+    }
+    assert_ne!(
+        decoded.rows[0].1.as_ref().unwrap().as_ref(1),
+        Some(&BinlogValue::Value(Value::Int(-1))),
+        "the SIGNEDNESS field reached the twin"
+    );
+    assert!(decoded.before.is_none());
+    let after = decoded.after.as_ref().unwrap();
+    assert!(after.is_full());
+    assert_eq!(after.ordinals(), &[0, 1, 2]);
+    assert_eq!(
+        (0..3).map(|v| after.name(v).unwrap()).collect::<Vec<_>>(),
+        ["a", "b", "c"]
+    );
+    assert_eq!(after.map().table_map().table_name(), "tn");
+}
+
+/// A table map without names (`binlog_row_metadata=MINIMAL`) names its columns `@<ordinal>`, and a
+/// short image's values carry the TABLE ordinal they came from, not their index in the image.
+#[test]
+fn short_image_values_carry_their_table_ordinals() {
+    let mut t = Tracker::new(Flavor::MySql, &pos("binlog.000001", 4));
+    t.map_event(table_map_named(100, 9, false)).unwrap();
+    let d = rows_of(&mut t, delete_rows_short(200, 9), 9);
+    assert!(d.after.is_none());
+    let before = d.before.as_ref().unwrap();
+    assert!(!before.is_full());
+    assert_eq!(before.ordinals(), &[0, 2]);
+    assert_eq!(before.map().len(), 3);
+    assert_eq!(
+        (0..3)
+            .map(|o| before.map().name(o).unwrap())
+            .collect::<Vec<_>>(),
+        ["@0", "@1", "@2"]
+    );
+    let row = d.rows[0].0.as_ref().unwrap();
+    assert_eq!(row.len(), 2);
+    assert_eq!(before.ordinal(1), Some(2));
+    assert_eq!(before.name(1), Some("@2"));
+    assert_eq!(
+        row.as_ref(1),
+        Some(&BinlogValue::Value(Value::Bytes(b"xy".to_vec())))
+    );
+}
+
+/// The column map is built once per table map: an identical TABLE_MAP (every transaction re-sends
+/// one) keeps it, a changed one builds a new one, and rows decoded before the change keep the map
+/// they were decoded under — never a later one their table id now points at.
+#[test]
+fn rows_keep_their_own_table_map() {
+    let mut t = Tracker::new(Flavor::MySql, &pos("binlog.000001", 4));
+    t.map_event(table_map_named(100, 9, true)).unwrap();
+    let first = rows_of(&mut t, write_rows_named(200, 9), 9);
+    t.map_event(table_map_named(300, 9, true)).unwrap();
+    let again = rows_of(&mut t, write_rows_named(400, 9), 9);
+    let (m1, m2) = (
+        first.after.as_ref().unwrap().map(),
+        again.after.as_ref().unwrap().map(),
+    );
+    assert!(std::ptr::eq(m1, m2), "an identical TABLE_MAP keeps the map");
+    t.map_event(table_map_named(500, 9, false)).unwrap();
+    let changed = rows_of(&mut t, write_rows_named(600, 9), 9);
+    let m3 = changed.after.as_ref().unwrap().map();
+    assert!(
+        !std::ptr::eq(m1, m3),
+        "a changed TABLE_MAP builds a new map"
+    );
+    assert_eq!(m3.name(0), Some("@0"));
+    assert_eq!(m1.name(0), Some("a"), "the earlier rows keep their own map");
 }
 
 #[test]

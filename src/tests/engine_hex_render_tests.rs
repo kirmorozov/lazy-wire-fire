@@ -8,6 +8,7 @@
 //! [`Layout::key_is_hex`] is the single predicate, asked once per column by all of them; the
 //! e2e `binary_columns_render_hex_in_documents` holds the same line against a real server.
 
+use super::test_images::TestImages;
 use super::*;
 use crate::model::{On, RawRule, TriggerDef};
 use crate::rows::{col_kind, Charset};
@@ -216,7 +217,7 @@ impl Drive {
         Engine::on_rows(
             w,
             RowsKind::Insert,
-            || Ok(vec![(None, row())]),
+            || Ok(TestImages::full(vec![(None, row())])),
             &mut RowCtx {
                 marks,
                 rules,

@@ -981,6 +981,21 @@ impl Reader {
         }
     }
 
+    /// Decodes the rows of a `Rows` item as [`Self::rows`] does, plus the table ordinal of every
+    /// image value and the rows' own column map, and without column names (the arm's
+    /// [`crate::binlog::BinlogReader::decoded_rows`]). This is the path the engine reads;
+    /// [`Self::rows`] stays the name-carrying path for embedders. Cost: one tag read on top of
+    /// the arm's call. A family added later answers this on its own arm.
+    pub fn decoded_rows(
+        &self,
+        table_id: u64,
+        event: &Event,
+    ) -> anyhow::Result<crate::binlog::DecodedRows> {
+        match self {
+            Self::Mysql(r) => r.decoded_rows(table_id, event),
+        }
+    }
+
     /// The event after the last one read: the position a flush persists as its resume point.
     pub fn position(&self) -> &Position {
         match self {

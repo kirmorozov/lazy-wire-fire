@@ -3,10 +3,11 @@
 //! paid for its first row (the hot-path audit's findings 3, 6 and 7). What a row still pays is
 //! one column value per watched column, which is finding 2 (`Layout::value`, another PR).
 
+use super::test_images::TestImages;
 use super::*;
 use crate::alloc_measure;
 use crate::model::{On, RawRule};
-use crate::rows::ColKind;
+use crate::rows::{col_kind, Charset, ColKind, GenCols};
 use crate::rule::Trigger;
 use mysql_async::binlog::value::BinlogValue;
 use mysql_async::Value as My;
@@ -553,4 +554,81 @@ fn a_changed_watched_text_column_costs_one_value_per_image() {
     );
     assert_eq!(hot.rows(), Some(2));
     assert_eq!(hot.keys(), "o-7");
+}
+
+/// The four columns of `engine_short_image_tests`: `bolt` is generated, so a server that runs short
+/// leaves it out of its UPDATE and DELETE images.
+fn gen_layout() -> Arc<Layout> {
+    let cols = ["id", "gadget", "bolt", "widget"];
+    Arc::new(
+        Layout::with_charsets(
+            cols.iter().map(|s| s.to_string()).collect(),
+            cols.iter().map(|_| col_kind("int", "int")).collect(),
+            vec![Charset::Utf8; cols.len()],
+            cols.iter().map(|_| "int".to_string()).collect(),
+        )
+        .with_generated(Some(Arc::new(GenCols {
+            first: "bolt".into(),
+            names: vec!["bolt".into()],
+        }))),
+    )
+}
+
+/// An image of that table whose columns carry no names at all: the values only. What every value
+/// IS comes from the event's own bitmap, which the test says beside the rows (see
+/// [`TestImages::with_ordinals`]), so nothing here gives a pairing anything to read a name from.
+fn bare_image(vals: &[i64]) -> Option<BinlogRow> {
+    Some(BinlogRow::new(
+        vals.iter()
+            .map(|v| Some(BinlogValue::Value(My::Int(*v))))
+            .collect(),
+        Arc::new([]),
+    ))
+}
+
+#[test]
+fn accounting_for_a_full_image_costs_the_row_path_nothing() {
+    // What lazyview #612 put under `on_rows`: the event's own answer of which table column every
+    // value of an image is. For the images every server writes — an INSERT's, and the UPDATE and
+    // DELETE images of a server that writes them complete — that answer is one comparison of two
+    // counts per image: the reader's `ImageColumns` is already built, the trait hands it over by
+    // reference, and `ImageMap::Full` carries no data. The row path pays nothing for knowing.
+    let hot = Hot::at(gen_layout(), simple_id(), &[], false);
+    let whole = bare_image(&[7, 1, 5, 99]);
+    assert!(
+        whole.as_ref().is_some_and(|r| r.columns_ref().is_empty()),
+        "the test's image carries column names to be read"
+    );
+    let images = TestImages::with_ordinals(
+        vec![(whole.clone(), whole.clone())],
+        Some(vec![0, 1, 2, 3]),
+        Some(vec![0, 1, 2, 3]),
+    );
+    let (maps, n) = alloc_measure::count(|| Engine::image_maps(&hot.w, &images));
+    assert!(
+        maps.0.is_full() && maps.1.is_full(),
+        "a complete event's images were not read as complete: {maps:?}"
+    );
+    assert_eq!(
+        n, 0,
+        "reading the event's bitmap for two full images allocated {n} times"
+    );
+
+    // The exception pays, and only the exception: accounting for a short image builds one slot per
+    // column of the table, which is what turns a positional read into the column's own value.
+    let short = bare_image(&[7, 1, 99]);
+    let images = TestImages::with_ordinals(
+        vec![(short.clone(), short.clone())],
+        Some(vec![0, 1, 3]),
+        Some(vec![0, 1, 3]),
+    );
+    let (maps, n) = alloc_measure::count(|| Engine::image_maps(&hot.w, &images));
+    assert!(
+        matches!(maps.0, ImageMap::Paired(_)) && matches!(maps.1, ImageMap::Paired(_)),
+        "a short image whose gap is the generated column was not paired: {maps:?}"
+    );
+    assert!(
+        n > 0,
+        "a short image was paired without building anything: {maps:?}"
+    );
 }
