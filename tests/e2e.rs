@@ -21579,9 +21579,17 @@ async fn a_malformed_otel_config_warns_and_the_run_goes_on_without_telemetry() {
 /// where the reader stands still by choice while everything else keeps running. This test
 /// pins the four things an operator would otherwise have to trust from a log line:
 ///
-/// * `/status` says so (`backpressure.paused`, `buffered_keys`, `paused_ms`, `budget_keys`)
-///   and `/metrics` mirrors it (`lazywf_backpressure_paused`), and the pause's WARN line is
-///   the same numbers.
+/// * The pause announces itself twice in the same instant it is taken — the WARN line
+///   carrying its numbers, and `/metrics` flipping `lazywf_backpressure_paused` to 1 (the
+///   engine sets the flag and the gauge in one arm, `src/engine.rs`). Those two are the
+///   pause's witness, and step (3) waits on them together: the gauge through a 10 ms sampler
+///   task, so catching the flip does not depend on the test happening to poll inside a pause
+///   that may be only a few hundred ms long. The `/status` object (`backpressure.paused`,
+///   `buffered_keys`, `paused_ms`, `budget_keys`) is a snapshot on the status tick whose
+///   publish is one await on the engine's own loop: a short pause can fall entirely between
+///   completed publishes, so the test waits on the snapshot only where the state is steady —
+///   the RUNNING pair (gauge 0 with `paused: false` in one poll) — and pins the snapshot's
+///   own consistency wherever it is caught saying paused.
 /// * The overshoot above the budget stays inside one transaction: the pause is taken only at
 ///   a boundary, so the last commit before it is the only writer after the budget was last
 ///   checked. With 10-key transactions and a budget of 100, the pause's own WARN line reads
@@ -21617,15 +21625,19 @@ async fn reader_pauses_over_the_pending_budget_and_resumes_when_the_flushes_drai
             .cloned()
             .unwrap_or(serde_json::Value::Null)
     };
-    let gauge = || -> u64 {
-        metrics
-            .render()
-            .lines()
-            .find_map(|l| l.strip_prefix("lazywf_backpressure_paused "))
-            .and_then(|v| v.trim().parse().ok())
-            .expect("the backpressure gauge is on the exposition")
+    // Owns its `Arc` (a `move` closure) so the backpressure sampler below can clone it into
+    // its own task instead of borrowing the test's stack.
+    let gauge = {
+        let m = Arc::clone(&metrics);
+        move || -> u64 {
+            m.render()
+                .lines()
+                .find_map(|l| l.strip_prefix("lazywf_backpressure_paused "))
+                .and_then(|v| v.trim().parse().ok())
+                .expect("the backpressure gauge is on the exposition")
+        }
     };
-    // The health status starts empty and fills only with the first `persist` (one status
+    // (0) The health status starts empty and fills only with the first `persist` (one status
     // tick): the first publish that carries the object must carry it whole. The gauge is read
     // in the same poll as that first object, so the quiet-start agreement is one instant and
     // not two reads that a pause could slip between (nothing is written yet here, so today no
@@ -21649,6 +21661,10 @@ async fn reader_pauses_over_the_pending_budget_and_resumes_when_the_flushes_drai
         b0["paused"], false,
         "quiet at the start: nothing is buffered"
     );
+    assert!(
+        b0["paused_ms"].is_null(),
+        "no pause has begun before the burst, so the operator sees no paused duration: {b0}"
+    );
 
     // The target is slow — late but in time: every flush spends seconds in flight, which is
     // what lets the buffer stand full while one lane carries it. Both halves of that were
@@ -21668,20 +21684,24 @@ async fn reader_pauses_over_the_pending_budget_and_resumes_when_the_flushes_drai
     db.exec("CREATE TABLE items (id INT PRIMARY KEY, name VARCHAR(20))")
         .await;
     let write = measured_write_cost(&db, "items", 4, 10, |i| format!("({i}, 'p')")).await;
-    // One flush must last long enough that a whole burst's worth of transactions lands between
-    // two `begin`s at any load. The pause itself starts at the boundary that crosses the
-    // budget — the 11th transaction's 110 over the budget of 100 — so at 18 writes per flush
-    // the pause holds for at least the remaining 7/18 of the flush: many status ticks (this
-    // harness publishes `/status` every 200 ms) and poll rounds at any measurement, which is
-    // what makes waiting for the published flag in (3) a wait on a state the engine promises
-    // to publish, not on the luck of a tick landing inside a pause that may have been shorter
-    // than the cadence. Never under the 2.5 s the test always had — on an idle host these are
-    // the same numbers as before.
+    // One flush must outlast the burst's filling of the buffer, so the boundary that
+    // crosses the budget — the 11th transaction's 110 over the budget of 100 — is reached
+    // while a flush is in flight and a pause actually starts. The pause then holds for the
+    // REST of that flush's window and no longer: the drain belongs to the flush, and the
+    // burst's own cost pushes the boundary later into the window (the recorded failure,
+    // with the box at 46 % IO stall, showed pauses of 1150 ms and 639 ms — the writes
+    // cost the host far more per commit than the pre-burst measurement caught). So the
+    // window is what makes a pause HAPPEN, never what makes it long: step (3) witnesses
+    // the pause at its transition (the WARN and the gauge flip, said by the engine in one
+    // breath) rather than waiting on the published snapshot, whose 200 ms tick is exactly
+    // what an IO stall stretches first (`persist` is an await on the engine's own loop,
+    // and its cadence is stamped at its start). Never under the 2.5 s the test always had
+    // — on an idle host these are the same numbers as before.
     let delay_ms = (18 * write.as_millis() as u64).max(2500);
     // And late but in time at any load: the client's clock runs from its own send, the mock's
     // from arrival, and a stalled box stretches the way between them. A slip past the timeout
-    // would make the flush a failure whose keys go back into the buffer — and the published
-    // `buffered_keys` that (3) reads against the one-transaction overshoot bound would then
+    // would make the flush a failure whose keys go back into the buffer — and the WARN's
+    // `buffered=` that (3) reads against the one-transaction overshoot bound would then
     // stand further past the budget than the engine ever promised at a boundary, for a reason
     // the assertion says nothing about. Margin: four measured writes, never under 2.5 s.
     let timeout_ms = delay_ms + (4 * write.as_millis() as u64).max(2500);
@@ -21712,6 +21732,50 @@ async fn reader_pauses_over_the_pending_budget_and_resumes_when_the_flushes_drai
     )
     .await;
 
+    // The gauge, sampled from just before the burst to the end of the test: the pause's
+    // witness. The `/status` object is a snapshot on the engine's status tick
+    // (LAZYWF_STATUS_MS, 200 ms here), and one publish is an await on the engine's own loop
+    // whose cadence is stamped at its start
+    // (`persist` in src/engine.rs), so under an IO stall the gap between completed publishes
+    // stretches past the tick — and the pause this test creates is exactly as short as the
+    // stall it runs under (the recorded failure, a box at 46 % IO stall: pauses of 1150 ms
+    // and 639 ms, while the wait for `paused == true && gauge == 1` in ONE poll died on its
+    // timeout: a pause can fall entirely between two completed publishes, and no poll
+    // can catch a state no publish ever carried). The flag and the gauge, by contrast, flip
+    // in the same arm that writes the pause's WARN line (the `BpEvent` arms in
+    // src/engine.rs): a pause always says all three, whatever the publish cadence does. The
+    // sampler ticks every 10 ms and stops when it has seen 1; the same wait below demands
+    // the WARN with its boundary numbers, and the engine says them in that one instant — so
+    // a flag that paused without raising the gauge, or a gauge that rose without the WARN,
+    // is caught by the timeout, exactly as the same-poll read of `/status` and the gauge
+    // used to catch them. It runs from just before the burst to the end of the test, which
+    // also keeps (4) honest: a gauge that never moved at all is visible in
+    // `paused_saw_running` below.
+    let gauge_seen = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let paused_saw_running = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    {
+        let (seen, running, gauge_s) = (
+            gauge_seen.clone(),
+            paused_saw_running.clone(),
+            gauge.clone(),
+        );
+        tokio::spawn(async move {
+            while !seen.load(std::sync::atomic::Ordering::Relaxed) {
+                // One render per tick: the 1 that ends the sampler and the 0 that witnesses
+                // the gauge does move are two reads of the same number.
+                let g = gauge_s();
+                if g == 1 {
+                    seen.store(true, std::sync::atomic::Ordering::Relaxed);
+                    break;
+                }
+                if g == 0 {
+                    running.store(true, std::sync::atomic::Ordering::Relaxed);
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        });
+    }
+
     // (2) The burst: 24 transactions of 10 keys each, written while that flush is in
     // flight. The reader crosses the budget mid-burst and pauses at a boundary; the pause
     // can only end when a flush completes and the next one begins, so it holds for the rest
@@ -21727,39 +21791,35 @@ async fn reader_pauses_over_the_pending_budget_and_resumes_when_the_flushes_drai
     }
     assert_eq!(next, 246);
 
-    // (3) The pause, as `/status` publishes it: waited for, never slept toward. The gauge
-    // is read in the same condition — a later read could race the resume itself, and the
-    // point of the gauge is that it agrees with the published status. Requiring both in one
-    // poll is what makes it the assertion too: a broken engine whose gauge stayed 0 while
-    // /status said paused would never satisfy this wait and would fail on its timeout, so the
-    // agreement is not re-read below (a separate `gauge()` read there is the two-instant race
-    // this whole change removes — a resume landing after this poll would drop it to 0).
-    let b = wait_for(
-        Duration::from_secs(30),
-        "the reader to pause over the pending budget, the exposition saying paused while \
-         /status does (the gauge reads 1 in the same poll)",
-        || async {
-            let b = bp();
-            (b["paused"] == true && gauge() == 1).then_some(b)
-        },
-    )
-    .await;
-    // The overshoot is asked of the pause's WARN line, not of `b`. `buffered_keys` in a
-    // published snapshot is the count as of that publish, and a publish during a pause is
-    // not promised to stand at the boundary value: the drain belongs to the pause — the
+    // (3) The pause, witnessed at the instant it is taken: the sampler's gauge at 1 and the
+    // WARN that names the boundary, demanded in one wait. The flag and the gauge are set in
+    // the same arm that logs that line (the `BpEvent` arms in src/engine.rs), so the engine
+    // says all three together whatever the publish cadence does — and an engine whose gauge
+    // stayed 0 while it claimed a pause, or whose pause went unannounced, never satisfies
+    // this wait and dies on its timeout, exactly as the same-poll read of `/status` and the
+    // gauge used to. What this wait deliberately does NOT require is `/status` itself saying
+    // `paused` in the same poll: that object is a snapshot published on the status tick, and
+    // one publish is an await on the engine's own loop stamped at its start (`persist`), so
+    // under an IO stall a pause as short as the stall (the recorded failure: 1150 ms and
+    // 639 ms at 46 % IO pressure) can fall entirely between completed publishes — a state no
+    // poll could ever catch, while the engine was right. The consistency the snapshot owes
+    // the witness is pinned below, wherever the read catches it. The one-transaction
+    // overshoot is asked of the WARN, never of a published `buffered_keys`: a publish during
+    // a pause is not promised the boundary value (the drain belongs to the pause — the
     // `begin` that takes the whole remainder out of the buffer runs while the pause still
-    // holds, and the resume is only decided on a later turn of the loop. Under load those
-    // turns stretch, and a load run (2026-12-07) caught a publish reading
-    // `{"paused":true,"paused_ms":3028,"buffered_keys":0}` beside the WARN that said
-    // `buffered=110` at the boundary. The engine never promised the snapshot to carry the
-    // boundary number — the WARN is the same numbers, said in the instant the pause was
-    // taken, between the one compare that set the flag and the one that set the gauge. That
-    // is where the one-transaction overshoot is a property of the engine, and so that is
-    // where it is asserted.
+    // holds, and the resume is decided only on a later turn), and a load run (2026-12-07)
+    // caught `{"paused":true,"paused_ms":3028,"buffered_keys":0}` beside the WARN that said
+    // `buffered=110`. The WARN is the same numbers, said between the compare that set the
+    // flag and the one that set the gauge: that is where the overshoot is a property of the
+    // engine, and that is where it is asserted.
     let boundary = wait_for(
-        Duration::from_secs(10),
-        "the pause's WARN line with its boundary numbers",
+        Duration::from_secs(30),
+        "the reader to pause over the pending budget: the sampler's gauge at 1 and the \
+         pause's WARN line with its boundary numbers",
         || async {
+            if !gauge_seen.load(std::sync::atomic::Ordering::Relaxed) {
+                return None;
+            }
             warnings().into_iter().find_map(|w| {
                 if !w.contains("reader paused") || !w.contains("budget=100") {
                     return None;
@@ -21781,24 +21841,32 @@ async fn reader_pauses_over_the_pending_budget_and_resumes_when_the_flushes_drai
          of 100 (it paused because of it) and no further than one 10-key transaction past it \
          (only a boundary pause may do that)"
     );
+    // The snapshot, read once at the instant the witness completed and pinned only where it
+    // stands: an engine whose `/status` never said `paused` at all passes (3), and this is
+    // where that costs it. If the pause's own publish did catch the state — the normal case
+    // on an idle host, where a 200 ms tick lands inside a pause of seconds — it must tell the
+    // story the witness told: the budget it paused over named, and a duration the operator
+    // can read. That is the one published-`paused_ms` promise left standing (a number while
+    // paused, no value while running, pinned in (0)), and the three fields are read together
+    // in one `status_json` build (`self.bp.paused`, `self.buffered_keys` and
+    // `self.bp.since.elapsed()` in src/engine.rs), so they cannot disagree with each other
+    // inside one read — there is nothing to re-read at a second instant.
+    let snap = bp();
+    if snap["paused"] == true {
+        assert_eq!(
+            snap["budget_keys"], 100,
+            "the pause the gauge and the WARN said names the budget it paused over: {snap}"
+        );
+        assert!(
+            snap["paused_ms"].is_number(),
+            "a snapshot that says paused shows the operator how long it has held: {snap}"
+        );
+    }
+    // The sampler saw the gauge at 0 before it caught the 1: the number moves, so a gauge
+    // frozen at one value cannot pass as a pause's witness.
     assert!(
-        b["paused_ms"].is_number(),
-        "the operator sees how long the pause has held: {b}"
-    );
-    // No `gauge()` re-read here: the wait above already accepted `paused == true && gauge == 1`
-    // in one poll, and reading the gauge again at a separate instant would race the resume the
-    // drain is about to trigger (this is the mirror of the step (4) flake main's CI caught).
-    assert!(
-        warnings()
-            .iter()
-            .any(|w| w.contains("reader paused") && w.contains("budget=100")),
-        "the pause was not said out loud with its numbers (WARN lines: {})",
-        warnings()
-            .iter()
-            .filter(|w| w.contains("paused"))
-            .cloned()
-            .collect::<Vec<_>>()
-            .join(" | ")
+        paused_saw_running.load(std::sync::atomic::Ordering::Relaxed),
+        "the gauge never read 0 before the pause, so its 1 is no witness"
     );
 
     // (4) The drain ends the pause by itself: the in-flight flush answers, `begin` takes the
