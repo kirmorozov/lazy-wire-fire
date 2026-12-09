@@ -1327,29 +1327,63 @@ async fn redis_stream_target() {
     );
 
     // Redis drops every connection and refuses new ones: the change is retried, and its
-    // entry arrives once Redis answers again.
+    // entry arrives once Redis answers again. The drop is a cut in mid-wire, and lazywf is
+    // at-least-once: `Flaky::cut` aborts the relay task, but an XADD whose bytes the proxy
+    // had already handed on is appended by Redis although the engine never reads its reply
+    // — and the retry then appends the same entry again (the FLAKE-28 failure: 6 entries,
+    // not 5). So the tail of the stream is asserted as a set, not as an exact count: every
+    // expected entry present at least once, and any entry past the four settled ones is
+    // the key-3 upsert whose delivery was in flight at the cut — the only XADD that could
+    // have been on the wire — never a stray. A lost entry fails the `at_least` wait, a
+    // stray or wrongly-contented duplicate the content asserts below, and a second
+    // duplicate the count bound: one lane carries one flush at a time, so the cut can
+    // strand at most one XADD.
     proxy.cut();
     db.exec("INSERT INTO orders VALUES (3, 'C-3', 7)").await;
     wait_for(Duration::from_secs(30), "a refused connection", || async {
         (proxy.refused() >= 1).then_some(())
     })
     .await;
-    assert_eq!(
-        entries_at_least(&direct, 0).await.len(),
-        4,
-        "nothing lands while Redis is cut off"
+    let c3 = || {
+        (
+            "3".to_string(),
+            "upsert".to_string(),
+            json!({"sku": "C-3", "qty": 7}),
+        )
+    };
+    let while_cut = entries_at_least(&direct, 0).await;
+    // The four settled entries are append-only history (asserted above, and XRANGE never
+    // loses them); everything past them at this instant can only be the in-flight XADD,
+    // landed while its reply died. Nothing else may land while Redis is cut off.
+    assert!(
+        (4..=5).contains(&while_cut.len()),
+        "while Redis is cut off the stream holds the four settled entries and at most the \
+         one XADD that was already on the wire: {:?}",
+        while_cut.iter().map(|(_, f)| change(f)).collect::<Vec<_>>()
     );
+    for (id, f) in &while_cut[4..] {
+        assert_eq!(
+            change(f),
+            c3(),
+            "entry {id} landed while Redis was cut off, and it is not the in-flight key-3 \
+             delivery"
+        );
+    }
     proxy.heal();
     let s = entries_at_least(&direct, 5).await;
-    assert_eq!(
-        s.len(),
-        5,
-        "the retried change arrives once, nothing is lost"
+    assert!(
+        s.len() <= 6,
+        "one flush was in flight at the cut, so at most one entry may read twice: {:?}",
+        s.iter().map(|(_, f)| change(f)).collect::<Vec<_>>()
     );
-    assert_eq!(
-        change(&s[4].1),
-        ("3".into(), "upsert".into(), json!({"sku": "C-3", "qty": 7}))
-    );
+    for (id, f) in &s[4..] {
+        assert_eq!(
+            change(f),
+            c3(),
+            "entry {id} follows the four settled entries and is neither the retried \
+             key-3 change nor its at-least-once duplicate"
+        );
+    }
     inst.stop().await;
 }
 
@@ -7055,15 +7089,32 @@ async fn amqp_restart() {
     })
     .await;
     admin.pull().await;
+    // A cut is a drop in mid-wire and the kind is at-least-once: `Flaky::cut` aborts the
+    // relay task, but a publish whose bytes the proxy had already handed on is taken by the
+    // broker although the confirm never comes back — so the one delivery that may already
+    // sit in the queue during the cut is key 3's own, at most once (one lane carries one
+    // flush at a time), and it must be exactly the message it delivers after the heal.
+    // Anything else that arrived while the broker was cut off is a stray and fails here.
+    let during: Vec<Value> = admin
+        .got
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|g| g.message_id == "3")
+        .map(|g| g.body.clone())
+        .collect();
     assert!(
-        !admin
-            .got
-            .lock()
-            .unwrap()
-            .iter()
-            .any(|g| g.message_id == "3"),
-        "key 3 arrived while the broker was cut off"
+        during.len() <= 1,
+        "key 3 arrived {} times while the broker was cut off: {during:?}",
+        during.len()
     );
+    for body in &during {
+        assert_eq!(
+            *body,
+            json!({"key": "3", "op": "upsert", "doc": {"sku": "C-3", "qty": 7}}),
+            "key 3 arrived while the broker was cut off with a body the retry does not carry"
+        );
+    }
     proxy.heal();
 
     let got = admin.at_least(3).await;
@@ -7336,15 +7387,31 @@ async fn amqp_stream_queue_restart() {
         (proxy.refused() >= 1).then_some(())
     })
     .await;
+    // The same mid-wire drop as in `amqp_restart`: a publish already forwarded when the
+    // relay task was aborted is on the stream although its confirm never came back, so the
+    // only delivery that may sit in the stream during the cut is key 3's own, at most once,
+    // with exactly the body the retry carries. Anything else is a stray.
+    let during: Vec<Value> = admin
+        .got
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|g| g.message_id == "3")
+        .map(|g| g.body.clone())
+        .collect();
     assert!(
-        !admin
-            .got
-            .lock()
-            .unwrap()
-            .iter()
-            .any(|g| g.message_id == "3"),
-        "key 3 arrived while the broker was cut off"
+        during.len() <= 1,
+        "key 3 arrived {} times on the stream while the broker was cut off: {during:?}",
+        during.len()
     );
+    for body in &during {
+        assert_eq!(
+            *body,
+            json!({"key": "3", "op": "upsert", "doc": {"sku": "C-3", "qty": 7}}),
+            "key 3 arrived on the stream while the broker was cut off with a body the \
+             retry does not carry"
+        );
+    }
     inst.stop().await;
     proxy.heal();
 
@@ -9757,8 +9824,17 @@ async fn servicebus_restart() {
     for sku in ["A-1", "B-2", "C-3"] {
         assert_eq!(by_sku(sku), 1, "{sku} survived the restart once: {got:?}");
     }
+    // The stop is a kill in mid-wire and the kind is at-least-once: a send whose bytes the
+    // broker took before it died has no answer coming back to the engine, so the retry
+    // after the heal sends those keys again. The keys of the in-flight batch may each read
+    // twice — and only they; nothing else may duplicate, and none may be missing.
     for sku in ["D-4", "E-5"] {
-        assert_eq!(by_sku(sku), 1, "{sku} arrived after the heal: {got:?}");
+        let n = by_sku(sku);
+        assert!(
+            (1..=2).contains(&n),
+            "{sku} must arrive after the heal, and only its own in-flight send may make \
+             it appear twice: {got:?}"
+        );
     }
     assert_eq!(
         got.iter()
@@ -11431,15 +11507,31 @@ async fn rabbitmq_stream_restart() {
         (proxy.refused() >= 1).then_some(())
     })
     .await;
+    // The same mid-wire drop as in `amqp_restart`: a publish whose bytes the proxy had
+    // already handed on is on the stream although its confirm never came back, so the only
+    // delivery that may sit in the stream during the cut is key 3's own, at most once, with
+    // exactly the value the retry carries. Anything else is a stray.
+    let during: Vec<Value> = read
+        .got
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|r| r.key.as_deref() == Some("3"))
+        .map(|r| r.value.clone())
+        .collect();
     assert!(
-        !read
-            .got
-            .lock()
-            .unwrap()
-            .iter()
-            .any(|r| r.key.as_deref() == Some("3")),
-        "key 3 arrived while the broker was cut off"
+        during.len() <= 1,
+        "key 3 arrived {} times on the stream while the broker was cut off: {during:?}",
+        during.len()
     );
+    for value in &during {
+        assert_eq!(
+            *value,
+            json!({"key": "3", "op": "upsert", "doc": {"sku": "C-3", "qty": 7}}),
+            "key 3 arrived on the stream while the broker was cut off with a value the \
+             retry does not carry"
+        );
+    }
     inst.stop().await;
     proxy.heal();
 
@@ -12171,15 +12263,37 @@ async fn pubsub_retry_after_an_outage_loses_nothing() {
         (flaky.refused() > 0).then_some(())
     })
     .await;
-    assert!(
-        ps.pull("retry-s").await.is_empty(),
-        "delivered during the outage"
-    );
+    // The cut aborts the relay between the proxy and the emulator, and the kind is
+    // at-least-once: a publish whose bytes the proxy had already handed on lands in the
+    // topic although the engine never reads the answer, and the retry then sends the same
+    // batch again after the heal. So each of the two keys may arrive twice — once from the
+    // publish that was in flight at the cut, once from the retry — and every message must
+    // be one of the two expected ones. A lost key fails the wait below; a stray, a wrong
+    // document or a third copy of a key fails here (one lane carries one flush at a time,
+    // so the cut can strand at most one publish).
+    let mut got = ps.pull("retry-s").await;
     flaky.heal();
-    let got = pubsub_pull_until(&ps, "retry-s", 2, 60).await;
-    let mut keys: Vec<String> = got.iter().map(|m| pubsub_decoded(m).1).collect();
-    keys.sort();
-    assert_eq!(keys, vec!["1", "2"]);
+    got.extend(pubsub_pull_until(&ps, "retry-s", 2, 60).await);
+    for m in &got {
+        let (doc, key, _) = pubsub_decoded(m);
+        match key.as_str() {
+            "1" => assert_eq!(doc["name"], "Ann", "the message of key 1: {m:?}"),
+            "2" => assert_eq!(doc["name"], "Bob", "the message of key 2: {m:?}"),
+            other => panic!("key {other} arrived from this test's two inserts: {m:?}"),
+        }
+        assert_eq!(
+            doc["rev"], 1,
+            "the message of key {key} is not the row as it was written"
+        );
+    }
+    for key in ["1", "2"] {
+        let n = got.iter().filter(|m| pubsub_decoded(m).1 == key).count();
+        assert!(
+            (1..=2).contains(&n),
+            "key {key} arrived {n} times: both keys arrive at least once, and only the \
+             publish that was in flight at the cut may make one of them twice: {got:?}"
+        );
+    }
     inst.stop().await;
 }
 
