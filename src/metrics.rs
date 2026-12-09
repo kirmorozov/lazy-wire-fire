@@ -13,6 +13,12 @@
 //! dependencies, the exposition is hand-rolled next to the hand-rolled health parser in
 //! [`crate::health`]).
 //!
+//! To those six the liveness rule adds one unlabelled gauge, [`SourceSilence`]
+//! (`lazywf_source_silence_seconds`): the age of the last **answered** source round trip, which is
+//! the number that says "a peer is accepting my connections and serving me nothing" at the moment
+//! every other surface still looks healthy. It is a stamp on an `Arc`, not a registry entry: no
+//! labels, so no cardinality, and no lock on the scrape path.
+//!
 //! Cardinality is the hazard, so the label sets are frozen at `{rule}`, `{target}` and
 //! `{outcome}` — never a key, a refusal reason or an endpoint URL. Full keys belong to the
 //! (future) DLQ, not to metrics. The report's leak audit lists exactly what this surface shows:
@@ -40,8 +46,8 @@
 use std::collections::BTreeMap;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
-use std::time::Duration;
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
+use std::time::{Duration, Instant};
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
@@ -197,6 +203,82 @@ impl PairHandle {
     }
 }
 
+/// The instance-wide record of when the engine last heard an *answer* from the source
+/// (`lazywf_source_silence_seconds`). One monotonic clock read and one relaxed store per answered
+/// round trip, so it costs nothing on the hot path, and `/metrics` and `/status` both read it.
+///
+/// A statement that is never answered is invisible to every other surface this build has: the
+/// reader keeps its last position (so `lazywf_binlog_lag_seconds` only grows once the *stream* is
+/// silent), the flush that timed out retries (so `lazywf_flush_total{outcome="retry"}` grows at
+/// the retry cadence, not at the length of the outage), and `/livez` stays green because the loop
+/// beats between the bounded waits. This gauge is the one number that says "nothing on the other
+/// side of these sockets has answered me for N seconds", which is what an operator alerts on for
+/// the failure a load balancer or a firewalled peer produces: connections that are accepted and
+/// never served, where TCP keepalive (~11 min 45 s) is the only thing that eventually notices and
+/// is not there at all behind a hop that terminates TCP.
+///
+/// What stamps it is any source round trip the engine *asked* and the server *answered*: a control
+/// statement, the instance-lock ping, a fence step, a key query, a doc select, a delivered binlog
+/// item (see [`crate::action`] and [`crate::engine`]). Process start is the origin, so a process
+/// that has not yet had one answered round trip ages like a silent one — which is the truth an
+/// operator wants: that is the state a held endpoint leaves a restart in.
+#[derive(Debug)]
+pub struct SourceSilence {
+    /// The origin of the gauge's clock: when the engine started asking. Never a wall clock, so the
+    /// age cannot jump when the system time does.
+    ready: Instant,
+    /// [`f64::to_bits`] of the seconds since `ready` at which the last source round trip answered;
+    /// 0 means nothing has answered yet, which ages the same way the origin does. An `AtomicU64`
+    /// because `AtomicF64` does not exist, and bits rather than an `as` cast on either side: the
+    /// stamp is one relaxed store on a path that runs once per answered round trip, and the panic
+    /// site a `u64 as f64` would be is not a site worth an allowlist entry here.
+    last_bits: AtomicU64,
+}
+
+impl SourceSilence {
+    /// Starts the clock (the engine's `run`, which hands the handle to [`Env`](crate::action::Env),
+    /// [`Metrics::attach_source`] and [`Health::attach_source`](crate::health::Health)).
+    pub fn started() -> Arc<SourceSilence> {
+        Arc::new(SourceSilence {
+            ready: Instant::now(),
+            last_bits: AtomicU64::new(0),
+        })
+    }
+
+    /// The same, with the clock's origin in the past: what the health module's `stall` helper does
+    /// to the loop's beat, this does to the source's clock — a test that means "seven seconds
+    /// without an answer" says so, instead of sleeping for seven seconds and hoping the scheduler
+    /// agrees.
+    #[cfg(test)]
+    pub(crate) fn started_at(ready: Instant) -> Arc<SourceSilence> {
+        Arc::new(SourceSilence {
+            ready,
+            last_bits: AtomicU64::new(0),
+        })
+    }
+
+    /// Records that a source round trip answered, as of `at` — the instant the caller already
+    /// measured, so a caller that reads the clock anyway (the stream loop stamps every item it
+    /// delivers) does not read it twice. One relaxed store.
+    pub fn note_answered_at(&self, at: Instant) {
+        let secs = at.saturating_duration_since(self.ready).as_secs_f64();
+        self.last_bits.store(secs.to_bits(), Ordering::Relaxed);
+    }
+
+    /// Records that a source round trip answered, now. One `Instant::now()` and one relaxed store.
+    pub fn note_answered(&self) {
+        self.note_answered_at(Instant::now());
+    }
+
+    /// How long ago the last answered source round trip was, in seconds. `ready.elapsed()` with
+    /// nothing answered yet; never negative, even if a stamp lands after this read.
+    pub fn seconds(&self) -> f64 {
+        let since = self.ready.elapsed().as_secs_f64();
+        let last = f64::from_bits(self.last_bits.load(Ordering::Relaxed));
+        (since - last).max(0.0)
+    }
+}
+
 #[derive(Debug, Default)]
 struct Registry {
     rules: BTreeMap<String, Arc<RuleHandle>>,
@@ -227,6 +309,11 @@ pub struct Metrics {
     /// (BP-1) — flushes keep draining, only the pull on the reader stands still. Written at
     /// the pause transitions, no labels, one relaxed store each side.
     backpressure_paused: AtomicU64,
+    /// `lazywf_source_silence_seconds`: filled once, by [`Metrics::attach_source`] from
+    /// `engine::run`, with the handle the engine stamps. Unset before that — and in a registry a
+    /// test builds — the series is not rendered at all: a `0` would read as "something answered
+    /// just now", and an age measured from any other process's start is a lie.
+    source: OnceLock<Arc<SourceSilence>>,
 }
 
 impl Metrics {
@@ -310,6 +397,14 @@ impl Metrics {
             .store(u64::from(paused), Ordering::Relaxed);
     }
 
+    /// Gives this registry the engine's source-silence handle: called once, from `engine::run`,
+    /// with the same `Arc` the engine stamps and `/status` reads, before the listener is opened.
+    /// A second call changes nothing (the first engine's handle stands), the way `OnceLock` has
+    /// always behaved here — one registry, one source, no lock on the scrape path.
+    pub fn attach_source(&self, silence: Arc<SourceSilence>) {
+        let _ = self.source.set(silence);
+    }
+
     /// Renders the exposition (`text/plain; version=0.0.4`). Allocates freely: only a scrape
     /// calls this. The order is deterministic (rules and pairs sorted, outcomes and buckets in
     /// fixed order) so a scrape snapshot is hand-checkable.
@@ -327,6 +422,9 @@ impl Metrics {
         );
         undecodable(&mut out, self.undecodable.load(Ordering::Relaxed));
         backpressure(&mut out, self.backpressure_paused.load(Ordering::Relaxed));
+        if let Some(s) = self.source.get() {
+            source_silence(&mut out, s.seconds());
+        }
         pending_keys(&mut out, &r.rules);
         source_lag(&mut out, &r.rules);
         flush_total(&mut out, &r.pairs);
@@ -417,6 +515,18 @@ fn backpressure(out: &mut String, paused: u64) {
     out.push_str("# TYPE lazywf_backpressure_paused gauge\n");
     out.push_str("lazywf_backpressure_paused ");
     out.push_str(&paused.to_string());
+    out.push('\n');
+}
+
+/// The age of the last **answered** source round trip (`lazywf_source_silence_seconds`,
+/// [`SourceSilence`]). No labels: which statement went unanswered is on the WARN line, and the
+/// label sets are frozen. Rendered only once the engine has attached a source
+/// ([`Metrics::attach_source`]), so a registry with nothing behind it never claims a `0`.
+fn source_silence(out: &mut String, secs: f64) {
+    out.push_str("# HELP lazywf_source_silence_seconds Seconds since the engine last got an answer from the source: a control statement, the instance-lock ping, a fence step, a key query, a doc select or a delivered binlog item. It grows while a peer accepts connections and serves nothing, where every other surface still looks healthy.\n");
+    out.push_str("# TYPE lazywf_source_silence_seconds gauge\n");
+    out.push_str("lazywf_source_silence_seconds ");
+    out.push_str(&fmt_f64(secs));
     out.push('\n');
 }
 
@@ -1170,5 +1280,63 @@ mod tests {
         let addr = serving(m.clone(), Some("   ".to_string())).await;
         let r = get(addr, "GET /metrics HTTP/1.1\r\nHost: x\r\n\r\n").await;
         assert_eq!(code(&r), 200, "a blank token leaves the listener open: {r}");
+    }
+
+    /// The value of `lazywf_source_silence_seconds` in a scrape, or `None` when the series is not
+    /// exported at all.
+    fn scraped_silence(m: &Metrics) -> Option<f64> {
+        m.render()
+            .lines()
+            .find_map(|l| l.strip_prefix("lazywf_source_silence_seconds "))
+            .map(|v| v.parse::<f64>().expect("a gauge value the renderer wrote"))
+    }
+
+    /// The gauge that says "the other side of these sockets stopped answering me": it ages from
+    /// the engine's own start, and one answered round trip puts it back. A back-dated origin is
+    /// how a test says *seven seconds of silence* without sleeping for them — the same seam
+    /// `health`'s `stall` helper uses for the loop's beat.
+    #[test]
+    fn the_silence_gauge_ages_until_a_round_trip_answers() {
+        let m = Metrics::default();
+        assert_eq!(
+            scraped_silence(&m),
+            None,
+            "a registry nobody gave a source to exports no silence series: a `0` there would \
+             read as 'answered just now', which is the opposite of what is known"
+        );
+        let s = SourceSilence::started_at(Instant::now() - Duration::from_secs(7));
+        m.attach_source(Arc::clone(&s));
+        let aged = scraped_silence(&m).expect("attached, the series is exported");
+        assert!(
+            (6.9..8.0).contains(&aged),
+            "seven seconds without an answer must read about seven, not {aged}"
+        );
+        assert!(
+            m.render()
+                .contains("# TYPE lazywf_source_silence_seconds gauge"),
+            "a gauge a scrape is expected to alert on needs its type line"
+        );
+        // One answered round trip — any one: a control statement, a fence step, a key query, a
+        // delivered binlog item — and the age is now again.
+        s.note_answered();
+        let fresh = scraped_silence(&m).expect("the series stays exported");
+        assert!(
+            fresh < 1.0,
+            "an answered source round trip puts the gauge back: {fresh}"
+        );
+    }
+
+    /// The age is measured on the gauge's own monotonic clock, not on a wall clock a `settimeofday`
+    /// can move under it, and a stamp that lands while a scrape is reading cannot drive the age
+    /// negative.
+    #[test]
+    fn the_silence_gauge_never_reads_negative() {
+        let s = SourceSilence::started();
+        s.note_answered_at(Instant::now() + Duration::from_secs(5));
+        assert_eq!(
+            s.seconds(),
+            0.0,
+            "an answer 'in the future' is an age of nothing"
+        );
     }
 }

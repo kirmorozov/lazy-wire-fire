@@ -1548,6 +1548,13 @@ pub struct Engine {
     /// at once (see [`lock::holder`] and [`denied_by_peer`]); these are the ones the node waits
     /// out instead, for [`CONTROL_LOCK_DENIES`] of them before it says so and stops.
     lock_denies: u32,
+    /// Whether the WARN of the current episode has been logged for a replacement control
+    /// connection that never answered [`Conn::new`]'s connect bound
+    /// ([`Engine::heal_control`], which returns `Ok` silently there: the retry cadence would
+    /// otherwise print one line per attempt for the whole outage, next to the stream's own
+    /// backoff lines). Cleared when a connect or a ping gets through, so the next episode is
+    /// reported as loudly as the first.
+    heal_conn_warned: bool,
     /// The id of the control session that last took the lock, as [`lock::connection_id`] words
     /// it. The heal path compares the holder of a refused take against it: the same id is this
     /// node's own closing session, a different one is a peer that has taken its place.
@@ -2202,6 +2209,15 @@ pub async fn run(
         cfg.visibility_delay,
         cfg.send_concurrency,
     ));
+    // The source-silence gauge is one handle with three readers: the engine stamps it where a
+    // source round trip answered, `/metrics` and `/status` read its age. Attaching it here, right
+    // after the `Env` that owns it, is what makes both surfaces report the same number — and
+    // before either listener can be reached, so neither ever serves a series with nothing behind
+    // it (an unattached `/metrics` leaves the line out rather than claiming a `0`).
+    health.attach_source(Arc::clone(&env.source));
+    if let Some(m) = &metrics {
+        m.attach_source(Arc::clone(&env.source));
+    }
     let saved = ctl(
         &gate.control_stalled,
         "reading lazy_wire_fire_status",
@@ -2248,6 +2264,7 @@ pub async fn run(
         control_conn_id,
         next_control_try: Instant::now(),
         lock_denies: 0,
+        heal_conn_warned: false,
         env,
         flavor: info.flavor,
         identity,
@@ -3750,6 +3767,10 @@ impl Engine {
                                         backoff = STREAM_BACKOFF_FIRST;
                                     }
                                 }
+                                // An item off the dump is the source answering on the binlog
+                                // role. The stamp reuses the instant read two statements above,
+                                // so the hot path pays for no second clock read.
+                                self.env.note_source_answered_at(last_event);
                                 // The time a rows event was logged (statement start); 0 is unknown.
                                 if let Item::Rows { event, .. } = &item {
                                     let ts = event.header().timestamp();
@@ -6171,6 +6192,10 @@ impl Engine {
             .await
             .is_ok()
         {
+            // The connection answered for real: the episode of a replacement connect that never
+            // answered is over, and a later one gets its own line.
+            self.heal_conn_warned = false;
+            self.env.note_source_answered();
             if self.lock_unconfirmed() {
                 return self.take_control_lock().await;
             }
@@ -6179,12 +6204,36 @@ impl Engine {
         let conn = match tokio::time::timeout(Duration::from_secs(10), Conn::new(self.opts.clone()))
             .await
         {
-            Ok(Ok(c)) => c,
+            Ok(Ok(c)) => {
+                self.heal_conn_warned = false;
+                c
+            }
             Ok(Err(e)) => {
+                // Refused or failed outright: the server answered *something*, and the line below
+                // is the unthrottled story of it (a refused connect is not an episode — there is
+                // no silence to report, the endpoint said no).
+                self.heal_conn_warned = false;
                 warn!("control connection: {e}");
                 return Ok(());
             }
-            Err(_) => return Ok(()),
+            Err(_) => {
+                // The one arm that used to say nothing at all. `Conn::new` hangs when the endpoint
+                // accepts the connection and never completes the handshake — the fault of a peer
+                // that is there for TCP and nowhere for MySQL — and this returned `Ok(())` on the
+                // retry cadence, so a node could spend an outage replacing a connection it never
+                // told anyone about while `/livez` stayed green. One line per episode, the way
+                // `ctl_note` says a stalled statement.
+                if !self.heal_conn_warned {
+                    warn!(
+                        "re-establishing the control connection: no answer within 10s (the \
+                         endpoint accepts the connection and completes no handshake); retrying on \
+                         the heal cadence, one line per episode — the position stays where it is \
+                         and nothing is fired while the lock is unconfirmed"
+                    );
+                }
+                self.heal_conn_warned = true;
+                return Ok(());
+            }
         };
         self.control = conn;
         // The connection this node was using goes with that assignment: the server lets the lock
@@ -6300,12 +6349,21 @@ impl Engine {
         )
         .await
         {
-            Ok(Some(src_now)) if src_now > 0 => {
-                // Saturating, not raw: the offset is a measured difference, and a server that
-                // answers with a nonsense clock must not be able to reach an arithmetic panic.
-                self.clock.offset = src_now.saturating_sub(crate::time::unix_now() as i64);
+            Ok(ans) => {
+                // Even an empty answer is the source replying on this connection: the clock figure
+                // is kept, and the silence gauge moves.
+                self.env.note_source_answered();
+                match ans {
+                    // Saturating, not raw: the offset is a measured difference, and a server that
+                    // answers with a nonsense clock must not be able to reach an arithmetic panic.
+                    Some(src_now) if src_now > 0 => {
+                        self.clock.offset = src_now.saturating_sub(crate::time::unix_now() as i64);
+                    }
+                    Some(_) | None => {
+                        debug!("asking the source its time: no answer; keeping the last offset")
+                    }
+                }
             }
-            Ok(_) => debug!("asking the source its time: no answer; keeping the last offset"),
             Err(e) => debug!("asking the source its time: {e:#}; keeping the last offset"),
         }
     }
@@ -6323,6 +6381,11 @@ impl Engine {
             lock::verify(&mut self.control, &self.lock),
         )
         .await?;
+        // The status tick's first question is the instance's proof that the control plane still
+        // answers it, and it is due every `LAZYWF_STATUS_MS`: the round trip
+        // `lazywf_source_silence_seconds` ages on is this one when the stream and the flushes are
+        // both idle.
+        self.env.note_source_answered();
         let mut rows = Vec::new();
         let mut summary = Map::new();
         let now = Instant::now();
@@ -7273,6 +7336,9 @@ async fn flush_job(
     if let Err(e) = action::fence(env, &spec).await {
         return fail(e, &keys);
     }
+    // The fence rode a connection of the main account and answered: another source round trip,
+    // and the last one a flush will make before its own queries speak for it.
+    env.note_source_answered();
     let mut resolved = Vec::new();
     // What `keys_sql` found beyond the keys the rows already marked: kept apart from the
     // shared list so that list stays shared, and appended only below, where the two become
@@ -7385,6 +7451,10 @@ mod source_clock_tests;
 #[cfg(test)]
 #[path = "tests/engine_control_stall_tests.rs"]
 mod control_stall_tests;
+
+#[cfg(test)]
+#[path = "tests/query_stall_tests.rs"]
+mod query_stall_tests;
 
 #[cfg(test)]
 #[path = "tests/engine_fire_gate_tests.rs"]

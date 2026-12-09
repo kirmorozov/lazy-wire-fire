@@ -1069,6 +1069,7 @@ async fn xa_engine(fence_flavor: Option<lazyview::source::Flavor>) -> Option<XaE
         control_conn_id: None,
         next_control_try: now,
         lock_denies: 0,
+        heal_conn_warned: false,
         flavor,
         identity: String::new(),
         lower_names: false,
