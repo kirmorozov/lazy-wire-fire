@@ -270,5 +270,6 @@ image of any other column count not read at all. So a hand-added column costs on
 `reset_requested` raised again while a finished reset is still waiting to clear its flag is not
 remembered, and the clear then erases that second ask — the rule runs its reset once where the
 operator asked twice, and nothing complains. The four names, and the `lazy_wire_fire_` prefix, are
-also registered as reserved, so the vendored view planner refuses them as view sources: these tables
-are the engine's, not a source to build on. Ask for what you need instead of changing them.
+also registered as reserved, so the `lazyview` dependency's view planner refuses them as view
+sources: these tables are the engine's, not a source to build on. Ask for what you need instead of
+changing them.

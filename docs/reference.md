@@ -2053,9 +2053,9 @@ answers anyone, as it always did. Neither listener has **TLS**: expose them inte
 Tracing is opt-in and has **one switch**: the standard OpenTelemetry `OTEL_CONFIG_FILE`.
 Unset is off, and off is free. A value naming an existing readable regular file turns
 tracing on, and that **one file is the whole configuration** — an OpenTelemetry
-declarative-configuration file, read by the vendored telemetry module (`src/otel.rs`,
-`src/otel/`: lazyview's bytes, unmodified). Anything the file wants from the environment
-it names itself, through its own `${…}` substitution, which is how an operator carries
+declarative-configuration file, read by the telemetry module of the `lazyview` dependency (its
+own `src/otel.rs` and `src/otel/`, which this tool never edits). Anything the file wants from the
+environment it names itself, through its own `${…}` substitution, which is how an operator carries
 `service.name` and `service.instance.id` the standard way. There is no `LAZYWF_*`
 telemetry setting, and this tool reads no other `OTEL_*` name at all. `lazywf --help`
 prints the same rule and names the keys the spans carry.
@@ -2089,10 +2089,10 @@ the engine is outside a transaction — so catching up on a backlog closes a bat
 flush instead of hanging hundreds of transactions under one parent that never ends.
 Dropping the reader ends what is open; a heartbeat, or an event carrying nothing the
 reader reads, opens no span and joins no count. A span's full name is
-`{scope}.{suffix}`: the **suffix** comes with the copy set, the **scope** is this tool's
-own — `lazy-wire-fire` — which `src/engine.rs` hands the module as a parameter of its
-`init`, so a lazywf run reports its spans under its own namespace and never under the one
-the reader was copied from ([the copy set](../README.md#development)). The attribute keys
+`{scope}.{suffix}`: the **suffix** comes with the reader in the `lazyview` dependency, the **scope**
+is this tool's own — `lazy-wire-fire` — which `src/engine.rs` hands the module as a parameter of its
+`init`, so a lazywf run reports its spans under its own namespace and **nothing exported names the
+dependency the reader comes from** (`lazywf --help` states the same). The attribute keys
 follow the same rule, which is what an operator greps for: where the OTel semantic conventions
 already name the thing, their name goes out **verbatim** — the source's product is `db.system.name`,
 so a backend groups this run's flavor with every other instrumented MySQL, MariaDB or Percona process
@@ -2137,9 +2137,11 @@ names change nothing — with one exception the log states once: this SDK build 
 (`OTEL_BSP_MAX_EXPORT_TIMEOUT`, the specification's 30 s unless the environment says
 otherwise).
 
-The shape is the specification's, and the example that travels with the copies shows it:
-`src/otel/testdata/otel-config.example.json` — `file_format` `1.2`, a `resource`
-section, `propagator`, and a `tracer_provider` with one batch `otlp_grpc` processor.
+The shape is the specification's, and the example this repo carries shows it:
+`src/tests/testdata/otel-config.example.json` — `file_format` `1.2`, a `resource`
+section, `propagator`, and a `tracer_provider` with one batch `otlp_grpc` processor. The file is the
+host's own: it is the fixture the `OTEL_CONFIG_FILE` gate test starts with as its "on" case, and what
+it documents is what this tool's `OTEL_CONFIG_FILE` accepts.
 `${NAME}`, `${env:NAME}` and `${NAME:-default}` substitute there and nowhere else (`$$`
 for a literal `$`, an unset name with no default becoming empty); `file_format` is
 required and must name a `1.x` model. That example is also how to carry the standard

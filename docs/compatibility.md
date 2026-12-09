@@ -25,11 +25,11 @@ that and not in the middle of the behaviour reference.
 | the documented guarantees | the rows of [How it behaves](../README.md#how-it-behaves) — after the commit, dedupe and debounce, bounded delay, latest state wins, at least once, failure and backoff, lost continuity — and the fire gate's parks while the control plane is stalled or the lock is unconfirmed | these are why the tool is deployed. Weakening one is breaking whatever the shape of an interface says |
 
 Not surface, and free to change: the wording of any log line not quoted above and of an error in
-`last_error`; the order of the keys inside a JSON answer; the vendored files under `vendor/` and
-their internals; the image's tags and its base digest; the account's grants (a setup contract, in
-[server setup](server-setup.md#account)); which key-set backend a build uses
-(`--features roaring`); the fallback name `_lazyview_fence`, which lazywf never uses because it
-names its own table at startup.
+`last_error`; the order of the keys inside a JSON answer; the internals of the `lazyview`
+dependency and which rev of it is pinned; the image's tags and its base digest; the account's
+grants (a setup contract, in [server setup](server-setup.md#account)); which key-set backend a
+build uses (`--features roaring`); the fallback name `_lazyview_fence`, which lazywf never uses
+because it names its own table at startup.
 
 ## What a breaking change is
 
@@ -206,10 +206,11 @@ Stated plainly, because what an operator has to do themselves is the thing they 
   ([Reset steps](reference.md#reset-steps)). Nothing is lost by it — a step is at-least-once anyway —
   but it is the behaviour to expect.
 * **the four tables are the tool's own.** Adding columns to them, or building views on them, is not
-  supported: the four names and their shared prefix are registered as reserved, so the vendored view
-  planner refuses them as view sources, and the engine reads `lazy_wire_fire_rule`'s row image by
-  column **position** — the `name` and `reset_requested` of a written row, at the positions its own
-  `CREATE TABLE` gave them — and does not read an image of any other column count at all. A
+  supported: the four names and their shared prefix are registered as reserved, so the `lazyview`
+  dependency's view planner refuses them as view sources, and the engine reads
+  `lazy_wire_fire_rule`'s row image by column **position** — the `name` and `reset_requested` of a
+  written row, at the positions its own `CREATE TABLE` gave them — and does not read an image of any
+  other column count at all. A
   hand-added column therefore costs one thing in silence: the engine reads a written rule row only
   when its image holds exactly the fourteen columns its own `CREATE TABLE` made, so in a table with
   one column more the writes that change `reset_requested` are read as nothing at all — no reset
