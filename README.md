@@ -651,9 +651,11 @@ for both platforms. Two jobs run on narrower triggers: the `coverage (informatio
 requests and pushes to `main`; `make coverage` — the unit tests and every suite that talks to a
 server, merged into one table in the job summary, the lcov and HTML in the `coverage` artifact for
 14 days; the queue emulators come up and go away inside `make coverage-e2e`, which holds the suite
-lock for its whole run) and the weekly `lazyview drift (advisory)` job
-(`scripts/sync-lazyview.sh --drift`, a warning per drifted file, never red). Two more workflows run
-on their own schedules and never on a pull request.
+lock for its whole run) and the weekly `lazyview rev (advisory)` job (`lazyview-rev`: it reads the
+`rev` pinned in `Cargo.toml`, compares it with lazyview's `main` and writes a step summary saying how
+far behind the pin is and to bump it; `continue-on-error`, so it never goes red — a rev that builds,
+lints and passes the suite here is proven, and being behind is information, not a failure). Two more
+workflows run on their own schedules and never on a pull request.
 [chaos.yml](.github/workflows/chaos.yml) runs `make test-chaos-all` — the chaos suite
 (`tests/chaos.rs`: the engine as a child process behind in-process fault proxies) on MySQL 8.4 and
 MariaDB 10.11 — nightly, on every push to `main`, and on demand, and uploads `chaos.log`, the
@@ -670,27 +672,47 @@ its kind and severity, the fix cargo-deny offers and the path that pulls it in; 
 search engines and the queue emulators. Dependabot bumps actions, crates, base images and the test
 servers' patch builds weekly.
 
-Every file `vendor/lazyview.lock` lists is an unmodified copy of
-[lazyview](https://github.com/kirmorozov/lazyview)'s, pinned in that lock and updated with
-`scripts/sync-lazyview.sh`. Five of its groups are used by the engine: the binlog reader
-(`src/binlog.rs`), the commit fence (`src/fence.rs`, used by `src/engine.rs`, `src/action.rs` and
-`src/main.rs`), the dedup core (`src/dedup/`: its `Buffer` is what the engine's per-rule flush
-buffer wraps, and its ids back the rule keys, which `src/keyspace.rs` maps from text onto the
-core's id spaces), the integer key set (`src/intset.rs`, the set the core's integer spaces
-keep their numbers in) and the OpenTelemetry module (`src/otel.rs`, `src/otel/`), whose spans the
-reader opens and which reads nothing of this tool's itself: the host hands it the resolved
-`OTEL_CONFIG_FILE`, its service name and version, its own instrumentation scope (the prefix of
-every span name), and the source's identity
-([Telemetry](docs/reference.md#telemetry)); the example declarative config
-(`src/otel/testdata/otel-config.example.json`) travels in the same lock, because the
-copies' own tests read it as their fixture; the core's tuple ids live on the copied tuple datum
-(`src/datum.rs`).
-One is not used by the engine: the view planner (`src/analyze.rs`, `src/analyzer/`,
-`src/access.rs`, `src/catalog.rs`), which startup only asks to refuse lazywf's own tables as view
-sources (`analyze::set_reserved`, `src/engine.rs` and `src/main.rs`). The weekly `lazyview drift
-(advisory)` job above warns when lazyview's `main` moves a locked file or adds one the copy set
-should gain. A vendored test can follow the host's cargo feature choices; a fix for that belongs
-in lazyview, not in the copies (the set stays byte-for-byte): lazyview's `json_canonical` was
-made feature-independent at exactly such a case.
+What this tool shares with [lazyview](https://github.com/kirmorozov/lazyview) — the binlog reader,
+the source seam (GTID sets, Percona), the dedup core, both SQL planners, the catalog, the datum, the
+commit fence, the integer key set and the OpenTelemetry module — is the `lazyview` **crate**: a git
+dependency pinned to one rev in `Cargo.toml`, taken with `default-features = false` plus the features
+named there. The default features are lazyview's `service` half — its run loop, its CLI, its metrics —
+and that is the half lazywf writes for itself; `otel-otlp` is how the tracing seam reaches the OTLP
+exporter the host configures. lazyview is MIT, the same license and the same author as this repo, and
+nothing of it is vendored, patched or forked: there is no lock file to keep in step and no sync script
+to run. `cargo` fetches the pinned rev, and `make lint` and `make test` are what prove that rev builds
+and links with this tool. To take a lazyview change, bump `rev` in `Cargo.toml` and run those checks:
+nothing to re-copy and nothing to re-record. The pin is the only thing here that can be moved, so a
+fix to shared code lands in lazyview first — and so does a fix for shared code that breaks under one
+of this host's cargo feature choices (lazyview's `json_canonical` was made feature-independent at
+exactly such a case).
+
+`Cargo.toml` names `lazyview` twice and it is still the one dependency: the `[dev-dependencies]` entry
+adds only lazyview's `testkit` feature, which the row tests need to build the reader's own
+`DecodedRows` (`ColumnMap::for_test_table` and `ImageColumns::from_ordinals` are visible only under
+that feature or `cfg(test)`, so a shipping build of the dependency carries no fixture builder). And
+the `roaring` feature is `roaring = ["lazyview/roaring"]`: it switches on lazyview's own feature of
+that name on the dependency instead of pulling the `roaring` crate as one of this repo's, because
+after the switch no file here names `roaring::` at all.
+
+Five of the dependency's groups are used by the engine: the binlog reader, the commit fence
+(`lazyview::fence`, used by `src/engine.rs`, `src/action.rs` and `src/main.rs`), the dedup core
+(`lazyview::dedup`: its `Buffer` is what the engine's per-rule flush buffer wraps, and its ids back
+the rule keys, which `src/keyspace.rs` maps from text onto the core's id spaces), the integer key set
+(`lazyview::intset::IntSet`, the set the core's integer spaces keep their numbers in) and the
+OpenTelemetry module (`lazyview::otel`), whose spans the reader opens and which reads nothing of this
+tool's itself: the host hands it the resolved `OTEL_CONFIG_FILE`, its service name and version, its
+own instrumentation scope (the prefix of every span name), and the source's identity
+([Telemetry](docs/reference.md#telemetry)); the core's tuple ids live on the dependency's tuple datum
+(`lazyview::datum`). One group the engine never runs is the view planner (`lazyview::analyze`,
+`lazyview::analyzer`, `lazyview::access`), which startup only asks to refuse lazywf's own tables as
+view sources (`lazyview::analyze::set_reserved`, called from `src/main.rs` and `src/engine.rs`). Of
+the catalog it takes one constant: `lazyview::catalog::HEX_PARAM`, the `UNHEX(?)` placeholder a flush
+binds each `binary`-family key through (`src/engine.rs`, `src/action.rs`). The weekly `lazyview rev
+(advisory)` job above is the standing note that the pin has fallen behind lazyview's `main`. The example
+declarative config (`src/tests/testdata/otel-config.example.json`) is this repo's own file, not the
+dependency's: it is
+the `OTEL_CONFIG_FILE` test's fixture for "on" and the documented example of what that variable
+accepts, so the host owns it.
 
 License: MIT.
