@@ -166,6 +166,7 @@ pub(super) async fn engine_with_flush_ready(
         control_conn_id: None,
         next_control_try: Instant::now(),
         lock_denies: 0,
+        heal_conn_warned: false,
         flavor: lazyview::source::Flavor::MySql,
         identity: String::new(),
         lower_names: false,

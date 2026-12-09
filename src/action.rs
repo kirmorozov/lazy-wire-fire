@@ -16,7 +16,9 @@ use tokio::sync::Mutex as TokioMutex;
 use tracing::warn;
 
 use crate::docs::{self, Doc, Merger, Plan};
+use crate::engine::CONTROL_STATEMENT_TIMEOUT;
 use crate::keyspace::text_set;
+use crate::metrics::SourceSilence;
 use crate::model::{FirePer, StepKind};
 use crate::rule::{self, Rule};
 use crate::target::{Item, Sent, Target};
@@ -39,6 +41,17 @@ pub struct Env {
     pub flavor: Flavor,
     pub visibility_delay: Duration,
     pub send_concurrency: usize,
+    /// How long a connection checkout on the flush path waits before the statement it was for is
+    /// ruled stalled ([`query_conn`]). [`Env::new`] gives every engine
+    /// [`CONTROL_STATEMENT_TIMEOUT`], the bound the control statements and the fence steps carry:
+    /// one fault, one bound. A test shortens it ([`Env::with_statement_timeout`]) to watch a stall
+    /// in milliseconds, the way `ctl`'s `timeout` parameter lets its tests do the same.
+    statement_timeout: Duration,
+    /// When the source last answered anything (`/metrics`'
+    /// [`lazywf_source_silence_seconds`](crate::metrics::SourceSilence)). One handle, shared with
+    /// the metrics registry and `/status`, stamped by the engine and by the sites below that get
+    /// an answer.
+    pub source: Arc<SourceSilence>,
     /// 0 unknown, 1 the server reports a consistent-snapshot binlog position, 2 it does not.
     snapshot_fence: AtomicU8,
     /// The commit-fence probe of each server connection, by connection id (see `commit_fence`).
@@ -66,6 +79,8 @@ impl Env {
             flavor,
             visibility_delay,
             send_concurrency,
+            statement_timeout: CONTROL_STATEMENT_TIMEOUT,
+            source: SourceSilence::started(),
             snapshot_fence: AtomicU8::new(0),
             probes: StdMutex::new(HashMap::new()),
             fenced_at: TokioMutex::new(None),
@@ -73,6 +88,42 @@ impl Env {
             warned_probe: AtomicBool::new(false),
             warned_write: AtomicBool::new(false),
         }
+    }
+
+    /// The bound this environment's flush path waits under for a connection. Only a test changes
+    /// it: a stall watched in milliseconds is the same code path as one watched in seconds, and
+    /// no test needs to wait ten seconds to know which one it took.
+    #[cfg(test)]
+    pub(crate) fn with_statement_timeout(mut self, timeout: Duration) -> Env {
+        self.statement_timeout = timeout;
+        self
+    }
+
+    /// Records that the source answered something: it moves
+    /// [`lazywf_source_silence_seconds`](crate::metrics::SourceSilence) back to 0. The engine calls
+    /// it where a control statement, the instance-lock ping or a delivered binlog item came back,
+    /// and this module calls it where a statement of the query account came back. One
+    /// `Instant::now()` and one relaxed store, never once per key.
+    pub fn note_source_answered(&self) {
+        self.source.note_answered();
+    }
+
+    /// [`Env::note_source_answered`] at an instant the caller already has (the stream loop stamps
+    /// every item it delivers and already reads the clock for its own silence timer): no second
+    /// `Instant::now()` in a loop that runs once per binlog event.
+    pub fn note_source_answered_at(&self, at: Instant) {
+        self.source.note_answered_at(at);
+    }
+
+    /// The stamp of an answered statement on the **query account**: the silence gauge and the end
+    /// of a stall's WARN episode together ([`note_query_answered`], the free function this calls),
+    /// because on this role the two facts are the same fact. An answered *control* statement is
+    /// [`Env::note_source_answered`] alone: the main role answering says nothing about the query
+    /// role, and clearing the episode there would put a WARN back on every flush of a one-role
+    /// outage.
+    pub fn note_query_answered(&self) {
+        self.note_source_answered();
+        note_query_answered();
     }
 }
 
@@ -140,6 +191,97 @@ fn probe_memo(env: &Env) -> std::sync::MutexGuard<'_, HashMap<u32, Probe>> {
     env.probes.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// Whether the WARN of the current query-role stall has been logged (see [`query_conn`]). Cleared
+/// when a statement on that role answers, so an outage is said once and the next one is said again.
+static QUERY_STALL_WARNED: AtomicBool = AtomicBool::new(false);
+
+/// A pool checkout on the flush path that never got a connection: the endpoint behind
+/// [`Pool::get_conn`] accepted the connection (or is holding the pool's only slots) and answered
+/// nothing within the bound the caller passed.
+///
+/// It is a distinct type, and not an `io::Error` or a `mysql_async::Error`, for the same reason
+/// [`crate::engine::ControlStalled`] is: what timed out was the *checkout*, never a statement, and
+/// mysql_async's own waitlist has no timeout of its own — an unbounded `get_conn` on a held role
+/// parks the calling task forever, with the keys of a flush in its hands. The callers of
+/// [`query_conn`] already treat any `Err` here as transient, so the flush's keys go back to the
+/// buffer and no position moves; the type is what lets a test (and a log line) tell "the query
+/// role is deaf" from "the query said no".
+#[derive(Debug)]
+pub(crate) struct QueryStalled(pub &'static str, pub Duration);
+
+impl std::fmt::Display for QueryStalled {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{} did not get a connection within {:?}", self.0, self.1)
+    }
+}
+
+impl std::error::Error for QueryStalled {}
+
+/// Checks out a connection for one of the statements the configuration defines, under `timeout`
+/// (every production caller passes [`Env::statement_timeout`], which is
+/// [`CONTROL_STATEMENT_TIMEOUT`]; the parameter is what lets a unit test watch a stall in
+/// milliseconds, the way [`crate::engine::ctl`]'s does) — the bound every other statement of the
+/// flush path already carries, applied here to the wait *for* the statement, which mysql_async
+/// bounds nowhere (`Pool::get_conn` waits on the pool's waitlist with no timer, so a held endpoint
+/// that accepts connections and answers none keeps every slot and hangs the caller for good).
+///
+/// A timeout is [`QueryStalled`]: the flush that asked ends its round as any other transient
+/// failure does (keys back to the buffer, the position unmoved, no strike), and
+/// [`query_stall_note`] says so once for the episode rather than once per flush. `what` is the
+/// wording that reaches the log and the error — a noun phrase naming the statement's role.
+///
+/// `Env`-free on purpose: the `expect` check rides this same role and reaches it through
+/// [`crate::response::Condition::met`], which holds the pool and not the engine.
+pub(crate) async fn query_conn(pool: &Pool, what: &'static str, timeout: Duration) -> Result<Conn> {
+    match tokio::time::timeout(timeout, pool.get_conn()).await {
+        Ok(Ok(conn)) => Ok(conn),
+        Ok(Err(e)) => Err(e).with_context(|| format!("{what}: connect")),
+        Err(_) => {
+            query_stall_note(what, timeout);
+            Err(QueryStalled(what, timeout).into())
+        }
+    }
+}
+
+/// The bookkeeping of one timed-out checkout: the event is logged once per stall episode, until a
+/// statement on the role answers again ([`note_query_answered`]) — the way
+/// [`crate::engine::ctl_note`] says a stalled control statement once per episode rather than once
+/// per due tick. A held query role makes every flush of every rule time out at the retry cadence,
+/// and the retry's own `flush failed:` line already carries that number.
+fn query_stall_note(what: &'static str, timeout: Duration) {
+    if !QUERY_STALL_WARNED.load(Ordering::Relaxed) {
+        warn!(
+            "{what} never got a connection within {timeout:?}: the endpoint behind it answers \
+             nothing (the flush ends as a retry: its keys stay in the buffer, the rule's position \
+             does not move, and no strike is counted; one line per stall episode, so a growing gap \
+             here is the outage, not the number of flushes)"
+        );
+    }
+    QUERY_STALL_WARNED.store(true, Ordering::Relaxed);
+}
+
+/// Ends the WARN episode of a query-role stall: called where a statement on that role *answered*
+/// (a key query, a doc select, an `expect` check), so the next stall is reported again instead of
+/// being silent behind the first one. Deliberately **not** called by an answered control statement:
+/// the main role answering says nothing about the query role, and clearing the flag there would
+/// put a WARN back on every flush of a one-role outage.
+///
+/// This is the form the sites that hold a pool and no [`Env`] use ([`crate::response::Condition`],
+/// which reaches the account through its target): it ends the episode and does not move the silence
+/// gauge. That is honest — a flush that reached `expect` got a connection for `keys_sql` and its
+/// selects just now, so it is not the round trip whose silence an operator is looking for.
+pub(crate) fn note_query_answered() {
+    QUERY_STALL_WARNED.store(false, Ordering::Relaxed);
+}
+
+/// Whether the WARN of the current episode has been said (the flag [`query_stall_note`] sets and
+/// [`note_query_answered`] clears). The line itself is what an operator reads; this is the gate
+/// that decides whether it is written, and it is what the tests that watch the episode assert on.
+#[cfg(test)]
+pub(crate) fn query_stall_warned() -> bool {
+    QUERY_STALL_WARNED.load(Ordering::Relaxed)
+}
+
 /// `true` for the first call with this flag (the WARN of a cause is logged once per process).
 fn warn_once(flag: &AtomicBool) -> bool {
     !flag.swap(true, Ordering::Relaxed)
@@ -164,11 +306,11 @@ async fn fence_io<T>(
     step: &str,
     fut: impl std::future::Future<Output = Result<T>>,
 ) -> Result<Result<T>> {
-    match tokio::time::timeout(crate::engine::CONTROL_STATEMENT_TIMEOUT, fut).await {
+    match tokio::time::timeout(CONTROL_STATEMENT_TIMEOUT, fut).await {
         Ok(r) => Ok(r),
         Err(_) => bail!(
             "the fence step `{step}` did not answer within {:?}",
-            crate::engine::CONTROL_STATEMENT_TIMEOUT
+            CONTROL_STATEMENT_TIMEOUT
         ),
     }
 }
@@ -424,12 +566,14 @@ pub async fn resolve_keys<'a>(
     let futs: Vec<_> = queries
         .into_iter()
         .map(|q| async move {
-            let mut conn = env.query.get_conn().await?;
+            let mut conn =
+                query_conn(&env.query, "a trigger's `keys_sql`", env.statement_timeout).await?;
             let params: Vec<My> = q.params.iter().map(to_param).collect();
             let rows: Vec<Row> = conn
                 .exec(&*q.sql, Params::Positional(params))
                 .await
                 .with_context(|| format!("trigger {} keys_sql", q.trigger))?;
+            env.note_query_answered();
             Ok::<_, anyhow::Error>(keys_of(rows))
         })
         .collect();
@@ -499,7 +643,9 @@ pub async fn load_docs(
                             }
                         },
                     );
-                    let mut conn = env.query.get_conn().await?;
+                    let mut conn =
+                        query_conn(&env.query, "a document `select`", env.statement_timeout)
+                            .await?;
                     let stmt = conn
                         .prep(sql.as_str())
                         .await
@@ -520,6 +666,7 @@ pub async fn load_docs(
                     };
                     let rows: Vec<Row> =
                         conn.exec(&stmt, p).await.with_context(|| s.name.clone())?;
+                    env.note_query_answered();
                     let rows = rows
                         .into_iter()
                         .map(|r| {

@@ -20,6 +20,8 @@ use serde_json::{json, Value};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 
+use crate::metrics::SourceSilence;
+
 /// The header the token gate reads. HTTP names are case-insensitive, so a request carries it as
 /// `Authorization`, `authorization` or `AUTHORIZATION` alike. The metrics listener gates with the
 /// same header and the same token, so it reads it through this name too.
@@ -36,6 +38,11 @@ struct Inner {
     /// `LAZYWF_HEALTH_TOKEN`, trimmed and never blank; `None` when unset: both gated endpoints
     /// stay open (the loopback default).
     health_token: Option<String>,
+    /// The engine's [`SourceSilence`], attached by `engine::run` beside the metrics registry.
+    /// `/status` computes its age **here**, at read time, and does not take it from `status`:
+    /// that document is the persisted status row, which stops moving the moment the control plane
+    /// does — and the number is exactly the one an operator asks for when it has stopped moving.
+    source: Option<Arc<SourceSilence>>,
 }
 
 pub struct Health {
@@ -61,8 +68,17 @@ impl Health {
                 // a copied env token carries the trailing newline, while `bearer_ok` trims the
                 // credential it reads — the two must meet on the same bytes.
                 health_token: token_of(health_token),
+                source: None,
             }),
         }
+    }
+
+    /// Gives `/status` the engine's source-silence handle, the same `Arc` the engine stamps and
+    /// `/metrics` renders (called once, from `engine::run`). Without it `/status` says nothing
+    /// about the age: a `0` from a handle nobody stamps would claim an answered round trip that
+    /// never happened.
+    pub fn attach_source(&self, silence: Arc<SourceSilence>) {
+        self.with(|i| i.source = Some(silence));
     }
 
     /// One lock for every field below, and it is never a second panic: each setter replaces one
@@ -155,6 +171,15 @@ impl Health {
                     if let Value::Object(m) = &mut s {
                         m.insert("phase".into(), json!(i.phase));
                         m.insert("streaming".into(), json!(i.streaming));
+                        if let Some(src) = &i.source {
+                            // Measured now, not copied from the persisted row (`Inner::source`):
+                            // one decimal is what an age this coarse needs, and it keeps the
+                            // field the same shape as the Prometheus gauge.
+                            m.insert(
+                                "source_silence_seconds".into(),
+                                json!((src.seconds() * 10.0).round() / 10.0),
+                            );
+                        }
                     }
                     (200, format!("{s:#}\n"), "application/json")
                 }
@@ -427,6 +452,44 @@ mod tests {
             json!({"rules": {"orders": "ok"}, "phase": "streaming", "streaming": true})
         );
         // The accessor the rest of the program reads leaves out phase and streaming.
+        assert_eq!(h.status(), json!({"rules": {"orders": "ok"}}));
+    }
+
+    /// `/status` measures the source's silence when it is *asked*, not when the status row was
+    /// written: the persisted document is exactly what stops moving when the control plane does,
+    /// and the age is the number an operator wants at that moment. With no handle attached the
+    /// field is absent — nobody stamps the clock, so nobody may quote an age from it.
+    #[test]
+    fn status_reports_the_source_silence_at_read_time() {
+        let h = Health::default();
+        h.set_status(json!({"rules": {"orders": "ok"}}));
+        assert!(
+            !answer(&h, "/status").1.contains("source_silence_seconds"),
+            "an unattached /status says nothing about the source"
+        );
+
+        let s = SourceSilence::started_at(Instant::now() - Duration::from_secs(7));
+        h.attach_source(Arc::clone(&s));
+        let age = |h: &Health| {
+            let (code, body, _) = h.respond("/status", None);
+            assert_eq!(code, 200, "{body}");
+            serde_json::from_str::<Value>(&body).expect("json")["source_silence_seconds"]
+                .as_f64()
+                .expect("the gauge the handle stands for")
+        };
+        let aged = age(&h);
+        assert!(
+            (6.9..8.0).contains(&aged),
+            "seven seconds with nothing answered should read about seven, not {aged}"
+        );
+        // The stored document never changed; the read did. That is the whole point of computing
+        // it here: a row written by `persist` would still say 0 while the control plane was deaf.
+        s.note_answered();
+        let fresh = age(&h);
+        assert!(
+            fresh < 1.0,
+            "one answered round trip puts the same document's age back to now: {fresh}"
+        );
         assert_eq!(h.status(), json!({"rules": {"orders": "ok"}}));
     }
 

@@ -6042,6 +6042,295 @@ async fn e1_control_stall_keeps_the_stream() {
     sp.stop();
 }
 
+// ------------------------------------------------------------------------ Q1 query role
+
+/// Q1 (liveness rule, the query role): the peer behind `LAZYWF_QUERY_DSN` accepts every
+/// connection and answers nothing on any of them, new or already relayed, while the control and
+/// binlog roles stay live. The rule's keys come from a trigger's `keys_sql`, which is read on that
+/// account at the head of every flush — the one wait of the flush path the driver bounds nowhere:
+/// `mysql_async`'s pool waitlist has no timer, so the checkout for the statement parks the flush's
+/// task there with the rule's keys in its hands. Nothing else notices: the target is never asked,
+/// so no send times out; no key is refused, so no strike is counted and no `lazywf::undelivered`
+/// WARN ever fires; `/livez` stays 200 because the loop beats between the bounded waits. The only
+/// thing that ever came back was the kernel's keepalive, ~11 min 45 s later — and not at all
+/// behind a hop that terminates TCP for us, which is the deployment this rule exists for.
+///
+/// The `keys_sql` half is also the half that loses keys: a flush that parks before its keys come
+/// back holds them out of the buffer, so this is the fault where "costs latency, never a delivery"
+/// is worth the most testing.
+///
+/// Properties:
+/// * the fault is a fact where it is performed — zero server→client answer bytes through the query
+///   proxy for the whole hold (its own counter, E1's pattern), while it kept *accepting*
+///   connections: the flushes asking for one back is the engine's claim, not the seed's;
+/// * the stall is bounded and it is *said*: within a bound plus slack of arming, the child's log
+///   names the checkout that timed out, and it names it once per episode rather than once per
+///   retry;
+/// * the flush comes back and asks again (the retry's `flush failed:` line), which on main it never
+///   does — the task is parked;
+/// * nothing is lost or half-applied while the role is held: no phase-2 key reaches the mock (a
+///   flush that could not read its keys sends nothing), the rule's row sits unmoved and below the
+///   phase-2 checkpoint, and never backwards (P2, P6);
+/// * the hold is an outage and not poison: no `lazywf::undelivered` event at all (P5), and `/livez`
+///   answers 200 for every probe of it;
+/// * the source's silence is visible while it lasts: `/status` carries `source_silence_seconds`
+///   (measured at read time, so a status row the control plane stopped writing cannot freeze it);
+/// * after the heal everything drains: all 100 keys with the documents they should have, the row
+///   past the checkpoint (P1).
+///
+/// Red on main: the hold is silent. No line names the checkout, no flush returns, and the phase-2
+/// keys reach the mock only once the kernel gives up on the parked socket or the proxy resumes
+/// relaying, whichever the seed's own timing allows.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn q1_query_role_stall_ends_a_parked_flush() {
+    let root = need_db!();
+    let db = Db::fresh(&root, "chaos_q1").await;
+    chaos_shop(&db).await;
+    let log = FaultLog::new();
+    let mock = Mock::start().await;
+    mock.set_fault_log(log.clone());
+    mock.tag("q1-hook");
+    let host = server_addr(&root);
+    let mainp = FaultProxy::start(&host, "main", Some(log.clone())).await;
+    let binp = FaultProxy::start(&host, "binlog", Some(log.clone())).await;
+    let qp = FaultProxy::start(&host, "query", Some(log.clone())).await;
+    db.target("hook", "http", &mock.url(), None, "{}").await;
+    db.exec_params(
+        "INSERT INTO lazy_wire_fire_rule (name, target, template, debounce_ms) VALUES (?, ?, 'POST /hook HTTP/1.1\n\n{{join keys \",\"}}', 100)",
+        ("o", "hook"),
+    )
+    .await;
+    // A `keys_sql` trigger: the changed row names itself, and the keys to fire are what a
+    // statement on the query account says they are. This is the flush-path statement the fault
+    // holds, and the seed would prove nothing if the rule did not ride that account.
+    db.trigger(
+        "o",
+        "items",
+        None,
+        Some("SELECT order_id AS _key FROM items WHERE id = :new.id"),
+    )
+    .await;
+    let (dsn_main, dsn_bin, dsn_q) = (
+        via(&root, mainp.addr(), &db.schema),
+        via(&root, binp.addr(), &db.schema),
+        via(&root, qp.addr(), &db.schema),
+    );
+    let mut lazy = Lazy::start(
+        "q1_query_role_stall_ends_a_parked_flush",
+        &db,
+        &proxy_env(&dsn_main, &dsn_bin, &dsn_q),
+        Some(log.clone()),
+    );
+    ready_or_skip!(lazy, 60);
+    let sp = Sampler::start(&db, log.clone());
+    sp.add_proxy(&mainp);
+    sp.add_proxy(&binp);
+    sp.add_proxy(&qp);
+    sp.add_log(&lazy.log_path);
+
+    /// The design's items: one row per order, so the keys the `keys_sql` returns are the ids
+    /// themselves and [`assert_all_keys`] can read the range off the load.
+    async fn bulk_items(db: &Db, from: u32, to: u32) {
+        let rows: Vec<String> = (from..=to)
+            .map(|i| format!("({i}, {i}, 'thing', 1)"))
+            .collect();
+        db.exec(&format!("INSERT INTO items VALUES {}", rows.join(",")))
+            .await;
+    }
+
+    // Phase 1 with the role live: the proxy is known-good, the row has a real baseline, and the
+    // hold can be the only thing that stops phase 2.
+    bulk_items(&db, 1, 50).await;
+    let cp1 = binlog_end(&db).await;
+    db.tick().await;
+    sp.add_phase("o", "phase 1", cp1.clone(), keyset(1, 50), &mock);
+    drain(&sp, &lazy, &db, "o", cp1.clone(), 60).await;
+
+    // The fault. `cut_all` first: a checkout that reuses an idle pooled connection needs no
+    // network at all, so the hold has to take the connections the flush already holds before
+    // "the peer answers nothing" is the reason a flush cannot get one.
+    let conns_at_arm = qp.conns();
+    let answered_at_arm = qp.delivered_s2c();
+    qp.cut_all();
+    qp.stall(true);
+    log.add("query role held: the query proxy accepts every connection, relays nothing");
+    let (pinned_f, pinned_p, _, _) = db.status("o").await.expect("row at the moment of arming");
+
+    // Phase 2 after a wait on the FAULT's period, not on any delivery: what races here is "did the
+    // engine reach a flush through the held account yet", never "did the binlog catch up".
+    sleep_ms(3_000).await;
+    bulk_items(&db, 51, 100).await;
+    let cp2 = binlog_end(&db).await;
+    db.tick().await;
+    sp.add_phase(
+        "o",
+        "phase 2 (written during the hold)",
+        cp2.clone(),
+        keyset(51, 100),
+        &mock,
+    );
+
+    // The fault where it is implemented: armed, the query proxy handed the engine no answer bytes
+    // at all — its own counter, the one measurement that can say "the engine was allowed to see
+    // nothing" without racing the engine's pipeline.
+    let answered_now = qp.delivered_s2c();
+    assert_eq!(
+        answered_now,
+        answered_at_arm,
+        "the query proxy passed {} more server->client bytes to the engine while held ({} at \
+         arming): the query role was never deaf, so every claim below is about a connection that \
+         was still being answered",
+        answered_now - answered_at_arm,
+        answered_at_arm
+    );
+
+    // The hold, past a bound and its retries. `/livez` is a task of its own: a held query role is
+    // an outage to wait out, not a reason to look dead, and the loop must go on beating (and
+    // go on persisting) while every flush that needs the role times out.
+    let held = Instant::now();
+    let mut probes = 0usize;
+    while held.elapsed() < Duration::from_secs(32) {
+        assert!(
+            lazy_wire_fire::health::probe(lazy.health, "/livez").await,
+            "/livez stopped answering {} s into the hold: something on the loop's own task waits \
+             for the held query role inline",
+            held.elapsed().as_secs()
+        );
+        probes += 1;
+        sleep_ms(2_000).await;
+    }
+    assert!(probes >= 10, "the hold managed only {probes} /livez probes");
+
+    // The bounded wait, said. Every flush of the hold ran a bounded checkout, so per-retry logging
+    // would put the count in the dozens; per episode it is one line, and there is at least one —
+    // on main there are none, because the checkout never returns to time out.
+    let stall_lines = lazy.log_lines_matching("never got a connection");
+    assert!(
+        !stall_lines.is_empty(),
+        "the held query role was never named in the child's log over {} s: either the checkout of \
+         the flush path is unbounded (the flush is parked on the pool's waitlist, and this seed \
+         would go on hanging) or the fault never reached it — the proxy accepted {} connections",
+        held.elapsed().as_secs(),
+        qp.conns() - conns_at_arm,
+    );
+    assert!(
+        stall_lines
+            .iter()
+            .any(|l| l.contains("keys_sql") && l.contains("answers nothing")),
+        "the stall line does not say what stalled: {stall_lines:?}"
+    );
+    assert!(
+        stall_lines.len() <= 3,
+        "the stall was logged {} times over one episode: the fault is one line per outage, not \
+         one per flush of every rule that needs the role",
+        stall_lines.len()
+    );
+    // And the flush itself came back: the retry's own line carries the record of the wait that
+    // failed. A parked task logs nothing at all, which is the shape of the bug.
+    let retry_lines = lazy.log_lines_matching("did not get a connection");
+    assert!(
+        !retry_lines.is_empty(),
+        "no flush ever reported its timed-out checkout, so no flush came back from it: {:?}",
+        lazy.log_lines_matching("flush failed")
+            .into_iter()
+            .rev()
+            .take(5)
+            .collect::<Vec<_>>()
+    );
+    assert!(
+        retry_lines.iter().all(|l| l.contains("keys_sql")),
+        "the flush that failed blamed something other than the statement that rides the held \
+         account: {retry_lines:?}"
+    );
+    // The engine kept asking for the connection back over the hold — the proxy's accept counter,
+    // the measurement that makes "it retried" the proxy's claim rather than the seed's hope. One
+    // parked checkout would have stopped at one.
+    assert!(
+        qp.conns() - conns_at_arm >= 2,
+        "the engine asked for a query connection {} times over {} s of the hold: a flush whose \
+         checkout never returns never asks again",
+        qp.conns() - conns_at_arm,
+        held.elapsed().as_secs()
+    );
+
+    // Nothing is at the mock that should not be: the keys of phase 2 cannot be sent by a flush
+    // that never read them, and none of phase 1's arrived twice.
+    let got = mock.keys_received();
+    let early: Vec<String> = (51..=100)
+        .map(|i| i.to_string())
+        .filter(|k| got.contains(k))
+        .collect();
+    assert!(
+        early.is_empty(),
+        "{early:?} of the phase-2 keys reached the mock while the query role could not answer: a \
+         flush must not send documents it was never allowed to read"
+    );
+
+    // Never advance a position on a flush that timed out: the rule's row, read twice a status
+    // period apart, unmoved — and below the checkpoint of the writes made during the hold, whose
+    // keys the loop had buffered but could not resolve. It never went backwards either (P6).
+    let (f1, p1, _, _) = db.status("o").await.expect("row during the hold");
+    sleep_ms(600).await;
+    let (f2, p2, _, _) = db
+        .status("o")
+        .await
+        .expect("row during the hold, second read");
+    assert_eq!(
+        (f2.clone(), p2),
+        (f1.clone(), p1),
+        "the rule row advanced while every flush of the hold timed out getting its keys: {f1}:{p1} \
+         and then {f2}:{p2} — a flush that never read its keys must not spend their position"
+    );
+    assert!(
+        (f2.clone(), p2) < cp2.clone(),
+        "the rule row reached {f2}:{p2}, at or past the checkpoint of the writes made during the \
+         hold ({}:{}), while every flush that owed them failed",
+        cp2.0,
+        cp2.1
+    );
+    assert!(
+        (f2.clone(), p2) >= (pinned_f.clone(), pinned_p),
+        "P6: the rule row went backwards over the hold: it is {f2}:{p2} and was {pinned_f}:{pinned_p} \
+         when the hold was armed"
+    );
+
+    // The silence is visible: `/status` carries the age of the last answered source round trip,
+    // measured when it is asked (a row the control plane stopped writing would freeze at whatever
+    // it last said, which is exactly when the number is wanted).
+    let s = lazy.status().await;
+    let silence = s["source_silence_seconds"].as_f64().unwrap_or_else(|| {
+        panic!("/status carries no source_silence_seconds while the query role is held: {s}")
+    });
+    assert!(
+        silence.is_finite() && silence >= 0.0,
+        "/status reports source_silence_seconds = {silence}, which is not an age"
+    );
+    // And the outage costs latency only: no key took a strike for a peer that would not answer.
+    assert_no_undelivered(&lazy);
+
+    // Heal. The stream never stopped, so what remains is the held keys landing and the row walking
+    // past the checkpoint — and the pool still being able to hand out a connection after every one
+    // of those timed-out checkouts, which is what the drain below measures: a bound that leaked a
+    // pool slot per timeout could never deliver again.
+    log.add("query role healed");
+    qp.heal();
+    drain(&sp, &lazy, &db, "o", cp2.clone(), 120).await;
+    assert_all_keys(&mock, 1, 100, "Q1");
+    let (delivered, repeated) = delivery_report(&mock);
+    eprintln!(
+        "Q1: 100 write-once keys through a held query role: the checkout of `keys_sql` timed out \
+         and came back (stall logged {}x over one episode, {} retries reported it), the row sat \
+         at {f2}:{p2} through the hold, /livez answered {probes} probes, /status carried a source \
+         silence of {silence:.1} s, after the heal everything drained (deliveries={delivered}, \
+         repeated={repeated})",
+        stall_lines.len(),
+        retry_lines.len(),
+    );
+    assert_no_undelivered(&lazy);
+    lazy.kill();
+    sp.stop();
+}
+
 // --------------------------------------------------------------------------- B1 backpressure
 
 /// B1 (BP-1): the engine pauses its own reader on the pending-key budget, and while it is

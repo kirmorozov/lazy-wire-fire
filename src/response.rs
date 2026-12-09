@@ -15,6 +15,7 @@
 //! response, so repeated answers cost no query.
 
 use std::sync::{Mutex, MutexGuard};
+use std::time::Duration;
 
 use anyhow::{anyhow, Context, Result};
 use indexmap::IndexMap;
@@ -338,6 +339,13 @@ pub struct Condition {
     pub uses: Uses,
     sql: String,
     cache: Option<Mutex<IndexMap<Row, bool>>>,
+    /// How long the checkout of the connection this condition is asked on waits
+    /// ([`Condition::met`]). Set to the product's bound by [`Condition::new`]; only a test changes
+    /// it ([`Condition::with_statement_timeout`]), the way [`Env::with_statement_timeout`] does for
+    /// the flush path's own checkouts.
+    ///
+    /// [`Env::with_statement_timeout`]: crate::action::Env::with_statement_timeout
+    statement_timeout: Duration,
 }
 
 impl Condition {
@@ -349,7 +357,17 @@ impl Condition {
             uses,
             sql: format!("SELECT 1 FROM {} WHERE ({src}\n)", derived(uses)),
             cache: deterministic(&e).then(|| Mutex::new(IndexMap::new())),
+            statement_timeout: crate::engine::CONTROL_STATEMENT_TIMEOUT,
         })
+    }
+
+    /// The bound this condition's checkout waits under. Only a test changes it: a stall watched
+    /// in milliseconds is the same code path as one watched in seconds, and no test needs to wait
+    /// ten seconds to know which one it took.
+    #[cfg(test)]
+    pub(crate) fn with_statement_timeout(mut self, timeout: Duration) -> Condition {
+        self.statement_timeout = timeout;
+        self
     }
 
     /// The answer cache, poisoned or not, when this condition is deterministic and `row` is small
@@ -379,10 +397,17 @@ impl Condition {
                 return Ok(*m);
             }
         }
-        let mut conn = pool.get_conn().await?;
+        // The checkout is bounded like the flush path's own (`keys_sql`, the doc selects), because
+        // this rides the same account as they do and hangs the same way: `met` is asked after a
+        // send, on the flush's own task, so an unbounded wait here parks that flush with the keys
+        // in its hands and the endpoint unable to answer. A timeout is the transient failure the
+        // caller already has for `expect` not being evaluable (`Err`, not `Ok(Err(..))`).
+        let mut conn =
+            crate::action::query_conn(pool, "the `expect` check", self.statement_timeout).await?;
         let got: Option<mysql_async::Row> = conn
             .exec_first(self.sql.as_str(), row.params(self.uses))
             .await?;
+        crate::action::note_query_answered();
         let met = got.is_some();
         self.remember(cacheable, row, met);
         Ok(met)
@@ -497,6 +522,15 @@ impl Expect {
 
     pub fn uses(&self) -> Uses {
         self.cond.as_ref().map(|c| c.uses).unwrap_or_default()
+    }
+
+    /// [`Condition::with_statement_timeout`] for the owner of an `Expect`: the same test seam, on
+    /// the type a target holds.
+    #[cfg(test)]
+    pub(crate) fn with_statement_timeout(self, timeout: Duration) -> Expect {
+        Expect {
+            cond: self.cond.map(|c| c.with_statement_timeout(timeout)),
+        }
     }
 
     pub async fn validate(&self, conn: &mut Conn) -> Result<()> {
