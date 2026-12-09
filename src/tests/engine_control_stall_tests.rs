@@ -139,7 +139,7 @@ async fn a_flush_parks_rather_than_fire_on_an_unconfirmed_lock() {
     let env = Env::new(
         dead(),
         dead(),
-        crate::source::Flavor::MySql,
+        lazyview::source::Flavor::MySql,
         Duration::ZERO,
         1,
     );

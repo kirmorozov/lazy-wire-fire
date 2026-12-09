@@ -74,7 +74,7 @@ pub(super) async fn engine_with_flush_ready(
     n_queries: usize,
 ) -> Option<(Engine, mpsc::UnboundedReceiver<Done>)> {
     let dsn = crate::test_dsn::dsn_or_skip("the flush-allocation tests")?;
-    let opts = crate::binlog::replica_opts(&dsn).expect("replica opts");
+    let opts = lazyview::binlog::replica_opts(&dsn).expect("replica opts");
     let control = mysql_async::Conn::new(opts.clone())
         .await
         .expect("connects (the suite's server)");
@@ -82,7 +82,7 @@ pub(super) async fn engine_with_flush_ready(
     let env = Arc::new(Env::new(
         pool.clone(),
         pool,
-        crate::source::Flavor::MySql,
+        lazyview::source::Flavor::MySql,
         std::time::Duration::ZERO,
         1,
     ));
@@ -166,14 +166,14 @@ pub(super) async fn engine_with_flush_ready(
         control_conn_id: None,
         next_control_try: Instant::now(),
         lock_denies: 0,
-        flavor: crate::source::Flavor::MySql,
+        flavor: lazyview::source::Flavor::MySql,
         identity: String::new(),
         lower_names: false,
         health: Arc::new(Health::new(None)),
         metrics: None,
         catalog: Catalog::default(),
         in_xa_txn: false,
-        consumed: Consumed::new(crate::source::Flavor::MySql),
+        consumed: Consumed::new(lazyview::source::Flavor::MySql),
         stream_gtid: None,
         boundary: origin.clone(),
         settled: origin.clone(),

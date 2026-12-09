@@ -55,10 +55,10 @@ pub struct Config {
     /// `lazywf healthcheck` never need it.
     pub health_token: Option<String>,
     /// `OTEL_CONFIG_FILE` (the standard declarative-configuration variable) resolved by
-    /// `crate::otel::gate` to the file to build telemetry from: `None` is off, which is the
+    /// `lazyview::otel::gate` to the file to build telemetry from: `None` is off, which is the
     /// default. Unset, empty or whitespace-only is off silently; a path that is not an existing
     /// readable regular file is off with one `WARN` naming the variable and the path — telemetry
-    /// must never be able to stop a pipeline. That one JSON carries everything, and `crate::otel`
+    /// must never be able to stop a pipeline. That one JSON carries everything, and `lazyview::otel`
     /// is its only reader: no other `OTEL_*` name is consulted here, and there is no `LAZYWF_*`
     /// setting for telemetry (owner ruling: standard OTel environment only).
     pub otel_config_file: Option<std::path::PathBuf>,
@@ -189,15 +189,15 @@ impl Config {
         if instance.len() > 64 || instance == "*" {
             bail!("LAZYWF_INSTANCE must be at most 64 characters and not `*`");
         }
-        // The telemetry gate, read once and here only: `crate::otel` is copy-set code and takes the
+        // The telemetry gate, read once and here only: `lazyview::otel` is copy-set code and takes the
         // resolved file as a parameter of `init`, so the same module serves lazyview's host too. The
         // gate opens and parses nothing — it only decides whether the path is a readable regular
         // file — and anything that is not one is off with the one `WARN` that names both the
         // variable and the path: a typo in a path that quietly disabled telemetry is worse than a
         // loud start, and a telemetry problem that failed the start would be worse still.
-        let otel_gate = crate::otel::gate(
-            crate::otel::CONFIG_FILE_ENV,
-            get(crate::otel::CONFIG_FILE_ENV).as_deref(),
+        let otel_gate = lazyview::otel::gate(
+            lazyview::otel::CONFIG_FILE_ENV,
+            get(lazyview::otel::CONFIG_FILE_ENV).as_deref(),
         );
         if let Some(w) = &otel_gate.warning {
             tracing::warn!("OpenTelemetry: {w}");
@@ -464,7 +464,7 @@ fn with_credentials(dsn: &str, user: &str, password: Option<&str>) -> Result<Str
 }
 
 fn schema_of(dsn: &str) -> Result<String> {
-    let opts = crate::binlog::replica_opts(dsn)?;
+    let opts = lazyview::binlog::replica_opts(dsn)?;
     opts.db_name()
         .map(str::to_string)
         .filter(|s| !s.is_empty())
@@ -725,7 +725,7 @@ mod query_tests {
 #[path = "tests/config_secret_refusals_tests.rs"]
 mod secret_refusals_tests;
 
-/// The host's half of the telemetry seam: the `OTEL_CONFIG_FILE` gate of the vendored copy.
+/// The host's half of the telemetry seam: the `OTEL_CONFIG_FILE` gate in front of lazyview's `gate`.
 #[cfg(test)]
 #[path = "tests/config_otel_tests.rs"]
 mod otel_config_tests;

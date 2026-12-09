@@ -142,9 +142,9 @@ impl Collector {
         resource_attributes_in(&g.bodies)
     }
 
-    /// The instrumentation **scope** name of every scope it was given, in arrival order. The copy
-    /// stamps it from `otel::Host::scope`, so this is the assertion that a re-synced copy exports
-    /// spans under lazywf's namespace and not under the one it was copied from (#466).
+    /// The instrumentation **scope** name of every scope it was given, in arrival order. lazyview
+    /// stamps it from `otel::Host::scope`, so this is the assertion that the dependency exports
+    /// spans under lazywf's namespace and not under its own (#466).
     pub fn scope_names(&self) -> Vec<String> {
         let g = self.seen.lock().expect("the collector's state");
         scope_names_in(&g.bodies)
@@ -168,7 +168,7 @@ impl Collector {
     /// The attributes of the exported spans whose **name** is `name`, all of them merged — which is
     /// what makes a key's owner an assertion: `{scope}.events` on the batch span would answer nothing
     /// about what the transaction span carries. Spans are exported when they end, so a span of a name
-    /// here is one that finished, which is when the copy sets what it knows only at the end.
+    /// here is one that finished, which is when lazyview sets what it knows only at the end.
     pub fn attributes_of(&self, name: &str) -> Vec<(String, String)> {
         self.spans()
             .into_iter()

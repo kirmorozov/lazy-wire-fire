@@ -1,4 +1,4 @@
-//! The startup registration of lazywf's own tables with the vendored view planner: the planner
+//! The startup registration of lazywf's own tables with lazyview's view planner: the planner
 //! refuses them as view sources (`analyze::set_reserved`).
 //!
 //! A test binary of its own, not the lib tests: `set_reserved` takes effect on the first call in
@@ -8,9 +8,9 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use lazy_wire_fire::analyze::{parse_definition, plan_block, set_reserved};
-use lazy_wire_fire::catalog::{Column, TableInfo, TableRef};
 use lazy_wire_fire::model::{RESERVED_PREFIX, RESERVED_TABLES};
+use lazyview::analyze::{parse_definition, plan_block, set_reserved};
+use lazyview::catalog::{Column, TableInfo, TableRef};
 
 fn catalog(tables: &[&str]) -> HashMap<TableRef, Arc<TableInfo>> {
     tables

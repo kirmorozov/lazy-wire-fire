@@ -1,11 +1,11 @@
-//! What one decoded row costs the reader, measured on the copy's own decode.
+//! What one decoded row costs the reader, measured on lazyview's own decode.
 //!
-//! lazyview #609 made the reader's decode twin ([`crate::source::mysql::decode_twin`]) carry no
+//! lazyview #609 made the reader's decode twin ([`lazyview::source::mysql::decode_twin`]) carry no
 //! schema and table names: a decoded column is built with them, mysql_common copies them per
 //! column of every row, and nothing reads them off a decoded row (the names a rule matches on come
 //! from the table map itself, and every column keeps its own name). lazyview #612 went one step
-//! further for the reader's positional path ([`crate::source::mysql::decode_twin_bare`]): since
-//! [`crate::binlog::ImageColumns`] says which column every value is from the event's own bitmap and
+//! further for the reader's positional path ([`lazyview::source::mysql::decode_twin_bare`]): since
+//! [`lazyview::binlog::ImageColumns`] says which column every value is from the event's own bitmap and
 //! not from a value's name, the twin of that path carries no column names either ([`Tracker`]
 //! prefers the bare twin and falls back to the named one where the body does not line up). This is
 //! lazywf's own before/after for both, on this machine and this build profile: the same rows event
@@ -13,7 +13,7 @@
 //! #609), with the named twin (what it decodes after #609), and with the bare twin (what the
 //! positional path decodes after #612).
 //!
-//! All three arms go through the copy's code: the twins come from `decode_twin` and
+//! All three arms go through lazyview's code: the twins come from `decode_twin` and
 //! `decode_twin_bare`, the rows from `RowsEvent::rows`, so nothing here re-implements the reader.
 //! The counting allocator is the test binary's ([`crate::alloc_measure`]), which counts this
 //! thread's allocations only, so a parallel test cannot perturb the number.
@@ -28,7 +28,7 @@
 //! ```
 
 use crate::alloc_measure as measure;
-use crate::source::mysql::{decode_twin, decode_twin_bare};
+use lazyview::source::mysql::{decode_twin, decode_twin_bare};
 use mysql_async::binlog::events::{
     Event, EventData, FormatDescriptionEvent, RowsEventData, TableMapEvent,
 };
@@ -50,7 +50,7 @@ const WARMUP: usize = 5;
 const TABLE_MAP: u8 = 0x13;
 const WRITE_ROWS_V1: u8 = 0x17;
 
-/// A binlog event with a plain v4 header and no checksum, read the way the copy's own tests read
+/// A binlog event with a plain v4 header and no checksum, read the way lazyview's own tests read
 /// one: the same `Event` the reader hands `Tracker::rows`.
 fn event(et: u8, body: &[u8]) -> Event {
     let mut b = Vec::with_capacity(19 + body.len());
@@ -149,7 +149,7 @@ const NAMES: [&str; COLS] = [
     "id", "customer", "sku", "qty", "price", "note", "tag", "code",
 ];
 
-/// Reads a TABLE_MAP event built by `table_map_body*` back as the copy sees it.
+/// Reads a TABLE_MAP event built by `table_map_body*` back as lazyview sees it.
 fn table_map_of(body: &[u8]) -> (Event, TableMapEvent<'static>) {
     let tm = event(TABLE_MAP, body);
     let tme = match tm.read_data().expect("a TABLE_MAP") {
@@ -159,7 +159,7 @@ fn table_map_of(body: &[u8]) -> (Event, TableMapEvent<'static>) {
     (tm, tme)
 }
 
-/// Reads a rows event of `table_id` back as the copy sees it (`ev` must outlive the answer, the way
+/// Reads a rows event of `table_id` back as lazyview sees it (`ev` must outlive the answer, the way
 /// the reader keeps a whole event while it decodes its rows).
 fn rows_of(ev: &Event) -> RowsEventData<'_> {
     match ev.read_data().expect("a rows event") {

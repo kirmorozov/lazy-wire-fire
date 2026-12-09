@@ -314,7 +314,7 @@ fn a_text_set_holds_the_keys_as_the_core_holds_them() {
     // not canonical, so it is a tuple of its bytes.
     let set = text_set(["1", "007"]);
     assert!(
-        set.ints.contains(crate::intset::from_i64(1)),
+        set.ints.contains(lazyview::intset::from_i64(1)),
         "`1` is an integer id"
     );
     let k7 = Key::from_text("007");

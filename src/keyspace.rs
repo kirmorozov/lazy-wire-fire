@@ -6,16 +6,16 @@
 //! ([`IdSets`]: the marks of a transaction, the keys a reset batch fires).
 //!
 //! Costs follow the core: an integer mark is one hash insert into the space's
-//! [`crate::intset::IntSet`] (shared with lazyview, roaring behind the `roaring` feature) and
+//! [`lazyview::intset::IntSet`] (shared with lazyview, roaring behind the `roaring` feature) and
 //! allocates nothing; a text key is a tuple (one `Vec` for its bytes, one box for its parts).
 //! A rule has [`KeySpaces::SLOTS`] prefix slots; keys of any further prefix live in the text
 //! space as tuples: correct, just not compact.
 
 use std::collections::BTreeMap;
 
-use crate::datum::Datum;
-use crate::dedup::buffer::IdSet;
-use crate::dedup::key::{Key, Op, SpaceId};
+use lazyview::datum::Datum;
+use lazyview::dedup::buffer::IdSet;
+use lazyview::dedup::key::{Key, Op, SpaceId};
 
 /// `(prefix, number)` when `k` ends in a canonical integer (no leading zeros, up to
 /// `u64::MAX`), so a key reads back exactly as written.
@@ -197,7 +197,7 @@ impl IdSets {
         self.sets.values().all(IdSet::is_empty)
     }
 
-    /// The sets, in space order, empty ones dropped: what [`crate::dedup::buffer::Buffer::done`]
+    /// The sets, in space order, empty ones dropped: what [`lazyview::dedup::buffer::Buffer::done`]
     /// takes back.
     pub fn into_pairs(self) -> Vec<(SpaceId, IdSet)> {
         self.sets

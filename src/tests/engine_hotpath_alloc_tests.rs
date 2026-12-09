@@ -3,7 +3,7 @@
 //! paid for its first row (the hot-path audit's findings 3, 6 and 7). What a row still pays is
 //! one column value per watched column, which is finding 2 (`Layout::value`, another PR).
 
-use super::test_images::TestImages;
+use super::test_images::TestRows;
 use super::*;
 use crate::alloc_measure;
 use crate::model::{On, RawRule};
@@ -576,7 +576,7 @@ fn gen_layout() -> Arc<Layout> {
 
 /// An image of that table whose columns carry no names at all: the values only. What every value
 /// IS comes from the event's own bitmap, which the test says beside the rows (see
-/// [`TestImages::with_ordinals`]), so nothing here gives a pairing anything to read a name from.
+/// [`TestRows::with_ordinals`]), so nothing here gives a pairing anything to read a name from.
 fn bare_image(vals: &[i64]) -> Option<BinlogRow> {
     Some(BinlogRow::new(
         vals.iter()
@@ -599,7 +599,8 @@ fn accounting_for_a_full_image_costs_the_row_path_nothing() {
         whole.as_ref().is_some_and(|r| r.columns_ref().is_empty()),
         "the test's image carries column names to be read"
     );
-    let images = TestImages::with_ordinals(
+    let tr = TestRows::for_watched(&hot.w);
+    let images = tr.with_ordinals(
         vec![(whole.clone(), whole.clone())],
         Some(vec![0, 1, 2, 3]),
         Some(vec![0, 1, 2, 3]),
@@ -617,7 +618,7 @@ fn accounting_for_a_full_image_costs_the_row_path_nothing() {
     // The exception pays, and only the exception: accounting for a short image builds one slot per
     // column of the table, which is what turns a positional read into the column's own value.
     let short = bare_image(&[7, 1, 99]);
-    let images = TestImages::with_ordinals(
+    let images = tr.with_ordinals(
         vec![(short.clone(), short.clone())],
         Some(vec![0, 1, 3]),
         Some(vec![0, 1, 3]),

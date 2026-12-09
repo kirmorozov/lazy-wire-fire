@@ -317,7 +317,7 @@ fn the_stored_form_round_trips_through_the_flavors_parser() {
 
 /// The number 0 — what `SET @@GTID_NEXT = 'uuid:0'` assigns — names no transaction, so a set of
 /// nothing but that is no set: a cursor carrying `uuid:0` anchors no dump, and
-/// [`crate::source::mysql::dump_sids`] refuses to put it on the wire. The save refuses it too, so
+/// [`lazyview::source::mysql::dump_sids`] refuses to put it on the wire. The save refuses it too, so
 /// the row never holds a set the next boot could only fail to open a dump with.
 #[test]
 fn a_number_that_is_not_a_transaction_makes_no_set() {

@@ -54,8 +54,9 @@ test-grpc:
 test-otel:
 	$(CARGO) test --test otel_off_free -- --test-threads=1
 
-# The lazyview copies (vendor/lazyview.lock) are checked against the lock, and on CI
-# (CI=true) also against lazyview itself at the locked commit.
+# The lazyview code is a git dependency now (Cargo.toml pins the rev), so `make lint` has no copy
+# to check against a lock: what the shared code does is lazyview's CI's business, and this repo's
+# gate is that the pinned rev builds, tests and links.
 # The panic-site gate goes before the clippy runs: it is the cheap check, so a new
 # `unwrap` fails `make lint` in seconds rather than after the two clippy passes, and its
 # fixture test proves the gate cannot pass vacuously (scripts/test-check-panic-sites.sh).
@@ -73,7 +74,6 @@ lint:
 	python3 scripts/ci-security-summary.py --self-test
 	$(CARGO) clippy --all-targets -- -D warnings
 	$(CARGO) clippy --all-targets --features roaring -- -D warnings
-	scripts/sync-lazyview.sh --check $(if $(CI),--upstream)
 
 servers:
 	@set -e; \
@@ -416,7 +416,7 @@ coverage-report:
 	# (report --html writes into <dir>/html)
 	$(COV_ENV) $(CARGO) llvm-cov report --html --output-dir tmp/coverage
 	$(COV_ENV) $(CARGO) llvm-cov report --json --output-path tmp/coverage/cov.json
-	@python3 scripts/coverage-summary.py tmp/coverage/cov.json vendor/lazyview.lock \
+	@python3 scripts/coverage-summary.py tmp/coverage/cov.json \
 	  | tee tmp/coverage/summary.md
 
 # The version guard is a POSIX test, not `[[ ]]`: make hands a recipe to /bin/sh, and on a Debian

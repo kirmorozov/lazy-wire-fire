@@ -141,7 +141,7 @@ async fn flush(dsn: &str, rule: &Rule, lock_confirmed: bool, gate: Arc<FireGate>
     let env = Env::new(
         pool.clone(),
         pool,
-        crate::source::Flavor::MySql,
+        lazyview::source::Flavor::MySql,
         Duration::ZERO,
         1,
     );

@@ -28,26 +28,24 @@ use tokio::sync::{mpsc, watch};
 use tracing::{debug, info, warn};
 
 use crate::action::{self, Env, FenceSpec, Fired, KeyQuery};
-use crate::analyze;
-use crate::binlog::{self, BinlogReader};
 use crate::config::Config;
-use crate::dedup::{buffer, key};
-use crate::fence;
 use crate::filters::{self, Role};
 use crate::health::Health;
 use crate::keyspace::{op_text, text_set, IdSets, KeySpaces};
 use crate::lock;
 use crate::metrics::{FlushOutcome, Metrics, PairHandle, RuleHandle};
 use crate::model::{self, On, RuleDef, StepKind, TargetDef, TriggerDef};
-use crate::otel;
-use crate::rows::{
-    table_map_names, Catalog, EventImages, Image, ImageMap, Layout, LayoutMismatch, MapFacts,
-};
+use crate::rows::{table_map_names, Catalog, Image, ImageMap, Layout, LayoutMismatch, MapFacts};
 use crate::rule::{self, KeyTemplate, Rule};
-use crate::source::{self, Flavor, Item, Position, RowsKind};
 use crate::status::{self, Saved, INSTANCE_ROW};
 use crate::target::Target;
 use crate::template;
+use lazyview::analyze;
+use lazyview::binlog::{self, BinlogReader, DecodedRows};
+use lazyview::dedup::{buffer, key};
+use lazyview::fence;
+use lazyview::otel;
+use lazyview::source::{self, Flavor, Item, Position, RowsKind};
 
 const BINLOG_CONNECT_TIMEOUT: Duration = Duration::from_secs(60);
 /// An XA transaction prepared longer ago stops holding the saved position back.
@@ -510,7 +508,7 @@ struct Marks {
 /// marked it, the first mark of a pending cycle pins it, a taken generation keeps pinning
 /// until its last chunk completed, and retried ids come back carrying it — a rule's position
 /// never runs ahead of what is unflushed. `since_ts`, `first` and `last` are the debounce and
-/// max_delay clocks (the core's counterpart of those is the plan's 6G, not vendored yet).
+/// max_delay clocks (the core's counterpart of those is the plan's 6G, not in lazyview yet).
 #[derive(Debug)]
 struct Buffer {
     core: buffer::Buffer<Position, String>,
@@ -525,7 +523,7 @@ struct Buffer {
     last: Option<Instant>,
     /// Whether the keys this buffer holds are the hex text of a `binary`-family column, as the
     /// trigger that marked them answered (see [`key_hex_of`]): the flush binds each `:keys`
-    /// parameter through [`crate::catalog::HEX_PARAM`] so the user's `WHERE code IN (:keys)`
+    /// parameter through [`lazyview::catalog::HEX_PARAM`] so the user's `WHERE code IN (:keys)`
     /// matches the column the key came from. The last mark that answered decides, which is the
     /// answer for every key in the buffer: `refuse_binary_keys` admits no two triggers of one
     /// rule that name their keys differently.
@@ -603,7 +601,7 @@ impl Default for Buffer {
     fn default() -> Self {
         Self {
             // `false`: the facts flag stays off (lazyview decision 3), which is what the
-            // vendored buffer did before the flag existed — nothing per-id is tracked.
+            // buffer did before the flag existed — nothing per-id is tracked.
             core: buffer::Buffer::new(KeySpaces::SPACES, false),
             keys: KeySpaces::default(),
             queries: IndexMap::new(),
@@ -943,9 +941,9 @@ enum Route {
 ///
 /// The split was born of one rustc rule: an `async fn`'s future captures its parameters and holds
 /// them across EVERY await of the body, so handing `&BinlogReader` into an async call made the run
-/// loop's future not `Send` while the reader was not `Sync` (the copy's `Tracker` image-map memo
+/// loop's future not `Send` while the reader was not `Sync` (lazyview's `Tracker` image-map memo
 /// was a `RefCell`, lazyview #353). lazyview #492 (#497) put that memo back to a plain field, so
-/// the copy now pins `Send + Sync` at compile time (`src/binlog/stream.rs`) and the loop COULD
+/// its reader now pins `Send + Sync` at compile time (`src/binlog/stream.rs`) and the loop COULD
 /// hold the reader across an await. The shape stays as a property, not as a workaround: applying
 /// one event runs with no await at all, so none of the hot path enters the loop's future, and the
 /// one async step an item can need — the TABLE_MAP's route — is handed the two facts it reads,
@@ -986,7 +984,7 @@ struct Watched {
     /// disagreeing, so the keys a rule's buffer holds are always of one kind.
     key_hexes: Vec<Option<bool>>,
     /// Per entry of [`Watched::triggers`], in the same order: that trigger's `keys_sql` with the
-    /// placeholder of every bound `binary`-family column spelled [`crate::catalog::HEX_PARAM`]
+    /// placeholder of every bound `binary`-family column spelled [`lazyview::catalog::HEX_PARAM`]
     /// (its bytes travel as hex text and the server decodes them), or `None` when no bound
     /// column needs it — the statement compiled at load then goes out unchanged. Expanded once
     /// per route rather than per row: the text does not depend on the row.
@@ -1256,7 +1254,7 @@ enum Adopt {
 }
 
 /// The instance's ONE consumed GTID set: every transaction the stream has **committed** through,
-/// as sorted disjoint intervals (the shared [`crate::source::mysql::GtidSet`] shape).
+/// as sorted disjoint intervals (the shared [`lazyview::source::mysql::GtidSet`] shape).
 ///
 /// This is lazyview's design, ported (owner ruling 2026-11-29, Q-14 "follow lazyview"): one set
 /// for the instance, merged once per transaction at its commit and rendered only when a merge
@@ -2330,8 +2328,8 @@ pub async fn run(
     // saved set). Asked of the server, never assumed.
     e.seed_consumed(&start).await;
     // Telemetry is opt-in (`OTEL_CONFIG_FILE`, default off) and starts here, once the source's
-    // identity is known: the resource carries it, and everything the copy-set module may not read
-    // for itself arrives as a parameter of `init` (see `src/otel.rs`'s header). Off — no file
+    // identity is known: the resource carries it, and everything lazyview's telemetry module may
+    // not read for itself arrives as a parameter of `init` (see `src/otel.rs`'s header). Off — no file
     // named, or a path that is not one — this builds no provider and no exporter at all. The
     // instance name is deliberately not offered: it names the tool's lock and cursor rows, and
     // telemetry must not use it (lazyview's ruling of 2026-11-22 for this same module).
@@ -2339,7 +2337,7 @@ pub async fn run(
         config_file: e.cfg.otel_config_file.as_deref(),
         service_name: "lazy-wire-fire",
         service_version: env!("CARGO_PKG_VERSION"),
-        // lazywf's own namespace (lazyview #466): the instrumentation scope of every span the copy
+        // lazywf's own namespace (lazyview #466): the instrumentation scope of every span lazyview
         // opens, the prefix of its name, and since #504 the prefix of every attribute key the
         // conventions do not own — so a run exports `lazy-wire-fire.binlog.read_batch` carrying
         // `lazy-wire-fire.source.position`, and `db.system.name` for the source's product, whose
@@ -3775,7 +3773,7 @@ impl Engine {
                                     match on_item_failure(&e) {
                                         ItemFailure::GiveUp => {
                                             // The rows of a watched table, refused by the decoder:
-                                            // the ruling the copy carries keeps this fatal, and the
+                                            // lazyview's ruling keeps this fatal, and the
                                             // ten re-reads that used to precede the same exit each
                                             // failed on the same bytes.
                                             engine.on_undecodable_rows(&e);
@@ -3866,8 +3864,8 @@ impl Engine {
                     }
                     // The read batch ends here: everything the reader had is read and handed to the
                     // flush scheduler below, which is lazywf's "between two flushes" (the flush of
-                    // a rule runs as its own job, so the copy's call cannot sit in it). The vendored
-                    // reader opens one `lazy-wire-fire.binlog.read_batch` span per batch and one
+                    // a rule runs as its own job, so lazyview's call cannot sit in it). Its reader
+                    // opens one `lazy-wire-fire.binlog.read_batch` span per batch and one
                     // `lazy-wire-fire.binlog.transaction` span per source transaction inside it, and
                     // ends them on this call or when the reader is dropped — nothing here opens a
                     // span of its own, and with telemetry off this is one relaxed load.
@@ -3875,7 +3873,7 @@ impl Engine {
                 }
                 budget_progress(&mut item_failures, &mut failed_at, &self.boundary);
                 // A flush started here applies what the reader has already handed over, so this is
-                // the other half of the copy's contract (`src/binlog/stream.rs`: the consumer ends
+                // the other half of lazyview's contract (`src/binlog/stream.rs`: the consumer ends
                 // the read batch when it flushes, because the batch is the unit a flush applies).
                 // The quiet branch above cannot be the only one: the select is biased and polls the
                 // reader before the wake timer, so while an event is always ready — a backlog being
@@ -4221,7 +4219,7 @@ impl Engine {
                 self.end_txn(pos.clone());
                 self.on_statement(&schema, &query, &pos);
             }
-            // The vendored reader surfaces an INCIDENT event as its own item and logs nothing
+            // lazyview's reader surfaces an INCIDENT event as its own item and logs nothing
             // itself; warn here, at the one place that saw it before, and change no state —
             // the reader used to fold INCIDENT into `Other` after this very warning.
             Item::Incident { pos } => {
@@ -4338,7 +4336,7 @@ impl Engine {
                             |name| {
                                 let col = name.split_once('.').map_or(name, |(_, c)| c);
                                 match layout.index(col) {
-                                    Some(i) if layout.key_is_hex(i) => crate::catalog::HEX_PARAM,
+                                    Some(i) if layout.key_is_hex(i) => lazyview::catalog::HEX_PARAM,
                                     _ => "?",
                                 }
                             },
@@ -4688,12 +4686,14 @@ impl Engine {
     /// images are full, and the pairing work — an allocation or two — only when one of them is not.
     /// An absent image (an insert has no before-image, a delete no after-image) is answered
     /// `Full`: it is never read.
-    fn image_maps<D: EventImages>(w: &Watched, rows: &D) -> (ImageMap, ImageMap) {
+    fn image_maps(w: &Watched, rows: &DecodedRows) -> (ImageMap, ImageMap) {
         (
-            rows.before_ordinals()
-                .map_or(ImageMap::Full, |o| ImageMap::of(&w.layout, o)),
-            rows.after_ordinals()
-                .map_or(ImageMap::Full, |o| ImageMap::of(&w.layout, o)),
+            rows.before
+                .as_ref()
+                .map_or(ImageMap::Full, |c| ImageMap::of(&w.layout, c.ordinals())),
+            rows.after
+                .as_ref()
+                .map_or(ImageMap::Full, |c| ImageMap::of(&w.layout, c.ordinals())),
         )
     }
 
@@ -4713,13 +4713,13 @@ impl Engine {
     /// does not verify the event's CRC32 to begin with — `Event::read` (mysql_common) only
     /// stores the trailing checksum and `calc_checksum` runs on write alone — so the skip
     /// forgoes no checksum. The decode comes in as a closure, so a test can see whether it
-    /// ran without a binlog reader, and it answers with [`EventImages`]: the rows beside the
-    /// table ordinal of each image value, which is what the copies hand over for an event
-    /// (lazyview #612) and what [`ImageMap::of`] pairs the images by.
-    fn on_rows<D: EventImages>(
+    /// ran without a binlog reader, and it answers with the reader's own
+    /// [`DecodedRows`](lazyview::binlog::DecodedRows): the rows beside the table ordinal of each
+    /// image value, which is what [`ImageMap::of`] pairs the images by.
+    fn on_rows(
         w: &Watched,
         kind: RowsKind,
-        decode: impl FnOnce() -> Result<D>,
+        decode: impl FnOnce() -> Result<DecodedRows>,
         ctx: &mut RowCtx<'_>,
     ) -> Result<()> {
         if !w.watches(kind) {
@@ -4735,7 +4735,7 @@ impl Engine {
         let short = !(maps.0.is_full() && maps.1.is_full());
         // The pieces borrowed as one bag, re-borrowed per row, so a row's keys are built with
         // no borrow of the whole engine (see `row_keys`).
-        for (before, after) in rows.rows() {
+        for (before, after) in &rows.rows {
             let mut row = RowCtx {
                 marks: &mut *ctx.marks,
                 rules: &mut *ctx.rules,
@@ -5420,7 +5420,7 @@ impl Engine {
     /// due, and the one re-run each requested reset still owes — and reports whether it started at
     /// least one of them. The caller ends the reader's batch on a `true` (see the read loop): a run
     /// that starts now is what the events read so far are waiting for, which is the unit the
-    /// vendored reader's batch span means. `false` is the common turn: nothing started, nothing to
+    /// reader's batch span means. `false` is the common turn: nothing started, nothing to
     /// close.
     fn schedule(&mut self) -> bool {
         let now = Instant::now();
@@ -6950,7 +6950,7 @@ enum OnFail {
     Reread,
 }
 
-/// The class of a failed `on_item`. The classification is the copy's own (`is_undecodable` answers
+/// The class of a failed `on_item`. The classification is lazyview's own (`is_undecodable` answers
 /// "cannot decode", never "the source went away": a cut read stays `is_transient` and on the generic
 /// path), and the consequence is the engine's: once the class is known, re-reading the same boundary
 /// ten times reaches the same exit two seconds later, so the attempts are dropped rather than kept.
@@ -7002,7 +7002,7 @@ fn budget_progress(failures: &mut u32, failed_at: &mut Option<Position>, boundar
 
 /// The ONE WARN line of a round that ended on bytes this build cannot decode: the position the
 /// reader keeps coming back to, how long before it comes back, and that the event is neither
-/// skipped nor lost. `{e:#}` is the copy's own line — kind, position, the table when the bytes name
+/// skipped nor lost. `{e:#}` is lazyview's own line — kind, position, the table when the bytes name
 /// one, and what the decoder said — so no words of ours repeat those (`source::Undecodable`'s
 /// `Display` is written to be the record an operator gets).
 fn warn_undecodable_stream_error(e: &anyhow::Error, at: &Position, retry_in: Duration) {
@@ -7051,7 +7051,7 @@ fn error_undecodable_rows(e: &anyhow::Error) {
 /// the caller's fallback, which is what these builds did before the consumed set existed.
 /// Whether a parsed set names at least one real transaction. A source id with no transactions
 /// (`uuid:`, the number 0 a `SET @@GTID_NEXT` assigns) names none, and such a set anchors nothing:
-/// [`crate::source::mysql::dump_sids`] refuses to put it on the wire, because a GTID dump that
+/// [`lazyview::source::mysql::dump_sids`] refuses to put it on the wire, because a GTID dump that
 /// asks for nothing means "from the start of my oldest binlog" to the server.
 fn names_a_transaction(set: &source::mysql::GtidSet) -> bool {
     set.values().flatten().any(|&(lo, _)| lo > 0)
@@ -7323,9 +7323,9 @@ async fn flush_job(
     }
 }
 
-/// The rows event a test hands `on_rows`: the test implementation of the [`EventImages`]
-/// seam, shared by the tests that drive the row path (the copies build no `ImageColumns`,
-/// so a test says what an image holds itself).
+/// The rows event a test hands `on_rows`: a real
+/// [`DecodedRows`](lazyview::binlog::DecodedRows), built with lazyview's `testkit` seam and shared
+/// by the tests that drive the row path.
 #[cfg(test)]
 #[path = "tests/test_images.rs"]
 mod test_images;

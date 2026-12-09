@@ -17,7 +17,7 @@
 //! The e2e suite holds the server side of this (`virtual_generated_column_between_real_columns` and
 //! its two companions); these pin the row path's three answers per key form without a server.
 
-use super::test_images::TestImages;
+use super::test_images::TestRows;
 use super::*;
 use crate::model::{On, RawRule, TriggerDef};
 use crate::rows::{col_kind, Charset, GenCols};
@@ -249,10 +249,10 @@ impl Short {
     /// One rows event, exactly as the rows arm of `on_item` hands it: the decoded rows beside the
     /// table ordinal of every value each image carries. The `@<ordinal>` names these tests build an
     /// image with list exactly the columns the event's own present-columns bitmap would set, so
-    /// [`TestImages`] reads the image's shape off them and a test still says what an image holds by
+    /// [`TestRows`] reads the image's shape off them and a test still says what an image holds by
     /// naming its columns (lazyview #612).
     fn rows(&mut self, kind: RowsKind, rows: Vec<(Option<BinlogRow>, Option<BinlogRow>)>) {
-        let width = self.w.layout.len();
+        let tr = TestRows::for_watched(&self.w);
         let Self {
             w,
             marks,
@@ -269,7 +269,7 @@ impl Short {
         Engine::on_rows(
             w,
             kind,
-            || Ok(TestImages::of_event(rows, width)),
+            || Ok(tr.of_event(rows)),
             &mut RowCtx {
                 marks,
                 rules,

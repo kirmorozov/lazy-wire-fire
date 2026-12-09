@@ -23,10 +23,10 @@ name: ci
 #   image        linux/amd64 + linux/arm64 cross-compiled (cargo-zigbuild, no QEMU in the build),
 #                make docker-smoke on both, then make docker-e2e on amd64
 # Two jobs run on narrower triggers:
-#   lazyview-drift  weekly and on demand only: scripts/sync-lazyview.sh --drift, advisory and
-#                always green — a ::warning annotation and a step summary when lazyview's main
-#                changed a locked file, grew its copy set, or dropped one (lint's lock check runs
-#                on every event; this one watches main)
+#   lazyview-rev    weekly and on demand only: how far the pinned lazyview rev (Cargo.toml) is
+#                behind lazyview's main, advisory and always green — a step summary that says
+#                "bump the rev" (the vendored copies and their lock check are gone: the shared
+#                code is a git dependency now, so there is nothing to re-sync)
 #   coverage        pull requests and pushes to main only: make coverage — the unit tests plus
 #                every suite that talks to a server (the e2e suite, the queue kinds against their
 #                seven emulators, grpc_stream, reserved, log_secrets) under cargo-llvm-cov 0.9.1
@@ -514,61 +514,55 @@ jobs:
         if: always()
         run: make servers-down
 
-  lazyview-drift:
-    # Advisory: reminds to re-sync when lazyview's main moves past the lock. Weekly (the schedule
-    # event) and on demand (workflow_dispatch) only: it cannot gate a release, and a push or a
-    # pull request cannot have changed which commit main points at.
-    name: lazyview drift (advisory)
+  lazyview-rev:
+    # Advisory: how far the pinned lazyview rev (Cargo.toml) sits behind lazyview's main. The
+    # vendored copies and scripts/sync-lazyview.sh are gone (the crate switch, 2026-12-07): what
+    # lazywf owes lazyview now is a rev bump, and this is the standing reminder, not a gate.
+    # Weekly (the schedule event) and on demand (workflow_dispatch) only: it cannot gate a
+    # release, and a push or a pull request cannot have changed which commit main points at.
+    name: lazyview rev (advisory)
     if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
+    timeout-minutes: 10
+    continue-on-error: true
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: scripts/sync-lazyview.sh --drift
-        run: scripts/sync-lazyview.sh --drift 2>&1 | tee drift.txt
-      - name: annotate the drifted files
-        if: always()
+      - name: how far behind lazyview main the pinned rev is
         run: |
-          while IFS= read -r line; do
-            echo "::warning title=lazyview drift::$line"
-          done < <(grep -E ': (differs from|new in|not in lazyview) ' drift.txt || true)
-      - name: summary
-        if: always()
-        run: |
-          main=$(sed -n 's/^lazyview main: \([0-9a-f]*\).*/\1/p' drift.txt)
-          locked=$(sed -n 's/^lazyview main: .*lock holds \([0-9a-f]*\).*/\1/p' drift.txt)
+          rev=$(sed -n 's/^lazyview = .*rev = "\([0-9a-f]*\)".*/\1/p' Cargo.toml)
+          if [ -z "$rev" ]; then
+            echo "::error title=lazyview rev::Cargo.toml names no pinned lazyview rev"
+            exit 1
+          fi
+          main=$(git ls-remote https://github.com/kirmorozov/lazyview HEAD | awk '{print $1}')
+          behind=unknown
+          if [ -n "$main" ] && [ "$rev" != "$main" ]; then
+            # A blobless clone: the count needs the commit graph, never the files. Anything this
+            # cannot answer stays "unknown" — the step is a reminder, not a gate.
+            git clone --quiet --filter=blob:none --no-checkout \
+              https://github.com/kirmorozov/lazyview "$RUNNER_TEMP/lazyview" 2>/dev/null || true
+            behind=$(git -C "$RUNNER_TEMP/lazyview" rev-list --count "$rev..$main" 2>/dev/null || echo unknown)
+          fi
           {
-            echo "### Lazyview drift (advisory)"
+            echo "### Lazyview revision (advisory)"
             echo
-            if [[ -n $main && -n $locked ]]; then
-              echo "The lock pins lazyview at \`$locked\`; its main is at \`$main\`."
-              echo
-            fi
-            if grep -qE ': (differs from|new in|not in lazyview) ' drift.txt; then
-              echo "| file | locked commit | lazyview main |"
-              echo "|---|---|---|"
-              awk '
-                {
-                  f = $1; sub(/:$/, "", f)
-                  l = ""; m = ""
-                  if ($2 == "differs") { m = $6; l = $8 }
-                  else if ($2 == "new") { m = $8 }
-                  else if ($2 == "not") { l = $8 }
-                  else next
-                  sub(/\)$/, "", l); sub(/\)$/, "", m)
-                  if (l == "") l = "not in the lock"
-                  if (m == "") m = "gone from lazyview"
-                  print "| `" f "` | " l " | " m " |"
-                }
-              ' drift.txt
-              echo
-              echo "Advisory only: re-sync the copies with \`scripts/sync-lazyview.sh\`; nothing here gates a release."
+            echo "Cargo.toml pins lazyview at \`$rev\`."
+            echo
+            if [ -n "$main" ] && [ "$rev" = "$main" ]; then
+              echo "That is lazyview's \`main\`: nothing to bump."
+            elif [ "$behind" = "unknown" ]; then
+              echo "Its \`main\` is \`${main:-unknown}\`; how far behind it is could not be read\
+          (the pinned rev may not be on \`main\`). Nothing here gates anything."
             else
-              echo "No drift: every locked file matches lazyview main."
+              echo "Its \`main\` is \`$main\`, **$behind** copy-set commit(s) ahead."
+              echo
+              echo "Bump the rev in Cargo.toml (one commit, then the same proofs this PR ran);"
+              echo "lazywf never patches the dependency — a fix lands in lazyview first."
             fi
           } >> "$GITHUB_STEP_SUMMARY"
+          echo "pinned=$rev main=${main:-unknown} behind=$behind"
 
   coverage:
     # Informational: it reports, it does not gate (continue-on-error), a merge, edge or a release.

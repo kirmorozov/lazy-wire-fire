@@ -1,5 +1,5 @@
 //! The host's side of the telemetry seam: `OTEL_CONFIG_FILE` is the switch *and* the config
-//! source, and the host stores only what the vendored copy's `gate` says yes to.
+//! source, and the host stores only what lazyview's `gate` says yes to.
 
 use super::tests::cfg;
 
@@ -11,10 +11,11 @@ use super::tests::cfg;
 fn otel_config_file_gates_telemetry_and_never_fails_a_start() {
     let dsn = "mysql://app@127.0.0.1:3306/shop";
     let manifest = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    // The file the copy set carries is the fixture for "on": it exists, it is regular and
-    // readable, and the copy's reader accepts it, so the gate says yes and `init` is handed it.
-    // (It moved to `src/otel/testdata/` with lazyview #466, so the `src/otel/**` glob carries it.)
-    let real = manifest.join("src/otel/testdata/otel-config.example.json");
+    // The declarative-config file this repo carries as its example is the fixture for "on": it
+    // exists, it is regular and readable, and lazyview's reader (the `otel-otlp` feature) accepts
+    // it, so the gate says yes and `init` is handed it. The example documents what this tool's
+    // `OTEL_CONFIG_FILE` accepts, so it lives with the host's tests.
+    let real = manifest.join("src/tests/testdata/otel-config.example.json");
     let with = |v: &str| cfg(&[("LAZYWF_DSN", dsn), ("OTEL_CONFIG_FILE", v)]);
 
     assert_eq!(

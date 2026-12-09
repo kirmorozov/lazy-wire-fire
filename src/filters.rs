@@ -7,7 +7,7 @@
 
 use std::collections::BTreeSet;
 
-use crate::binlog::schema_filtered;
+use lazyview::binlog::schema_filtered;
 
 /// Why lazywf checks a schema.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

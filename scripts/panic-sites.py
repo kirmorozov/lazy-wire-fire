@@ -7,9 +7,10 @@ A site is a piece of code that can panic at run time: `unwrap`/`expect`/`panic!`
 `as` cast between integer types, or an indexing/slicing `[..]`. The rules and the masking are
 the panic audit's scanner: exact comment and string/char-literal masking (never a line-based
 heuristic, so a word inside a comment or a log string is not a site), then blanking of every
-`#[cfg(test)]` item, then the site rules. Vendored files (the `glob` lines of
-vendor/lazyview.lock) and test paths (src/tests/, tests.rs, *_tests.rs) are not own code and
-are not scanned.
+`#[cfg(test)]` item, then the site rules. Test paths (src/tests/, tests.rs, *_tests.rs) are not
+own code and are not scanned. There is no vendored bucket any more: the lazyview code this repo
+once copied under `src/` is a git dependency (Cargo.toml pins the rev), so it is never in `src/`
+and nothing here has to mask it.
 
 Entries in the allowlist are keyed by CONTENT, never by line number, so moving code around or
 editing unrelated lines can never fail the check:
@@ -26,12 +27,11 @@ editing unrelated lines can never fail the check:
     `scripts/check-panic-sites.sh --prune` drops the dead entries.
 
 FAIL CLOSED: this tool is the thing `make lint` trusts, so every way of not scanning is an
-error, never a pass. A missing or unparseable lock, a missing/empty/malformed allowlist, a
+error, never a pass. A missing/empty/malformed allowlist, a
 scan of zero files or zero sites, or a crashed scanner all exit non-zero. A gate that could
 not run must look exactly like a gate that found a violation.
 """
 import argparse
-import fnmatch
 import os
 import re
 import sys
@@ -47,26 +47,6 @@ NUMERIC = {
 def die(msg):
     print("panic-sites: ERROR: %s" % msg, file=sys.stderr)
     sys.exit(1)
-
-
-def vendored_globs(lock):
-    """The `glob <pattern>` lines of vendor/lazyview.lock — the vendored copy list. The lock is
-    written by scripts/sync-lazyview.sh; a missing lock is a broken tree, not an empty list."""
-    if not os.path.isfile(lock):
-        die("%s is missing: the vendored copy list would go unmasked, refusing to scan" % lock)
-    globs = []
-    with open(lock, encoding="utf-8") as fh:
-        for line in fh:
-            if line.startswith("glob "):
-                globs.append(line[5:].strip())
-    return globs
-
-
-def is_vendored(path, globs):
-    for g in globs:
-        if fnmatch.fnmatch(path, g):
-            return True
-    return False
 
 
 def is_test_path(path):
@@ -329,7 +309,6 @@ def scan(root):
     src = os.path.join(root, "src")
     if not os.path.isdir(src):
         die("no src/ under %s: refusing to pass a tree it cannot scan" % root)
-    globs = vendored_globs(os.path.join(root, "vendor", "lazyview.lock"))
     files = []
     for dirpath, dirnames, filenames in os.walk(src):
         dirnames[:] = [d for d in dirnames if d != "tests"]
@@ -337,7 +316,7 @@ def scan(root):
             if not f.endswith(".rs"):
                 continue
             rel = os.path.relpath(os.path.join(dirpath, f), root)
-            if is_vendored(rel, globs) or is_test_path(rel):
+            if is_test_path(rel):
                 continue
             files.append(rel)
     files.sort()

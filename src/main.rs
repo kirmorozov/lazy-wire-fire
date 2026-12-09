@@ -51,7 +51,7 @@ COMMON SETTINGS:
                          own name where one exists — the source's product is db.system.name —
                          and this host's own for the rest: lazy-wire-fire.source.position,
                          lazy-wire-fire.source.gtid, lazy-wire-fire.events, lazy-wire-fire.rows.
-                         Nothing exported names the project the reader was copied from.
+                         Nothing exported names the dependency the reader comes from.
                          A processor the file names is installed as a batch one, so a collector
                          that is slow or down cannot hold up the binlog reader. The Prometheus
                          /metrics endpoint is unchanged.
@@ -155,9 +155,9 @@ async fn run() -> ExitCode {
     // tree — runs on ring (the first install wins; `gcp::Auth` keeps its own call).
     lazy_wire_fire::gcp::install_crypto_provider();
     // Before the configuration: its DSN checks already use the binlog reader's messages.
-    lazy_wire_fire::binlog::set_product("lazywf", "LAZYWF_");
-    lazy_wire_fire::fence::set_table(lazy_wire_fire::model::FENCE);
-    lazy_wire_fire::analyze::set_reserved(
+    lazyview::binlog::set_product("lazywf", "LAZYWF_");
+    lazyview::fence::set_table(lazy_wire_fire::model::FENCE);
+    lazyview::analyze::set_reserved(
         lazy_wire_fire::model::RESERVED_TABLES,
         &[lazy_wire_fire::model::RESERVED_PREFIX],
     );

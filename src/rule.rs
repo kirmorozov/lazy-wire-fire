@@ -93,7 +93,7 @@ impl Rule {
     /// `keys_sql` whose `_key` column is the bytes of a `binary`-family column
     /// ([`docs::key_is_hex_column`]). The key of such a statement is named by its hex text —
     /// the same text the engine marks a binary key with — so a flush of this rule binds every
-    /// `:keys` parameter through [`crate::catalog::HEX_PARAM`] and the user's
+    /// `:keys` parameter through [`lazyview::catalog::HEX_PARAM`] and the user's
     /// `WHERE code IN (:keys)` matches the column the key came from. The route of the table the
     /// keys were marked from answers the same question (`Watched::key_hexes`); either answer is
     /// enough, and the keys of a `snapshot_keys_sql` — which no route marked — have only this
