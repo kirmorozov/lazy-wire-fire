@@ -8,9 +8,9 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use lazy_wire_fire::model::{RESERVED_PREFIX, RESERVED_TABLES};
 use lazyview::analyze::{parse_definition, plan_block, set_reserved};
 use lazyview::catalog::{Column, TableInfo, TableRef};
-use lazy_wire_fire::model::{RESERVED_PREFIX, RESERVED_TABLES};
 
 fn catalog(tables: &[&str]) -> HashMap<TableRef, Arc<TableInfo>> {
     tables

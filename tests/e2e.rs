@@ -2461,9 +2461,7 @@ where
 
     let mut out = Vec::new();
     let mut control = db.conn().await;
-    let info = lazyview::binlog::server_info(&mut control)
-        .await
-        .unwrap();
+    let info = lazyview::binlog::server_info(&mut control).await.unwrap();
     let meta: Option<String> = control
         .query_first("SELECT @@GLOBAL.binlog_row_metadata")
         .await
@@ -13557,9 +13555,7 @@ fn pg_tuple(t: &lazyview::pgoutput::Tuple) -> Vec<String> {
     t.columns()
         .map(
             |c| match c.expect("the tuple cells of a parsed message decode") {
-                lazyview::pgoutput::Column::Text(v) => {
-                    String::from_utf8_lossy(v).into_owned()
-                }
+                lazyview::pgoutput::Column::Text(v) => String::from_utf8_lossy(v).into_owned(),
                 other => panic!("a non-text cell in an INSERT: {other:?}"),
             },
         )
