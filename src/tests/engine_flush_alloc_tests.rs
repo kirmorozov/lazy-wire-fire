@@ -206,6 +206,7 @@ pub(super) async fn engine_with_flush_ready(
         runs: 0,
         target_backoff: HashMap::new(),
         mismatched: HashSet::new(),
+        catalog_failures: CatalogFailures::default(),
         column_warnings: HashSet::new(),
         binary_refusals: HashSet::new(),
         key_kinds: HashMap::new(),

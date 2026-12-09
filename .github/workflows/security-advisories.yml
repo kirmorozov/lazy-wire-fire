@@ -43,7 +43,7 @@ defaults:
 env:
   # Keep in step with the rust image in the Dockerfile, as in ci.yml: cargo-deny asks cargo
   # for the dependency graph, so the scan reads the tree the same compiler sees.
-  RUST_TOOLCHAIN: "1.100.0"
+  RUST_TOOLCHAIN: "1.100.1"
   # Pinned supply-chain tool: exact version + the sha256 of the release tarball (lazyview's
   # `deny` job keeps these two together for the same reason). Dependabot bumps the actions,
   # not this: moving the scanner is a deliberate edit.

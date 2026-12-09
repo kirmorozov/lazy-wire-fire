@@ -568,16 +568,14 @@ async fn query_account_that_cannot_connect_stops_the_start() {
             ("LAZYWF_QUERY_PASSWORD", "NOPE-query-7"),
         ],
     );
-    let (_tx, rx) = watch::channel(false);
-    let health = Arc::new(lazy_wire_fire::health::Health::default());
-    let err = lazy_wire_fire::engine::run(cfg, health, None, rx)
-        .await
-        .expect_err("the start must fail");
-    let shown = format!("{err:#}");
+    // Not `engine::run` awaited directly: this seed's verdict belongs to the query account, and on a
+    // box with IO pressure the boot was taken by a stalled control statement instead — the host's
+    // answer read as the seed's failure (`tmp/out/lwf-worker-t5-p2/e2e-mysql84-f24.log`, FLAKE-24).
+    // `run_until_start_fails` asks the supervisor's question again in that case and only that case.
+    let shown = common::run_until_start_fails(cfg).await;
     assert!(shown.contains("LAZYWF_QUERY_"), "{shown}");
     assert!(!shown.contains("NOPE-query-7"), "{shown}");
 }
-
 /// `expect` is SQL over the response row: a condition on the body and a header holds the key
 /// (and the rule's position) until the target's answer meets it; a condition naming `status`
 /// replaces the 2xx default.
@@ -14225,6 +14223,10 @@ struct Direct {
     stop: watch::Sender<bool>,
     health: Arc<lazy_wire_fire::health::Health>,
     done: Arc<Mutex<Option<anyhow::Result<()>>>>,
+    /// How many boots of this engine the harness has restarted because the box took them
+    /// (`common::boot_again`). `ready` re-arms its start deadline from it, the way
+    /// `fault::Lazy::ready` does on a respawn: the budget a seed was given covers one boot.
+    restarts: Arc<std::sync::atomic::AtomicUsize>,
     task: tokio::task::JoinHandle<()>,
 }
 
@@ -14235,21 +14237,40 @@ fn start_direct(cfg: lazy_wire_fire::config::Config) -> Direct {
     let h = health.clone();
     let done: Arc<Mutex<Option<anyhow::Result<()>>>> = Arc::new(Mutex::new(None));
     let d = done.clone();
+    let restarts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counted = restarts.clone();
     let task = tokio::spawn(async move {
-        let r = lazy_wire_fire::engine::run(cfg, h, None, rx).await;
-        *d.lock().unwrap() = Some(r);
+        // FLAKE-24, and the reason the loop is here rather than in `ready`: this is the third way a
+        // test starts the engine, and a boot the box took would otherwise be reported by `ready` as
+        // the engine dying, with the box's IO as the seed's verdict. `boot_again` is the one decision
+        // all three paths make, and its "before ready" guard is what keeps this from swallowing a
+        // death the seed is watching for — an engine that got ready and died afterwards writes `done`
+        // as it always did.
+        let mut asked = 0usize;
+        loop {
+            let r = lazy_wire_fire::engine::run(cfg.clone(), h.clone(), None, rx.clone()).await;
+            if common::boot_again(asked, !h.is_ready(), &cfg, &format!("{r:?}")).await {
+                asked += 1;
+                counted.store(asked, std::sync::atomic::Ordering::Relaxed);
+                continue;
+            }
+            *d.lock().unwrap() = Some(r);
+            break;
+        }
     });
     Direct {
         stop: tx,
         health,
         done,
+        restarts,
         task,
     }
 }
 
 impl Direct {
     async fn ready(&self) {
-        let until = std::time::Instant::now() + Duration::from_secs(30);
+        let mut until = std::time::Instant::now() + Duration::from_secs(30);
+        let mut seen = 0;
         while !self.health.is_ready() {
             if self.died() {
                 panic!(
@@ -14257,9 +14278,18 @@ impl Direct {
                     self.done.lock().unwrap()
                 );
             }
+            // A restart is a new boot, so it gets the start budget again — as `fault::Lazy::ready`
+            // re-arms its deadline on a respawn. Without this the seed is charged for the stall the
+            // harness already answered.
+            let now = self.restarts.load(std::sync::atomic::Ordering::Relaxed);
+            if now != seen {
+                seen = now;
+                until = std::time::Instant::now() + Duration::from_secs(30);
+            }
             assert!(
                 std::time::Instant::now() < until,
-                "the engine did not get ready in 30 s"
+                "the engine did not get ready in 30 s ({} restart(s) of a boot the box took so far)",
+                seen
             );
             sleep_ms(20).await;
         }
@@ -18257,6 +18287,170 @@ async fn the_binlog_stream_recovers_from_wire_faults() {
     inst.stop().await;
 }
 
+/// The catalog-lookup fault end to end: the round ends at the boundary, and the WARN of it
+/// names the table once per (table, error kind). Mirrors lazyview #517's operator-facing half
+/// (its unit half is `a_failing_catalog_lookup_names_the_table_once_per_error_kind` in
+/// `src/tests/engine.rs`, and the loop's re-read is
+/// `a_failed_item_ends_the_round_and_rereads_from_the_boundary` in
+/// `src/tests/engine_undecodable_tests.rs`).
+///
+/// A watched table whose `TABLE_MAP` catalog read cannot answer — here a stalled control
+/// connection, the suite's standard fault — earns exactly one WARN per (table, error kind)
+/// naming both, and costs the table nothing but the wait: the round ends where the failed item
+/// stands, the reader is dialed again at the boundary, and the rows behind that `TABLE_MAP` are
+/// marked on the round that finally gets its answer. Rows 2 and 3 below are the point of the
+/// test: written while the fault stood, they arrive at the target only after the heal, which is
+/// what a re-read means. (What they used to cost: the round carried on reading, the commit moved
+/// the position past rows that had no route to mark, and no re-read ever came — see
+/// `OnFail::Reread` (src/engine.rs).)
+///
+/// The witness that the same transaction really was read again is the loop's own retry WARN,
+/// which stays exactly as it is: it carries no schema and no rule, so attribution rides on its
+/// `what`, "reading the columns of the watched table" — the catalog read's own timeout text,
+/// which no other test in this binary stalls. Between the re-reads the latch's line must stay at
+/// one; a read that answers the table drops the latch, so the next outage of the very same kind
+/// is a fresh line — round two here.
+///
+/// Only the control DSN goes through the proxy: the binlog stream stays direct so the events
+/// still arrive (and the DDL that invalidates the cached layouts still lands through the stall),
+/// and the query pool stays direct so the fired action is not itself the stalled thing. The
+/// stall therefore catches exactly one question: the columns read at the `TABLE_MAP` boundary.
+/// Every attempt stacks the timeouts it owns — the statement's, and the bounded heal behind an
+/// unanswering connection — which is why the waits below are generous; none of them comes near
+/// the ten attempts that would end the run.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_failed_catalog_lookup_names_the_table_once_per_error_kind() {
+    let root = need_db!();
+    let db = Db::fresh(&root, "catwarn").await;
+    shop(&db).await;
+    db.exec("CREATE TABLE items (id INT PRIMARY KEY, name VARCHAR(50))")
+        .await;
+    let mock = Mock::start().await;
+    db.target("hook", "http", &mock.url(), None, "{}").await;
+    db.exec("INSERT INTO lazy_wire_fire_rule (name, target, template, debounce_ms) VALUES ('catw', 'hook', 'POST /catw HTTP/1.1\n\n{{join keys \",\"}}', 50)")
+        .await;
+    db.trigger("catw", "items", Some("{{new.id}}"), None).await;
+
+    let mainp = common::fault::FaultProxy::start(&server_host(&root), "main", None).await;
+    let mut cfg = config(&db, &[]);
+    cfg.dsn = via(&root, mainp.addr(), &db.schema);
+    let inst = Instance::ready(cfg).await;
+
+    // Warm the route: the columns read answers (directly, before any fault) and the table's
+    // latch — nothing latched yet — sits on its free path.
+    db.exec("INSERT INTO items VALUES (1, 'a')").await;
+    wait_for(
+        Duration::from_secs(30),
+        "the first key through a healthy catalog",
+        || async { (fired(&mock.requests(), "/catw") == ["1"]).then_some(()) },
+    )
+    .await;
+    assert!(
+        warn_lines_in(&db, &["catalog lookup for"]).is_empty(),
+        "a healthy read writes no catalog-failure line"
+    );
+
+    let retry_warns = || {
+        warn_lines(&[
+            "processing a binlog event",
+            "reading the columns of the watched table",
+        ])
+    };
+    let catalog_line = || warn_lines_in(&db, &["catalog lookup for", "`items`"]);
+
+    // Round 1. The stall parks every control statement; the ALTER arrives through the direct
+    // binlog and drops the cached layout and route, so the TABLE_MAP of the transaction behind it
+    // asks the catalog again — and that is the question the stall catches.
+    mainp.stall(true);
+    db.exec("ALTER TABLE items ADD COLUMN note VARCHAR(16) NULL")
+        .await;
+    db.exec("INSERT INTO items VALUES (2, 'b', NULL)").await;
+    let line = wait_for(
+        Duration::from_secs(90),
+        "the catalog-failure WARN (one control timeout is 10 s)",
+        || async { catalog_line().first().cloned() },
+    )
+    .await;
+    assert!(
+        line.contains(&format!("`{}`.`items`", db.schema)),
+        "the line names the table: {line}"
+    );
+    assert!(
+        line.contains("did not answer within"),
+        "the line names the kind: {line}"
+    );
+    // The transaction is read again at the boundary: the loop's second WARN of the same fault is
+    // the witness. The unit test pins the 200-repeat case; this is the same latch across the
+    // rounds a real outage forces.
+    wait_for(
+        Duration::from_secs(150),
+        "the second round read from the same boundary",
+        || async { (retry_warns().len() >= 2).then_some(()) },
+    )
+    .await;
+    assert_eq!(
+        catalog_line().len(),
+        1,
+        "one line per (table, kind), not one per re-read: {:?}",
+        catalog_line()
+    );
+    // And the rows behind the failed TABLE_MAP are held, not passed: nothing of theirs has
+    // reached the target while the fault stands, which is the half that was broken.
+    assert!(
+        !fired(&mock.requests(), "/catw").contains(&"2".to_string()),
+        "an unread transaction marks nothing: {:?}",
+        fired(&mock.requests(), "/catw")
+    );
+    mainp.heal();
+    // Every key behind the failed TABLE_MAP arrives, because the round is read again: these are
+    // the keys the old continue-without-re-read lost.
+    wait_for(
+        Duration::from_secs(120),
+        "the key written behind the failed TABLE_MAP",
+        || async { (fired(&mock.requests(), "/catw").contains(&"2".to_string())).then_some(()) },
+    )
+    .await;
+
+    // Round 2. The answered read above dropped the table's latch, so when the SAME kind returns
+    // the operator must hear about it again rather than inherit silence from the last outage.
+    // Stall first, then invalidate, so the TABLE_MAP behind the ALTER is the one that asks the
+    // stalled question.
+    mainp.stall(true);
+    db.exec("ALTER TABLE items ADD COLUMN note2 VARCHAR(16) NULL")
+        .await;
+    db.exec("INSERT INTO items VALUES (3, 'c', NULL, NULL)")
+        .await;
+    let second = wait_for(
+        Duration::from_secs(150),
+        "a second line for the same (table, kind) — re-armed by the answer",
+        || async {
+            let lines = catalog_line();
+            (lines.len() == 2).then(|| lines[1].clone())
+        },
+    )
+    .await;
+    assert!(
+        second.contains(&format!("`{}`.`items`", db.schema))
+            && second.contains("did not answer within"),
+        "the re-armed line names the same table and kind: {second}"
+    );
+    mainp.heal();
+    wait_for(
+        Duration::from_secs(120),
+        "the key behind the second fault",
+        || async { (fired(&mock.requests(), "/catw").contains(&"3".to_string())).then_some(()) },
+    )
+    .await;
+    assert_eq!(
+        catalog_line().len(),
+        2,
+        "two faults, two lines: one per (table, kind) per outage, never per re-read"
+    );
+
+    inst.quiet().await;
+    inst.stop().await;
+}
+
 // Two more tests of this section were written, run, and removed on what the servers answered —
 // not on doubt about the product, and not on the assertion being inconvenient. They asked a
 // replica question of the *server*: that a second dump thread registering a `server_id` an
@@ -20507,6 +20701,154 @@ async fn a_health_port_held_by_another_process_stops_the_child_before_the_binlog
     let _ = std::fs::remove_file(&log_path);
 }
 
+/// The in-process twin of chaos's
+/// `h5_a_boot_the_box_took_is_restarted_and_a_third_stall_fails`, for the start helper the seeds
+/// in this file actually use: [`Instance::ready`], which runs the engine in a task of this
+/// process. #228 left a startup control statement that does not answer within
+/// [`common::fault::CONTROL_BOUND`] a failed start ON PURPOSE — a control connection that hangs
+/// after connecting must leave a failed start, because that is the fault the supervisor answers by
+/// restarting — and on an IO-stalled box that fatal is the box talking: three of the query-account
+/// seeds died on it here for lwf-worker-rustls, with `run()` handing back the
+/// `CREATE TABLE if-needed` stall as the reason the engine never got ready. So this start helper
+/// restarts the engine task up to [`common::fault::BOOT_CONTROL_RESTARTS`] times and then reports
+/// the engine's own answer, as it always did.
+///
+/// The fault is the one h5 drives, because it needs no product cooperation: a second session holds
+/// `LOCK TABLES ... WRITE` on the tool's status table, and the boot's next control statement — the
+/// read of `lazy_wire_fire_status`, and the `CREATE TABLE IF NOT EXISTS` of `model::ensure` behind
+/// it — queues behind that metadata lock. Both halves again: two stalls and the engine comes up,
+/// with the lock released only once the harness has written the two restart lines it is being
+/// tested for; and a third stall is the test's own failure. A restart that never ends reports
+/// nothing, which is the lesson `h3` learned the hard way.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_boot_the_box_took_is_restarted_and_a_third_stall_fails_in_process() {
+    use common::fault::CONTROL_BOUND;
+    // The engine's own name for this test, so the restart lines it counts below are the ones this
+    // test armed and not another seed's stall on a bad box.
+    const INSTANCE: &str = "bootstall_seed";
+    let restarts = || {
+        warnings()
+            .iter()
+            .filter(|l| l.contains("the engine died at boot before ready") && l.contains(INSTANCE))
+            .count()
+    };
+    let root = need_db!();
+    let db = Db::fresh(&root, "bootstall").await;
+    // No corpse of an earlier run of this seed may be connected: the server keeps a session it is
+    // queueing for a lock even after its client is gone, and the lock it took first is the instance
+    // `GET_LOCK` — the next engine then waits for a lock whose owner does not exist instead of
+    // meeting the fault (measured: 171 s, `tmp/out/lwf-worker-t5-p2/proc-diag-mysql84.log`).
+    common::fault::kill_schema_sessions(&db.dsn).await;
+    let cfg = || config(&db, &[("LAZYWF_INSTANCE", INSTANCE)]);
+    // One clean start first, so the fault below is a stall on a real startup statement and not on
+    // a schema that was never built.
+    Instance::ready(cfg()).await.stop().await;
+
+    // ---- (a) two stalls, then a box that answers -------------------------------------------
+    let mut blocker = db.conn().await;
+    // The text protocol, as `Db::exec` uses it: `LOCK TABLES` is one of the statements the
+    // prepared-statement protocol refuses (1295).
+    blocker
+        .query_drop("LOCK TABLES lazy_wire_fire_status WRITE")
+        .await
+        .expect("a second session holding the tool's status table");
+    // Released from the session that took it (`UNLOCK TABLES` is session-scoped) when the harness
+    // has recorded restarting this engine twice — the event that proves both stalls landed, and
+    // not a clock: how long a boot waits on the held lock is the product's own schedule. The
+    // restart itself closes the dead attempt's queued sessions (`fault::kill_queued_sessions`),
+    // which is what lets the next attempt meet the fault instead of standing by for a lock whose
+    // owner no longer exists.
+    let before = restarts();
+    let releaser = tokio::spawn(async move {
+        let until = std::time::Instant::now() + Duration::from_secs(240);
+        while restarts() < before + 2 && std::time::Instant::now() < until {
+            sleep_ms(200).await;
+        }
+        blocker
+            .query_drop("UNLOCK TABLES")
+            .await
+            .expect("releasing the metadata lock");
+        quit(blocker).await;
+    });
+    let at = std::time::Instant::now();
+    let up = Instance::ready(cfg()).await;
+    let took = at.elapsed();
+    releaser
+        .await
+        .expect("the task that releases the lock panicked");
+    assert!(
+        took >= CONTROL_BOUND * 2,
+        "the stalled engine was ready in {took:?}, shorter than two control bounds: the lock never \
+         held that boot, so the restarts this seed exists for never happened"
+    );
+    // The same fact from the harness's own record: two restarts, each naming the statement it gave
+    // up on, the bound, the attempt and the box's pressure.
+    assert_eq!(
+        restarts() - before,
+        2,
+        "the stalled boot left {} `the engine died at boot before ready` lines in the captured log \
+         instead of the two the policy grants before the third stall becomes the test's own failure",
+        restarts() - before
+    );
+    up.stop().await;
+
+    // ---- (b) a third stall: the test's own failure ------------------------------------------
+    let mut holder = db.conn().await;
+    holder
+        .query_drop("LOCK TABLES lazy_wire_fire_status WRITE")
+        .await
+        .expect("a second session holding the tool's status table, for good");
+    // In a task: the verdict this half wants is the panic `ready` raises once the restarts are
+    // spent, and a panic here would take the seed down before its own summary could be read.
+    let before_third = restarts();
+    let stalled = cfg();
+    let verdict = tokio::spawn(async move { Instance::ready(stalled).await }).await;
+    holder
+        .query_drop("UNLOCK TABLES")
+        .await
+        .expect("releasing the lock after the third stall");
+    quit(holder).await;
+    // Nothing of this seed's own engines stays connected: the last attempt died with its statement
+    // in flight, and a session queued on a lock is not one the server drops by itself.
+    common::fault::kill_schema_sessions(&db.dsn).await;
+    match verdict {
+        Ok(inst) => {
+            inst.stop().await;
+            panic!(
+                "an engine whose boot stalled three times came up ready: this start helper is the \
+                 supervisor for that fatal, and the supervisor restarts twice — a retry with no \
+                 end is how a suite hides a boot that never comes back"
+            );
+        }
+        Err(e) => {
+            let msg = e
+                .into_panic()
+                .downcast_ref::<String>()
+                .cloned()
+                .unwrap_or_default();
+            assert!(
+                msg.contains("the engine did not get ready")
+                    && msg.contains("did not answer within"),
+                "the third stall ended without the engine's own answer that its boot's control \
+                 statement did not answer: {msg}"
+            );
+            // The two restarts came first, so what failed is the third stall and not a boot that
+            // never reached the bound at all.
+            assert_eq!(
+                restarts() - before_third,
+                2,
+                "the engine that had to fail on a third stall restarted {} times first: the policy \
+                 is two restarts and then the engine's own answer",
+                restarts() - before_third
+            );
+        }
+    }
+    eprintln!(
+        "boot stall: two stalled in-process boots came up ready in {took:?} ({CONTROL_BOUND:?} per \
+         control statement), the third failed the test with the engine's own answer"
+    );
+}
+
 // --------------------------------------------------------------------------- OpenTelemetry
 
 /// Where the two otel tests put the declarative-config file a run is pointed at: under the target
@@ -21284,13 +21626,18 @@ async fn reader_pauses_over_the_pending_budget_and_resumes_when_the_flushes_drai
             .expect("the backpressure gauge is on the exposition")
     };
     // The health status starts empty and fills only with the first `persist` (one status
-    // tick): the first publish that carries the object must carry it whole.
+    // tick): the first publish that carries the object must carry it whole. The gauge is read
+    // in the same poll as that first object, so the quiet-start agreement is one instant and
+    // not two reads that a pause could slip between (nothing is written yet here, so today no
+    // transition could occur — but the gauge-vs-/status comparison is made the same way as
+    // every other one in this test, so it cannot become the next two-instant flake).
     let b0 = wait_for(
         Duration::from_secs(30),
-        "the first /status publish to carry the backpressure object",
+        "the first /status publish to carry the backpressure object, with the gauge \
+         agreeing on running in the same poll",
         || async {
             let b = bp();
-            (b.get("paused").is_some()).then_some(b)
+            (b.get("paused").is_some() && gauge() == 0).then_some(b)
         },
     )
     .await;
@@ -21302,7 +21649,6 @@ async fn reader_pauses_over_the_pending_budget_and_resumes_when_the_flushes_drai
         b0["paused"], false,
         "quiet at the start: nothing is buffered"
     );
-    assert_eq!(gauge(), 0);
 
     // The target is slow — late but in time: every flush spends seconds in flight, which is
     // what lets the buffer stand full while one lane carries it. Both halves of that were
@@ -21383,10 +21729,15 @@ async fn reader_pauses_over_the_pending_budget_and_resumes_when_the_flushes_drai
 
     // (3) The pause, as `/status` publishes it: waited for, never slept toward. The gauge
     // is read in the same condition — a later read could race the resume itself, and the
-    // point of the gauge is that it agrees with the published status.
+    // point of the gauge is that it agrees with the published status. Requiring both in one
+    // poll is what makes it the assertion too: a broken engine whose gauge stayed 0 while
+    // /status said paused would never satisfy this wait and would fail on its timeout, so the
+    // agreement is not re-read below (a separate `gauge()` read there is the two-instant race
+    // this whole change removes — a resume landing after this poll would drop it to 0).
     let b = wait_for(
         Duration::from_secs(30),
-        "the reader to pause over the pending budget",
+        "the reader to pause over the pending budget, the exposition saying paused while \
+         /status does (the gauge reads 1 in the same poll)",
         || async {
             let b = bp();
             (b["paused"] == true && gauge() == 1).then_some(b)
@@ -21434,11 +21785,9 @@ async fn reader_pauses_over_the_pending_budget_and_resumes_when_the_flushes_drai
         b["paused_ms"].is_number(),
         "the operator sees how long the pause has held: {b}"
     );
-    assert_eq!(
-        gauge(),
-        1,
-        "the exposition says paused while /status says paused"
-    );
+    // No `gauge()` re-read here: the wait above already accepted `paused == true && gauge == 1`
+    // in one poll, and reading the gauge again at a separate instant would race the resume the
+    // drain is about to trigger (this is the mirror of the step (4) flake main's CI caught).
     assert!(
         warnings()
             .iter()
@@ -21456,14 +21805,24 @@ async fn reader_pauses_over_the_pending_budget_and_resumes_when_the_flushes_drai
     // whole rest (the counter falls to zero and then below the 90 % resume mark — the
     // hysteresis cannot strand a reader with an empty buffer), and the rest of the burst is
     // read. A second, shorter pause may follow as the rest crosses the budget; what is
-    // asserted here is that the engine does not need a push to leave the pause.
+    // asserted here is that the engine does not need a push to leave the pause. The gauge and
+    // /status are read in the SAME poll and the pair is accepted only when both say running:
+    // reading the gauge at a separate instant after this wait can catch a second pause that
+    // began after the /status snapshot the wait already accepted (the gauge flips to 1 at the
+    // transition while /status still says running because its snapshot predates that pause —
+    // main's CI: resume at +0 ms, a second pause at +7 ms, the standalone `gauge()` read then
+    // saw 1). That is a race between the test's two reads, not in the engine: inside the engine
+    // the flag and the gauge are set in one arm (the BpEvent arms in src/engine.rs) and never
+    // disagree inside a transition. Accepting the pair in one poll keeps the claim exactly as
+    // strong as the old assert: if the gauge stayed 1 while /status said running for the whole
+    // wait, no poll would ever accept it and wait_for fails on its timeout.
     wait_for(
         Duration::from_secs(90),
-        "the reader to resume once the flushes drained the buffer",
-        || async { (bp()["paused"] == false).then_some(()) },
+        "the reader to resume once the flushes drained the buffer and the exposition to say \
+         running once /status does (the gauge reads 0 while /status says running, same poll)",
+        || async { (bp()["paused"] == false && gauge() == 0).then_some(()) },
     )
     .await;
-    assert_eq!(gauge(), 0, "the exposition says running once /status does");
 
     // (5) The pause cost nothing: every key arrived with the document it would have had
     // without a budget, each exactly once.
