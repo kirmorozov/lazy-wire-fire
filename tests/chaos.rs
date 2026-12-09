@@ -35,9 +35,11 @@
 //! on a third stall. The pair
 //! `a_stop_inside_a_transaction_saves_the_settled_pair` and
 //! `the_saved_pair_never_attests_past_its_position` is the shutdown class, and it belongs here for the
-//! same reason: its verdict depends on WHERE the shutdown landed, so the stop is asked for only once
-//! the run's own row and the server's own event list prove the run stands inside a half-read giant
-//! transaction — and the save is then read twice, against a restart on a forged identity and against
+//! same reason: its verdict depends on WHERE the shutdown landed, so the dump is held at the test's
+//! own proxy until the reader's own byte count says it stands inside a half-read giant transaction,
+//! the stop goes in behind that hold, and the run's row and the server's own event list then prove
+//! it again before the attempt is accepted — and the save is then read twice, against a restart on a
+//! forged identity and against
 //! `SHOW BINLOG EVENTS` transaction by transaction.
 //!
 //! `make test-chaos`, or through the shared runner: `BIN=<chaos binary> TESTS_DIR=<tests>
@@ -6613,10 +6615,12 @@ async fn wait_for_rollbacks(db: &Db, within: Duration) {
 /// and the key itself — stand beyond what the engine can read before the save runs. The test
 /// holds the transaction open (one session, `BEGIN`, filler, watched row) and starts its `COMMIT`
 /// itself, and the stop lands while the engine is still reading that group: the filler lives in a
-/// table a trigger points at, so its rows are decoded field by field, and a gigabyte of them takes
-/// the engine longer than the server took to publish the group — which is also why the stop waits
-/// for the COMMIT to return first, so the save's own control write does not queue behind a
-/// gigabyte still being flushed. The shutdown check then breaks the stream loop mid-read, and the
+/// table a trigger points at, so its rows are decoded field by field, and the test FROZES the dump
+/// at its own proxy once the engine has taken half of the group, so the reader stands inside it by
+/// construction rather than by luck (see the hold where the COMMIT is released). The ask waits for
+/// the server's own word that the group is written — the COMMIT's OK packet, which a frozen stream
+/// makes free to wait for — so the save's own control write queues behind no gigabyte at all. The
+/// shutdown check then breaks the stream loop mid-read, and the
 /// forced save that follows is the one GTID-2 is about. Nothing is left unfinished anywhere else:
 /// every rule's marks were flushed before the giant transaction even began, which is what lets a
 /// later start trust the saved set at all. The row is read while the instance is down — what the
@@ -6633,10 +6637,12 @@ struct Gtid2Stop {
     started_at: (String, u64),
     /// The cursor text the stopped run B left on the instance row.
     left: String,
-    /// Which attempt of [`gtid2_stop_runs`] produced this: 1 is the usual case, more means the
-    /// witness caught a run that did not land the save inside the giant transaction.
+    /// Which attempt of [`gtid2_stop_runs`] produced this: 1 is the only case a healthy run should
+    /// need; more means the witness caught a run that did not land the save inside the giant
+    /// transaction even behind the hold.
     attempts: u32,
-    /// What the server's binlog said at the moment of the stop, for the failure report.
+    /// What the hold recorded for the failure report: where the stream was frozen, how much of the
+    /// group the engine had taken past its mark, and what the server had published.
     publish: String,
     /// The row's position columns after the stop: the position the cursor's set must stand at.
     row_file: String,
@@ -6645,9 +6651,28 @@ struct Gtid2Stop {
     fired_at_stop: Vec<String>,
 }
 
+/// One giant publish at a time across the two stop seeds.
+///
+/// The hold in [`gtid2_stop_attempt`] counts the bytes the proxy has delivered past this run's own
+/// baseline and cannot tell whose they are. The two seeds run beside each other — each has its own
+/// schema, which is what lets their witnesses tell the groups apart (see [`maps_bulk_load`]) — and
+/// each publishes a group of hundreds of megabytes at its `COMMIT`. A sibling's COMMIT landing just
+/// before this one puts its bytes ahead of this group in the stream, the hold's mark fills with
+/// them, and the freeze leaves the reader inside the *sibling's* transaction: a miss, and a doubled
+/// group to buy back a second one, which is the flake this seed is here to remove. Nothing else the
+/// suite writes comes near the mark — an ordinary seed commits kilobytes.
+///
+/// The guard spans the baseline, the release, the hold, the ask and the server's flush: seconds. The
+/// slow halves (building the filler, the event scan after the run is down) stay outside it, so the
+/// two seeds still overlap over most of a run.
+static GIANT_PUBLISH: std::sync::OnceLock<tokio::sync::Mutex<()>> = std::sync::OnceLock::new();
+
 /// One run of the two stop tests' shared sequence. `Err` says why this attempt did not land the
 /// forced save inside the giant transaction, which [`gtid2_stop_runs`] answers with a fresh attempt.
-async fn gtid2_stop_attempt(db: Db, megabytes: u64) -> Result<Gtid2Stop, String> {
+///
+/// `root` is the server's root DSN: run B's dump connection is dialled through a proxy of the
+/// test's own (see the hold), and a proxy needs the real address to forward to.
+async fn gtid2_stop_attempt(root: &str, db: Db, megabytes: u64) -> Result<Gtid2Stop, String> {
     shop(&db).await;
     // The filler table is WIDE and watched. Watched, because the reader only decodes the row
     // images of a table a trigger points at (an unwatched table's row events are stepped over),
@@ -6716,7 +6741,33 @@ async fn gtid2_stop_attempt(db: Db, megabytes: u64) -> Result<Gtid2Stop, String>
     // alone — so every position the run consumes stands unattested until the forced save at its
     // stop. That is the situation GTID-2 is about. `stop` takes the instance by value and the loop
     // below is the one that decides when, so it lives in an Option.
-    let mut inst = Some(Instance::ready(config(&db, &[("LAZYWF_STATUS_MS", "3600000")])).await);
+    //
+    // The dump connection goes through a proxy of the test's own, and only the dump connection: the
+    // control and query roles stay direct, so the shutdown's status write never queues behind the
+    // hold below. The proxy is the only instrument that can say how far the reader stands through
+    // the group — the server's `SHOW BINLOG EVENTS` scan that proves it afterwards is far too slow
+    // to run while the read is still live — and holding the stream is the only way to ask for the
+    // stop at a place rather than at a guess.
+    let dump_log = FaultLog::new();
+    let dump = FaultProxy::start(&server_addr(root), "binlog", Some(dump_log.clone())).await;
+    let dump_dsn = via(&db.dsn, dump.addr(), &db.schema);
+    let mut inst = Some(
+        Instance::ready(config(
+            &db,
+            &[
+                ("LAZYWF_STATUS_MS", "3600000"),
+                ("LAZYWF_BINLOG_DSN", dump_dsn.as_str()),
+                // The hold parks the reader from half the group until the server's OK packet says the
+                // group is written, and the engine gives up on a source that has gone silent for 3 x
+                // this (floored at 15 s): a reader that re-dials behind the hold reads the group
+                // again from the boundary and is no witness at all. Twenty seconds puts that bound at
+                // a minute, above the longest flush this seed has to wait for and above the 45 s the
+                // ask's own net allows (HOLD_WAIT below), so a healthy run never reconnects.
+                ("LAZYWF_HEARTBEAT_MS", "20000"),
+            ],
+        ))
+        .await,
+    );
     db.exec("INSERT INTO orders VALUES (2, 1, 'new', 2)").await;
     db.exec("INSERT INTO orders VALUES (3, 1, 'new', 3)").await;
     wait_for(
@@ -6870,105 +6921,212 @@ async fn gtid2_stop_attempt(db: Db, megabytes: u64) -> Result<Gtid2Stop, String>
              to be written before the test releases its COMMIT"
         ));
     }
-    // ---- releasing the COMMIT, and the stop that has to land inside the group -----------------
-    // Two demands pull apart, and reading the SERVER rather than the client is what satisfies both.
+    // ---- releasing the COMMIT, the hold, and the stop inside the group -------------------------
+    // Two demands pull apart, and neither the client's OK packet nor the server's binlog position
+    // says where the reader stands. The proxy's own count of the bytes it has handed to the engine
+    // does, so the stop is asked for from behind a byte bound rather than from a guess at time.
     //
+    //  * The save is the settled one only while the engine stands INSIDE the group. A transaction
+    //    reaches the binlog at COMMIT, so until the server publishes, the reader sits before its
+    //    BEGIN, and after that it reads at its own speed: when the OK packet lands, the run may have
+    //    read none of the group, all of it, or anything between. Asking for the shutdown at a moment
+    //    in time is a guess at which of those it is, and on a runner that publishes the group at once
+    //    (measured on MySQL 8.4: the COMMIT back inside 100 ms with the whole group already in the
+    //    file) the read is clean through before a sampling loop can ask. That is the shape main's
+    //    red chaos run 48133280319 died on: three attempts, three runs that had consumed the group,
+    //    none of them a witness to anything.
     //  * The forced save is one control statement with `CONTROL_STATEMENT_TIMEOUT` (10 s) on it, so
     //    the server must be within seconds of finishing the group's flush when the stop runs: queued
     //    behind hundreds of megabytes of write the status UPDATE does not answer in 10 s and the save
     //    is lost (`saving positions at shutdown: control statement 'the lazy_wire_fire_status write'
-    //    did not answer within 10s`, observed on MySQL 8.4).
-    //  * The save is the settled one only while the engine stands INSIDE the group, and the client's
-    //    OK packet is no guide to that: a transaction reaches the binlog at COMMIT, so the reader
-    //    sits before its BEGIN until the server publishes and then reads at its own speed. When the
-    //    OK lands, the run may have read none of the group, all of it, or anything between.
+    //    did not answer within 10s`, observed on MySQL 8.4). The server's own word that the group is
+    //    in the binlog is the COMMIT's OK packet, so the ask waits for that rather than for an
+    //    estimate of when the flush would end — and waiting for it is free now, because a frozen
+    //    reader cannot walk past the tap while the test waits. (Sampling the server's position for a
+    //    rate is what main did; on MariaDB 10.11 `SHOW MASTER STATUS` waits behind exactly this
+    //    flush, so the samples return nothing at all and the rate is not a bound there.)
     //
-    // So the stop has two ways to land, and the witness below is what says whether either of them
-    // did:
-    //
-    //  * A server that publishes slowly — a mysqld starved of cpus is one — advances the binlog
-    //    position while the COMMIT is in flight. Sample the position during the commit and ask for
-    //    the shutdown a few seconds of flush before the burst's expected end: the reader keeps pace
-    //    with a publish it can see, so the tail is still unwritten when the shutdown is asked for,
-    //    and the save's own UPDATE queues behind those seconds and not behind the gigabyte.
-    //  * A server that publishes at once — measured on MySQL 8.4: the COMMIT came back inside
-    //    100 ms with the whole group already in the file — leaves nothing to sample. Then ask for
-    //    the shutdown as the COMMIT returns, and count on the read being the slower half.
-    //
-    // Both are guesses, and the row the run leaves behind is what turns a guess into a fact: a run
-    // that read the group to its commit event saves the exact position, past the group, while a run
-    // the shutdown broke inside the group saves `settled`, below it (W2 below reads the difference off
-    // the row rather than off timing, because delivery to the mock is asynchronous and says nothing
-    // about a read in progress). Past the group means this attempt proved nothing about the settled
-    // pair: a miss, retried with a bigger group — the same window, made longer.
-    const TAIL_SECS: f64 = 3.0;
-    let est = (rows * (payload + 420)) as f64;
-    let released = tokio::time::Instant::now();
-    // The same moment on this process's monotonic clock — the clock `Req::arrived` is stamped with.
-    // A transaction reaches the binlog at COMMIT, so before this instant the group, its commit
-    // event and its key do not exist anywhere the engine could read: W1 below measures the mock's
-    // arrival of key 42 against it, at both ends on one clock.
-    let released_at = std::time::Instant::now();
+    // The hold answers the first demand without disturbing the second. The dump stream is the
+    // binlog's own bytes, so bytes the proxy has handed to the engine past `held_from` are bytes of
+    // this group, and `FaultProxy::stall` closes that tap exactly: a chunk the relay had read but
+    // not yet written when the stall was armed is held, not delivered (`held_s2c`,
+    // tests/common/fault.rs), so the mark is a bound in bytes rather than a race against a 16 KB
+    // chunk. Held at half the group, the reader has taken the group's first rows events by hundreds
+    // of megabytes, and the XID that closes the group stands behind bytes that will never arrive: a
+    // run cannot consume a commit event it cannot receive. The stop can then be asked for as soon as
+    // the server has the group written, and the witnesses below still decide, off the row, what the
+    // attempt proved — a run the hold left outside the group is still a miss, and still retried
+    // bigger.
+    // One giant at a time while this group is what the stream has to say, so the mark below counts
+    // this run's bytes and not a sibling's (see [`GIANT_PUBLISH`]). Held until the server has the
+    // group and the stop is in; dropped there, before the slow scan.
+    let giant_turn = GIANT_PUBLISH.get_or_init(Default::default).lock().await;
     // Where the binlog stands before the COMMIT: the witness W2 below compares the row's position to
     // it, so it has to be taken while nothing of the giant transaction is in the file yet — which is
     // exactly this moment, since a transaction reaches the binlog at COMMIT.
     let pos_before = binlog_end(&db).await;
+    // What the proxy has handed to the engine when the group starts to exist. Nothing of this run's
+    // is written between here and the group's first event, and the guard above keeps the suite's
+    // other giant out of that gap as well, so everything the reader takes past this mark is this
+    // group: an ordinary foreign commit in that gap is kilobytes against a mark of hundreds of
+    // megabytes. W2 still reads the row rather than the proxy, because the row is the run's own
+    // proof of where it stood, not the test's expectation of it.
+    let held_from = dump.delivered_s2c();
+    // The release, and this instant on both clocks — the monotonic one being the clock `Req::arrived`
+    // is stamped with. A transaction reaches the binlog at COMMIT, so before this instant the group,
+    // its commit event and its key do not exist anywhere the engine could read: W1 below measures the
+    // mock's arrival of key 42 against it, at both ends on one clock.
+    let released = tokio::time::Instant::now();
+    let released_at = std::time::Instant::now();
     commit_now.store(true, std::sync::atomic::Ordering::SeqCst);
+    // Half the group is the mark, from the better of its two measures: what it was built at, and once
+    // the COMMIT has returned, what the server says it wrote. The XID sits at the group's end, so
+    // half of either leaves the reader deep inside the group and the group's own close far behind.
+    let mut group_bytes = rows * (payload + 420);
+    let mut group_says = "size the group was built at";
+    let mut hold_at = group_bytes / 2;
     let mut landed = None;
-    // Whether the shutdown was asked for while the publish was still running.
-    let mut rode_the_publish = false;
-    let mut publish = String::new();
-    let mut written: u64 = 0;
-    let mut prev: Option<(String, u64)> = None;
-    // (seconds since the release, bytes written) for the last second, for the rate.
-    let mut window: std::collections::VecDeque<(f64, u64)> = std::collections::VecDeque::new();
+    // The bytes past `held_from` the reader had taken when the stream was frozen.
+    let mut held: Option<u64> = None;
+    let mut held_since: Option<tokio::time::Instant> = None;
+    // Seconds from the release to the freeze: with `held`, the pace the server streamed this group at
+    // by the time the reader stood at the mark.
+    let mut held_secs = 0f64;
+    // What the server says it wrote for this group, read once the COMMIT had returned: the number
+    // the failure report is written from, and the better of the two measures the mark is taken from.
+    let mut published: u64 = 0;
+    // The hold is the stop's precondition, so nothing else ends this loop; these two are wedge nets,
+    // not bounds a healthy run reaches. `HOLD_WAIT` caps the wait behind a frozen stream (the estimate
+    // below usually bounds it far sooner) and `hold_by` how long the whole hold takes: a reader that
+    // never comes to its mark is a miss the retry answers, not a hang. `HOLD_WAIT` has one figure
+    // above it that matters — the engine gives up on a source that has gone silent for 3 x
+    // LAZYWF_HEARTBEAT_MS (floored at 15 s; `src/engine.rs`'s stream loop) and reconnects it, and a
+    // reader that reconnects behind the hold reads the group again from its boundary, which is no
+    // witness either. Run B asks for a 20 s cadence above, so that bound is a minute: the wait below
+    // stays inside it with room for the ask and the save.
+    const HOLD_WAIT: Duration = Duration::from_secs(45);
+    let hold_by = tokio::time::Instant::now() + Duration::from_secs(600);
     loop {
-        if let Ok(done) = tokio::time::timeout(Duration::from_millis(100), &mut big).await {
-            landed = Some(done);
-            break;
+        // The hold itself: close the tap once the reader has taken half the group.
+        if held.is_none() {
+            let given = dump.delivered_s2c().saturating_sub(held_from);
+            if given >= hold_at {
+                dump.stall(true);
+                held = Some(given);
+                held_since = Some(tokio::time::Instant::now());
+                // How long the server had been writing when the reader stood at the mark: the pace
+                // the ask's wait is measured against.
+                held_secs = released.elapsed().as_secs_f64();
+            }
         }
-        // Bounded: `SHOW MASTER STATUS` is not supposed to wait behind a flush, and if a server ever
-        // makes it do so the loop simply stops sampling and the ordinary ordering below takes over.
-        let Ok(now) = tokio::time::timeout(Duration::from_millis(300), binlog_end(&db)).await
-        else {
-            continue;
-        };
-        if let Some((pf, pp)) = prev.as_ref() {
-            // A transaction is never split across binlogs, but the server may rotate to a fresh file
-            // before writing this one: count a new file from its top.
-            written += if pf == &now.0 {
-                now.1.saturating_sub(*pp)
-            } else {
-                now.1.saturating_sub(4)
-            };
-        }
-        prev = Some(now);
-        let secs = released.elapsed().as_secs_f64();
-        window.push_back((secs, written));
-        while window.len() > 2 && secs - window[0].0 > 1.0 {
-            window.pop_front();
-        }
-        if written > 8 * 1024 * 1024 {
-            let (t0, w0) = window.front().copied().unwrap();
-            let rate = ((written - w0) as f64 / (secs - t0).max(0.05)).max(1.0);
-            let left_bytes = est - written as f64;
-            if left_bytes <= (rate * TAIL_SECS).max(8.0 * 1024.0 * 1024.0) {
-                if let Some(run) = inst.as_ref() {
-                    run.signal_stop();
-                }
-                rode_the_publish = true;
-                publish = format!(
-                    "asked for the stop {:#.1?} into the publish: {:.0} MB of ~{:.0} MB written \
-                     at {:.0} MB/s (~{:.1} s of flush left)",
-                    released.elapsed(),
-                    written as f64 / 1_048_576.0,
-                    est / 1_048_576.0,
-                    rate / 1_048_576.0,
-                    (left_bytes / rate).max(0.0),
-                );
+        // The ask, from behind a held stream only, and only once the server has the group written.
+        // The COMMIT's OK packet is the server's own word for that, and the save's 10 s control
+        // statement then queues behind nothing at all. Waiting for it is the thing this seed could not
+        // do before the hold: an unfrozen reader would walk clean through the group's close while the
+        // test sat there, which is exactly what the freeze above buys back.
+        //
+        // The wait is bounded by a rate that needs no server query, which matters because the server's
+        // own position is not answerable here: the reader cannot be handed a byte the server has not
+        // written yet, so the bytes it took and the time they took bound the flush from below — what
+        // the reader still needs, at that pace, is at least as long as the server still needs. A
+        // quarter more covers a tail that syncs slower than the body streamed, and `HOLD_WAIT` is the
+        // net for a server that stalls partway through. An ask that rode the net, or that the OK beat
+        // by less than the estimate, is visible in the report line below.
+        if let Some(since) = held_since {
+            let gave = held.unwrap_or(0);
+            let left = group_bytes.saturating_sub(gave) as f64;
+            let pace = (gave as f64 / held_secs.max(0.05)).max(1.0);
+            let tail = Duration::from_secs_f64(left / pace * 1.25).min(HOLD_WAIT);
+            if landed.is_some() || since.elapsed() >= tail {
                 break;
             }
         }
+        if tokio::time::Instant::now() >= hold_by {
+            break;
+        }
+        // The COMMIT, polled rather than waited on: the hold has to be able to land while the
+        // publish is still running, and this wakes the loop the instant the publish is over.
+        if landed.is_none() {
+            if let Ok(done) = tokio::time::timeout(Duration::from_millis(2), &mut big).await {
+                landed = Some(done);
+                let after = binlog_end(&db).await;
+                // The same file gives the group's own size directly. A different file means the
+                // giant pushed the binlog past `max_binlog_size` and the server opened a fresh one
+                // on its way past the commit, and the fresh file's position (a few hundred bytes of
+                // header) says nothing about this group — so there is no server figure, and the
+                // built size stands as the mark's measure.
+                published = if after.0 == pos_before.0 {
+                    after.1.saturating_sub(pos_before.1)
+                } else {
+                    0
+                };
+                if published > 8 * 1024 * 1024 && published / 2 < hold_at {
+                    group_bytes = published;
+                    group_says = "size the server published";
+                    hold_at = published / 2;
+                }
+            }
+        } else {
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+    }
+    // The freeze stands until the run is down either way: what the loop did not freeze, this does,
+    // so no further byte reaches the reader while its shutdown writes the row.
+    if held.is_none() {
+        dump.stall(true);
+    }
+    // Which of the three bounds took the ask: worth recording, because the report line is what a
+    // future "this leg got flaky" reading has to start from.
+    let asked_on = if landed.is_some() {
+        "the COMMIT's OK packet"
+    } else if held_since.is_some_and(|s| s.elapsed() >= HOLD_WAIT) {
+        "the HOLD_WAIT net, the COMMIT still in flight"
+    } else {
+        "the proxy's own pace bound, the COMMIT still in flight"
+    };
+    // What the server says it wrote for this group, or why it could not say. Kept out of the two
+    // arms below so a miss and a hit report the same measure the same way.
+    let server_says = if published == 0 {
+        "the server had rotated to a fresh binlog on its way past the commit, so it gave no figure \
+         for the group"
+            .to_string()
+    } else {
+        format!(
+            "{:.0} MB published by the server",
+            published as f64 / 1_048_576.0
+        )
+    };
+    let publish = match held {
+        Some(g) => format!(
+            "froze the dump {:#.1?} after the release with {:.0} MB handed to the engine past its \
+             mark (half of the {group_says}: ~{:.0} MB), {server_says}; asked for the stop behind \
+             the hold, on {}",
+            released.elapsed(),
+            g as f64 / 1_048_576.0,
+            group_bytes as f64 / 1_048_576.0,
+            asked_on,
+        ),
+        None => format!(
+            "the reader never came to the hold's mark of {:.0} MB (half of the {group_says}: ~{:.0} \
+             MB) inside the budget: it had taken {:.0} MB, {server_says}, the COMMIT {}",
+            hold_at as f64 / 1_048_576.0,
+            group_bytes as f64 / 1_048_576.0,
+            dump.delivered_s2c().saturating_sub(held_from) as f64 / 1_048_576.0,
+            if landed.is_some() {
+                "had returned"
+            } else {
+                "was still in flight"
+            },
+        ),
+    };
+    let publish = format!(
+        "{publish}; the dump proxy: {}",
+        dump_log.tail(2).join(" | ")
+    );
+    // The snapshot taken as the stop is asked for, before the shutdown has the engine.
+    let fired_at_ask = fired(&mock.requests(), "/gto");
+    if let Some(run) = inst.as_ref() {
+        run.signal_stop();
     }
     let landed = match landed {
         Some(r) => r
@@ -6980,26 +7138,15 @@ async fn gtid2_stop_attempt(db: Db, megabytes: u64) -> Result<Gtid2Stop, String>
             .and_then(|r| r.map_err(|e| format!("the giant transaction task: {e}")))
             .and_then(|inner| inner),
     };
+    // The server has the group and the ask is in, so a sibling's publish is no longer a threat to
+    // this attempt's mark — and its own baseline must not sit behind our flush. The scan and the
+    // witnesses below read the run that is already coming down, guard or no guard.
+    drop(giant_turn);
     if let Err(err) = landed {
         wait_for_rollbacks(&db, Duration::from_secs(900)).await;
         return Err(format!(
             "the giant transaction did not land once the test released its commit ({err})"
         ));
-    }
-    // The moment of the stop, and the snapshot that brackets it. Where the sampling did not ask for
-    // the shutdown, this is where it is asked for: the group is published (the COMMIT returned) and
-    // the run stands inside its read only while the read is the slower half.
-    let fired_at_ask = fired(&mock.requests(), "/gto");
-    if !rode_the_publish {
-        if let Some(run) = inst.as_ref() {
-            run.signal_stop();
-        }
-        publish = format!(
-            "asked for the stop {:#.1?} after the COMMIT returned, with the group's ~{:.0} MB \
-             published",
-            released.elapsed(),
-            est / 1_048_576.0
-        );
     }
     // The run comes down first: a shutdown gives the engine seconds to finish a read it had already
     // reached and to deliver what it held, so the witnesses that need every delivery it meant to
@@ -7036,8 +7183,11 @@ async fn gtid2_stop_attempt(db: Db, megabytes: u64) -> Result<Gtid2Stop, String>
     //    this branch.
     //
     // Both bounds come off the row rather than off timing, because delivery to the mock is asynchronous
-    // and says nothing about a read in progress. Either bound missed means this attempt proved nothing
-    // about the settled pair: a miss, retried with a bigger group — the same window, made longer.
+    // and says nothing about a read in progress. The hold above is what makes the upper bound the
+    // expected outcome rather than a hoped-for one — a run cannot consume the group's close from a
+    // stream that stopped delivering hundreds of megabytes before it — but it is still the row that
+    // says where the run actually stood. Either bound missed means this attempt proved nothing about
+    // the settled pair: a miss, retried with a bigger group, which doubles the hold's mark with it.
     //
     // The first version compared the row to the group's START alone ("past it means it consumed the
     // group"), which is wrong in the direction that matters: `settled` is the close of the transaction
@@ -7051,8 +7201,8 @@ async fn gtid2_stop_attempt(db: Db, megabytes: u64) -> Result<Gtid2Stop, String>
     // the top of the next file — a position far past the group's real close — and the gate let an
     // attempt through whose run had read the group clean through (2026-12-06, main red on MariaDB
     // 11.4.14). The group's span is read off `SHOW BINLOG EVENTS` for this run's own `bulk_load`, and
-    // only after the run is down: the scan is the slow half, and the stop has to be asked for while the
-    // read still trails the publish.
+    // only after the run is down: the scan is the slow half, and it must not sit between the hold and
+    // the stop, where its seconds would be spent inside the 10 s the save's control statement has.
     let group = giant_group(&db, &pos_before, &db.schema).await;
     let files = binlog_files(&db).await;
     if bin_pos_lt(&files, &(row_file.clone(), row_pos), &pos_before) {
@@ -7126,18 +7276,23 @@ async fn gtid2_stop_attempt(db: Db, megabytes: u64) -> Result<Gtid2Stop, String>
 /// Runs [`gtid2_stop_attempt`] until an attempt really lands the shutdown inside the giant
 /// transaction.
 ///
-/// Where the stop is asked for is a guess (see the note where it happens), and the witnesses — key 42
-/// absent from the mock, a set on the row — are what turns the guess into a fact. A miss costs a
-/// fresh attempt instead of a wrong pass: a run that never stood inside the group says nothing about
-/// the settled pair, and accepting one is how a test starts passing without testing. Each miss
-/// doubles the group, because the window the stop has to land in is the engine's read of the
-/// published group and a bigger group is that window made longer.
+/// The dump is held at the test's own proxy, so the reader is frozen inside the group rather than
+/// merely hoped to be there, and the witnesses — key 42 absent from the mock, a set on the row, the
+/// row inside the group's own span — are what turns that into a fact. A miss still costs a fresh
+/// attempt instead of a wrong pass: a run that never stood inside the group says nothing about the
+/// settled pair, and accepting one is how a test starts passing without testing. Behind the hold a
+/// miss has three shapes left: the reader never came to its mark inside the budget (the run was not
+/// reading at all), the server never gave the word that it had the group (the ask's own net,
+/// `HOLD_WAIT`), or something published between the baseline and this group's first event that was
+/// big enough to swallow the mark — which [`GIANT_PUBLISH`] rules out for the suite's own
+/// giants, leaving a foreign session on the server as the only way to reach it. Either way each miss
+/// doubles the group, which doubles the hold's mark with it.
 async fn gtid2_stop_runs(root: &str, name: &str) -> Gtid2Stop {
     let mut last = String::from("the attempt never ran");
     let mut megabytes = 512u64;
     for attempt in 1..=3u32 {
         let db = Db::fresh(root, name).await;
-        match gtid2_stop_attempt(db, megabytes).await {
+        match gtid2_stop_attempt(root, db, megabytes).await {
             Ok(mut s) => {
                 // What the server's binlog said when the stop rode the publish: the number a future
                 // "this leg got flaky" report has to be read against.
