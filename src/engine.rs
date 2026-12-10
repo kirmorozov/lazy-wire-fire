@@ -2173,9 +2173,16 @@ pub async fn run(
     // The SQL that the configuration defines runs on the query account when one is set;
     // otherwise on the main pool (the same pool, so nothing changes).
     let query_account = cfg.query_account;
+    // The options the query account's sessions are built from — also what the statement liveness
+    // probe connects with (`Env::with_query_probe_opts`), so the probe asks the role that runs the
+    // statements and nobody else.
+    let query_opts = if query_account {
+        binlog::replica_opts(&cfg.query_dsn)?
+    } else {
+        opts.clone()
+    };
     let query = if query_account {
-        let query_opts = binlog::replica_opts(&cfg.query_dsn)?;
-        let query = Pool::new(OptsBuilder::from_opts(query_opts).pool_opts(pool_opts()));
+        let query = Pool::new(OptsBuilder::from_opts(query_opts.clone()).pool_opts(pool_opts()));
         // The startup probe is awaited on the loop task too: bounded, so a held query role
         // fails the start (the supervisor retries) instead of parking the process.
         let probe = async {
@@ -2202,13 +2209,16 @@ pub async fn run(
     } else {
         pool.clone()
     };
-    let env = Arc::new(Env::new(
-        pool.clone(),
-        query.clone(),
-        info.flavor,
-        cfg.visibility_delay,
-        cfg.send_concurrency,
-    ));
+    let env = Arc::new(
+        Env::new(
+            pool.clone(),
+            query.clone(),
+            info.flavor,
+            cfg.visibility_delay,
+            cfg.send_concurrency,
+        )
+        .with_query_probe_opts(query_opts),
+    );
     // The source-silence gauge is one handle with three readers: the engine stamps it where a
     // source round trip answered, `/metrics` and `/status` read its age. Attaching it here, right
     // after the `Env` that owns it, is what makes both surfaces report the same number — and
@@ -7455,6 +7465,10 @@ mod control_stall_tests;
 #[cfg(test)]
 #[path = "tests/query_stall_tests.rs"]
 mod query_stall_tests;
+
+#[cfg(test)]
+#[path = "tests/query_io_tests.rs"]
+mod query_io_tests;
 
 #[cfg(test)]
 #[path = "tests/engine_fire_gate_tests.rs"]

@@ -26,9 +26,12 @@ const BOUND: Duration = Duration::from_millis(50);
 /// share, generous on a host that runs other people's databases next to us.
 const SLACK: Duration = Duration::from_secs(2);
 
-/// Serializes the tests that read the episode flag: nothing else in this build stalls a checkout,
-/// but a sibling that did could clear the flag between another's assertions.
-static EPISODE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+/// Serializes the tests that read the episode flags. The flags are process-wide
+/// (`QUERY_STALL_WARNED`, `QUERY_IO_WARNED`), so nothing else in this build stalls a checkout or a
+/// statement, but a sibling test that did could clear a flag between another's assertions — and the
+/// statement-liveness tests ([`crate::engine::query_io_tests`]) take this same lock for the same
+/// reason.
+pub(crate) static EPISODE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 /// A peer that accepts the connection and then answers nothing: the fault this file exists for.
 /// The listener is bound and never drained, so the kernel completes the handshake and the client

@@ -162,6 +162,15 @@ struct Mode {
     cut_after_bytes: Option<u64>,
     /// Per direction, per relayed chunk.
     latency_ms: u64,
+    /// `hold_s2c`'s watermark: every connection this proxy accepted with a sequence number up to
+    /// this one delivers **nothing server→client**, while the client's own bytes still go upstream
+    /// and connections accepted after it are served normally (`u64::MAX` freezes those too). 0 is
+    /// off. A watermark rather than a flag because the fault is per *session*: a server that has our
+    /// statement in flight and has gone quiet about *it*, while a fresh session of the same account
+    /// is still answered — the one thing `stall` cannot imitate (it freezes both directions on every
+    /// connection, so nothing is ever answered and a liveness probe would be ruled silent for the
+    /// wrong reason).
+    hold_s2c_from: u64,
     /// `Kind::Flap`: connections still to reset before the proxy goes live by itself.
     flap_left: u64,
 }
@@ -231,6 +240,7 @@ impl FaultProxy {
                 cut_after_bytes: None,
                 latency_ms: 0,
                 flap_left: 0,
+                hold_s2c_from: 0,
             }),
             gen: AtomicU64::new(0),
             cut_arm: AtomicU64::new(0),
@@ -272,7 +282,9 @@ impl FaultProxy {
                         continue;
                     }
                 };
-                c.conns.fetch_add(1, Ordering::Relaxed);
+                // Accept order, 1-based: `hold_s2c` freezes the sessions on one side of its
+                // watermark by this number, so the relay task carries it.
+                let my_seq = c.conns.fetch_add(1, Ordering::Relaxed) + 1;
                 c.accepts.lock().unwrap().push(Instant::now());
                 // The kind is *copied* out: a guard alive across the match would make the `Flap`
                 // arm's own `lock()` self-deadlock the non-reentrant mutex (the trap the mock's
@@ -362,14 +374,14 @@ impl FaultProxy {
                                 tokio::time::sleep(Duration::from_millis(100)).await;
                             }
                             let gen = c.gen.load(Ordering::Relaxed);
-                            relay(cli, c, gen).await;
+                            relay(cli, c, gen, my_seq).await;
                         });
                     }
                     Kind::Live => {
                         let c = c.clone();
                         tokio::spawn(async move {
                             let gen = c.gen.load(Ordering::Relaxed);
-                            relay(cli, c, gen).await;
+                            relay(cli, c, gen, my_seq).await;
                         });
                     }
                 }
@@ -488,6 +500,37 @@ impl FaultProxy {
         });
     }
 
+    /// Stop answering, on the connections accepted **so far**: each of them keeps carrying the
+    /// client's bytes upstream — so a statement already written to it really is received and really
+    /// is worked on — but nothing the server sends reaches the client again. Connections accepted
+    /// after this command are served normally, handshakes and results included.
+    ///
+    /// That asymmetry is the whole fault and no existing mode has it: a server with our statement in
+    /// flight that has gone quiet about *it*, while the same endpoint answers a fresh session of the
+    /// same account. `stall` cannot say that (nothing is answered anywhere, in either direction) and
+    /// a reset is a different fault again (an error, not silence). Q2 is the seed that needs it: the
+    /// engine has to tell "our query is slow" from "this endpoint is deaf" by asking on a session of
+    /// its own, and the answer it gets is what keeps the flush waiting instead of failing it.
+    pub fn hold_s2c(&self) {
+        let up_to = self.core.conns.load(Ordering::Relaxed);
+        self.set(&format!("hold_s2c(..={up_to})"), |m| {
+            m.hold_s2c_from = up_to;
+            m.kind = Kind::Live;
+        });
+    }
+
+    /// The same freeze, and every connection accepted from now on gets it too: the endpoint goes on
+    /// accepting and goes on reading and answers nothing at all, on any session, new or old. The
+    /// second step of a seed that decided the peer really is deaf — and, unlike `stall(true)`, one
+    /// the peer still TCP-accepts, so what the client observes is a session that opens and never
+    /// speaks rather than a port that stops answering.
+    pub fn hold_all_s2c(&self) {
+        self.set("hold_s2c(all)", |m| {
+            m.hold_s2c_from = u64::MAX;
+            m.kind = Kind::Live;
+        });
+    }
+
     /// Stop serving: every new connect is answered with an RST ("port dead"), and the
     /// connections already relayed are reset with it. The second half matters: a port that is
     /// dead does not keep answering on a connection it opened a minute ago, and a `refuse` that
@@ -576,6 +619,7 @@ impl FaultProxy {
             m.cut_after_bytes = None;
             m.latency_ms = 0;
             m.flap_left = 0;
+            m.hold_s2c_from = 0;
         });
     }
 
@@ -587,6 +631,7 @@ impl FaultProxy {
             mode: match m.kind {
                 Kind::Live if flipping => "flap_refuse(alive)",
                 Kind::Live if m.cut_after_bytes.is_some() => "cut_after_bytes",
+                Kind::Live if m.hold_s2c_from > 0 => "hold_s2c",
                 Kind::Live if m.latency_ms > 0 => "latency",
                 Kind::Live => "live",
                 Kind::CutAll => "cut_all",
@@ -681,7 +726,7 @@ async fn probe_request(cli: &TcpStream) -> bool {
     matches!(cli.try_read(&mut buf), Ok(n) if n > 0)
 }
 
-async fn relay(cli: TcpStream, core: Arc<Core>, my_gen: u64) {
+async fn relay(cli: TcpStream, core: Arc<Core>, my_gen: u64, my_seq: u64) {
     let (mut cli, mut up) = match tokio::time::timeout(
         Duration::from_secs(5),
         TcpStream::connect(&core.upstream),
@@ -783,13 +828,27 @@ async fn relay(cli: TcpStream, core: Arc<Core>, my_gen: u64) {
             tokio::time::sleep(Duration::from_millis(100)).await;
             continue;
         }
-        if !held_s2c.is_empty() || !held_c2s.is_empty() {
+        // `hold_s2c`: this session is on the frozen side of the watermark, so the peer's bytes stop
+        // here while the client's keep flowing (a statement already written upstream is still
+        // received, and worked on). Read once per iteration, like the rest of the mode. What is held
+        // back shares `held_s2c` with the stall's bytes rather than having a buffer of its own: the
+        // two holds have different release conditions but one wire, and two buffers would deliver
+        // out of order whenever a seed arms both.
+        let held_for_me = my_seq <= mode.hold_s2c_from;
+        if !held_s2c.is_empty() && !held_for_me {
             if cli.write_all(&held_s2c).await.is_err() {
                 return;
             }
             core.delivered_s2c
                 .fetch_add(held_s2c.len() as u64, Ordering::Relaxed);
             held_s2c.clear();
+            pending = true;
+        }
+        if !held_c2s.is_empty() {
+            // The client's side is never frozen by `hold_s2c`: the fault it imitates is a server
+            // that stopped *answering*, not one that stopped reading, and a seed that wants both
+            // has `stall`. Gating this on the hold as well would park the statement's own request
+            // upstream of the server, and the seed would be proving nothing about a running one.
             if up.write_all(&held_c2s).await.is_err() {
                 return;
             }
@@ -852,9 +911,14 @@ async fn relay(cli: TcpStream, core: Arc<Core>, my_gen: u64) {
                             return;
                         }
                     }
-                    // The same re-check as the other direction: the stall is a fact about what the
-                    // engine may *see*, so nothing that arrived after it was armed is delivered.
-                    if core.mode.lock().unwrap().kind == Kind::Stall {
+                    // The same re-check as the other direction, and for the same reason: a hold is a
+                    // fact about what the engine may *see*, so nothing that arrived after it was
+                    // armed is delivered. One lock for the two questions, they are the same guard.
+                    let (kind, hold_now) = {
+                        let m = core.mode.lock().unwrap();
+                        (m.kind, my_seq <= m.hold_s2c_from)
+                    };
+                    if kind == Kind::Stall || hold_now {
                         held_s2c.extend_from_slice(&buf_s2c[..n]);
                         continue;
                     }

@@ -6333,6 +6333,401 @@ async fn q1_query_role_stall_ends_a_parked_flush() {
     sp.stop();
 }
 
+// ---------------------------------------------------------------- Q2 query role, a running statement
+
+/// Q2 (the liveness rule, on the statement itself): the query role answers every **new** session
+/// and stops answering the one thing it already has in flight — the flush's `keys_sql` is written,
+/// received, worked on, and never answered. No error, no result, nothing. `mysql_async` puts no
+/// read timeout on an `exec`, so without asking the peer the flush's task simply waits: the target
+/// is never asked (no send timed out), no key was refused (no strike, no `lazywf::undelivered`
+/// WARN), the rule's row cannot move, and `/livez` stays 200 because the loop beats between the
+/// bounded waits. Q1 bounded the wait *for* a connection; this is the wait for the answer to a
+/// request already handed over, which nothing bounded at all.
+///
+/// [`crate::action::query_io`] is the fix — after [`crate::action::QUERY_LIVENESS_PERIOD`] with no
+/// answer it opens a fresh session of the same account and asks something trivial — and the seed is
+/// its two arms, with the fault injected per session by `FaultProxy::hold_s2c` (a stall cannot
+/// imitate this: it freezes both directions on every connection, so the peer never answers anything
+/// and the probe would be ruled silent for the wrong reason):
+///
+/// * **A — a peer that answers is not an outage.** The statement's session stops answering and the
+///   role keeps answering fresh ones. The flush must go on waiting (a `keys_sql` over a million
+///   rows is an ordinary Tuesday) and the fault must never be named in the log. The proxy's own
+///   counters are the witnesses, as they are everywhere in this file: the frozen sessions cannot
+///   deliver a byte, so every server→client byte the engine was allowed to see during the window
+///   came from a session accepted *after* the hold was armed — a probe's — and their count is the
+///   probe cadence, which is more than any pool checkout of the single parked flush would dial.
+///   (One rule, one lane: from the parked insert to the verdict there is exactly one flush alive on
+///   that role, so nothing else is dialling either.)
+///
+/// * **B — a peer that answers nothing anywhere.** The same freeze over the sessions accepted from
+///   now on, so a probe's session opens and never speaks: the flush ends as a retry within its
+///   period plus its bound, one WARN for the episode; the keys stay buffered, the row does not move,
+///   no key takes a strike, `/livez` keeps answering; and after the heal the same rule drains
+///   everything — which is the proof that abandoning a statement leaked no pool slot, since a
+///   leaked one would starve the retries and nothing would ever drain.
+///
+/// The parked statement's duration is not a literal in the SQL: the `SLEEP` is fed by a row the seed
+/// flips, so the held statement really does keep the server busy while the *retry* after the heal
+/// comes back at once. A fixed sleep there would have the drain measure the server's patience
+/// instead of the pool's.
+#[tokio::test]
+async fn q2_query_role_stall_of_a_running_statement_ends_the_flush() {
+    let root = need_db!();
+    let db = Db::fresh(&root, "chaos_q2").await;
+    chaos_shop(&db).await;
+    db.exec("CREATE TABLE lazywf_hold (armed INT NOT NULL)")
+        .await;
+    db.exec("INSERT INTO lazywf_hold VALUES (1)").await;
+    let log = FaultLog::new();
+    let mock = Mock::start().await;
+    mock.set_fault_log(log.clone());
+    mock.tag("q2-hook");
+    let host = server_addr(&root);
+    let mainp = FaultProxy::start(&host, "main", Some(log.clone())).await;
+    let binp = FaultProxy::start(&host, "binlog", Some(log.clone())).await;
+    let qp = FaultProxy::start(&host, "query", Some(log.clone())).await;
+    db.target("hook", "http", &mock.url(), None, "{}").await;
+    db.exec_params(
+        "INSERT INTO lazy_wire_fire_rule (name, target, template, debounce_ms) VALUES (?, ?, 'POST /hook HTTP/1.1\n\n{{join keys \",\"}}', 100)",
+        ("o", "hook"),
+    )
+    .await;
+    // A `keys_sql` trigger, so the keys a flush fires are what a statement on the query account
+    // says they are: without this the seed would never touch `LAZYWF_QUERY_DSN` and would prove
+    // nothing about it. The sleep is a `CASE` over a row rather than a literal, which is what lets
+    // one key hold the server for a minute while the rest of the load runs at full speed — and
+    // lets the seed turn the sleep off before the heal.
+    db.trigger(
+        "o",
+        "items",
+        None,
+        Some(
+            "SELECT order_id AS _key, \
+             SLEEP(IF(order_id = 5001 AND (SELECT armed FROM lazywf_hold LIMIT 1) = 1, 60, 0)) \
+             AS liveness_hold FROM items WHERE id = :new.id",
+        ),
+    )
+    .await;
+    let (dsn_main, dsn_bin, dsn_q) = (
+        via(&root, mainp.addr(), &db.schema),
+        via(&root, binp.addr(), &db.schema),
+        via(&root, qp.addr(), &db.schema),
+    );
+    // The child at debug for one reason: the probe's own line is the only place the engine says it
+    // asked the peer, and this seed's first arm is a claim about that asking. Everything else the
+    // seed asserts it reads from `/livez`, `/status`, the rule's row, the mock or the proxy.
+    let mut vars = proxy_env(&dsn_main, &dsn_bin, &dsn_q).to_vec();
+    vars.push(("RUST_LOG", "lazy_wire_fire=debug"));
+    let mut lazy = Lazy::start(
+        "q2_query_role_stall_of_a_running_statement_ends_the_flush",
+        &db,
+        &vars,
+        Some(log.clone()),
+    );
+    ready_or_skip!(lazy, 60);
+    let sp = Sampler::start(&db, log.clone());
+    sp.add_proxy(&mainp);
+    sp.add_proxy(&binp);
+    sp.add_proxy(&qp);
+    sp.add_log(&lazy.log_path);
+
+    /// One row per key, as Q1 loads them: `id = order_id`, so the `keys_sql`'s answer is the key.
+    async fn bulk_items(db: &Db, from: u32, to: u32) {
+        let rows: Vec<String> = (from..=to)
+            .map(|i| format!("({i}, {i}, 'thing', 1)"))
+            .collect();
+        db.exec(&format!("INSERT INTO items VALUES {}", rows.join(",")))
+            .await;
+    }
+
+    /// The keys the hold owes: the parked one and the bulk written behind it.
+    fn owed() -> BTreeSet<String> {
+        let mut want: BTreeSet<String> = (51..=100).map(|i| i.to_string()).collect();
+        want.insert("5001".to_string());
+        want
+    }
+
+    // Phase 1 with the role live: the proxy is known-good, the keys have a real baseline, and the
+    // hold can be the only thing that stops phase 2.
+    bulk_items(&db, 1, 50).await;
+    let cp1 = binlog_end(&db).await;
+    db.tick().await;
+    sp.add_phase("o", "phase 1", cp1.clone(), keyset(1, 50), &mock);
+    drain(&sp, &lazy, &db, "o", cp1.clone(), 60).await;
+
+    // The statement to hold, inserted on its own so the parked flush's `keys_sql` is one statement
+    // of the seed's choosing.
+    let bytes_before = qp.bytes();
+    bulk_items(&db, 5001, 5001).await;
+    wait_for(
+        Duration::from_secs(30),
+        "the held statement to reach the query proxy",
+        || async {
+            // The proxy's own counter, taken as the client's bytes come off its socket: 60 of them
+            // is the prepared statement and its execution, which is the request whose answer is
+            // about to stop coming. Gating here rather than arming blind is what makes "the fault
+            // landed on a statement that is already running" a fact and not a hope.
+            (qp.bytes() >= bytes_before + 60).then_some(())
+        },
+    )
+    .await;
+    let conns_at_arm = qp.conns();
+    let answered_at_arm = qp.delivered_s2c();
+    qp.hold_s2c();
+    log.add("query role: the session carrying the statement answers nothing, new sessions do");
+    let (pinned_f, pinned_p, _, _) = db.status("o").await.expect("row at the moment of arming");
+
+    // The writes behind the parked flush, during the hold: their keys are buffered and owed, and
+    // no flush that cannot read its keys may spend their position.
+    bulk_items(&db, 51, 100).await;
+    let cp2 = binlog_end(&db).await;
+    db.tick().await;
+    sp.add_phase(
+        "o",
+        "phase 2 (written during the hold)",
+        cp2.clone(),
+        owed(),
+        &mock,
+    );
+
+    /// How many times the engine asked the peer about the parked statement, and how many of those
+    /// askings it ruled silent — read from the child's own log, the only place the asking appears.
+    fn probe_lines(lazy: &Lazy) -> Vec<String> {
+        lazy.log_lines_matching("query liveness probe for a trigger's `keys_sql`")
+    }
+    fn answered_probes(lazy: &Lazy) -> usize {
+        probe_lines(lazy)
+            .iter()
+            .filter(|l| l.contains("the statement keeps running"))
+            .count()
+    }
+    fn deaf_probes(lazy: &Lazy) -> usize {
+        probe_lines(lazy)
+            .iter()
+            .filter(|l| l.contains("gave no answer to a fresh session"))
+            .count()
+    }
+
+    // ---- A. a peer that answers on a fresh session is not an outage: keep waiting, say nothing.
+    // Two periods of it, so the probe has been opened more than once by the time the arm is judged.
+    let held = Instant::now();
+    let mut probes = 0usize;
+    while held.elapsed() < Duration::from_secs(26) {
+        assert!(
+            lazy_wire_fire::health::probe(lazy.health, "/livez").await,
+            "/livez stopped answering {} s into the hold: something on the loop's own task waits \
+             for the held statement inline",
+            held.elapsed().as_secs()
+        );
+        probes += 1;
+        sleep_ms(2_000).await;
+    }
+    assert!(probes >= 10, "the hold managed only {probes} /livez probes");
+
+    // The engine asked, and the peer answered. The child's own probe lines are the witness that the
+    // asking happened — a probe is invisible in `/status` and at the default log level, and "the
+    // flush is still waiting" is otherwise indistinguishable from "the flush is parked with no way
+    // out", which is the bug. The proxy's counter is the second half: the frozen sessions cannot
+    // hand the client a byte, so every answer byte the engine was allowed to see in the window came
+    // in on a connection accepted *after* the hold was armed. (A pool checkout dials those too, so
+    // the accept count alone would not tell a probe from a session — which is why the lines, not the
+    // accepts, carry the claim.)
+    // Watched for, not timed against the loop above: the second asking falls due a period after
+    // the first, and the first one's own connect is inside the engine's clock, not the seed's, so
+    // a busy host can push it past a fixed window. `wait_for` scales with the host the way every
+    // other wait in this harness does, and the failure it reports is the real one — the asking
+    // never happened.
+    let arm_window = held.elapsed();
+    wait_for(
+        Duration::from_secs(60),
+        "two answered liveness probes of the parked statement",
+        || async { (answered_probes(&lazy) >= 2).then_some(()) },
+    )
+    .await;
+    let answered = answered_probes(&lazy);
+    let deaf = deaf_probes(&lazy);
+    assert_eq!(
+        deaf, 0,
+        "the peer was ruled silent {deaf} time(s) while the query role was answering every fresh \
+         session: a role that answers is a role with work in progress, and ending that flush is the \
+         false positive the rule must never produce"
+    );
+    let answered_now = qp.delivered_s2c();
+    assert!(
+        answered_now > answered_at_arm,
+        "the query proxy delivered no answer bytes at all over {} s of the hold ({} at arming, {} \
+         connections accepted since): the probes above were never answered on a session the hold \
+         lets through, so the flush waiting here proves nothing",
+        held.elapsed().as_secs(),
+        answered_at_arm,
+        qp.conns() - conns_at_arm,
+    );
+
+    // And the fault was not named: a peer that answers is a server with work in progress, not an
+    // outage. This is the assertion that separates the rule from a plain read timeout.
+    let silent = lazy.log_lines_matching("went silent");
+    assert!(
+        silent.is_empty(),
+        "a held statement on a role that answered every probe was written up as stalled: {silent:?}",
+    );
+
+    // Nothing at the mock that should not be there. If the statement had escaped the hold it would
+    // have been answered, the flush would have completed, and this is the line that says so.
+    let got = mock.keys_received();
+    let early: Vec<String> = owed().into_iter().filter(|k| got.contains(k)).collect();
+    assert!(
+        early.is_empty(),
+        "{early:?} reached the mock while the statement that names them was being held back: a \
+         flush must not send documents it was never allowed to read (or the hold never reached the \
+         session that carried the statement)"
+    );
+
+    // Never advance a position on a flush that has not read its keys: the row read twice a status
+    // period apart, unmoved, below the checkpoint of the writes made during the hold, and never
+    // backwards (P6).
+    let (f1, p1, _, _) = db.status("o").await.expect("row during the hold");
+    sleep_ms(600).await;
+    let (f2, p2, _, _) = db
+        .status("o")
+        .await
+        .expect("row during the hold, second read");
+    assert_eq!(
+        (f2.clone(), p2),
+        (f1.clone(), p1),
+        "the rule row advanced while the flush that owed its keys was parked on a statement that \
+         was not being answered: {f1}:{p1} and then {f2}:{p2}"
+    );
+    assert!(
+        (f2.clone(), p2) < cp2.clone(),
+        "the rule row reached {f2}:{p2}, at or past the checkpoint of the writes made during the \
+         hold ({}:{}), while the flush that owed them had not read a key",
+        cp2.0,
+        cp2.1
+    );
+    assert!(
+        (f2.clone(), p2) >= (pinned_f.clone(), pinned_p),
+        "P6: the rule row went backwards over the hold: it is {f2}:{p2} and was \
+         {pinned_f}:{pinned_p} when the hold was armed"
+    );
+    // The outage costs latency only: no key took a strike for a peer that would not answer it.
+    assert_no_undelivered(&lazy);
+    // And it is visible: `/status` still answers, with the age of the last answered source round
+    // trip computed as it is asked.
+    let s = lazy.status().await;
+    let silence = s["source_silence_seconds"].as_f64().unwrap_or_else(|| {
+        panic!("/status carries no source_silence_seconds during the hold: {s}")
+    });
+    assert!(
+        silence.is_finite() && silence >= 0.0,
+        "/status reports source_silence_seconds = {silence}, which is not an age"
+    );
+
+    // ---- B. now nothing anywhere is answered: the same freeze over the sessions accepted from
+    // here on, so the probe's own session opens and never speaks.
+    qp.hold_all_s2c();
+    log.add("query role held everywhere: no session, new or old, is answered");
+    let verdict = wait_for(
+        Duration::from_secs(40),
+        "the silent verdict on the held statement",
+        || async {
+            let lines = lazy.log_lines_matching("went silent");
+            (!lines.is_empty()).then_some(lines)
+        },
+    )
+    .await;
+    assert!(
+        verdict
+            .iter()
+            .any(|l| l.contains("keys_sql") && l.contains("went silent")),
+        "the verdict does not name the statement that went silent: {verdict:?}"
+    );
+    let said = lazy.log_lines_matching("went silent");
+    let deaf = deaf_probes(&lazy);
+    assert!(
+        deaf >= 1,
+        "the flush ended as stalled without a single probe reporting a silent peer: the verdict \
+         must come from an asking that got nothing, not from anything else"
+    );
+    assert!(
+        said.len() <= 3,
+        "the silent statement was logged {} times over one episode: the fault is one line per \
+         outage, not one per flush of every rule that needs the role",
+        said.len()
+    );
+    // The flush came back by itself: the retry's own line carries the record of the statement that
+    // was abandoned. A task parked on the answer it never gets logs nothing at all — that is the
+    // shape of the bug this seed exists for.
+    let retry_tail: Vec<String> = lazy
+        .log_lines_matching("flush failed")
+        .into_iter()
+        .rev()
+        .take(8)
+        .collect();
+    assert!(
+        retry_tail
+            .iter()
+            .any(|l| l.contains("answered nothing") && l.contains("keys_sql")),
+        "no flush reported the silent statement as the reason it failed: {retry_tail:?}"
+    );
+    // Still nothing sent, still no position spent, still no strike, still alive.
+    let got = mock.keys_received();
+    let early: Vec<String> = owed().into_iter().filter(|k| got.contains(k)).collect();
+    assert!(
+        early.is_empty(),
+        "{early:?} reached the mock after the statement that names them was ruled silent: the \
+         flush must end as a retry, not send keys it was never allowed to read"
+    );
+    let (f3, p3, _, _) = db.status("o").await.expect("row after the verdict");
+    assert!(
+        (f3.clone(), p3) < cp2.clone(),
+        "the rule row reached {f3}:{p3} after the verdict, at or past the checkpoint of the writes \
+         made during the hold ({}:{})",
+        cp2.0,
+        cp2.1
+    );
+    assert!(
+        (f3.clone(), p3) >= (f2.clone(), p2),
+        "P6: the row went backwards on the verdict: {f2}:{p2} then {f3}:{p3}"
+    );
+    assert!(
+        lazy_wire_fire::health::probe(lazy.health, "/livez").await,
+        "/livez did not answer after the verdict: the abandoned statement is being waited on inline"
+    );
+    assert_no_undelivered(&lazy);
+
+    // Heal. The sleep is turned off first, so what the drain measures is the pool handing out a
+    // connection after an abandoned statement rather than the server's patience: the retry's own
+    // statement reads the row and returns at once.
+    db.exec("UPDATE lazywf_hold SET armed = 0").await;
+    log.add("query role healed");
+    qp.heal();
+    drain(&sp, &lazy, &db, "o", cp2.clone(), 120).await;
+    assert_all_keys(&mock, 1, 100, "Q2");
+    assert!(
+        mock.keys_received().contains("5001"),
+        "the key whose statement was abandoned never arrived after the heal: the retry could not \
+         get a connection, which is what an abandoned statement that leaked its pool slot looks like"
+    );
+    let (delivered, repeated) = delivery_report(&mock);
+    eprintln!(
+        "Q2: 51 write-once keys behind a statement the query role never answered: the engine asked \
+         the peer on a fresh session {answered} times and was answered every time (no stall said in \
+         {} s of waiting, {} answer byte(s) still flowed from the role while its held sessions \
+         gave none), then the role went deaf everywhere and the flush ended as a retry in its period plus its bound ({} \
+         probe(s) met silence, {} line(s) for the episode, the row sat at {f3}:{p3} through it), \
+         /livez answered {probes} probes, /status carried a source silence of {silence:.1} s, and \
+         after the heal everything drained (deliveries={delivered}, repeated={repeated})",
+        arm_window.as_secs(),
+        answered_now - answered_at_arm,
+        deaf,
+        said.len(),
+    );
+    assert_no_undelivered(&lazy);
+    lazy.kill();
+    sp.stop();
+}
+
 // --------------------------------------------------------------------------- B1 backpressure
 
 /// B1 (BP-1): the engine pauses its own reader on the pending-key budget, and while it is
