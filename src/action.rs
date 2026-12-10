@@ -10,10 +10,10 @@ use std::time::{Duration, Instant};
 use anyhow::{anyhow, bail, Context, Result};
 use futures_util::stream::{self, StreamExt, TryStreamExt};
 use mysql_async::prelude::*;
-use mysql_async::{Conn, Params, Pool, Row, Value as My};
+use mysql_async::{Conn, Opts, Params, Pool, Row, Value as My};
 use serde_json::{json, Map, Value};
 use tokio::sync::Mutex as TokioMutex;
-use tracing::warn;
+use tracing::{debug, warn};
 
 use crate::docs::{self, Doc, Merger, Plan};
 use crate::engine::CONTROL_STATEMENT_TIMEOUT;
@@ -31,6 +31,17 @@ use lazyview::source::{Flavor, Position};
 const FENCE_ID: &str = "lazywf";
 /// Probes remembered at once; past this the memo starts over (pool reconnects make new ids).
 const PROBE_MEMO_MAX: usize = 64;
+/// How long a statement of the query account may be open before the peer is asked, on a **fresh
+/// session of its own**, whether it is still answering at all (lazyview #546's rule, adapted to
+/// lazywf: the statements the configuration defines have no answer of their own to wait for, and
+/// mysql_async puts no read timeout on an `exec`). A statement that answers within the period costs
+/// no asking: the probe task does not exist until the period has passed.
+pub(crate) const QUERY_LIVENESS_PERIOD: Duration = Duration::from_secs(10);
+/// How long that asking may take — one connect plus one trivial statement under a single wall clock.
+/// An answer within it (an error is an answer: the endpoint is there and speaking MySQL) leaves the
+/// statement running; silence through the whole of it rules the peer deaf and ends the flush as a
+/// retry, which is [`query_conn`]'s outcome for a checkout that never got a connection.
+pub(crate) const QUERY_PROBE_BOUND: Duration = Duration::from_secs(10);
 
 pub struct Env {
     /// lazywf's own reads and writes (fence, status, config, the instance lock): the main account.
@@ -47,6 +58,22 @@ pub struct Env {
     /// one fault, one bound. A test shortens it ([`Env::with_statement_timeout`]) to watch a stall
     /// in milliseconds, the way `ctl`'s `timeout` parameter lets its tests do the same.
     statement_timeout: Duration,
+    /// The options the liveness probe of a running statement connects with ([`query_io`], the
+    /// `LAZYWF_QUERY_*` account's own [`Opts`], which is what [`crate::engine::run`] builds the
+    /// query pool from). `Pool` keeps its options private and `get_conn` is the very wait this rule
+    /// exists for, so the probe cannot borrow either from the pool: `run` hands them over once.
+    /// `None` (an `Env` built without them, as a unit test's does) asks nobody anything and leaves
+    /// [`query_io`] to await the statement alone.
+    query_probe: Option<Opts>,
+    /// How long a statement is open before the peer is asked about it, and how long the asking may
+    /// take ([`query_io`]). [`Env::new`] gives every engine the two constants; a test shortens them
+    /// ([`Env::with_query_liveness`]) to watch a verdict in milliseconds, the way
+    /// [`Env::with_statement_timeout`] does for the checkout. The window is the environment's
+    /// rather than a parameter of [`query_io`] so that every call site — the key queries, the
+    /// document selects, and any statement added later — is measured by the same rule, and the
+    /// production numbers are the ones the chaos seed exercises.
+    query_liveness_period: Duration,
+    query_probe_bound: Duration,
     /// When the source last answered anything (`/metrics`'
     /// [`lazywf_source_silence_seconds`](crate::metrics::SourceSilence)). One handle, shared with
     /// the metrics registry and `/status`, stamped by the engine and by the sites below that get
@@ -80,6 +107,9 @@ impl Env {
             visibility_delay,
             send_concurrency,
             statement_timeout: CONTROL_STATEMENT_TIMEOUT,
+            query_probe: None,
+            query_liveness_period: QUERY_LIVENESS_PERIOD,
+            query_probe_bound: QUERY_PROBE_BOUND,
             source: SourceSilence::started(),
             snapshot_fence: AtomicU8::new(0),
             probes: StdMutex::new(HashMap::new()),
@@ -97,6 +127,37 @@ impl Env {
     pub(crate) fn with_statement_timeout(mut self, timeout: Duration) -> Env {
         self.statement_timeout = timeout;
         self
+    }
+
+    /// Hands the environment the options its liveness probe opens a session with
+    /// ([`query_io`], [`Env::query_probe`]). [`crate::engine::run`] calls it once, with the
+    /// `LAZYWF_QUERY_*` account's options — the same ones the query pool was built from, and never
+    /// the binlog DSN's: a probe that reached the replication endpoint would prove nothing about the
+    /// role that runs the statements. Without it nothing is ever asked (the statements keep
+    /// [`query_conn`]'s bound on the checkout and nothing else), which is what a test that only
+    /// wants that bound gets from [`Env::new`].
+    pub fn with_query_probe_opts(mut self, opts: Opts) -> Env {
+        self.query_probe = Some(opts);
+        self
+    }
+
+    /// The liveness window of this environment's statements ([`Env::query_liveness_period`]). Only
+    /// a test changes it: a verdict watched in milliseconds is the same code path as one watched in
+    /// seconds, and no test needs to wait twenty to know which one it took. The production numbers
+    /// are pinned by `the_default_liveness_window_is_the_products_rule` below, so shortening them
+    /// here cannot hide a change to them.
+    #[cfg(test)]
+    pub(crate) fn with_query_liveness(mut self, period: Duration, bound: Duration) -> Env {
+        self.query_liveness_period = period;
+        self.query_probe_bound = bound;
+        self
+    }
+
+    /// The window this environment watches its statements under: what the tests assert the
+    /// production constants through ([`Env::with_query_liveness`] is the only way to move it).
+    #[cfg(test)]
+    pub(crate) fn query_liveness(&self) -> (Duration, Duration) {
+        (self.query_liveness_period, self.query_probe_bound)
     }
 
     /// Records that the source answered something: it moves
@@ -272,6 +333,7 @@ fn query_stall_note(what: &'static str, timeout: Duration) {
 /// selects just now, so it is not the round trip whose silence an operator is looking for.
 pub(crate) fn note_query_answered() {
     QUERY_STALL_WARNED.store(false, Ordering::Relaxed);
+    QUERY_IO_WARNED.store(false, Ordering::Relaxed);
 }
 
 /// Whether the WARN of the current episode has been said (the flag [`query_stall_note`] sets and
@@ -280,6 +342,188 @@ pub(crate) fn note_query_answered() {
 #[cfg(test)]
 pub(crate) fn query_stall_warned() -> bool {
     QUERY_STALL_WARNED.load(Ordering::Relaxed)
+}
+
+/// A statement of the query account that stopped answering while it was open, on a peer that
+/// answered nothing to a fresh session either (see [`query_io`]).
+///
+/// Separate from [`QueryStalled`] because it is a different fault with a different operator action:
+/// `QueryStalled` is the pool never handing out a connection (the endpoint is holding the slots or
+/// never completes a handshake), this one is a server that accepted the work, went quiet about it,
+/// and is still accepting other sessions well enough to answer them — or not. `period` is how long
+/// the statement ran before it was asked, `bound` how long the asking was given.
+#[derive(Debug)]
+pub(crate) struct QueryIoStalled(pub &'static str, pub Duration, pub Duration);
+
+impl std::fmt::Display for QueryIoStalled {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "{} ran {:#?} and then answered nothing: a fresh session of the same account got no \
+             answer within {:#?} either",
+            self.0, self.1, self.2
+        )
+    }
+}
+
+impl std::error::Error for QueryIoStalled {}
+
+/// Whether the WARN of the current silent-statement episode has been logged (see
+/// [`query_io_stall_note`]). Its own flag, not [`QUERY_STALL_WARNED`]: a checkout that never got a
+/// connection and a statement that stopped answering are two faults, and one being said must not
+/// silence the other. Cleared, like that one, by a statement that answered.
+static QUERY_IO_WARNED: AtomicBool = AtomicBool::new(false);
+
+/// How many liveness probes have been opened, which is how the tests say "a statement that answers
+/// within the period cost no asking at all" without timing anything.
+#[cfg(test)]
+static QUERY_IO_PROBES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// What the statement's own connection cannot tell us and a fresh session can: is the peer
+/// there? Answered — an error is an answer — or silent through the whole bound.
+enum PeerAnswer {
+    Alive,
+    Silent,
+}
+
+/// Runs a statement of the query account under lazyview #546's liveness rule: if it is still open
+/// [`QUERY_LIVENESS_PERIOD`] after it started, ask the peer on a **fresh session of the same
+/// account** whether it is answering anything. An answer (ok *or* error) leaves the statement
+/// running — a `keys_sql` over a million rows is not a stall — and the asking starts again a period
+/// later; silence for [`QUERY_PROBE_BOUND`] rules the peer deaf, and the flush ends the way every
+/// other transient failure ends it: [`QueryIoStalled`], the keys back in the buffer, the rule's
+/// position unmoved, no strike.
+///
+/// An answered probe ends the WARN episode and moves nothing else: the silence gauge counts the
+/// round trips that do work, and the statement that is being asked about has not done any (see the
+/// arm that stamps it, in [`resolve_keys`] and [`load_docs`]).
+///
+/// The statement future is dropped on that verdict, which drops its connection: the peer may still
+/// be working on it, and nothing waits for it. The pool notices the closed session the way it
+/// notices any dropped connection, which is what the chaos seed's post-heal drain proves (a leaked
+/// slot would starve the retries and the flush would never drain).
+///
+/// Why a whole new session and not a ping on the sick one: the session that is not answering cannot
+/// answer a question about itself, and a pool checkout is the very wait
+/// [`crate::engine::CONTROL_STATEMENT_TIMEOUT`] bounds elsewhere — `Pool` hands out no options
+/// either, so the probe's options come from [`Env::query_probe`] and its absence disables the rule
+/// rather than guessing at a DSN.
+///
+/// The window is the environment's ([`Env::query_liveness_period`]) rather than a parameter, for
+/// the same reason the checkout's bound is: one rule, watched the same way at every call site, and
+/// a test that means "the peer went quiet 60 ms in" says so through
+/// [`Env::with_query_liveness`] instead of waiting twenty seconds.
+pub(crate) async fn query_io<T>(
+    env: &Env,
+    what: &'static str,
+    fut: impl std::future::Future<Output = Result<T>> + Send,
+) -> Result<T> {
+    let Some(opts) = env.query_probe.clone() else {
+        return fut.await;
+    };
+    let (period, bound) = (env.query_liveness_period, env.query_probe_bound);
+    tokio::pin!(fut);
+    loop {
+        tokio::select! {
+            r = &mut fut => return r,
+            // No probe task exists before this sleep fires, so a statement that answers within the
+            // period never touches the network twice. The next period is measured from the end of
+            // the asking, not from its start: a probe that took 9 of its 10 seconds should not
+            // leave 1 second before the next one.
+            _ = tokio::time::sleep(period) => match probe_query_role(&opts, what, bound).await {
+                // An answered probe says the endpoint is speaking, which ends the WARN episode so
+                // the next silent one is reported again. It deliberately does not stamp the silence
+                // gauge the way [`Env::note_query_answered`] does: that gauge is the age of the last
+                // answered round trip the engine made *to do its work*, and `SELECT 1` on a
+                // throwaway session is not work — holding it low here would hide the very stall the
+                // WARN below exists to name. The statement's own answer stamps both, at the call
+                // sites below, where the caller has read a real result.
+                PeerAnswer::Alive => note_query_answered(),
+                PeerAnswer::Silent => {
+                    query_io_stall_note(what, period, bound);
+                    return Err(QueryIoStalled(what, period, bound).into());
+                }
+            },
+        }
+    }
+}
+
+/// One fresh session of the query account, one trivial statement, one wall clock of `bound`.
+async fn probe_query_role(opts: &Opts, what: &'static str, bound: Duration) -> PeerAnswer {
+    #[cfg(test)]
+    QUERY_IO_PROBES.fetch_add(1, Ordering::Relaxed);
+    let opts = opts.clone();
+    let asked = async move {
+        let mut conn = Conn::new(opts).await?;
+        conn.query_drop("SELECT 1").await?;
+        Ok::<(), mysql_async::Error>(())
+    };
+    // One line per probe, at debug: it is the difference between "the rule never asked" and "the
+    // rule asked and the endpoint answered", which is the question a slow `keys_sql` report always
+    // comes down to, and the chaos seed counts these lines as its witness that the flush waited on
+    // an answer the peer really gave. The three outcomes never share a phrase, so they can be told
+    // apart in the log without parsing them.
+    match tokio::time::timeout(bound, asked).await {
+        Ok(Ok(())) => {
+            debug!(
+                "query liveness probe for {what}: the peer answered (the statement keeps running)"
+            );
+            PeerAnswer::Alive
+        }
+        // The peer answered, with an error: it is there, it is MySQL, and `SELECT 1` failing for a
+        // reason of its own (rights, `max_connections`) is no evidence that the statement this
+        // probe is asking about has been abandoned. It is also the difference between "the query
+        // account is broken" and "the query role is deaf", which the WARN below would otherwise
+        // read as the second.
+        Ok(Err(e)) => {
+            debug!(
+                "query liveness probe for {what}: the peer answered with an error (the statement                  keeps running): {e:#}"
+            );
+            PeerAnswer::Alive
+        }
+        Err(_) => {
+            debug!(
+                "query liveness probe for {what}: the peer gave no answer to a fresh session                  within {bound:?}"
+            );
+            PeerAnswer::Silent
+        }
+    }
+}
+
+/// The bookkeeping of one silent-statement verdict: said once per episode (the shape of
+/// [`crate::engine::ctl_note`]), because a held query role makes every flush of every rule report
+/// the same outage at the retry cadence, and the flush's own `flush failed:` line already carries
+/// that number.
+fn query_io_stall_note(what: &'static str, period: Duration, bound: Duration) {
+    if !QUERY_IO_WARNED.load(Ordering::Relaxed) {
+        warn!(
+            "{what} went silent: its statement ran {period:?} with no answer, and a fresh session \
+             of the same account got no answer within {bound:?} either (the flush ends as a retry: \
+             its keys stay in the buffer, the rule's position does not move, and no strike is \
+             counted; one line per episode, so a growing gap here is the outage, not the number of \
+             flushes)"
+        );
+    }
+    QUERY_IO_WARNED.store(true, Ordering::Relaxed);
+}
+
+/// Whether the WARN of the current silent-statement episode has been said
+/// ([`query_io_stall_note`] sets it, [`note_query_answered`] clears it).
+#[cfg(test)]
+pub(crate) fn query_io_stall_warned() -> bool {
+    QUERY_IO_WARNED.load(Ordering::Relaxed)
+}
+
+/// How many liveness probes have been opened so far (the "zero probes for a statement that answered
+/// within the period" assertion). Tests reset it before the round they are counting.
+#[cfg(test)]
+pub(crate) fn query_io_probes() -> u64 {
+    QUERY_IO_PROBES.load(Ordering::Relaxed)
+}
+
+#[cfg(test)]
+pub(crate) fn reset_query_io_probes() {
+    QUERY_IO_PROBES.store(0, Ordering::Relaxed);
 }
 
 /// `true` for the first call with this flag (the WARN of a cause is logged once per process).
@@ -566,13 +810,19 @@ pub async fn resolve_keys<'a>(
     let futs: Vec<_> = queries
         .into_iter()
         .map(|q| async move {
-            let mut conn =
+            let conn =
                 query_conn(&env.query, "a trigger's `keys_sql`", env.statement_timeout).await?;
             let params: Vec<My> = q.params.iter().map(to_param).collect();
-            let rows: Vec<Row> = conn
-                .exec(&*q.sql, Params::Positional(params))
-                .await
-                .with_context(|| format!("trigger {} keys_sql", q.trigger))?;
+            // The statement itself is under the liveness rule, not just its checkout: this is the
+            // query the configuration defines, and the one a held query role can hold open with no
+            // answer and no error of its own.
+            let rows: Vec<Row> = query_io(env, "a trigger's `keys_sql`", async move {
+                let mut conn = conn;
+                conn.exec(&*q.sql, Params::Positional(params))
+                    .await
+                    .with_context(|| format!("trigger {} keys_sql", q.trigger))
+            })
+            .await?;
             env.note_query_answered();
             Ok::<_, anyhow::Error>(keys_of(rows))
         })
@@ -643,47 +893,56 @@ pub async fn load_docs(
                             }
                         },
                     );
-                    let mut conn =
-                        query_conn(&env.query, "a document `select`", env.statement_timeout)
-                            .await?;
-                    let stmt = conn
-                        .prep(sql.as_str())
-                        .await
-                        .with_context(|| s.name.clone())?;
-                    // One materialization of the statement's columns, read both as names (the
-                    // plan) and as `Column`s (the conversion): what they describe cannot change
-                    // while the statement lives.
-                    let cols = stmt.columns();
-                    let names: Vec<String> =
-                        cols.iter().map(|c| c.name_str().into_owned()).collect();
-                    let plan = Plan::new(&names).with_context(|| s.name.clone())?;
-                    let p = if slots.is_empty() {
-                        Params::Empty
-                    } else {
-                        Params::Positional(
-                            params.iter().cycle().take(slots.len()).cloned().collect(),
-                        )
-                    };
-                    let rows: Vec<Row> =
-                        conn.exec(&stmt, p).await.with_context(|| s.name.clone())?;
+                    let conn = query_conn(&env.query, "a document `select`", env.statement_timeout)
+                        .await?;
+                    let name = s.name.clone();
+                    // `prep` and `exec` together are one statement's round trip, so they go under
+                    // the liveness rule as one: a select the configuration wrote is exactly the
+                    // thing a held query role can hold open with no answer, and the columns it
+                    // answers with are read here, beside it.
+                    let (plan, rows) = query_io(env, "a document `select`", async move {
+                        let mut conn = conn;
+                        let stmt = conn
+                            .prep(sql.as_str())
+                            .await
+                            .with_context(|| name.clone())?;
+                        // One materialization of the statement's columns, read both as names (the
+                        // plan) and as `Column`s (the conversion): what they describe cannot change
+                        // while the statement lives.
+                        let cols = stmt.columns();
+                        let names: Vec<String> =
+                            cols.iter().map(|c| c.name_str().into_owned()).collect();
+                        let plan = Plan::new(&names).with_context(|| name.clone())?;
+                        let p = if slots.is_empty() {
+                            Params::Empty
+                        } else {
+                            Params::Positional(
+                                params.iter().cycle().take(slots.len()).cloned().collect(),
+                            )
+                        };
+                        let rows: Vec<Row> =
+                            conn.exec(&stmt, p).await.with_context(|| name.clone())?;
+                        let rows = rows
+                            .into_iter()
+                            .map(|r| {
+                                // `mysql_common::Row::unwrap` panics only on a column that was
+                                // `take()`n; nothing in lazywf takes values out of a row, so every
+                                // value is present. Every column, `_key` included, goes through
+                                // `to_json`: the bytes of a `binary`-family one render as their hex
+                                // text by their own type ([`docs::key_is_hex_column`]), which is
+                                // the key the flush holds (`HEX(col) AS _key` is text and stays
+                                // text) — one column, one spelling, keys and documents alike.
+                                r.unwrap()
+                                    .into_iter()
+                                    .enumerate()
+                                    .map(|(i, v)| docs::to_json(v, cols.get(i)))
+                                    .collect()
+                            })
+                            .collect();
+                        Ok::<_, anyhow::Error>((plan, rows))
+                    })
+                    .await?;
                     env.note_query_answered();
-                    let rows = rows
-                        .into_iter()
-                        .map(|r| {
-                            // `mysql_common::Row::unwrap` panics only on a column that was
-                            // `take()`n; nothing in lazywf takes values out of a row, so every
-                            // value is present. Every column, `_key` included, goes through
-                            // `to_json`: the bytes of a `binary`-family one render as their hex
-                            // text by their own type ([`docs::key_is_hex_column`]), which is
-                            // the key the flush holds (`HEX(col) AS _key` is text and stays
-                            // text) — one column, one spelling, keys and documents alike.
-                            r.unwrap()
-                                .into_iter()
-                                .enumerate()
-                                .map(|(i, v)| docs::to_json(v, cols.get(i)))
-                                .collect()
-                        })
-                        .collect();
                     Ok::<_, anyhow::Error>((plan, rows))
                 }
             })
