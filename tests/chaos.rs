@@ -1662,7 +1662,9 @@ async fn t7_target_hung() {
 /// P1 (design §2): the mock answers nothing (accept-and-freeze) so the phase-2 flush can never
 /// complete; when `/status` shows `firing == true` (the lane holding the flush — an event, not
 /// a sleep) the child takes a SIGKILL. The second child logs `starting from the saved
-/// positions` at exactly the persisted row and delivers every key: the keys of the unconfirmed
+/// positions` at exactly the pair the killed engine persisted LAST — read off the status table
+/// AFTER the kill, once the dead child's instance lock is gone, because the saved pair is still
+/// moving up to the signal (FLAKE-29) — and delivers every key: the keys of the unconfirmed
 /// flush were re-read and re-sent (their earlier frozen answer never counted as a delivery),
 /// the position stayed below the in-flight checkpoint all along, and no key was struck.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1733,12 +1735,23 @@ async fn p1_sigkill_mid_flush() {
         "the in-flight flush was confirmed although its expect was never met"
     );
     // The other half of what a restart reads. `choose_start` resumes at the MINIMUM of the
-    // instance row and every rule row (src/engine.rs:1094), so the child's start is not the rule
-    // row on its own: the first MariaDB run of this seed had the instance row still at
+    // instance row and every rule row (src/engine.rs, `choose_start`), so the child's start is not
+    // the rule row on its own: the first MariaDB run of this seed had the instance row still at
     // mysql-bin.000002:10222 while rule `o` had been confirmed at 29536, and the restarted child
-    // legitimately started at the older of the two (evidence/proof-mar2.log). Read the pair, and
-    // require it to have settled — the flush is held, so nothing may be confirmed after here, and
-    // a pair taken from a moving engine would make the expectation below meaningless.
+    // legitimately started at the older of the two (evidence/proof-mar2.log).
+    //
+    // What is read here is the LOWER BOUND on the boot's resume point, not the expectation
+    // (FLAKE-29, MariaDB 10.11, 2026-12-09, in lwf-worker-flake26's `make test-chaos-all`): the
+    // boot has to match what the killed engine persisted LAST, and while the child is alive that
+    // is still moving. The instance row is not written by the flush — `Engine::persist` writes it
+    // with the position the READER reported, on the status tick (src/engine.rs, the
+    // `INSTANCE_ROW` write; the suite runs the child at `LAZYWF_STATUS_MS=200`) — so a save that
+    // lands in the milliseconds between this read and the SIGKILL below leaves the boot owing the
+    // NEWER pair, and a seed that compared the boot against this snapshot failed a run in which
+    // the product did the right thing (the child log of that run: the killed instance's lock still
+    // held 253 ms into the next boot, so the engine was alive and saving right up to the signal).
+    // The pair to match is therefore read again AFTER the kill, below. What stays here is the claim
+    // the kill must not break: while the flush is held, neither row moves backwards.
     let (sf, spos) = instance_row(&db)
         .await
         .expect("instance row before the kill");
@@ -1753,16 +1766,52 @@ async fn p1_sigkill_mid_flush() {
     );
     let (pf, pp) = (pf2, pp2);
     let (sf, spos) = (sf2, spos2);
-    let (ef, ep) = if (sf.as_str(), spos) <= (pf.as_str(), pp) {
+    let (bf, bpos) = if (sf.as_str(), spos) <= (pf.as_str(), pp) {
         (sf.clone(), spos)
     } else {
         (pf.clone(), pp)
     };
     sp.check();
     log.add(format!(
-        "killing child 1 at {pf}:{pp} (in-flight flush, expect unmet)"
+        "killing child 1 at {pf}:{pp} (in-flight flush, expect unmet); the boot owes the pair this \
+         child persists last, read after the kill, and never less than the {bf}:{bpos} of now"
     ));
     lazy1.kill();
+    // The pair the killed engine left behind, read from a child that cannot write any more. A
+    // SIGKILL stops the process, not its SESSION: until the server has finished closing the dead
+    // connection, a status write that was already on the wire can still land, so the two rows are
+    // final only once the instance lock is free — and that lock is the observable for exactly this
+    // moment (`GET_LOCK` on the child's control connection, dropped with the session, src/lock.rs).
+    // Waiting for it, rather than reading the rows at once, is what tells the last pair from the
+    // second-to-last one — the difference this seed flaked on.
+    let lock_at = Instant::now();
+    wait_for_instance_lock_free(&db, "p1_sigkill_mid_flush").await;
+    let lock_held_for = lock_at.elapsed();
+    let (lf, lpos) = instance_row(&db)
+        .await
+        .expect("instance row after the kill");
+    let (rf, rpos, _, _) = db.status("o").await.expect("rule row after the kill");
+    // The pair `choose_start` takes on the next boot: the minimum of the two saved rows.
+    let (ef, ep) = if (lf.as_str(), lpos) <= (rf.as_str(), rpos) {
+        (lf.clone(), lpos)
+    } else {
+        (rf.clone(), rpos)
+    };
+    // The kill excuses nothing about the rows themselves: neither moves backwards, and the flush
+    // whose expect was never met stays unconfirmed — a rule row at or past its checkpoint would be
+    // a position past unmarked keys, the thing the sampler exists to refuse.
+    assert!(
+        (lf.as_str(), lpos) >= (sf.as_str(), spos) && (rf.as_str(), rpos) >= (pf.as_str(), pp),
+        "a saved row went backwards across the SIGKILL: instance {sf}:{spos} -> {lf}:{lpos}, rule \
+         {pf}:{pp} -> {rf}:{rpos} — a killed child writes nothing, so neither row may move back"
+    );
+    assert!(
+        (rf.as_str(), rpos) < (cp2.0.as_str(), cp2.1),
+        "the held flush was confirmed after all: the rule row reads {rf}:{rpos} after the kill, at \
+         or past the checkpoint {}:{} of the flush the mock never answered",
+        cp2.0,
+        cp2.1
+    );
     // Heal the target before the restart: the re-sent flush must be answerable. The kill and
     // the heal are fault events, so a legitimate duplicate inside this window is counted.
     mock.heal();
@@ -1778,7 +1827,9 @@ async fn p1_sigkill_mid_flush() {
     sp.check();
 
     // P6: the restart resumes from the saved rows, so positions never go backwards (monotonicity
-    // itself is the sampler's claim; this is the one place the resume point is read directly).
+    // itself is the sampler's claim; this is the one place the resume point is read directly). The
+    // row it has to match is the pair the killed engine wrote LAST, which is what the reads above
+    // took once the child's session was closed; the pre-kill pair is the floor, not the target.
     let starts = lazy2.log_lines_matching("starting from the saved positions");
     assert!(
         !starts.is_empty(),
@@ -1790,17 +1841,28 @@ async fn p1_sigkill_mid_flush() {
     assert_eq!(
         v["fields"]["position"].as_str(),
         Some(format!("{ef}:{ep}").as_str()),
-        "the restarted child did not start at the minimum of the two saved rows: the instance row \
-         was {sf}:{spos} and the rule row {pf}:{pp}, so `choose_start` had to resume at \
-         {ef}:{ep} (re-reading the range the newer row already covers is what that row's \
-         `skip_until` skips)"
+        "the restarted child did not start at the pair the killed engine persisted last: with its \
+         session closed the instance row reads {lf}:{lpos} and the rule row {rf}:{rpos}, so \
+         `choose_start` had to resume at the minimum {ef}:{ep} (re-reading the range the newer row \
+         already covers is what that row's `skip_until` skips)"
+    );
+    let (vf, vpos) = parse_pos(v["fields"]["position"].as_str().unwrap_or_default())
+        .unwrap_or_else(|| panic!("the resume line names no position: {line}"));
+    assert!(
+        (vf.as_str(), vpos) >= (bf.as_str(), bpos),
+        "the restarted child resumed from behind the pair the child had already persisted while it \
+         was alive: it stood at {bf}:{bpos} before the kill and the boot starts at {vf}:{vpos} — \
+         the resume may sit below that pair by nothing, the rows do not move backwards"
     );
 
     assert_all_keys(&mock, 1, 600, "P1");
     eprintln!(
         "P1: {} deliveries for 600 write-once keys (the killed flush's earlier answer was \
-         frozen, never delivered)",
-        mock.delivery_count()
+         frozen, never delivered); the killed child's instance lock stayed held for {:?} after \
+         the SIGKILL, and the boot resumed at the last saved pair {ef}:{ep} (the pair read before \
+         the kill was {bf}:{bpos})",
+        mock.delivery_count(),
+        lock_held_for,
     );
     assert_no_undelivered(&lazy1);
     assert_no_undelivered(&lazy2);
@@ -3793,6 +3855,37 @@ async fn instance_row(db: &Db) -> Option<(String, u64)> {
             row.get::<u64, _>(1).expect("binlog_pos"),
         )
     })
+}
+
+/// Who holds the user-level lock `lock`, as the server names the holder's session id, or `None`
+/// when no session holds it. `IS_USED_LOCK` is the question `src/lock.rs` asks for the same fact:
+/// a `GET_LOCK` refusal says only that the lock is taken, this says whether it is taken at all.
+async fn lock_holder(db: &Db, lock: &str) -> Option<String> {
+    let mut c = db.conn().await;
+    let r: Option<Option<String>> = c
+        .exec_first("SELECT CAST(IS_USED_LOCK(?) AS CHAR)", (&lock,))
+        .await
+        .expect("IS_USED_LOCK for the instance lock");
+    quit(c).await;
+    r.flatten()
+}
+
+/// Waits until no session holds the instance lock of the child `Lazy::start` called `name` any
+/// more. A seed that reads the saved rows after a SIGKILL has to wait for this first: the signal
+/// stops the process, not its session, and until the server has closed that connection a status
+/// write the child had already committed to the wire can still land (the harness's own proxy drops
+/// the upstream socket when the child's end dies, `tests/common/fault.rs`, and the server releases
+/// the `GET_LOCK` as it notices). The name is the product's own `lock::name` over this schema and
+/// the `chaos_<name>` instance `Lazy::start` gives the child, so a wait can never quietly watch a
+/// lock nobody takes.
+async fn wait_for_instance_lock_free(db: &Db, name: &str) {
+    let lock = lazy_wire_fire::lock::name(&db.schema, &format!("chaos_{name}"));
+    wait_for(
+        Duration::from_secs(30),
+        &format!("the instance lock `{lock}` of the killed child to be released"),
+        || async { lock_holder(db, &lock).await.is_none().then_some(()) },
+    )
+    .await;
 }
 
 /// A `file:pos` as the log lines write it.
