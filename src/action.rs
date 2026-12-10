@@ -176,12 +176,22 @@ impl Env {
         self.source.note_answered_at(at);
     }
 
-    /// The stamp of an answered statement on the **query account**: the silence gauge and the end
+    /// What the silence gauge reads right now, in seconds ([`Env::source`], the same handle
+    /// `/metrics` and `/status` read): how long it has been since anything on the source answered.
+    /// The tests watch the rule's effect on it — an answered probe puts it back, a silent one lets it
+    /// rise — which is the surface an operator actually looks at during an outage.
+    #[cfg(test)]
+    pub(crate) fn source_silence_seconds(&self) -> f64 {
+        self.source.seconds()
+    }
+
+    /// The stamp of an answered round trip on the **query account**: the silence gauge and the end
     /// of a stall's WARN episode together ([`note_query_answered`], the free function this calls),
-    /// because on this role the two facts are the same fact. An answered *control* statement is
-    /// [`Env::note_source_answered`] alone: the main role answering says nothing about the query
-    /// role, and clearing the episode there would put a WARN back on every flush of a one-role
-    /// outage.
+    /// because on this role the two facts are the same fact. Called where a statement of the query
+    /// account came back ([`resolve_keys`], [`load_docs`]) and where the liveness probe of a running
+    /// one did ([`query_io`]). An answered *control* statement is [`Env::note_source_answered`]
+    /// alone: the main role answering says nothing about the query role, and clearing the episode
+    /// there would put a WARN back on every flush of a one-role outage.
     pub fn note_query_answered(&self) {
         self.note_source_answered();
         note_query_answered();
@@ -394,9 +404,14 @@ enum PeerAnswer {
 /// other transient failure ends it: [`QueryIoStalled`], the keys back in the buffer, the rule's
 /// position unmoved, no strike.
 ///
-/// An answered probe ends the WARN episode and moves nothing else: the silence gauge counts the
-/// round trips that do work, and the statement that is being asked about has not done any (see the
-/// arm that stamps it, in [`resolve_keys`] and [`load_docs`]).
+/// An answered probe ends the WARN episode **and** stamps the silence gauge: that gauge is the age
+/// of the last answered round trip to this role ([`crate::metrics::SourceSilence`]), and a `SELECT
+/// 1` the same account answered on a fresh session is exactly that. Without the stamp a legitimately
+/// slow statement — a minute-long `select` the peer answers every period about — would age the gauge
+/// into the hundreds of seconds and report a silent source while the source is answering. When the
+/// probe goes silent nothing stamps it, which is what makes the gauge rise with the outage the WARN
+/// below names. The statement's own answer stamps it too, at the call sites in [`resolve_keys`] and
+/// [`load_docs`], where the caller has read a real result.
 ///
 /// The statement future is dropped on that verdict, which drops its connection: the peer may still
 /// be working on it, and nothing waits for it. The pool notices the closed session the way it
@@ -431,14 +446,11 @@ pub(crate) async fn query_io<T>(
             // the asking, not from its start: a probe that took 9 of its 10 seconds should not
             // leave 1 second before the next one.
             _ = tokio::time::sleep(period) => match probe_query_role(&opts, what, bound).await {
-                // An answered probe says the endpoint is speaking, which ends the WARN episode so
-                // the next silent one is reported again. It deliberately does not stamp the silence
-                // gauge the way [`Env::note_query_answered`] does: that gauge is the age of the last
-                // answered round trip the engine made *to do its work*, and `SELECT 1` on a
-                // throwaway session is not work — holding it low here would hide the very stall the
-                // WARN below exists to name. The statement's own answer stamps both, at the call
-                // sites below, where the caller has read a real result.
-                PeerAnswer::Alive => note_query_answered(),
+                // An answered probe is an answered round trip to this role: it ends the WARN episode
+                // (so the next silent one is reported again) and stamps the silence gauge, exactly
+                // the two things [`Env::note_query_answered`] does for an answered statement — see
+                // the doc above for why a probe belongs to both.
+                PeerAnswer::Alive => env.note_query_answered(),
                 PeerAnswer::Silent => {
                     query_io_stall_note(what, period, bound);
                     return Err(QueryIoStalled(what, period, bound).into());

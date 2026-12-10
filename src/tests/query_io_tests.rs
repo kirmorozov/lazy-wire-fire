@@ -381,3 +381,67 @@ fn the_default_liveness_window_is_the_products_rule() {
          budgets are written against these, so changing them is a design change, not a tuning knob"
     );
 }
+
+/// The other thing an answered probe is good for, and the reason the stamp is not left to the
+/// statement alone: `lazywf_source_silence_seconds` is defined as the age of the last answered
+/// round trip to the source, and a `SELECT 1` the same account answered on a fresh session is one.
+/// The statement here never answers, so the probes are the *only* thing that can put the age back —
+/// and the peer answers every one of them, so a gauge still reading the whole of the run would mean
+/// the operator is told the source is silent while it is answering. The contrast with
+/// [`a_silent_probe_lets_the_source_silence_gauge_rise`] is the claim: same statement, same window,
+/// the only difference is whether the peer answered.
+#[tokio::test]
+async fn answered_probes_put_the_source_silence_gauge_back() {
+    let _guard = EPISODE.lock().await;
+    reset_query_io_probes();
+    note_query_answered();
+    let env = watched_env(refused_opts().await).await;
+    let at = Instant::now();
+    let pending =
+        tokio::time::timeout(PERIOD * 4, query_io(&env, "a document `select`", runaway())).await;
+    assert!(
+        pending.is_err(),
+        "the statement was never meant to answer: the probes are what this test measures"
+    );
+    let elapsed = at.elapsed();
+    assert!(
+        query_io_probes() >= 2,
+        "the peer was asked {} times over {elapsed:?}: with nothing to compare the gauge against",
+        query_io_probes()
+    );
+    let gauge = Duration::from_secs_f64(env.source_silence_seconds());
+    assert!(
+        gauge + Duration::from_millis(5) < elapsed,
+        "the gauge reads {gauge:?} after {elapsed:?} of a statement the peer answered \
+         {} times: an answered probe is an answered round trip to this role, and leaving the age at \
+         the whole of the run would report a silent source while the source answers",
+        query_io_probes()
+    );
+}
+
+/// The same run with a peer that answers nothing: the age keeps counting, because nothing answered.
+/// A probe that stamps on silence (or on a verdict) would hide the outage this file exists to name —
+/// `/status` would read a healthy source while the flush is parked on a statement nobody is
+/// answering. It ends as a stall, and the gauge rises with it.
+#[tokio::test]
+async fn a_silent_probe_lets_the_source_silence_gauge_rise() {
+    let _guard = EPISODE.lock().await;
+    note_query_answered();
+    let (probe, _peer) = deaf_opts().await;
+    let env = watched_env(probe).await;
+    let at = Instant::now();
+    let e = query_io(&env, "a document `select`", runaway())
+        .await
+        .expect_err("a peer that answers nothing about a running statement is a stall");
+    let elapsed = at.elapsed();
+    assert!(
+        e.downcast_ref::<QueryIoStalled>().is_some(),
+        "the verdict is the named stall, not something else: {e:#}"
+    );
+    let gauge = Duration::from_secs_f64(env.source_silence_seconds());
+    assert!(
+        gauge + Duration::from_millis(5) >= elapsed,
+        "the gauge reads {gauge:?} after {elapsed:?} in which nothing answered: the silence gauge \
+         is the age of the last answered round trip, and a probe that got nothing is not one",
+    );
+}
