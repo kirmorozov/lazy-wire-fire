@@ -32,7 +32,13 @@
 //! child: `h5` holds the tool's status table behind a second session's metadata lock so that a
 //! child's startup control statement sits past the shipped per-statement bound, and requires the
 //! start helper to restart that child twice, as the supervisor would (#228), and to fail the seed
-//! on a third stall. The pair
+//! on a third stall. `h6` is the harness self-test for a rule about the seeds themselves: FLAKE-29
+//! was `p1_sigkill_mid_flush` failing a run in which the product was right, because a status save
+//! landed between the seed's read of the saved rows and its SIGKILL, and #314 made the seed compare
+//! the boot against the pair the killed engine persisted LAST. That fix was proven by ordering only,
+//! so `h6` forces the save into the window on purpose (two harness transactions between the read and
+//! the held flush, then polling the rows until they differ from the snapshot) and requires the one
+//! resume line to satisfy the new comparison and refuse the old one. The pair
 //! `a_stop_inside_a_transaction_saves_the_settled_pair` and
 //! `the_saved_pair_never_attests_past_its_position` is the shutdown class, and it belongs here for the
 //! same reason: its verdict depends on WHERE the shutdown landed, so the dump is held at the test's
@@ -4229,6 +4235,318 @@ async fn h5_a_boot_the_box_took_is_restarted_and_a_third_stall_fails() {
         "h5: two stalled boots came up ready in {up:?} ({CONTROL_BOUND:?} per control statement, \
          the third stalled boot failed the seed as it did before the restarts existed)"
     );
+}
+
+// ---------------------------------------------------------------------- h6 harness self-test
+
+/// The two rows a restart reads, as the engine wrote them: the instance row (`rule = '*'`) and
+/// `rule`'s own row. A seed that has to know where a killed child boots again asks for both and
+/// takes their minimum — `resume_pos` is a minimum over the rules and the open XA transactions, and
+/// `choose_start` reads the instance row beside the rule rows (src/engine.rs), so one row alone has
+/// never been the answer (the first MariaDB run of P1 is the note that says so).
+async fn saved_rows(db: &Db, rule: &str) -> ((String, u64), (String, u64)) {
+    let instance = instance_row(db).await.expect("the instance row");
+    let (file, pos, _, _) = db.status(rule).await.expect("the rule row");
+    (instance, (file, pos))
+}
+
+/// The pair a boot takes from two saved rows: their minimum, the position `choose_start` opens the
+/// dump at.
+fn boot_pair(instance: &(String, u64), rule: &(String, u64)) -> (String, u64) {
+    if (instance.0.as_str(), instance.1) <= (rule.0.as_str(), rule.1) {
+        instance.clone()
+    } else {
+        rule.clone()
+    }
+}
+
+/// h6, the harness self-test for the comparison #314 put into `p1_sigkill_mid_flush`, and the
+/// reason that comparison can be trusted. FLAKE-29 (MariaDB 10.11, 2026-12-09) was P1 failing a run
+/// in which the product was right: the seed read the saved rows, SIGKILLed the child, and in the
+/// milliseconds between those two acts the engine's status tick persisted a NEWER pair, so the boot
+/// owed a pair the seed had never read. #314 stopped comparing against that snapshot and compares
+/// against the pair read AFTER the kill, once the dead child's instance lock is free. Since then the
+/// fix has been proven by ordering only: nothing forces a save into the window between a seed's read
+/// and its signal, so a comparison that ignored the newer pair would still be green, and an
+/// invariant nobody has seen fail is not an invariant. `h6` forces the case on purpose — the h-series
+/// method, the same one `h1`, `h2` and `h4` use for the sampler's checks — and then requires the
+/// three things the fix owes:
+///
+/// 1. the seed's own case happened: the pair the boot owes is strictly ABOVE the pair the seed read
+///    before the kill, observed by polling the rows until they differ from the snapshot (an event,
+///    never a sleep). This is also the guard against the rest passing for free: had no save landed,
+///    the stale pair and the last pair would be the same value and the two shapes below would agree
+///    with each other whatever the engine did;
+/// 2. the restart resumes at the LAST persisted pair, so the comparison #314 added accepts this run
+///    (the pair read after the kill, with the child's session closed — `wait_for_instance_lock_free`,
+///    the same witness P1 uses);
+/// 3. the same resume line is NOT the stale pre-kill snapshot, so the pre-#314 shape — that snapshot
+///    compared as an equality — reports a failure on a run where the product did the right thing,
+///    which is exactly what FLAKE-29 was. Two comparisons over one resume line, one true and one
+///    false, is what keeps the surviving comparison from being an equality against anything.
+///
+/// The mid-flush state is P1's own: the mock accepts the phase-2 flush and never answers it, so the
+/// flush stays open, the rule's position is pinned at the floor of the keys that flush carries, and
+/// the kill finds the child alive and saving right up to the signal. What the seed adds is two
+/// harness transactions of its own between the snapshot and that group: a mark's origin is the start
+/// of its transaction, so the floor a held flush pins both rows to sits above the snapshot by the
+/// whole of those transactions, and the newer pair is a fact the seed caused rather than a race it
+/// hopes to win.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn h6_a_save_between_the_snapshot_and_the_kill_is_the_pair_the_boot_owes() {
+    let root = need_db!();
+    let db = Db::fresh(&root, "chaos_h6").await;
+    chaos_shop(&db).await;
+    let log = FaultLog::new();
+    let mock = Mock::start().await;
+    mock.set_fault_log(log.clone());
+    mock.tag("h6-hook");
+    db.target("hook", "http", &mock.url(), None, "{}").await;
+    join_rule(&db, "h", "hook", "orders").await;
+    // No proxies: like h1 and h2 this seed injects nothing at the wire. Its fault is a moment in
+    // time — the status save that has to land between the seed's read and its signal.
+    let name = "h6_save_between_snapshot_and_kill";
+    let mut lazy1 = Lazy::start(name, &db, &[], Some(log.clone()));
+    ready_or_skip!(lazy1, 60);
+    let sp = Sampler::start(&db, log.clone());
+    sp.add_log(&lazy1.log_path);
+
+    // One delivered phase first, so the rows carry a pair this seed caused (not whatever the boot
+    // persisted) and so the held flush below is a second window, not the first marks the rule ever
+    // had. `drain` is the harness's own claim that the row reached cp1 with every key delivered.
+    bulk_orders(&db, 1, 100).await;
+    let cp1 = binlog_end(&db).await;
+    db.tick().await;
+    sp.add_phase("h", "the 100 orders", cp1.clone(), keyset(1, 100), &mock);
+    drain(&sp, &lazy1, &db, "h", cp1.clone(), 60).await;
+    assert_all_keys(&mock, 1, 100, "H6");
+    sp.check();
+
+    // ---- (1) the pre-kill snapshot: what the seed FLAKE-29 failed read -----------------------
+    let (inst0, rule0) = saved_rows(&db, "h").await;
+    let (sf, spos) = boot_pair(&inst0, &rule0);
+    log.add(format!(
+        "h6: pre-kill snapshot — instance {}:{}, rule {}:{}, the boot would take {sf}:{spos}",
+        inst0.0, inst0.1, rule0.0, rule0.1
+    ));
+    // The claim this seed may rest on is the rule row's: `drain` above just proved it reached cp1
+    // with every key delivered. The instance row is recorded beside the snapshot but not required to
+    // agree with it — P1's own note is the record of an instance row that sat below a rule row the
+    // engine had confirmed, and a seed that demanded the two move in lockstep would be a second
+    // FLAKE-29 waiting to happen.
+    assert!(
+        (rule0.0.as_str(), rule0.1) >= (cp1.0.as_str(), cp1.1),
+        "phase 1 was not confirmed before the snapshot: the rule row reads {}:{}, below the \
+         checkpoint {}:{} that `drain` just accepted — the pair the seed pins as stale has to be a \
+         pair the engine reached by delivering keys, or the newer pair below could be newer than \
+         nothing",
+        rule0.0,
+        rule0.1,
+        cp1.0,
+        cp1.1
+    );
+
+    // ---- (2) the forced save: two transactions after the read, then the held flush ------------
+    // Both are on `tick`, a table no rule watches: they move the log and queue no key. They are
+    // committed AFTER the snapshot read, so no row the seed just read can already carry their end.
+    // Two of them, not one: the seed does not care whether a mark's origin names its own group's
+    // start or the boundary before it, only that the floor a held flush pins is above the snapshot
+    // by more than one transaction can reach.
+    db.tick().await;
+    db.tick().await;
+    // P1's mid-flush anchor: every next request is accepted and never answered.
+    mock.hold_after(0);
+    bulk_orders(&db, 101, 400).await;
+    let cp2 = binlog_end(&db).await;
+    db.tick().await;
+    sp.add_phase(
+        "h",
+        "the 300 held orders",
+        cp2.clone(),
+        keyset(101, 400),
+        &mock,
+    );
+    wait_for(
+        Duration::from_secs(60),
+        "the phase-2 flush to reach the target and be held",
+        || async { log.has("hold_after fired").then_some(()) },
+    )
+    .await;
+
+    // THE save this seed exists to force. Until the engine's next status tick (the suite runs the
+    // child at `LAZYWF_STATUS_MS=200`) writes them, both rows still carry the snapshot's pair, and
+    // the pair the boot owes has not moved: the newer pair is a save in the window between the read
+    // above and the kill below, which is the case P1 only ever stumbled into. So the seed waits for
+    // it — polling the rows until their minimum differs from the snapshot, an observed event with a
+    // bound, no sleep anywhere in sight.
+    let moved_at = Instant::now();
+    let (mf, mp) = wait_for(
+        Duration::from_secs(30),
+        "a status save to move the saved pair above the pre-kill snapshot",
+        || async {
+            let (inst, rule) = saved_rows(&db, "h").await;
+            let (f, p) = boot_pair(&inst, &rule);
+            ((f.as_str(), p) > (sf.as_str(), spos)).then_some((f, p))
+        },
+    )
+    .await;
+    let (inst_m, rule_m) = saved_rows(&db, "h").await;
+    log.add(format!(
+        "h6: a status save moved the saved pair before the kill: {}:{} -> {mf}:{mp} (the instance \
+         row reads {}:{}, the rule row {}:{}), {:?} after the flush was held — the boot owes the \
+         newer pair",
+        sf,
+        spos,
+        inst_m.0,
+        inst_m.1,
+        rule_m.0,
+        rule_m.1,
+        moved_at.elapsed(),
+    ));
+    // Nothing was confirmed in this window — the flush is held — so what moved is the floor of the
+    // keys that flush carries, and those keys are still owed. A row at or past cp2 here would be a
+    // position past unmarked keys, the thing the sampler exists to refuse.
+    assert!(
+        (rule_m.0.as_str(), rule_m.1) < (cp2.0.as_str(), cp2.1),
+        "the held flush was confirmed while its expect was never met: the rule row reads \
+         {}:{} after the forced save, at or past the checkpoint {}:{} of the flush the mock never \
+         answered",
+        rule_m.0,
+        rule_m.1,
+        cp2.0,
+        cp2.1
+    );
+    sp.check();
+    lazy1.kill();
+    // The pair the killed engine left behind, from a child that cannot write any more: the signal
+    // stops the process, not its session, so the rows are final only once the instance lock is free.
+    let lock_at = Instant::now();
+    wait_for_instance_lock_free(&db, name).await;
+    let lock_held_for = lock_at.elapsed();
+    let (inst, rule) = saved_rows(&db, "h").await;
+    let (ef, ep) = boot_pair(&inst, &rule);
+    // The forced case, and the non-vacuity guard for both comparisons below.
+    assert!(
+        (ef.as_str(), ep) > (sf.as_str(), spos),
+        "h6: the seed never forced its own case — the pair the killed engine left behind is \
+         {ef}:{ep} (instance {}:{}, rule {}:{}), the pair read before the kill was {sf}:{spos}. \
+         The stale pair and the last pair are then the same comparison and the two shapes this seed \
+         exists to tell apart cannot be told apart",
+        inst.0,
+        inst.1,
+        rule.0,
+        rule.1,
+    );
+    assert!(
+        (ef.as_str(), ep) >= (mf.as_str(), mp),
+        "the saved pair moved backwards between the seed's last read before the kill and the read \
+         after it: {mf}:{mp} -> {ef}:{ep} — a killed child writes nothing, so the pair the boot \
+         owes cannot sit below the pair the seed watched move"
+    );
+    assert!(
+        (inst.0.as_str(), inst.1) >= (inst0.0.as_str(), inst0.1)
+            && (rule.0.as_str(), rule.1) >= (rule0.0.as_str(), rule0.1),
+        "a saved row went backwards across the SIGKILL: instance {}:{} -> {}:{}, rule {}:{} -> \
+         {}:{}",
+        inst0.0,
+        inst0.1,
+        inst.0,
+        inst.1,
+        rule0.0,
+        rule0.1,
+        rule.0,
+        rule.1,
+    );
+    assert!(
+        (rule.0.as_str(), rule.1) < (cp2.0.as_str(), cp2.1),
+        "the held flush stood confirmed once the child was dead: the rule row reads {}:{} after \
+         the kill, at or past the checkpoint {}:{} of the flush the mock never answered",
+        rule.0,
+        rule.1,
+        cp2.0,
+        cp2.1,
+    );
+    // Heal the target before the restart: the re-sent flush has to be answerable.
+    mock.heal();
+    let mut lazy2 = Lazy::start(name, &db, &[], Some(log.clone()));
+    ready_or_skip!(lazy2, 60);
+    sp.add_log(&lazy2.log_path);
+    drain(&sp, &lazy2, &db, "h", cp2.clone(), 75).await;
+    sp.check();
+
+    // ---- (3) the two shapes, both read off the one line the boot wrote ------------------------
+    let starts = lazy2.log_lines_matching("starting from the saved positions");
+    assert!(
+        !starts.is_empty(),
+        "the restarted child logged no saved-position start in {:?}",
+        lazy2.log_path
+    );
+    let line = starts.last().unwrap().clone();
+    let v: serde_json::Value = serde_json::from_str(&line).expect("json log line");
+    let (vf, vpos) = parse_pos(v["fields"]["position"].as_str().unwrap_or_default())
+        .unwrap_or_else(|| panic!("the resume line names no position: {line}"));
+    // The shape before #314: the resume compared for equality against the pair read BEFORE the
+    // kill. It has to be false on this run, and the run has to be one where the product was right
+    // — that is the false failure FLAKE-29 was, replayed on purpose. If it were true, the forced
+    // save never became the pair the boot owes and the seed would have nothing to say about the
+    // difference between the two shapes.
+    assert_ne!(
+        (vf.as_str(), vpos),
+        (sf.as_str(), spos),
+        "h6: the boot resumed at the pre-kill snapshot {sf}:{spos} after all, so the save the seed \
+         forced into the window never became the pair the boot owes (the killed child left \
+         {ef}:{ep}, its instance row {}:{}, its rule row {}:{}). Without a pair the two shapes \
+         disagree about, this seed cannot tell the pre-#314 comparison from the one that replaced it",
+        inst.0,
+        inst.1,
+        rule.0,
+        rule.1,
+    );
+    // The shape #314 left: equality against the pair the killed engine persisted LAST, read with its
+    // session closed. Not vacuous, because the pair it names is not the one the seed had in hand
+    // before the kill: a boot that resumed at the stale pair fails the line above, and a boot that
+    // resumed anywhere else — the head of the log, an off-by-one, one row instead of the minimum of
+    // both — fails this one.
+    assert_eq!(
+        (vf.as_str(), vpos),
+        (ef.as_str(), ep),
+        "the restarted child did not start at the pair the killed engine persisted last: with its \
+         session closed the instance row reads {}:{} and the rule row {}:{}, so `choose_start` had \
+         to resume at the minimum {ef}:{ep} (the pre-kill pair {sf}:{spos} is the floor, not the \
+         target — re-reading the range the newer row already covers is what that row's `skip_until` \
+         skips)",
+        inst.0,
+        inst.1,
+        rule.0,
+        rule.1,
+    );
+    assert!(
+        (vf.as_str(), vpos) < (cp2.0.as_str(), cp2.1),
+        "the restart resumed at or past the checkpoint of the flush whose expect was never met: it \
+         starts at {vf}:{vpos} and the held flush's checkpoint is {}:{} — the keys of that flush are \
+         owed, so a resume at or past it is a position past unmarked keys",
+        cp2.0,
+        cp2.1,
+    );
+    // And the resume is honest, not merely recent: everything the killed child owed comes out of the
+    // re-read, so the pair it resumed at skipped no key.
+    assert_all_keys(&mock, 1, 400, "H6");
+    eprintln!(
+        "H6: forced a save between the snapshot and the kill — the seed read {sf}:{spos}, the \
+         engine persisted {mf}:{mp} {:?} into the held flush and died there (its instance lock \
+         stayed held {:?} past the SIGKILL), and the boot resumed at the last saved pair {ef}:{ep}. \
+         The pre-#314 shape (equality against {sf}:{spos}) fails that line; the #314 shape (equality \
+         against {ef}:{ep}) passes it; {} deliveries for 400 write-once keys.",
+        moved_at.elapsed(),
+        lock_held_for,
+        mock.delivery_count(),
+    );
+    // P5: the first child was SIGKILLed mid-flush, so its frozen flush is no one's undelivered
+    // claim, and the second delivered everything it read (the drain above and `sp.check()`).
+    assert_no_undelivered(&lazy1);
+    assert_no_undelivered(&lazy2);
+    lazy2.kill();
+    sp.stop();
 }
 
 // --------------------------------------------------------------------------- P2 reset
