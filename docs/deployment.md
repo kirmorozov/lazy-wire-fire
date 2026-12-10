@@ -122,7 +122,13 @@ but will never answer costs a running instance is bounded, and it is this:
 
 * at most 10 s of each window of the stream loop per stalled statement, plus a bounded reconnect
   every 5 s while it stays broken — the stream keeps going and `/livez` stays green, so container
-  health never sees it;
+  health never sees it. The reconnect itself is bounded and says so: a replacement connect that the
+  endpoint accepts and never completes (a peer that is there for TCP and nowhere for MySQL) is one
+  WARN per episode — `re-establishing the control connection: no answer within 10s (the endpoint
+  accepts the connection and completes no handshake); retrying on the heal cadence, one line per
+  episode — the position stays where it is and nothing is fired while the lock is unconfirmed` —
+  while a connect the server refuses has been answering all along and is told unthrottled as
+  `control connection: <error>`;
 * **delivery waits**: while the control plane is stalled, or the lock has been replaced without
   being taken back, a due flush parks and its keys go back to the buffer — nothing is sent, no
   position moves and no strike is counted. It can park at either of the two gate reads, before its
@@ -139,6 +145,38 @@ but will never answer costs a running instance is bounded, and it is this:
   after the catalog has answered that table once more; ten attempts at one position are the exit
   (`fatal: processing binlog events keeps failing: …`) rather than let a position stand past rows
   nobody read;
+* **the checkout a flush's own statements ask for**: the connection the key queries and the document
+  selects take from the query account's pool, and the one the `expect` check takes (that same
+  account), are awaited under the same **10 s** as the control statements — a bound nothing else
+  carried, because the driver waits on the pool's queue with no timer of its own, so an endpoint that
+  accepts sessions and answers none keeps every slot and parks the flush with its keys in its hands. A
+  checkout that timed out is the transient outcome the rule already has: the keys go back to the buffer,
+  the rule's position does not move and no strike is counted. The WARN names the statement **once per
+  stall episode**, until a statement on that role answers again — `a trigger's \`keys_sql\` never got a
+  connection within 10s: the endpoint behind it answers nothing (the flush ends as a retry: its keys stay
+  in the buffer, the rule's position does not move, and no strike is counted; one line per stall episode,
+  so a growing gap here is the outage, not the number of flushes)` — and `a document \`select\`` and
+  `the \`expect\` check` name themselves the same way. What an operator reads is the gap between these
+  lines, not the retries, which the flush's own `flush failed: …` line already counts. One statement of
+  that account stands outside both bounds: a reset batch's key snapshot, which no delivery waits on
+  ([Reset steps](reference.md#reset-steps));
+* **a statement of the query account that goes quiet while it runs** is a **different fault** from that
+  checkout stall, and it has its own watchdog: after **10 s** with no answer the engine asks the same
+  role, on a **fresh session of its own account**, one `SELECT 1` with **10 s** to answer. A statement
+  that answers within the period costs no asking at all — the probe does not exist until the period has
+  passed. Any answer, an **error** included, leaves the statement running, which is what keeps a
+  legitimately slow `keys_sql` legal instead of being ruled a stall; silence for the whole of the second
+  bound ends the flush as the same retry the bullet above ends with. Neither number is a setting. The
+  line is one per episode and it names the second fault, not the first — a server that took the work
+  and then said nothing about it, on a role that will not answer a brand-new session either:
+  `a trigger's \`keys_sql\` went silent: its statement ran 10s with no answer, and a fresh session of
+  the same account got no answer within 10s either (the flush ends as a retry: its keys stay in the
+  buffer, the rule's position does not move, and no strike is counted; one line per episode, so a
+  growing gap here is the outage, not the number of flushes)`. The verdict drops that statement's
+  connection and waits for nothing, so a query the peer is still chewing on costs its own session and
+  not the flush. A probe the role answered counts as an answered round trip to the source, so
+  `lazywf_source_silence_seconds` falls back while a slow statement is being answered and rises while it
+  is not ([Prometheus metrics](reference.md#prometheus-metrics));
 * what the session costs the **server** is one connection and one named lock until something ends
   it. Every MySQL connection lazywf makes to its own servers — the control connection, the pool the
   config reads and status writes ride, the query account's pool and the dump connection — is built by
@@ -154,6 +192,17 @@ but will never answer costs a running instance is bounded, and it is this:
   [MariaDB: same](https://mariadb.com/kb/en/server-system-variables/)). `wait_timeout` covers a
   session that is idle; a dump connection the server is busy writing to is ended by
   `net_write_timeout`.
+
+Route the query account through a hop that terminates TCP — a load balancer in front of the role that
+runs the configuration's SQL — and those probes watch the **hop**, which answers them whatever the
+server behind it is doing. Before these two 10 s bounds nothing else watched a query role that accepted
+a request and then went quiet: the driver puts no read timeout on a statement and the pool's queue had
+no timer, so on a direct connection the stall lasted until the kernel gave up — about **11 min 45 s**,
+the 30 s idle time plus the OS's own probes (Linux's defaults: nine at 75 s) — and behind such a hop it
+lasted until something else ended the session, while `/livez` stayed green and the keys sat in the
+buffer. The checkout bound and the liveness probe above are what watch that role now, and
+`lazywf_source_silence_seconds` is the number that ages while it is silent
+([Prometheus metrics](reference.md#prometheus-metrics)).
 
 The binlog dump has its own watchdog, so a frozen stream is found without waiting for the server:
 no event and no heartbeat for **max(3 × `LAZYWF_HEARTBEAT_MS`, 15 s)** (15 s by default) logs
@@ -174,6 +223,7 @@ listeners speak plain HTTP with no TLS: expose them internally.
 | `lazywf_binlog_lag_seconds`, `/status` `stream_lag_ms`, status table `lag_ms` | `/metrics`, `/status`, `lazy_wire_fire_status` | the reader's own distance behind the server, and (for `lag_ms`) the age of the oldest change not yet confirmed — both on this host's clock. Watch them next to the per-rule lag to tell a stream that is behind from a rule that is; thresholds are yours. `source_lag_seconds` is never written to the status table |
 | `lazywf_pending_keys{rule}` | `/metrics`; `/status` `pending_keys` | it climbs and never drains, for longer than your SLO: keys are held in memory until a flush's actions met `expect`, so a line that only grows is a rule that is not delivering (a target refusing, a lane held, backoff). They are memory only: a restart replays them |
 | `lazywf_backpressure_paused`, `/status` `backpressure` | `/metrics`, `/status` | it stands at `1` while `lazywf_binlog_lag_seconds` grows: the reader has **chosen** to stop pulling, because the keys buffered across the rules passed `LAZYWF_PENDING_BUDGET`, and it resumes on its own once they fall to 90 % of the budget. That is a run applying its own backlog, not a source fault, so what warrants a page is a pause that outlasts your SLO or keeps coming back — and the rule to look at is the one `lazywf_pending_keys{rule}` shows filling. `budget_keys: null` means the budget is off (this instance never pauses by choice), which is not the same answer as `paused: false`. The two surfaces are sampled at different instants — the gauge flips at the pause and the resume themselves, `/status`'s object is the snapshot of the last status publish (`LAZYWF_STATUS_MS`) — so they can disagree for up to that interval, and a `buffered_keys` that reads low (even `0`) during a pause is the flushes draining, not the pause ending ([the reader's pause](reference.md#the-readers-pause)) |
+| `lazywf_source_silence_seconds`, `/status` `source_silence_seconds` | `/metrics`, `/status` | it **stands** above about **60 s** for longer than you accept: that is twelve heartbeat periods at the default `LAZYWF_HEARTBEAT_MS` of 5 s, where a stream that is merely frozen is noticed by the reader itself in `max(3 × LAZYWF_HEARTBEAT_MS, 15 s)`, so a number past a minute means the source stopped **answering**, not that it stopped sending. This is the age of the last **answered** round trip to the source, and anything the source answers puts it back to `0` — a control statement, the instance-lock ping, a fence step, a key query, a document select, a binlog item off the dump (a **heartbeat** counts: it arrives as an item, so an idle but healthy source keeps the number low), or an answered liveness probe of the query account. It is the signal for the fault the others cannot show, because a peer that accepts connections and serves nothing keeps its saved position (`lazywf_binlog_lag_seconds` stays flat), makes the retries look like the outage's length (`lazywf_flush_total{outcome="retry"}` grows at the retry cadence) and leaves `/livez` green; which of the three roles — dump, control, query — went deaf is what the two `never got a connection` / `went silent` WARN lines and the probe's debug lines say ([timeouts and what a half-open session costs](#timeouts-and-what-a-half-open-session-costs)). It is also the one source signal that stays meaningful while the reader is **paused by choice**: a `LAZYWF_PENDING_BUDGET` pause stops the dump arm, so the age then runs on the status tick's `IS_USED_LOCK` question (due every `LAZYWF_STATUS_MS`) and stands low while the control plane answers — which is how you tell a run working off its own backlog (near `0`) from a source that has gone quiet, something the `backpressure` row above cannot say on its own. Nothing about **targets** ages it: a target refusing keys leaves it at `0` |
 | `lazywf_dropped_keys_total{rule,target}` | `/metrics` | **any increase**: a key is dropped only after the fifth genuine refusal of its target, so this is data the target never got. The key, the refusal and the strike count are in the WARN `undelivered key dropped` on the event target `lazywf::undelivered`, and the reason is the rule's `last_error` ([Undelivered keys](../README.md#undelivered-keys)) |
 | `lazywf_flush_total{outcome="refused"}` | `/metrics` | rising while `lazywf_dropped_keys_total` stays flat: a whole flush is being refused, which is a template or a target at fault rather than one bad key |
 | `lazywf_binlog_undecodable_total`, `/status` `undecodable` | `/metrics`, `/status` | non-zero **and** `/status` `position` not moving **and** `stream_error` set: the reader is standing on bytes this build cannot decode and waits for a build, not for the source. And when the number stands back at `0` after every restart, next to that ERROR line, what you are alerting on is the crash loop itself |
