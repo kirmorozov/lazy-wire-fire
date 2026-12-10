@@ -194,6 +194,20 @@ At start the account is probed with `SELECT 1`: a failure stops the start, and t
 `LAZYWF_QUERY_*` (never the password). The start line logs `query_account=<user>` (the user name
 only), or `none (the main account runs the queries)` when unset.
 
+The same account is what answers the watchdog for a statement that has stopped answering: when one of
+the configuration's statements has been open **10 s** with no answer, the engine opens a **fresh
+session of the account that runs these queries** — the `LAZYWF_QUERY_*` DSN's own options when the
+account is set, the main DSN's when it is not, and never the binlog DSN's — and gives it **10 s** to
+answer one `SELECT 1`. That is what makes the answer mean something to an operator who fronts this
+account with a proxy or a load balancer: the probe crosses the same hop the statements do, so it proves
+something about the role that serves them rather than about the replication endpoint. Any answer counts,
+an **error** included: a `SELECT 1` the server refuses (`max_connections` reached, rights missing) means
+the endpoint is there and speaking MySQL, so the statement keeps running and no stall is declared. The
+debug line `query liveness probe for <what>: the peer answered with an error (the statement keeps
+running): <error>` is what separates "this account is broken" from "that role is deaf"; the WARN for a
+deaf role, and what becomes of the flush then, is in
+[Deployment → Timeouts, and what a half-open session costs](deployment.md#timeouts-and-what-a-half-open-session-costs).
+
 ## Amazon RDS and Aurora
 
 lazywf runs on Amazon RDS for MySQL and MariaDB and on Aurora MySQL, on the lines AWS offers that
