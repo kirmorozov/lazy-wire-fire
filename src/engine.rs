@@ -61,8 +61,6 @@ const MAX_STMT_DML_TABLES: usize = 1000;
 /// job in statement format is one event per statement, so one line per table per interval
 /// carries the count of the rest.
 const STMT_DML_LOG_INTERVAL: Duration = Duration::from_secs(60);
-/// Status rows are rewritten at least this often (`updated_at`).
-const STATUS_HEARTBEAT: Duration = Duration::from_secs(30);
 const RETRY_FIRST: Duration = Duration::from_millis(500);
 /// The stream loop's reconnect ladder: the pause after a round that did not recover, doubled per
 /// round up to the cap. A round that ends on a position the server cannot serve (a 1236 that keeps
@@ -851,7 +849,11 @@ struct RuleState {
     applied_ts: u64,
     /// Refusals per key (see [`STRIKES`]).
     strikes: HashMap<String, u32>,
-    written: Option<(Position, Instant)>,
+    /// What the table's row of this rule carried the last time [`Engine::persist`] wrote it
+    /// (never read back: the columns the next write is compared against — see
+    /// [`same_rule_row`]). `None` until this run has written the row: the first persist then
+    /// writes it whole.
+    written: Option<status::Write>,
     dirty: bool,
     /// The rule's resolved metric handles (`None` when metrics are off). Resolved once at rule
     /// load from the loaded config; the flush/drop sites only touch these atomics.
@@ -1655,7 +1657,10 @@ pub struct Engine {
     lossy_refusals: HashSet<(String, u64)>,
     tx: mpsc::UnboundedSender<Done>,
     last_persist: Instant,
-    star_written: Option<(Position, Instant)>,
+    /// What the instance row carried the last time [`Engine::persist`] wrote it (the columns
+    /// the next write is compared against — see [`same_star_row`]). `None` until this run has
+    /// written it.
+    star_written: Option<status::Write>,
     render_warnings: u64,
     invalid_keys: u64,
     /// Schemas already checked against the server's binlog filters (see `check_binlog_filters`).
@@ -6378,7 +6383,20 @@ impl Engine {
         }
     }
 
-    /// Writes the positions that moved (and every row now and then).
+    /// Writes every row whose content moved, and all of them when `force` (the first persist
+    /// of a run and the shutdown save). Nothing else is ever written: an instance with
+    /// nothing to deliver — positions at rest, no reset running, no new error — writes NO
+    /// row at all, so `updated_at` in the status table is the time of the last CHANGE, not
+    /// a heartbeat (lazyview's #625: an idle engine writes nothing). Liveness is `/livez`,
+    /// the instance lock and `lazywf_source_silence_seconds`, never a DB column: the gauges
+    /// and `/status` are refreshed on EVERY call, below, before the empty-`rows` return,
+    /// and no engine code reads `updated_at` or `lag_ms` back from the table.
+    ///
+    /// What an idle instance keeps on the instance row is a consistent pair: the last save
+    /// at the settled boundary (`exact`) wrote the position and the cursor's set together,
+    /// an idle engine moves neither, and the only transactions an idle instance logs are
+    /// its own status writes, which `on_item` classifies `own` and never let move
+    /// `settled` (#293). A restart therefore resumes at exactly that pair.
     async fn persist(&mut self, force: bool) -> Result<()> {
         self.last_persist = Instant::now();
         // The label names the SQL, not the lock: housekeeping's persist arm reads the
@@ -6510,24 +6528,30 @@ impl Engine {
                     "last_error": st.last_error.as_ref().map(|(e, at)| json!({"message": e, "at_ms": at})),
                 }),
             );
-            let moved = st
-                .written
-                .as_ref()
-                .is_none_or(|(p, at)| *p != pos || at.elapsed() >= STATUS_HEARTBEAT);
-            if force || st.dirty || moved {
-                rows.push(status::Write {
-                    rule: name.clone(),
-                    pos,
-                    lag_ms: Some(lag),
-                    reset_state,
-                    last_error: st.last_error.as_ref().map(|(e, _)| e.clone()),
-                    last_error_at: st.last_error.as_ref().map(|(_, at)| *at),
-                    server_identity: None,
-                    // The consumed set is the INSTANCE's: a rule's continuity is its own business
-                    // (a rule that lost its target rebuilds alone), and one set per rule would let
-                    // one rule's position speak for what the whole instance has consumed.
-                    cursor: None,
-                });
+            let row = status::Write {
+                rule: name.clone(),
+                pos,
+                lag_ms: Some(lag),
+                reset_state,
+                last_error: st.last_error.as_ref().map(|(e, _)| e.clone()),
+                last_error_at: st.last_error.as_ref().map(|(_, at)| *at),
+                server_identity: None,
+                // The consumed set is the INSTANCE's: a rule's continuity is its own business
+                // (a rule that lost its target rebuilds alone), and one set per rule would let
+                // one rule's position speak for what the whole instance has consumed.
+                cursor: None,
+            };
+            // The row is rewritten when what it CARRIES moved — its position, the reset
+            // line, the error it records — never on the clock alone. `lag_ms` is deliberately
+            // out of the comparison: it is a gauge (the age of the rule's own marks, floored
+            // at nothing but the reader's distance from the source), and a gate on it would
+            // rewrite every row on every tick while the dump merely reconnects behind a dead
+            // source — the instance at its loudest, not its idlest. The value written is
+            // fresh on every write, and `/status` and the gauges serve it from memory
+            // regardless. `dirty` stays: every site that writes an error or a reset line
+            // arms it, so no same-text change can hide behind the comparison.
+            if force || st.dirty || st.written.as_ref().is_none_or(|w| !same_rule_row(w, &row)) {
+                rows.push(row);
             }
         }
         // The position this write carries: the one the stream reported, or — while the stream has
@@ -6599,35 +6623,45 @@ impl Engine {
             .text()
             .map(|t| Self::consumed_status(&self.consumed.set, &t))
             .unwrap_or(Value::Null);
+        let star_row = status::Write {
+            rule: INSTANCE_ROW.into(),
+            pos: written_pos.clone(),
+            lag_ms: Some(self.stream_lag_ms()),
+            reset_state: String::new(),
+            last_error: None,
+            last_error_at: None,
+            // The identity the row carries: this server's, except while a resume by GTID has
+            // yet to report a position of its own. Adopting the new identity EARLY would be the
+            // one unforgivable act here: the row would say "this server wrote this position"
+            // about a position inherited from the server that is gone, and a restore that came
+            // back with the same binlog file names — a different `@@server_uuid`, the same
+            // `binlog.000001` — would then resume from a position that means something else
+            // entirely. The identity moves with the first position this server actually read.
+            server_identity: if unreal {
+                self.saved
+                    .get(INSTANCE_ROW)
+                    .and_then(|s| s.server_identity.clone())
+            } else {
+                Some(self.identity.clone())
+            },
+            cursor,
+        };
+        // The pair the row carries decides the rewrite: the position, the server identity, and
+        // whether the row carries a cursor at all (the first exact save of a run puts one
+        // there). The cursor's TEXT is not compared — see [`same_star_row`], this is lazyview
+        // #625's second cause: the consumed set grows when the engine reads back the GTID of
+        // its own last save, so a gate on the text would let every save arm the next one
+        // forever. The set still rides every write that does happen. `lag_ms` is out of the
+        // comparison for the rule rows' reason, in its loudest shape: the reader's distance
+        // from the source ages while the dump is merely down, and a gate on it would write the
+        // row every tick of an outage.
         if force
             || self
                 .star_written
                 .as_ref()
-                .is_none_or(|(p, at)| *p != written_pos || at.elapsed() >= STATUS_HEARTBEAT)
+                .is_none_or(|w| !same_star_row(self.flavor, w, &star_row))
         {
-            rows.push(status::Write {
-                rule: INSTANCE_ROW.into(),
-                pos: written_pos.clone(),
-                lag_ms: Some(self.stream_lag_ms()),
-                reset_state: String::new(),
-                last_error: None,
-                last_error_at: None,
-                // The identity the row carries: this server's, except while a resume by GTID has
-                // yet to report a position of its own. Adopting the new identity EARLY would be the
-                // one unforgivable act here: the row would say "this server wrote this position"
-                // about a position inherited from the server that is gone, and a restore that came
-                // back with the same binlog file names — a different `@@server_uuid`, the same
-                // `binlog.000001` — would then resume from a position that means something else
-                // entirely. The identity moves with the first position this server actually read.
-                server_identity: if unreal {
-                    self.saved
-                        .get(INSTANCE_ROW)
-                        .and_then(|s| s.server_identity.clone())
-                } else {
-                    Some(self.identity.clone())
-                },
-                cursor,
-            });
+            rows.push(star_row);
         }
         // The instance-wide binlog lag: the same `stream_lag_ms` the status table's instance row
         // writes (the reader's distance behind the server, seconds).
@@ -6678,21 +6712,72 @@ impl Engine {
         .await?;
         for w in rows {
             if w.rule == INSTANCE_ROW {
-                self.star_written = Some((w.pos.clone(), now));
-                let saved = self.saved.entry(w.rule.clone()).or_default();
-                saved.pos = Some(w.pos);
+                let pos = w.pos.clone();
                 // The cursor rides with the position: the pair a save wrote to the row becomes
                 // what `kept` holds, so a later inexact save rewrites what THIS run saved last —
                 // never the value the startup read found, which for the run that first learned a
                 // set is nothing, and wiping it strands the next start without a set to resume by.
-                saved.cursor = w.cursor;
+                let cursor = w.cursor.clone();
+                self.star_written = Some(w);
+                let saved = self.saved.entry(INSTANCE_ROW.into()).or_default();
+                saved.pos = Some(pos);
+                saved.cursor = cursor;
             } else if let Some(st) = self.rules.get_mut(&w.rule) {
+                let pos = w.pos.clone();
+                let rule = w.rule.clone();
                 st.dirty = false;
-                st.written = Some((w.pos.clone(), now));
-                self.saved.entry(w.rule).or_default().pos = Some(w.pos);
+                st.written = Some(w);
+                self.saved.entry(rule).or_default().pos = Some(pos);
             }
         }
         Ok(())
+    }
+}
+
+/// Whether the table's rule row still carries what [`Engine::persist`] would write now: the
+/// position, the reset line and the error it records. The name and the `lag_ms` gauge are not
+/// compared — [`Engine::persist`] names why (`/status` and the gauges serve the live values
+/// from memory every status tick whatever the table holds), and `dirty` is the armed flag
+/// behind every site that writes an error or a reset line, so a same-text change cannot hide
+/// behind this comparison either.
+fn same_rule_row(held: &status::Write, now: &status::Write) -> bool {
+    held.pos == now.pos
+        && held.reset_state == now.reset_state
+        && held.last_error == now.last_error
+        && held.last_error_at == now.last_error_at
+}
+
+/// Whether the instance row still carries the pair it is for: the position, the server
+/// identity that vouches for it, and the cursor's pair — its presence and the position it
+/// embeds ([`same_cursor`]).
+fn same_star_row(flavor: Flavor, held: &status::Write, now: &status::Write) -> bool {
+    held.pos == now.pos
+        && held.server_identity == now.server_identity
+        && same_cursor(flavor, held.cursor.as_deref(), now.cursor.as_deref())
+}
+
+/// The cursor comparison [`same_star_row`] gates on: same presence, and the same `file:pos`
+/// the cursor embeds beside its set — NOT the set text. That is lazyview's #625 cause 2
+/// stated on this side: every committed transaction's GTID joins [`Consumed`] at `end_txn`,
+/// the engine's own status save included, so a gate on the rendered set would let each save
+/// arm the next one forever on an otherwise silent source. The pair still moves when it
+/// really moves: an exact save embeds the position it stands at, so an embedded position
+/// that differs is always a different pair, and the first exact save of a run (no cursor on
+/// the row yet) reaches the table. Unparseable text (which only a hand-edited row is) is
+/// compared as bytes: the difference is written once, and the row then holds what this run
+/// would write, so even that cannot arm a rewrite forever.
+fn same_cursor(flavor: Flavor, held: Option<&str>, now: Option<&str>) -> bool {
+    match (held, now) {
+        (None, None) => true,
+        (Some(h), Some(n)) => {
+            // `Cursor::none` is only the receiver the parse needs (it selects the flavor's
+            // grammar); the parsed cursors carry their own.
+            match (flavor.parse_cursor(h), flavor.parse_cursor(n)) {
+                (Some(h), Some(n)) => h.to_position() == n.to_position(),
+                _ => h == n,
+            }
+        }
+        _ => false,
     }
 }
 

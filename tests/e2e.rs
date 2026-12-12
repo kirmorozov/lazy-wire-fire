@@ -16950,8 +16950,8 @@ async fn a_saved_position_the_binlog_no_longer_has_resets_the_rule() {
     let base = warn_baselines(&["rule=gonec"], &["no longer available"]);
     // The row read below has to be one the *new* engine wrote: the row the old run left behind
     // said `none` (the rule had never lost anything), and reading that would prove nothing.
-    // `persist` rewrites every row at start and then whenever its position moves, else every
-    // `STATUS_HEARTBEAT`, so polling for a newer row settles.
+    // `persist` writes every row on the run's first tick (nothing is held to compare against)
+    // and thereafter whenever what a row carries moves, so polling for a newer row settles.
     let after = server_now(&db).await;
 
     let inst = Instance::ready(config(&db, &[])).await;
@@ -17261,9 +17261,11 @@ async fn a_covered_new_identity_resumes_by_gtid_and_no_rule_rebuilds() {
     // is what holds while the instance is LIVE: each names a set of this server's transactions, for
     // the same source ids. Exact text equality is NOT asserted, and cannot be: the row carries the
     // pair the last save believed together and the status shows the set as it stands NOW, and the
-    // set grows without the instance doing anything visible — the engine's own writes to
-    // `lazy_wire_fire_status` are transactions on this server, so an idle instance still consumes
-    // GTIDs. That the two come from ONE rendering (`Consumed::text`, the row through the cursor
+    // set can stand above the row's position while the engine works — its writes to
+    // `lazy_wire_fire_status` are transactions on this server, and every committed number, the
+    // engine's own included, joins the consumed set when the stream reads it back. (An idle
+    // instance writes no such row at all — the rest test freezes its rows.) That the two come
+    // from ONE rendering (`Consumed::text`, the row through the cursor
     // text and `/status` through the same string) is `saved_status_carries_the_same_text`'s claim,
     // made where a server cannot move underneath it.
     let (saved, shown) = wait_for(
@@ -17609,10 +17611,11 @@ async fn a_rule_behind_the_instance_position_is_not_resumed_by_gtid() {
 /// never the cursor it wrote. For the run that first learned the set (this one starts with none),
 /// the kept cursor is nothing, and the row that carried a set now carries none.
 ///
-/// The wait past `STATUS_HEARTBEAT` is what makes this reproducible rather than a coin: while the
-/// stream stands in a transaction `next_wakeup` offers no persist tick at all, so the shutdown
-/// save is the next write there is — and the heartbeat gate makes that write rewrite the instance
-/// row. Red without the kept-cursor fix in `persist`, green with it.
+/// The wait past the last save is what keeps the lagging rules' pins and the boundary frozen
+/// through to the stop: while the stream stands in a transaction `next_wakeup` offers no
+/// persist tick at all, so the forced shutdown save is the next write there is — and a forced
+/// save rewrites the instance row whatever moved, which is where the set disappears on main.
+/// Red without the kept-cursor fix in `persist`, green with it.
 ///
 /// The last stage is what the wiped row costs: with the set gone the next start cannot resume by
 /// GTID, and a key written while the instance was down is never told to the rules.
@@ -17684,9 +17687,10 @@ async fn a_stop_mid_transaction_keeps_the_saved_set_on_the_row() {
     // delivered commit, the pair every save from here on writes exactly.
     db.exec("INSERT INTO orders VALUES (5, 1, 'lagging', 5)")
         .await;
-    // Past STATUS_HEARTBEAT (30 s): the shutdown save will then REWRITE the instance row rather
-    // than skip it as unchanged, which is where the set disappears on main.
-    eprintln!("waiting out the 30 s status heartbeat so the shutdown save rewrites the row...");
+    // A beat for the lagging rules' retries to settle, then the fresh key and the stop. The
+    // shutdown save is forced, so it REWRITEs the instance row rather than skip it as
+    // unchanged, which is where the set disappears on main.
+    eprintln!("waiting out the last status saves so the forced shutdown save is the next write...");
     tokio::time::sleep(Duration::from_secs(28)).await;
     // A fresh lagging key just before the stop: its flush starts within ~100 ms (debounce 50)
     // and runs 40 s, so the rule's lane is certainly taken — and its key certainly pinned —
@@ -17755,7 +17759,7 @@ async fn a_stop_mid_transaction_keeps_the_saved_set_on_the_row() {
         .expect("the big insert to land once the engine reads on")
         .expect("the big insert task");
     // RED on main: the forced shutdown save — the next write, since `next_wakeup` offers no
-    // persist tick while `in_txn` stands, and a write because the heartbeat gate had matured —
+    // persist tick while `in_txn` stands, and a forced save rewrites the row whatever moved —
     // rewrote the cursor to the run's STARTUP value, nothing, because the kept cursor never
     // followed the kept position.
     assert!(
@@ -17808,6 +17812,266 @@ async fn a_stop_mid_transaction_keeps_the_saved_set_on_the_row() {
         "the start did not resume on the saved set: {}",
         status_dump(&db).await
     );
+    inst.stop().await;
+}
+
+/// One row of `lazy_wire_fire_status` as a witness of a write: when it was stamped
+/// (`updated_at`, the server's own clock so two machines never compare) and what it says it
+/// carries — the position and the instance row's cursor text (empty on a rule row and on a
+/// server without GTIDs). `persist` stamps `updated_at = NOW(3)` on EVERY write, so the pair
+/// (stamp, content) is the whole claim: a write that moved the stamp without the content is a
+/// rewrite of an unchanged row.
+async fn row_witness(db: &Db, rule: &str) -> (String, String, u64, String) {
+    let mut c = db.conn().await;
+    let r: Option<mysql_async::Row> = c
+        .exec_first(
+            "SELECT DATE_FORMAT(updated_at, '%Y-%m-%d %H:%i:%s.%f'), binlog_file, binlog_pos, \
+             IFNULL(binlog_cursor, '') FROM lazy_wire_fire_status WHERE rule = ?",
+            (rule,),
+        )
+        .await
+        .unwrap();
+    quit(c).await;
+    let r = r.unwrap_or_else(|| panic!("the status row of {rule:?} is not there"));
+    (
+        r.get::<String, _>(0).unwrap(),
+        r.get::<String, _>(1).unwrap(),
+        r.get::<u64, _>(2).unwrap(),
+        r.get::<String, _>(3).unwrap_or_default(),
+    )
+}
+
+/// The rest claim of `Engine::persist` (lazyview's #625: an idle engine writes nothing),
+/// watched over `window` of real time — many status ticks, and past the 30 s heartbeat that
+/// used to rewrite every row whatever had changed. `updated_at` may move only when the row's
+/// content moved with it: on this shared suite server another test's INSERT can arm a real
+/// write, and the engine is right to rewrite then, but a stamp that moved over unchanged
+/// content is the rewrite of a row with nothing to say — the heartbeat this engine no longer
+/// has, and the one this test exists to keep away.
+async fn watch_rest(db: &Db, rule: &str, window: Duration) {
+    let (mut r, mut s) = (row_witness(db, rule).await, row_witness(db, "*").await);
+    let until = std::time::Instant::now() + window;
+    while std::time::Instant::now() < until {
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        let (r2, s2) = (row_witness(db, rule).await, row_witness(db, "*").await);
+        assert!(
+            r2.0 == r.0 || (&r2.1, r2.2, &r2.3) != (&r.1, r.2, &r.3),
+            "the rule row was rewritten with nothing to say: updated_at moved {} -> {} while \
+             its position and cursor stayed {}:{} cursor {:?} — a status row is written only \
+             when what it carries moved",
+            r.0,
+            r2.0,
+            r.1,
+            r.2,
+            r.3,
+        );
+        assert!(
+            s2.0 == s.0 || (&s2.1, s2.2, &s2.3) != (&s.1, s.2, &s.3),
+            "the instance row was rewritten with nothing to say: updated_at moved {} -> {} \
+             while its position and cursor stayed {}:{} cursor {:?} — an idle instance writes \
+             no status rows",
+            s.0,
+            s2.0,
+            s.1,
+            s.2,
+            s.3,
+        );
+        r = r2;
+        s = s2;
+    }
+}
+
+/// lazyview's `chaos_rest_off_arm_holds_past_the_engines_own_save`, told with lazywf's rows:
+/// an instance at full rest writes nothing, so `updated_at` is the time of the last CHANGE and
+/// not a heartbeat. (1) Drive one watched key end to end, quiet the instance, and watch both
+/// of its rows over 45 s — hundreds of status ticks and half again the 30 s the old
+/// `STATUS_HEARTBEAT` rewrote every row on: no stamp may move over unchanged content.
+/// Liveness meanwhile is served from memory, not from the table: `/status` keeps its position
+/// and `/livez` stays green while the rows sit. (2) One foreign watched write, and the rows
+/// must move — the witness is not watching a dead engine. (3) Rest again. (4) Restart from
+/// rest: the key committed while the instance was down is still delivered (the resume started
+/// EXACTLY at the saved pair — nothing owed was skipped), no earlier key replays (nothing was
+/// re-read behind it), and the rows never report a pair behind the one the stopped run left.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_idle_instance_writes_no_status_rows() {
+    let root = need_db!();
+    let db = Db::fresh(&root, "idlerest").await;
+    let gtid = gtid_resume_available(&root).await;
+    shop(&db).await;
+    let mock = Mock::start().await;
+    db.target("hook", "http", &mock.url(), None, "{}").await;
+    db.exec(
+        "INSERT INTO lazy_wire_fire_rule (name, target, template, debounce_ms) \
+         VALUES ('idle', 'hook', 'POST /idle HTTP/1.1\n\n{{join keys \",\"}}', 50)",
+    )
+    .await;
+    db.trigger("idle", "orders", Some("{{new.id}}"), None).await;
+    // The suite's own 200 ms status cadence: the rest windows hold hundreds of persist calls,
+    // every one of which the heartbeat gate would have had a fair chance to fire on.
+    let inst = Instance::ready(config(&db, &[])).await;
+
+    // (1) One watched key, delivered; then the rows of a quiet instance, written after this
+    // moment (an earlier run's leftover — and the run's own first-persist rows — prove
+    // nothing) and carrying a pair.
+    let t_rest = server_now(&db).await;
+    db.exec("INSERT INTO orders VALUES (1, 1, 'new', 1)").await;
+    wait_for(
+        Duration::from_secs(30),
+        "the first key to reach the target",
+        || async { (fired(&mock.requests(), "/idle") == ["1"]).then_some(()) },
+    )
+    .await;
+    inst.quiet().await;
+    wait_for(
+        Duration::from_secs(30),
+        "both status rows to be the quiet instance's own",
+        || async {
+            let r = row_witness(&db, "idle").await;
+            let s = row_witness(&db, "*").await;
+            let fresh = r.0.as_str() > t_rest.as_str() && s.0.as_str() > t_rest.as_str();
+            let pair = !s.1.is_empty() && s.2 >= 4 && !r.1.is_empty() && r.2 >= 4;
+            let set = !gtid || (s.3.contains("[g=") && !cursor_set(&s.3).is_empty());
+            (fresh && pair && set).then_some(())
+        },
+    )
+    .await;
+    // The rest itself: 45 s of ticks, with the stamp frozen unless the content moves.
+    watch_rest(&db, "idle", Duration::from_secs(45)).await;
+    // Liveness during the silence: `/status` and `/livez` are the memory answers the gauges
+    // keep fresh on every tick whatever the table does — a rest that freezes the rows must not
+    // freeze them (this is what the operator alerts on once `updated_at` stops refreshing).
+    let s = inst.health.status();
+    assert!(
+        s["position"].is_string() && s["rules"]["idle"]["pending_keys"] == 0,
+        "/status lost the position it serves from memory during the rest: {s}"
+    );
+    assert!(
+        inst.health.is_ready(),
+        "an instance at rest must still answer /livez: {s}"
+    );
+
+    // (2) The witness is not watching a dead engine: one foreign watched write, and the rows
+    // move — stamp and position together.
+    let (r0, s0) = (row_witness(&db, "idle").await, row_witness(&db, "*").await);
+    let t2 = server_now(&db).await;
+    db.exec("INSERT INTO orders VALUES (2, 1, 'new', 2)").await;
+    wait_for(
+        Duration::from_secs(30),
+        "the second key to reach the target",
+        || async { (fired(&mock.requests(), "/idle") == ["1", "2"]).then_some(()) },
+    )
+    .await;
+    inst.quiet().await;
+    let r1 = wait_for(
+        Duration::from_secs(30),
+        "the rule row to move after the second key",
+        || async {
+            let r = row_witness(&db, "idle").await;
+            (r.0.as_str() > t2.as_str() && (r.1.clone(), r.2) > (r0.1.clone(), r0.2)).then_some(r)
+        },
+    )
+    .await;
+    let s1 = wait_for(
+        Duration::from_secs(30),
+        "the instance row to move after the second key",
+        || async {
+            let s = row_witness(&db, "*").await;
+            (s.0.as_str() > t2.as_str() && (s.1.clone(), s.2) > (s0.1.clone(), s0.2)).then_some(s)
+        },
+    )
+    .await;
+
+    // (3) Rest again, from a row that moved: the freeze is the rule, not an artifact of the
+    // engine having written nothing since the start.
+    watch_rest(&db, "idle", Duration::from_secs(35)).await;
+    // The pair the run leaves behind is the consistent one the `exact` save at the settled
+    // boundary writes: the cursor names the very position the row carries, and the rule row —
+    // the instance row's floor — cannot stand above it. (The rule row may read BELOW on a busy
+    // shared server: each poll catches the rows after a different write, and the rows move
+    // together, the pair included.)
+    let (pf, pp) = (s1.1.clone(), s1.2);
+    assert!(
+        (r1.1.as_str(), r1.2) <= (pf.as_str(), pp),
+        "the rule row stands above the instance row: rule {}:{}, instance {}:{} — the resume is \
+         the floor of the rules, so this cannot be",
+        r1.1,
+        r1.2,
+        pf,
+        pp
+    );
+    let left_cursor = if gtid {
+        let c = s1.3.clone();
+        assert_eq!(
+            c.split_once("[g=").map(|(at, _)| at).unwrap_or(&c),
+            format!("{pf}:{pp}"),
+            "the cursor does not name the position the row carries: {c}"
+        );
+        assert!(
+            c.contains("[g=") && !cursor_set(&c).is_empty(),
+            "the resting row carries no consumed set: {c}"
+        );
+        Some(c)
+    } else {
+        None
+    };
+
+    // (4) Restart from rest. A key commits while the instance is DOWN: a resume that skipped
+    // it would lose the key forever, and the stopped run's rows say where the resume must
+    // start. No earlier key may replay: the instance resumes AT its saved pair, not behind it.
+    inst.stop().await;
+    db.exec("INSERT INTO orders VALUES (7, 1, 'missed', 7)")
+        .await;
+    let inst = Instance::ready(config(&db, &[])).await;
+    wait_for(
+        Duration::from_secs(30),
+        "the key committed while the instance was down to reach the target",
+        || async {
+            fired(&mock.requests(), "/idle")
+                .contains(&"7".to_string())
+                .then_some(())
+        },
+    )
+    .await;
+    inst.quiet().await;
+    let keys = fired(&mock.requests(), "/idle");
+    assert_eq!(
+        keys,
+        ["1", "2", "7"],
+        "the restart replayed or lost keys (a resume behind the saved pair replays, one past \
+         it skips)"
+    );
+    let (rf, rp) = {
+        let r = row_witness(&db, "idle").await;
+        (r.1, r.2)
+    };
+    let (sf, sp) = {
+        let s = row_witness(&db, "*").await;
+        (s.1, s.2)
+    };
+    assert!(
+        (sf.as_str(), sp) >= (pf.as_str(), pp) && (rf.as_str(), rp) >= (pf.as_str(), pp),
+        "the rows moved BEHIND the pair the stopped run left ({pf}:{pp} -> instance \
+         {sf}:{sp}, rule {rf}:{rp}): a start must never report having consumed less than the \
+         row already claimed"
+    );
+    if let Some(left) = left_cursor {
+        // The set is not left behind either: every number the resting pair covered is still
+        // covered (the restarted run may have consumed more, never less — a set that shrank
+        // would let a later identity change skip transactions).
+        let before = parse_gtid_set(&cursor_set(&left));
+        let after = parse_gtid_set(&cursor_set(&star_column(&db, "binlog_cursor").await));
+        for (src, ivs) in &before {
+            let have = after
+                .get(src)
+                .unwrap_or_else(|| panic!("the restarted run's set lost source {src}"));
+            for (lo, hi) in ivs {
+                assert!(
+                    have.iter().any(|(l, h)| l <= lo && h >= hi),
+                    "the restarted run's set does not cover {src}:{lo}-{hi} of the saved pair"
+                );
+            }
+        }
+    }
     inst.stop().await;
 }
 
