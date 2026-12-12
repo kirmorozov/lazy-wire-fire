@@ -2061,6 +2061,18 @@ async fn server_identity(conn: &mut Conn, flavor: Flavor) -> Result<String> {
     let q = match flavor {
         Flavor::MySql | Flavor::Percona => "SELECT CAST(@@server_uuid AS CHAR)",
         Flavor::MariaDb => "SELECT CAST(CONCAT(@@server_id, ':', @@gtid_domain_id) AS CHAR)",
+        // lazywf reads a MySQL-protocol source, so this arm answers nothing: a PostgreSQL
+        // server has no `@@server_uuid` to ask, and its identity is not a session variable at
+        // all (lazyview gives such a source the replication slot's cluster identity). Asking
+        // one the MySQL-shaped question would be the lie the arm exists to refuse. Nothing
+        // reaches it: `info.flavor` is `Flavor::from_version` of a MySQL `VERSION()`, which
+        // answers MySQL, MariaDB or Percona, and lazywf adds no PostgreSQL support — the
+        // variant belongs to lazyview's own PostgreSQL source and stays refused here.
+        Flavor::Postgres => {
+            return Err(anyhow!(
+                "lazywf reads MySQL and MariaDB sources only: a PostgreSQL source is not supported"
+            ))
+        }
     };
     let v: Option<String> = conn
         .query_first(q)
