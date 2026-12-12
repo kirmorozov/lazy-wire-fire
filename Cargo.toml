@@ -28,7 +28,7 @@ roaring = ["lazyview/roaring"]
 # tracing seam reaches the OTLP exporter the host configures. lazyview is MIT, the same license
 # and the same author as this repo; nothing here is vendored, patched or forked: a fix to shared
 # code lands in lazyview first and lazywf bumps the rev.
-lazyview = { git = "https://github.com/kirmorozov/lazyview", rev = "15bfb54be2e317ccba8b0ec44ede5a0dc77ff3d9", default-features = false, features = ["otel-otlp"] }
+lazyview = { git = "https://github.com/kirmorozov/lazyview", rev = "32fa94457f847d1200cdaff1205b518b3afb1089", default-features = false, features = ["otel-otlp"] }
 mysql_async = { version = "0.37", default-features = false, features = ["minimal-rust", "rustls-tls", "ring", "tls12", "binlog"] }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "signal", "sync", "net", "io-util", "fs"] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12", "logging"] }
@@ -138,7 +138,7 @@ aws-smithy-runtime-api = "1"
 # `testkit` feature, so the semver surface a shipping build of the dependency promises stays free
 # of fixture builders. Same rev, same default-features: feature unification builds the one
 # lazyview the tests see, and no new crate enters the tree.
-lazyview = { git = "https://github.com/kirmorozov/lazyview", rev = "15bfb54be2e317ccba8b0ec44ede5a0dc77ff3d9", default-features = false, features = ["otel-otlp", "testkit"] }
+lazyview = { git = "https://github.com/kirmorozov/lazyview", rev = "32fa94457f847d1200cdaff1205b518b3afb1089", default-features = false, features = ["otel-otlp", "testkit"] }
 rcgen = { version = "0.14.10", default-features = false, features = ["ring", "pem"] }
 # Tests only: verifies the RS256 assertion of `vars.oauth=jwt_bearer` (the oauth tests of
 # `src/oauth.rs` and `src/target.rs`). The same ring the lock already carries through rustls:
