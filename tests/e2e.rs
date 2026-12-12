@@ -18268,6 +18268,656 @@ async fn a_reset_a_restart_interrupted_finishes_itself() {
     inst.stop().await;
 }
 
+// ------------------------------------------------------------------ purged binlog, on a server to destroy
+//
+// Every test above this line reaches a lost position by writing the status row: a file name the
+// server never had, a server identity that is not this server's. That is what a test may do on the
+// `mysql84` and `mariadb1011` of `make servers`, and it is the limit stated where it belongs (see
+// the header of "binlog continuity at restart"). What it does not prove is that a server ever
+// *says* a position is gone, and saying that takes a real `PURGE BINARY LOGS` — a statement which,
+// on a shared server, would take away the binlog another worker's engine is reading from.
+//
+// So these tests have a server of their own: the compose service `mysql84purge` (profile `purge`,
+// its own port 127.0.0.1:34140, its own named volume, the same image and server options as
+// `mysql84`; backlog C-9, the owner's approval of a throwaway container for them). `make
+// test-e2e-purge` brings it up, runs them, and removes it. None of them reads the suite's
+// `LAZYWF_TEST_DSN`: their DSN is this server's alone, so the region cannot reach a shared server
+// even by accident, and each of them skips with a message naming the target when the container is
+// not up.
+//
+// What is asserted is the documented behaviour and nothing else:
+// [docs/deployment.md](../docs/deployment.md) "a restart that finds its position purged runs every
+// rule's reset steps"; [docs/reference.md#reset-steps](../docs/reference.md) for the 1236 arms (a
+// purged or missing binlog file resets, any other 1236 keeps the position); and the status table's
+// `reset_state` answers `pending:` / `running:` / `done:` / `missing: <reason>`.
+
+/// The purge server's root DSN (`LAZYWF_TEST_PURGE=1`, `make test-e2e-purge`);
+/// `LAZYWF_TEST_PURGE_DSN` points it somewhere other than the compose service.
+fn purge_root_dsn() -> Option<String> {
+    match std::env::var("LAZYWF_TEST_PURGE")
+        .ok()
+        .filter(|v| !v.is_empty())
+    {
+        Some(_) => Some(
+            std::env::var("LAZYWF_TEST_PURGE_DSN")
+                .unwrap_or_else(|_| "mysql://root:root@127.0.0.1:34140".to_string()),
+        ),
+        None => {
+            eprintln!("LAZYWF_TEST_PURGE not set: skipping (make test-e2e-purge)");
+            None
+        }
+    }
+}
+
+macro_rules! need_purge_server {
+    () => {
+        match purge_root_dsn() {
+            Some(d) => d,
+            None => return,
+        }
+    };
+}
+
+/// Whether the container the gate asks for is really answering. `LAZYWF_TEST_PURGE` says the run
+/// wants the server; the suite also runs on hosts where nobody brought it up, so a missing one is
+/// the same skip as an unset gate, said the same way — not a panic inside [`Db::conn`].
+async fn purge_server_up(root: &str) -> bool {
+    let opts = match mysql_async::Opts::from_url(&format!("{root}/?prefer_socket=false")) {
+        Ok(o) => o,
+        Err(e) => {
+            eprintln!("{root}: not a DSN ({e}): skipping (make test-e2e-purge)");
+            return false;
+        }
+    };
+    let up = tokio::time::timeout(Duration::from_secs(10), mysql_async::Conn::new(opts)).await;
+    match up {
+        Ok(Ok(_)) => true,
+        // The server's own reason beats a bare "no": a container that is up but not yet accepting
+        // connections, and one whose port nobody holds, are different things to whoever reads the
+        // test output, and both are the operator's to tell apart.
+        Ok(Err(e)) => {
+            eprintln!("{root}: the purge server refused the connection ({e}): skipping (make test-e2e-purge)");
+            false
+        }
+        Err(_) => {
+            eprintln!(
+                "{root}: the purge server did not answer within 10 s: skipping (make test-e2e-purge)"
+            );
+            false
+        }
+    }
+}
+
+/// One test at a time on this server. `PURGE BINARY LOGS` is an act on the whole binlog, not on one
+/// schema: two of these tests in parallel would remove the file the other one's engine position
+/// sits in, and each would watch the other's reset run. The shared servers do not need this lock
+/// because no test purges there; this one does.
+async fn purge_turn() -> tokio::sync::MutexGuard<'static, ()> {
+    static SERVER: std::sync::OnceLock<tokio::sync::Mutex<()>> = std::sync::OnceLock::new();
+    SERVER.get_or_init(Default::default).lock().await
+}
+
+/// A root connection to the purge server with no schema: what follows is the server's own
+/// administration (`FLUSH` / `PURGE BINARY LOGS`), which the engine's account is not granted and
+/// which no test of this repo runs against a shared server.
+async fn purge_admin(root: &str) -> mysql_async::Conn {
+    let opts = mysql_async::Opts::from_url(&format!("{root}/?prefer_socket=false"))
+        .expect("the purge server's DSN");
+    match tokio::time::timeout(Duration::from_secs(20), mysql_async::Conn::new(opts)).await {
+        Ok(Ok(c)) => c,
+        _ => panic!("{root}: the purge server did not answer a new connection in 20 s"),
+    }
+}
+
+/// The binlog files the server lists (`SHOW BINARY LOGS`), sorted: the order the test reasons in
+/// is the test's, not the order one server happens to answer in.
+async fn purge_binlog_files(c: &mut mysql_async::Conn) -> Vec<String> {
+    let rows: Vec<mysql_async::Row> = c.query("SHOW BINARY LOGS").await.expect("SHOW BINARY LOGS");
+    let mut v: Vec<String> = rows.iter().filter_map(|r| r.get::<String, _>(0)).collect();
+    v.sort();
+    v
+}
+
+/// The `Binlog Dump` threads the server is running: one per connected replication client, which on
+/// this server is the engine's reader and nobody else's. Killing them is how this region gets the
+/// server's own `PURGE` to go through (see [`purge_below_current`]); the ids are returned for the
+/// failure message of whoever could not get rid of one.
+async fn kill_dump_threads(c: &mut mysql_async::Conn) -> Vec<u64> {
+    let rows: Vec<mysql_async::Row> = c
+        .query("SHOW FULL PROCESSLIST")
+        .await
+        .expect("SHOW FULL PROCESSLIST");
+    let ids: Vec<u64> = rows
+        .iter()
+        .filter(|r| r.get::<String, _>(4).as_deref() == Some("Binlog Dump"))
+        .filter_map(|r| r.get::<u64, _>(0))
+        .collect();
+    for id in &ids {
+        // A thread may have died on its own between the listing and the KILL; one that is not there
+        // any more is the answer we wanted, not an error.
+        let _ = c.query_drop(format!("KILL {id}")).await;
+    }
+    ids
+}
+
+/// `FLUSH BINARY LOGS`, then `PURGE BINARY LOGS TO <newest>`: everything below the file the server
+/// writes now is gone. It is the same statement `binlog_expire_logs_seconds` runs on a timer, run by
+/// hand so that the test decides the moment.
+///
+/// `want_gone` is the file the calling test's engine sits on, and the helper does not report success
+/// until the server really stopped listing it: `PURGE BINARY LOGS` stops at the first file a session
+/// is still reading and keeps that file and every later one, warning instead of failing
+/// ([MySQL 8.4, 15.4.1.1](https://dev.mysql.com/doc/refman/8.4/en/purge-binary-logs.html)), so a
+/// purge run beside a live reader silently removes less than it was asked to. The reader of this
+/// server is one of these tests' own dump connections, so a thread holding one of the doomed files
+/// is killed and the statement is run again — which is also the order the events arrive in when
+/// retention catches a reader that has fallen behind: the file goes, and the reader finds it gone.
+///
+/// Returns the files that are really gone, which is what the server lists afterwards — not what the
+/// `PURGE` claims to have done.
+async fn purge_below_current(root: &str, want_gone: &str) -> Vec<String> {
+    let mut c = purge_admin(root).await;
+    let mut listed = Vec::new();
+    let mut left = Vec::new();
+    let mut dump = Vec::new();
+    for _round in 0..30 {
+        listed = purge_binlog_files(&mut c).await;
+        if listed.iter().any(|f| f == want_gone) {
+            // The doomed file can be the one the server is writing now, and a purge never takes the
+            // active file: rotate first, so the whole of it is behind the target.
+            c.query_drop("FLUSH BINARY LOGS")
+                .await
+                .expect("FLUSH BINARY LOGS");
+            listed = purge_binlog_files(&mut c).await;
+        }
+        let newest = listed
+            .last()
+            .expect("the purge server has no binlog files")
+            .clone();
+        // Before the statement, not after it: this is the reader that would stop it, and a dump
+        // thread that is gone cannot hold a file.
+        dump = kill_dump_threads(&mut c).await;
+        c.query_drop(format!("PURGE BINARY LOGS TO '{newest}'"))
+            .await
+            .unwrap_or_else(|e| panic!("PURGE BINARY LOGS TO '{newest}': {e}"));
+        left = purge_binlog_files(&mut c).await;
+        if !left.iter().any(|f| f == want_gone) {
+            common::quit(c).await;
+            return listed.into_iter().filter(|f| !left.contains(f)).collect();
+        }
+        // The server kept it: a session was reading it and `PURGE` stops there instead of failing.
+        // A thread killed in this round may still be in the server's bookkeeping until it wakes up,
+        // so the next round is a retry with a pause, not a second KILL of the same instant.
+        sleep_ms(300).await;
+    }
+    panic!(
+        "{want_gone} survived 30 rounds of PURGE BINARY LOGS (Binlog Dump threads killed in the \
+         last one: {dump:?}): listed {listed:#?}, left {left:#?}"
+    );
+}
+
+/// The keys a `/…/bulk` body carried, split out of the `key=value;` template (never a substring
+/// match: `1` must not be satisfied by `11`). The `_bulk` reader of [`bulk_keys`] is for the
+/// Elasticsearch-shaped body, not for this template.
+fn rendered_keys(reqs: &[Req], path: &str) -> Vec<String> {
+    reqs.iter()
+        .filter(|r| r.path == path)
+        .flat_map(|r| r.body.split(';'))
+        .map(|s| s.split('=').next().unwrap_or("").trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect()
+}
+
+/// A purged binlog file found at boot, end to end (backlog C-9, path (a)): the stored position's
+/// file is purged while the process is down, and the restart does what the documentation says
+/// ([docs/deployment.md](../docs/deployment.md): "a restart that finds its position purged runs
+/// every rule's reset steps"). The rule's steps re-read its table (`for_each: snapshot`), which is
+/// what makes the at-least-once claim the product's answer rather than the test's hope: every key
+/// of `orders` arrives again, including the row committed while the process was down and whose row
+/// events the purge removed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn purged_binlog_at_boot_reruns_the_reset_steps_and_delivers_every_key() {
+    let root = need_purge_server!();
+    if !purge_server_up(&root).await {
+        return;
+    }
+    let _turn = purge_turn().await;
+    let db = Db::fresh(&root, "purgeboot").await;
+    shop(&db).await;
+    let mock = Mock::start().await;
+    let log = answer_log(&mock);
+    db.target("hook", "http", &mock.url(), None, "{}").await;
+    let steps = json!([
+        {"once": true, "template": "POST /purgeboot/step HTTP/1.1\n\n"},
+        {"for_each": "snapshot"}
+    ]);
+    db.exec_params(
+        "INSERT INTO lazy_wire_fire_rule (name, target, selects, snapshot_keys_sql, template, reset_steps, debounce_ms) \
+         VALUES ('purgeboot', 'hook', 'SELECT id AS _key, status FROM orders WHERE id IN (:keys)', \
+         'SELECT id AS _key FROM orders', \
+         'POST /purgeboot/bulk HTTP/1.1\n\n{{#each docs}}{{key}}={{doc.status}};{{/each}}', ?, 50)",
+        (steps.to_string(),),
+    )
+    .await;
+    db.trigger("purgeboot", "orders", Some("{{new.id}}"), None)
+        .await;
+    db.exec("INSERT INTO orders VALUES (1, 1, 'new', 1), (2, 1, 'new', 2), (3, 1, 'new', 3)")
+        .await;
+
+    let inst = Instance::ready(config(&db, &[])).await;
+    // A first start has no position to honour, so the same walk runs here: the announcement step is
+    // answered and the snapshot step delivers the three rows. The engine's own report closes it.
+    wait_reset_walk_over(&inst, "purgeboot").await;
+    wait_for(
+        Duration::from_secs(25),
+        "the three keys of the first walk",
+        || async {
+            let k = rendered_keys(&mock.requests(), "/purgeboot/bulk");
+            ["1", "2", "3"]
+                .iter()
+                .all(|x| k.iter().any(|y| y == x))
+                .then_some(())
+        },
+    )
+    .await;
+    // Where the engine says it stands: the file the restart is about to lose.
+    let (file, pos, _state, _) = wait_for(
+        Duration::from_secs(25),
+        "the rule's saved position and a finished walk",
+        || async {
+            let s = db.status("purgeboot").await?;
+            (!s.0.is_empty() && s.2.starts_with("done:")).then_some(s)
+        },
+    )
+    .await;
+    assert!(
+        pos >= 4,
+        "the rule saved a position before the log's first event: {file}:{pos}"
+    );
+    inst.quiet().await;
+    let step_base = answered(&log, "/purgeboot/step");
+    inst.stop().await;
+
+    // A change the process never saw, committed while it was down. Its row events land in the same
+    // binlog the purge is about to remove, so no replay can bring them back: the re-read is the only
+    // way the engine can still answer it, and that is exactly the contract at-least-once promises.
+    db.exec("INSERT INTO orders VALUES (4, 1, 'new', 4)").await;
+    // Does not return until the server stopped listing `file`: the purge here is the server's own
+    // `PURGE BINARY LOGS`, not a row the test wrote.
+    purge_below_current(&root, &file).await;
+
+    let after = server_now(&db).await;
+    mock.clear();
+    let inst = Instance::ready(config(&db, &[])).await;
+    // The steps of the rule run again, on this boot, for this reason: the step's own path is the
+    // evidence (see [`answer_log`]), and it is counted from before the purge.
+    wait_for(
+        Duration::from_secs(40),
+        "the reset step answered again after the restart",
+        || async { (answered(&log, "/purgeboot/step") > step_base).then_some(()) },
+    )
+    .await;
+    let keys = wait_for(
+        Duration::from_secs(60),
+        "every key after the purge",
+        || async {
+            let k = rendered_keys(&mock.requests(), "/purgeboot/bulk");
+            ["1", "2", "3", "4"]
+                .iter()
+                .all(|x| k.iter().any(|y| y == x))
+                .then_some(k)
+        },
+    )
+    .await;
+    // And the row the engine wrote for itself says the walk is over and the position is a live one:
+    // a rule that lost its file does not stay parked on the name the server removed.
+    let recorded = wait_for(
+        Duration::from_secs(60),
+        "the rule's status row after the restart",
+        || async {
+            status_row(&db, "purgeboot", &after)
+                .await
+                .filter(|(_, _, s, _)| s.starts_with("done:"))
+        },
+    )
+    .await;
+    let mut c = purge_admin(&root).await;
+    let live = purge_binlog_files(&mut c).await;
+    common::quit(c).await;
+    assert!(
+        live.contains(&recorded.0),
+        "the rule's position after the purge names a file the server does not have ({}): {live:?}",
+        recorded.0
+    );
+    assert!(
+        keys.contains(&"4".to_string()),
+        "the key committed while the process was down was not re-read: {keys:?}"
+    );
+
+    // The stream itself went on from the position it rebased to: a key written now is delivered by
+    // the same rule, from row events, without another walk.
+    db.exec("INSERT INTO orders VALUES (5, 1, 'new', 5)").await;
+    wait_for(
+        Duration::from_secs(25),
+        "the key after the recovery",
+        || async {
+            rendered_keys(&mock.requests(), "/purgeboot/bulk")
+                .contains(&"5".to_string())
+                .then_some(())
+        },
+    )
+    .await;
+    inst.quiet().await;
+    inst.stop().await;
+}
+
+/// The same boot, read as the operator reads it (backlog C-9, path (b)): the pair the continuity
+/// region uses — one rule with `reset_steps`, one without — against a binlog file the server really
+/// purged. The documented pair of answers is what has to be visible: the rule with steps runs them
+/// (`[docs/deployment.md](../docs/deployment.md)`; its `reset_state` walks to `done:` and `/status`
+/// says the same), and the rule without them says out loud, in a WARN and in its status row, that
+/// the changes in between are not covered — naming the position it lost, which is a file this
+/// server no longer lists. Nothing here is forged: the file name the WARN quotes is one the engine
+/// wrote for itself and the test removed with the server's own statement.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn purged_binlog_at_boot_says_which_rule_ran_its_steps_and_which_is_not_covered() {
+    let root = need_purge_server!();
+    if !purge_server_up(&root).await {
+        return;
+    }
+    let _turn = purge_turn().await;
+    let db = Db::fresh(&root, "purgepair").await;
+    shop(&db).await;
+    let mock = Mock::start().await;
+    pair_of_rules(&db, &mock, "purgeb1", "purgeb2").await;
+    let log = answer_log(&mock);
+
+    let inst = Instance::ready(config(&db, &[])).await;
+    db.exec("INSERT INTO customers VALUES (1, 'ann')").await;
+    db.exec("INSERT INTO orders VALUES (1, 1, 'new', 1)").await;
+    wait_for(
+        Duration::from_secs(25),
+        "both rules before the purge",
+        || async {
+            (answered(&log, "/reset-purgeb1") >= 1
+                && fired(&mock.requests(), "/purgeb1") == ["1"]
+                && fired(&mock.requests(), "/purgeb2") == ["1"])
+            .then_some(())
+        },
+    )
+    .await;
+    inst.quiet().await;
+    let step_base = answered(&log, "/reset-purgeb1");
+    // The positions both rules saved for themselves, read back from the engine's rows.
+    let with_steps = wait_for(
+        Duration::from_secs(25),
+        "purgeb1's saved position",
+        || async {
+            let s = db.status("purgeb1").await?;
+            (!s.0.is_empty()).then_some(s)
+        },
+    )
+    .await;
+    let without_steps = wait_for(
+        Duration::from_secs(25),
+        "purgeb2's saved position",
+        || async {
+            let s = db.status("purgeb2").await?;
+            (!s.0.is_empty()).then_some(s)
+        },
+    )
+    .await;
+    inst.stop().await;
+
+    let base = warn_baselines(&["rule=purgeb2"], &["no longer available"]);
+    let after = server_now(&db).await;
+    // Both saved positions, removed by the server itself. One call per file: `PURGE BINARY LOGS`
+    // stops at the first file still being read, so each of the two is chased until the server stops
+    // listing it (see [`purge_below_current`]).
+    purge_below_current(&root, &with_steps.0).await;
+    purge_below_current(&root, &without_steps.0).await;
+
+    let inst = Instance::ready(config(&db, &[])).await;
+    // (1) The rule that can cover the gap does: its step is answered again on this boot.
+    wait_for(
+        Duration::from_secs(40),
+        "purgeb1's reset step answered again after the restart",
+        || async { (answered(&log, "/reset-purgeb1") > step_base).then_some(()) },
+    )
+    .await;
+    // (2) The rule that cannot says why, in its own words and with the position it lost.
+    let lost = wait_for(
+        Duration::from_secs(40),
+        "the continuity WARN of purgeb2",
+        || async { warn_grew(&["rule=purgeb2"], &["no longer available"], &base) },
+    )
+    .await;
+    assert!(
+        lost.contains(&without_steps.0) && lost.contains("no reset_steps"),
+        "the WARN names neither the purged position ({}) nor what is uncovered: {lost}",
+        without_steps.0
+    );
+    // (3) Both answers are in the table the operator reads, and they are the documented ones:
+    // `done: <time>` for the rule that walked, `missing: <reason>` for the rule that could not.
+    let done = wait_for(
+        Duration::from_secs(60),
+        "purgeb1's status row to say the walk is done",
+        || async {
+            status_row(&db, "purgeb1", &after)
+                .await
+                .filter(|(_, _, s, _)| s.starts_with("done:"))
+        },
+    )
+    .await;
+    let missing = wait_for(
+        Duration::from_secs(60),
+        "purgeb2's status row to record the loss",
+        || async {
+            status_row(&db, "purgeb2", &after)
+                .await
+                .filter(|(_, _, s, _)| s.starts_with("missing:"))
+                .map(|(_, _, s, _)| s)
+        },
+    )
+    .await;
+    assert!(
+        missing.contains("no longer available") && missing.contains(&without_steps.0),
+        "the status row of the rule without reset_steps does not name the position it lost: {missing}"
+    );
+    assert!(
+        reset_walk_over(&inst, "purgeb1"),
+        "the engine's own /status does not agree with its row: {} vs {:?}",
+        inst.health.status()["rules"]["purgeb1"]["reset"],
+        done
+    );
+
+    // (4) And the stream went on from a position the server still has: a key written now reaches
+    // both rules, the one that reset and the one that only said it was uncovered.
+    db.exec("INSERT INTO orders VALUES (2, 1, 'new', 2)").await;
+    db.exec("INSERT INTO customers VALUES (2, 'bob')").await;
+    wait_for(
+        Duration::from_secs(25),
+        "both rules after the purge",
+        || async {
+            let r = mock.requests();
+            (fired(&r, "/purgeb1").contains(&"2".to_string())
+                && fired(&r, "/purgeb2").contains(&"2".to_string()))
+            .then_some(())
+        },
+    )
+    .await;
+    inst.quiet().await;
+    inst.stop().await;
+}
+
+/// The reader-open arm, with the process running (backlog C-9, path (c)): the stream is kept away
+/// from the server while the binlog it will ask for again is purged, so the *next connect* names a
+/// file the server has removed. That is the answer lazyview's `source::is_missing_binlog` exists for
+/// (`MissingBinlog`, the 1236 wordings for a purged or missing file), and what it drives here is
+/// lazywf's host-side handling of it — `binlog_unusable` → [`Engine::on_missing_binlog`], which
+/// keeps nothing of the lost position: it rebases the stream to the current position, says so in one
+/// WARN naming both positions, and gives every rule its reset steps.
+///
+/// The outage is the `binlog` [`common::fault::FaultProxy`] refusing the port (a reader cannot advance
+/// its boundary while nothing reaches it, so the position the reconnect asks for is the one the
+/// purge removes); the retention window is the `PURGE` run by hand during it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn purged_binlog_under_a_reconnecting_reader_rebases_the_stream_and_resets() {
+    let root = need_purge_server!();
+    if !purge_server_up(&root).await {
+        return;
+    }
+    let _turn = purge_turn().await;
+    let db = Db::fresh(&root, "purgereader").await;
+    shop(&db).await;
+    let mock = Mock::start().await;
+    db.target("hook", "http", &mock.url(), None, "{}").await;
+    let steps = json!([{"for_each": "snapshot"}]);
+    db.exec_params(
+        "INSERT INTO lazy_wire_fire_rule (name, target, selects, snapshot_keys_sql, template, reset_steps, debounce_ms) \
+         VALUES ('purgereader', 'hook', 'SELECT id AS _key, status FROM orders WHERE id IN (:keys)', \
+         'SELECT id AS _key FROM orders', \
+         'POST /purgereader/bulk HTTP/1.1\n\n{{#each docs}}{{key}}={{doc.status}};{{/each}}', ?, 50)",
+        (steps.to_string(),),
+    )
+    .await;
+    db.trigger("purgereader", "orders", Some("{{new.id}}"), None)
+        .await;
+    db.exec("INSERT INTO orders VALUES (1, 1, 'new', 1), (2, 1, 'new', 2)")
+        .await;
+
+    let binp = common::fault::FaultProxy::start(&server_host(&root), "binlog", None).await;
+    let mut cfg = config(&db, &[]);
+    cfg.binlog_dsn = via(&root, binp.addr(), &db.schema);
+    let inst = Instance::ready(cfg).await;
+    wait_reset_walk_over(&inst, "purgereader").await;
+    let (file, pos, _, _) = wait_for(Duration::from_secs(25), "the reader's position", || async {
+        let s = db.status("purgereader").await?;
+        (!s.0.is_empty()).then_some(s)
+    })
+    .await;
+    assert!(
+        pos >= 4,
+        "the rule saved {file}:{pos}, below the log's first event"
+    );
+    wait_for(
+        Duration::from_secs(25),
+        "both keys before the outage",
+        || async {
+            let k = rendered_keys(&mock.requests(), "/purgereader/bulk");
+            ["1", "2"]
+                .iter()
+                .all(|x| k.iter().any(|y| y == x))
+                .then_some(())
+        },
+    )
+    .await;
+    inst.quiet().await;
+
+    // The outage: the dump is cut and new connections are refused, and the engine sits on the
+    // reconnect ladder with its position held. Arming once can miss it (the engine may be between
+    // two rounds), so arm until the retry is seen, as the wire-fault test does.
+    let conns = binp.conns();
+    let base = warn_baselines(&["binlog connect failed"], &["retrying"]);
+    for _ in 0..15 {
+        binp.cut_all();
+        binp.refuse(true);
+        if binp.conns() > conns
+            && warn_grew(&["binlog connect failed"], &["retrying"], &base).is_some()
+        {
+            break;
+        }
+        sleep_ms(200).await;
+    }
+    wait_for(
+        Duration::from_secs(40),
+        "the engine to retry the refused port",
+        || async { (binp.conns() > conns).then_some(()) },
+    )
+    .await;
+
+    // The retention window, run by hand while the reader is away. It does not return until the
+    // server stopped listing the file the reader sits on.
+    purge_below_current(&root, &file).await;
+    let after = server_now(&db).await;
+    mock.clear();
+    // The baseline is taken here, with the port healed and the reconnect due: the line this test is
+    // waiting for has not been printed yet, and the same words can have been printed by an earlier
+    // test of this region (whose engines were down, not refused).
+    let miss_base = warn_baselines(&[], &["is no longer available", "continuing from"]);
+    binp.heal();
+
+    // The connect that asks for the removed file, and the host-side handling of the answer. The
+    // line carries nothing of the schema, so it is read as a growth over a baseline; what makes it
+    // this test's is the position it quotes — the file this test purged — and the position it
+    // rebases to, which is the file the server writes now.
+    let line = wait_for(
+        Duration::from_secs(60),
+        "the purged-binlog WARN of the reader-open arm",
+        || async {
+            warn_grew(
+                &[],
+                &["is no longer available", "continuing from"],
+                &miss_base,
+            )
+        },
+    )
+    .await;
+    assert!(
+        line.contains(&file)
+            && line.contains("continuing from")
+            && line.contains("running the reset steps"),
+        "the WARN does not name the lost position and the new one: {line}"
+    );
+    // The rule re-reads its table: the keys whose row events were in the purged file arrive again —
+    // at-least-once, which is the only promise the product makes here, and the walk's own `done:`
+    // line in the status table is what says it finished.
+    wait_for(
+        Duration::from_secs(60),
+        "both keys from the re-read",
+        || async {
+            let k = rendered_keys(&mock.requests(), "/purgereader/bulk");
+            ["1", "2"]
+                .iter()
+                .all(|x| k.iter().any(|y| y == x))
+                .then_some(())
+        },
+    )
+    .await;
+    let recorded = wait_for(
+        Duration::from_secs(60),
+        "the rule's status row after the rebase",
+        || async {
+            status_row(&db, "purgereader", &after)
+                .await
+                .filter(|(_, _, s, _)| s.starts_with("done:"))
+        },
+    )
+    .await;
+    let mut c = purge_admin(&root).await;
+    let live = purge_binlog_files(&mut c).await;
+    common::quit(c).await;
+    assert!(
+        live.contains(&recorded.0),
+        "the rule sits on a file the server removed after the rebase ({}): {live:?}",
+        recorded.0
+    );
+    // And the stream is a stream again: a key written now reaches the rule from its row events.
+    db.exec("INSERT INTO orders VALUES (3, 1, 'new', 3)").await;
+    wait_for(
+        Duration::from_secs(30),
+        "the key after the rebase",
+        || async {
+            rendered_keys(&mock.requests(), "/purgereader/bulk")
+                .contains(&"3".to_string())
+                .then_some(())
+        },
+    )
+    .await;
+    inst.quiet().await;
+    inst.stop().await;
+}
+
 /// The stream itself dies on the wire three different ways and the engine comes back from each
 /// without losing its position: a dump connection reset under it, a port that refuses the
 /// reconnect outright, and a connection that stays open but says nothing at all.
@@ -18616,6 +19266,13 @@ async fn a_failed_catalog_lookup_names_the_table_once_per_error_kind() {
 // it on their own schedule, so nothing here can put a stored coordinate behind the end of the log.
 // That is a statement about what a test on a shared server may do, not about the code — nothing here
 // says those arms are unreachable in production, and they are listed as a gap rather than tested.
+//
+// The gap closed on 2026-12-11 (backlog C-9, the owner's approval of a throwaway container), and the
+// sentence above stands as what it always meant: on *these* servers, the shared `mysql84` and
+// `mariadb1011`, no test purges anything. What reaches the arms is the region above, "purged binlog,
+// on a server to destroy": `purged_binlog_under_a_reconnecting_reader_rebases_the_stream_and_resets`
+// runs a real `PURGE BINARY LOGS` against the compose service `mysql84purge` and drives
+// `on_missing_binlog` and `rebase` from the server's own 1236 (`make test-e2e-purge`).
 
 /// Per-rule `source_lag_seconds`: the honest distance on the **source's** clock, where the
 /// local-clock `lag_ms` and `stream_lag_ms` keep their old meanings untouched (the ported
