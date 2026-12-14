@@ -93,7 +93,7 @@ services:
     healthcheck: { test: ["CMD", "redis-cli", "-a", "redispw", "ping"], interval: 2s, retries: 30 }
 
   valkey:
-    image: valkey/valkey:8.1.12-alpine
+    image: valkey/valkey:8.1.13-alpine
     network_mode: bridge
     command: ["valkey-server", "--save", "", "--appendonly", "no",
               "--user", "default", "off", "--user", "lazywf", "on", ">valkeypw", "~*", "&*", "+@all"]
@@ -191,7 +191,7 @@ services:
   # pinned by digest; ~1.1 GB). Not started by `make servers`:
   # `scripts/compose-suite.sh --profile pubsub up -d --wait pubsub-emulator`. REST and gRPC on 8085.
   pubsub-emulator:
-    image: gcr.io/google.com/cloudsdktool/google-cloud-cli@sha256:a93b21b913b5707798577fdc0c1ec6487c045cd4993f4c1d162f2191af4a4e15
+    image: gcr.io/google.com/cloudsdktool/google-cloud-cli@sha256:27e1cb38455475a7d55b3351ccd6c07aa798cdd673ed7ee0975108b6c72f2aa9
     network_mode: bridge
     profiles: ["pubsub"]
     command: ["gcloud", "beta", "emulators", "pubsub", "start", "--host-port=0.0.0.0:8085", "--project=lwf-test"]
@@ -235,7 +235,7 @@ services:
   # `coverage-e2e`, which already `up -d --wait moto`, now wait for an answer, not for a pid — the
   # way every line above waits on its database.
   moto:
-    image: motoserver/moto:5.2.6@sha256:344e076f31ad1f5ff1ec4492f741e7d42911d1c7a1ef9b1590f56c340b968513
+    image: motoserver/moto:5.2.7@sha256:9d6a02f85c40484818cece7a5f54cb27ca4a5eabcfe395c8da1462dcd4997219
     network_mode: bridge
     profiles: ["eventbridge", "sns"]
     ports: ["127.0.0.1:34569:5000"]
