@@ -150,7 +150,8 @@ Environment variables:
 | `LAZYWF_HEALTH_TOKEN` (or `LAZYWF_HEALTH_TOKEN_FILE`) | — | the one token for both listeners: when set, `/status` on the health listener and `GET /metrics` on the metrics one answer only to `Authorization: Bearer <token>` (compared in constant time), a miss being 401 with `WWW-Authenticate: Bearer`; `_FILE` holds the **path** of a file whose trimmed contents are the token, so both set at once, an unreadable file, and a file with no token in it are startup errors naming the variable and never the value; unlike a target's `vars`, the value is literal and the path plain — no `env://` / `file://` grammar. Unset or blank leaves both endpoints open, as before. `/livez`, `/readyz`, the two index pages and `lazywf healthcheck` never ask for it, so container health never needs it. It replaces `LAZYWF_STATUS_TOKEN`, which is not read at all ([Upgrading to 0.3.0](#upgrading-to-030)) |
 | `LAZYWF_METRICS_ADDR` | — (off) | `host:port` to serve Prometheus `GET /metrics` on its own listener (separate from the health one); unset or `off`: off entirely, malformed: startup error; `LAZYWF_HEALTH_TOKEN` gates it the way it gates `/status`, and neither listener has TLS — expose them internally ([Prometheus metrics](docs/reference.md#prometheus-metrics)) |
 | `OTEL_CONFIG_FILE` | — (off) | the standard OpenTelemetry declarative-configuration variable, and the **only** telemetry setting: there is no `LAZYWF_*` name for it and no other `OTEL_*` variable is read. Unset or blank: off, silently; a path that is not an existing readable regular file: off with one WARN naming the variable and the path, and a normal start; a file: the whole config, and the standard `OTEL_*` names reach it only through its own `${…}` substitution. Traces only, over OTLP/gRPC: the binlog reader's spans (one per read batch, one per source transaction). `GET /metrics` above is untouched by any of it ([Telemetry](docs/reference.md#telemetry)) |
-| `LAZYWF_HEARTBEAT_MS` | `5000` | binlog heartbeat (a silent connection is dropped after 3×) |
+| `LAZYWF_HEARTBEAT_MS` | `5000` | binlog heartbeat. A dump connection that completes no event and no heartbeat for `max(3 × LAZYWF_HEARTBEAT_MS, 15 s)` (15 s by default) is dropped and reconnected — **unless** the socket received bytes during that window, which means one large event is still arriving over a slow link: then one INFO line says so and the reader waits another window instead of reconnecting in the middle of the event ([deployment](docs/deployment.md#timeouts-and-what-a-half-open-session-costs)) |
+| `LAZYWF_NET_WRITE_TIMEOUT_MS` | — (the server's `net_write_timeout`: `60` s on both families) | how long the server waits on a **blocked write to this instance's binlog dump connection** before it ends the dump thread. Unset (or `0`) sends **no statement at all**, so the connection carries the server's own value. A set value is in **milliseconds**; the server's unit is the second, so what it is told is that many milliseconds **rounded up** to whole seconds (`ceil(ms/1000)`, never below 1 s) — the timeout that can cost anything is the one that ends a dump too early. It is a **session** setting of the replication connection only: it changes no other connection on the server, and lazywf never writes a global. Set it above the longest backpressure pause you expect — a `LAZYWF_PENDING_BUDGET` pause stops the reader taking bytes, so the server's dump write blocks, and a pause that outlasts the server's value ends the dump thread, the engine paying for a pause it chose with a reconnect. A value that is not a number is a startup error naming the variable ([deployment](docs/deployment.md#timeouts-and-what-a-half-open-session-costs), [the reader's pause](docs/reference.md#the-readers-pause)) |
 | `LAZYWF_VISIBILITY_DELAY_MS` | `20` | the last-resort visibility fence, when GTIDs, a consistent-snapshot position and the commit fence are all unavailable ([server setup](docs/server-setup.md#binlog-settings)) |
 | `LAZYWF_PENDING_BUDGET` | `1000000` | the largest number of keys this instance may hold buffered across its rules at once (the sum of the rules' `pending_keys`). Over it the binlog **reader** pauses at the next transaction boundary — the flushes keep draining and the stream keeps its savepoints — and resumes on its own once the count falls to 90 % of the budget, so the buffer can stand one transaction's keys above it: the pause is taken only at a boundary, and the commit that crossed it is the last writer. One WARN when it starts — `budget` and `buffered`, the second being the count **as it stood at that boundary** (over the budget by that one transaction and no more) — and one INFO when it ends. `/status`'s `backpressure` object is the snapshot of the last status publish (`LAZYWF_STATUS_MS`), not a live read: the flushes keep draining through a pause, so its `buffered_keys` can read lower than the WARN's — even `0` — while `paused` stays `true`, because the reader resumes only once the count is at or below 90 % of the budget and that is decided on the loop's next turn. The `lazywf_backpressure_paused` gauge flips at the pause and the resume themselves, so for a moment it can lead `/status`. `0` disables it (and `/status` then shows `budget_keys: null`); at the default a million buffered keys is about 20 MB of heap with integer keys and about 70 MB with text keys. A value that is not a number is a startup error naming the variable ([Status](docs/reference.md#status), [Prometheus metrics](docs/reference.md#prometheus-metrics)) |
 | `LAZYWF_POOL_SIZE` | `16` | query connections (selects run concurrently) |
@@ -298,8 +299,9 @@ reads as a URL the next config reload delivers that target's pending keys with n
 ## Upgrading to 0.5.0
 
 0.5.0 gives a `binary`-family column one spelling, moves one refusal earlier, to where the rule is
-loaded, and stops an idle instance writing its status rows. What each one changes, what you meet if
-you do nothing, and the way out:
+loaded, stops an idle instance writing its status rows, adds one setting for how long the server may
+hold a blocked dump write, and stops treating a binlog dump that keeps receiving bytes as a dead one.
+What each one changes, what you meet if you do nothing, and the way out:
 
 * **the bytes of a `binary`-family column are one hex text, in a document as in its key.** A
   `BINARY`, `VARBINARY` or `BLOB` column now renders as the UPPERCASE hex text of its bytes — what
@@ -352,6 +354,27 @@ you do nothing, and the way out:
   — no column was added, renamed or retyped — and an idle row is a complete resume point:
   the position and the consumed set its last save wrote together are exactly the pair the
   next start continues from ([reference → Status](docs/reference.md#status)).
+* **a backpressure pause no longer has to cost a binlog reconnect, once the server is told to wait.**
+  `LAZYWF_NET_WRITE_TIMEOUT_MS` is new and nothing sets it: a run that sets no value sends no statement
+  on its replication connection and holds exactly the dump it held before, so there is nothing to do on
+  upgrade. It is for a run whose `LAZYWF_PENDING_BUDGET` pause can outlast the server's
+  `net_write_timeout` (60 s by default on both families): during a pause nobody reads the dump socket,
+  the server's write to it blocks, and when that wait outlasts the server's value the server ends the
+  dump thread — a reconnect, and a re-read from the boundary, for a pause the engine chose. Set the
+  value above the longest pause you expect and the stream survives it. It is a session setting of the
+  replication connection only: no global, no other connection
+  ([deployment → Timeouts](docs/deployment.md#timeouts-and-what-a-half-open-session-costs)).
+* **a binlog dump that keeps receiving bytes is slow, not dead.** The stream's silence bound —
+  `max(3 × LAZYWF_HEARTBEAT_MS, 15 s)` — used to mean *no complete event*, and the server sends no
+  heartbeat while it is sending one, so a single event the link cannot carry inside the bound (a row
+  with a large `BLOB`, a whole transaction in one compressed payload, a slow cross-region hop) was
+  answered with a reconnect, a re-read of that same event from the boundary, and another reconnect: no
+  progress. The watchdog now asks the socket whether it received anything before it calls the
+  connection dead: bytes means the event is allowed to finish, nothing means the same WARN line and the
+  same reconnect. Nothing to do — a stream that was thrashing on a large event simply stops, while a
+  connection that really died is still found, within one bound of going quiet if it was idle and within
+  two bounds of its last byte if it died mid-event
+  ([deployment → Timeouts](docs/deployment.md#timeouts-and-what-a-half-open-session-costs)).
 
 ## Undelivered keys
 
@@ -668,20 +691,19 @@ there too, one run per server, so one that skipped fails CI), on every other ser
 each, the MariaDB pre-release advisory), with the search engines, with the queue emulators (SQS,
 Kinesis, AMQP, Service Bus, RabbitMQ Streams, Pub/Sub, SMTP, Kafka (Redpanda), EventBridge (moto)
 and SNS (moto)), with the PostgreSQL source tests (`make test-e2e-pgsrc` in the advisory
-`postgres-src` job: the pgoutput `pg_*` tests against a logical-decoding PostgreSQL 17 —
-the engine cannot read a PG source yet), with the purged-binlog reset tests (`make
-test-e2e-purge` in the advisory `mysql-purge` job: the `purged_binlog_*` tests, which run
-real `PURGE BINARY LOGS` on a throwaway MySQL 8.4 of their own), and the image for both
-platforms. Two jobs run on narrower triggers: the `coverage (informational)` job (pull
-requests and pushes to `main`; `make coverage` — the unit tests and every suite that talks
-to a server, merged into one table in the job summary, the lcov and HTML in the `coverage`
-artifact for
-14 days; the queue emulators come up and go away inside `make coverage-e2e`, which holds the suite
-lock for its whole run) and the weekly `lazyview rev (advisory)` job (`lazyview-rev`: it reads the
-`rev` pinned in `Cargo.toml`, compares it with lazyview's `main` and writes a step summary saying how
-far behind the pin is and to bump it; `continue-on-error`, so it never goes red — a rev that builds,
-lints and passes the suite here is proven, and being behind is information, not a failure). Two more
-workflows run on their own schedules and never on a pull request.
+`postgres-src` job: the pgoutput `pg_*` tests against a logical-decoding PostgreSQL 17 — the engine
+cannot read a PG source yet), with the purged-binlog reset tests (`make test-e2e-purge` in the
+advisory `mysql-purge` job: the `purged_binlog_*` tests, which run real `PURGE BINARY LOGS` on a
+throwaway MySQL 8.4 of their own), and the image for both platforms. Two jobs run on narrower
+triggers: the `coverage (informational)` job (pull requests and pushes to `main`; `make coverage` —
+the unit tests and every suite that talks to a server, merged into one table in the job summary, the
+lcov and HTML in the `coverage` artifact for 14 days; the queue emulators come up and go away inside
+`make coverage-e2e`, which holds the suite lock for its whole run) and the weekly `lazyview rev
+(advisory)` job (`lazyview-rev`: it reads the `rev` pinned in `Cargo.toml`, compares it with
+lazyview's `main` and writes a step summary saying how far behind the pin is and to bump it;
+`continue-on-error`, so it never goes red — a rev that builds, lints and passes the suite here is
+proven, and being behind is information, not a failure). Two more workflows run on their own
+schedules and never on a pull request.
 [chaos.yml](.github/workflows/chaos.yml) runs `make test-chaos-all` — the chaos suite
 (`tests/chaos.rs`: the engine as a child process behind in-process fault proxies) on MySQL 8.4 and
 MariaDB 10.11 — nightly, on every push to `main`, and on demand, and uploads `chaos.log`, the

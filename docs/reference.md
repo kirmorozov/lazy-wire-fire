@@ -1837,25 +1837,35 @@ stops the pull, not the run: due flushes keep starting and draining to their tar
 and flush-completion arms stay armed, and the stream keeps its savepoints (everything the reader holds
 between two reads is sequence state, and the events stay where the pause left them — in the server's
 binlog — because the engine reconnects only ever from the applied position). The silence timer is
-gated the same way, so a pause the engine chose never reads as a dead source, and a pause never claims
-the source's head either, so the lag figures keep aging. The count can therefore stand one
-transaction's keys above the budget: the marks of a half-read transaction reach the buffers only at its
-commit, so pausing inside one could wait forever on keys still unread in the reader. One `WARN` per
-pause names both numbers (`reader paused: the buffered keys are over the budget, waiting for the
-flushes to drain`, with `budget` and `buffered` — the second being the count as it stood at the
-boundary the pause began at, over the budget by that one committing transaction and no more) and one
-`INFO` per resume says how long it held (`reader resumed: the buffered keys drained below the resume
-mark`, with `held_ms` and `buffered`); while a pause stands, `/status` `backpressure` reports those
-figures as of its **last status publish** and `lazywf_backpressure_paused` as of the transition
-itself, so the two can differ for up to one `LAZYWF_STATUS_MS`, and a `/status` snapshot from partway
-through a pause can show `buffered_keys` far below the WARN's count — even `0`, the flushes having
-drained — with `paused` still `true`, the resume being decided on the loop's turn after the drain
-([Status](#status)). For an operator this is the difference between a source that has gone quiet and
-a run applying its own backlog: lag growing with `paused: true` is the second one, and the slow side
-is the delivering one — a target refusing, a lane held, a target in backoff — which
-`lazywf_pending_keys{rule}` names. Restarting a paused instance is never the fix: the buffered keys
-are memory only, so the restart drops them and the stream replays them
-([What to alert on](deployment.md#what-to-alert-on)).
+gated the same way, so a pause the engine chose never reads as a dead source — its arm is held for
+the whole pause and re-bases when the pause ends — and neither does one large event the link is still
+carrying: before it calls the connection dead the watchdog asks the socket whether it received
+anything at all. A pause never claims the source's head either, so the lag figures keep aging. What
+that gate does not do is stop the **server** keeping its own clock: while the reader is held nobody
+takes bytes, so the server's write to the dump blocks, and a pause that outlasts that connection's
+`net_write_timeout` (60 s by default on both families) ends the dump thread. The engine then pays for
+a pause it chose with a reconnect and a re-read from the boundary — a stream restart in the log, and
+nothing new in `backpressure`. `LAZYWF_NET_WRITE_TIMEOUT_MS` is the word the operator gets to say
+about that wait: a session value of the **replication** connection alone, sent as whole seconds
+rounded up (`ceil(ms/1000)`, never below 1 s) before each dump request, and no statement at all when
+unset. The count can therefore stand one transaction's keys above the budget: the marks of a
+half-read transaction reach the buffers only at its commit, so pausing inside one could wait forever
+on keys still unread in the reader. One `WARN` per pause names both numbers (`reader paused: the
+buffered keys are over the budget, waiting for the flushes to drain`, with `budget` and `buffered` —
+the second being the count as it stood at the boundary the pause began at, over the budget by that
+one committing transaction and no more) and one `INFO` per resume says how long it held (`reader
+resumed: the buffered keys drained below the resume mark`, with `held_ms` and `buffered`); while a
+pause stands, `/status` `backpressure` reports those figures as of its **last status publish** and
+`lazywf_backpressure_paused` as of the transition itself, so the two can differ for up to one
+`LAZYWF_STATUS_MS`, and a `/status` snapshot from partway through a pause can show `buffered_keys`
+far below the WARN's count — even `0`, the flushes having drained — with `paused` still `true`, the
+resume being decided on the loop's turn after the drain ([Status](#status), [timeouts and what a
+half-open session costs](deployment.md#timeouts-and-what-a-half-open-session-costs)). For an operator
+this is the difference between a source that has gone quiet and a run applying its own backlog: lag
+growing with `paused: true` is the second one, and the slow side is the delivering one — a target
+refusing, a lane held, a target in backoff — which `lazywf_pending_keys{rule}` names. Restarting a
+paused instance is never the fix: the buffered keys are memory only, so the restart drops them and
+the stream replays them ([What to alert on](deployment.md#what-to-alert-on)).
 
 ### Resuming on another server
 
