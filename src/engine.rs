@@ -1745,6 +1745,31 @@ fn binlog_unusable(e: &anyhow::Error) -> bool {
             && position_unavailable(e))
 }
 
+/// The session settings a run puts on its replication connection before it asks for the dump
+/// (BP-2, follows lazyview #567): empty unless the operator asked for a value with
+/// [`Config::net_write_timeout`], which is the case where every connect is exactly what it
+/// always was — no statement, no byte. One place builds them because every connect of the stream
+/// loop (the first and every reconnect) must ask the server to hold its blocked dump write open
+/// for the same while; the unit is the server's second, and milliseconds are rounded **up**: the
+/// timeout that can cost anything is the one that ends a dump too early.
+///
+/// The `Err` is a broken edit to this function and nothing else: the name is a constant of this
+/// crate and the value is whole seconds clamped to at least one, which are the only two things
+/// [`binlog::SessionVar::new`] looks at. Both are pinned by `net_write_timeout_setting` in
+/// `tests/config_net_write_timeout_tests.rs`, and a stream that refuses to start over such an
+/// edit reports it the way it reports a refused connect — no panic site, which is what
+/// `scripts/check-panic-sites.sh` exists to keep this crate free of.
+pub(crate) fn binlog_session(cfg: &crate::config::Config) -> Result<Vec<binlog::SessionVar>> {
+    let Some(d) = cfg.net_write_timeout else {
+        return Ok(Vec::new());
+    };
+    let secs = d.as_millis().saturating_add(999) / 1_000;
+    Ok(vec![binlog::SessionVar::new(
+        "net_write_timeout",
+        i64::try_from(secs.max(1)).unwrap_or(i64::MAX),
+    )?])
+}
+
 /// The path segments a Handlebars key template names inside its `{{ }}` tags, and whether it can
 /// read columns it never names: `{{new.code}}`, `{{code}}` and `{{helper arg=this.code}}` all yield
 /// `code`, while literal text outside the tags, comments and raw-block content — none of which
@@ -3653,6 +3678,12 @@ impl Engine {
         // still delivers the events before the offending one.
         let mut kept_position = false;
         let silence = (self.cfg.heartbeat * 3).max(Duration::from_secs(15));
+        // The session settings of the replication connection (BP-2): what the server has to keep a
+        // blocked dump write open for belongs to the caller, and the connect is where the server
+        // still reads it. Nothing when the operator set no value, so the connect stays byte for
+        // byte what it was. Cost: one statement per connect, at most. Built once for the run:
+        // every reconnect of this loop asks for the same session (see [`Engine::binlog_session`]).
+        let session = binlog_session(&self.cfg)?;
         self.health.set_phase("streaming");
         'reconnect: loop {
             self.health.beat();
@@ -3667,13 +3698,15 @@ impl Engine {
                 // position (see [`Engine::end_txn`]), and an empty file name with it, so the
                 // server picks the point. After that — and on every ordinary start — this is the
                 // file/pos dump it always was.
-                BinlogReader::connect_gtid(
+                BinlogReader::connect_session(
                     self.binlog_opts.clone(),
                     self.cfg.server_id,
                     self.flavor,
                     &pos,
                     self.stream_gtid.as_deref(),
                     self.cfg.heartbeat,
+                    None,
+                    &session,
                 ),
             )
             .await
