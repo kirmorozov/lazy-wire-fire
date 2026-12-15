@@ -155,7 +155,7 @@ Environment variables:
 | `LAZYWF_PENDING_BUDGET` | `1000000` | the largest number of keys this instance may hold buffered across its rules at once (the sum of the rules' `pending_keys`). Over it the binlog **reader** pauses at the next transaction boundary — the flushes keep draining and the stream keeps its savepoints — and resumes on its own once the count falls to 90 % of the budget, so the buffer can stand one transaction's keys above it: the pause is taken only at a boundary, and the commit that crossed it is the last writer. One WARN when it starts — `budget` and `buffered`, the second being the count **as it stood at that boundary** (over the budget by that one transaction and no more) — and one INFO when it ends. `/status`'s `backpressure` object is the snapshot of the last status publish (`LAZYWF_STATUS_MS`), not a live read: the flushes keep draining through a pause, so its `buffered_keys` can read lower than the WARN's — even `0` — while `paused` stays `true`, because the reader resumes only once the count is at or below 90 % of the budget and that is decided on the loop's next turn. The `lazywf_backpressure_paused` gauge flips at the pause and the resume themselves, so for a moment it can lead `/status`. `0` disables it (and `/status` then shows `budget_keys: null`); at the default a million buffered keys is about 20 MB of heap with integer keys and about 70 MB with text keys. A value that is not a number is a startup error naming the variable ([Status](docs/reference.md#status), [Prometheus metrics](docs/reference.md#prometheus-metrics)) |
 | `LAZYWF_POOL_SIZE` | `16` | query connections (selects run concurrently) |
 | `LAZYWF_SEND_CONCURRENCY` | `16` | concurrent actions of a `fire_per: key` flush |
-| `LAZYWF_STATUS_MS` | `5000` | status rows are written at most this often |
+| `LAZYWF_STATUS_MS` | `5000` | the shortest gap between two writes of `lazy_wire_fire_status`: a row goes to the table when what it carries moved, never on the clock alone, so an idle instance writes none ([Status](docs/reference.md#status)) |
 | `LAZYWF_CONFIG_POLL_MS` | `30000` | rules are re-read this often besides on their own binlog events |
 | `LAZYWF_MAX_BACKOFF_MS` | `60000` | longest retry wait |
 | `LAZYWF_STOP_GRACE_MS` | `10000` | on SIGTERM, how long running actions may finish |
@@ -297,8 +297,9 @@ reads as a URL the next config reload delivers that target's pending keys with n
 
 ## Upgrading to 0.5.0
 
-0.5.0 gives a `binary`-family column one spelling and moves one refusal earlier, to where the rule
-is loaded. What each one changes, what you meet if you do nothing, and the way out:
+0.5.0 gives a `binary`-family column one spelling, moves one refusal earlier, to where the rule is
+loaded, and stops an idle instance writing its status rows. What each one changes, what you meet if
+you do nothing, and the way out:
 
 * **the bytes of a `binary`-family column are one hex text, in a document as in its key.** A
   `BINARY`, `VARBINARY` or `BLOB` column now renders as the UPPERCASE hex text of its bytes — what
@@ -330,6 +331,27 @@ is loaded. What each one changes, what you meet if you do nothing, and the way o
   (named by their hex text) or text alone. A rule whose triggers all key one way is unaffected, and
   so is one trigger that mixes the kinds inside its own key: that stays a per-trigger refusal, the
   rule going on with what its other triggers mark.
+* **an idle instance writes no status rows, so `lazy_wire_fire_status`.`updated_at` is the
+  time of the row's last change, not a heartbeat.** The engine used to rewrite every row
+  at least every 30 s whatever had changed; that rewrite is gone. A row goes to the table
+  when what it carries moved — a rule row for its position, its `reset_state`, its
+  `last_error` and `last_error_at`; the instance row (`rule = '*'`) for its position, its
+  `server_identity` and its cursor, which means whether the row carries a cursor at all
+  and the `file:pos` that cursor's text embeds. The run's first save and the shutdown save
+  still write every row whole. `lag_ms` gates nothing on either row: it is a gauge that
+  ages while the dump is merely reconnecting, so a gate on it would rewrite every row on
+  every tick of an outage, and its value still rides every write made for another reason.
+  A quiet, healthy instance therefore leaves its rows untouched — and this is the one
+  change here that can break an **alert**: a rule that pages when `updated_at` is more
+  than half a minute old now pages on every idle instance that is perfectly fine. Nothing
+  about liveness comes from that table, and what an operator alerts on instead is `/livez`
+  and `/readyz`, the instance lock, and `lazywf_source_silence_seconds` on `/metrics`, with
+  `source_lag_seconds`, `stream_lag_ms` and `pending_keys` for delivery
+  ([deployment → What to alert on](docs/deployment.md#what-to-alert-on)): `/status` and the
+  gauges answer from memory, so they keep moving whatever the table does. Nothing to migrate
+  — no column was added, renamed or retyped — and an idle row is a complete resume point:
+  the position and the consumed set its last save wrote together are exactly the pair the
+  next start continues from ([reference → Status](docs/reference.md#status)).
 
 ## Undelivered keys
 
@@ -560,6 +582,7 @@ make test-prerelease           # the advisory pre-release line (MariaDB 13.2.1-r
 make test-e2e-search           # OpenSearch, Elasticsearch 7 and 8, one at a time
 make test-e2e-queues           # SQS, Kinesis, AMQP, Service Bus, RabbitMQ Streams, Pub/Sub, SMTP, Kafka, EventBridge and SNS against their emulators (the sqs, kinesis, amqp, pubsub, smtp, kafka, eventbridge and sns compose profiles; the servicebus flows ride the amqp profile's RabbitMQ, whose listener answers AMQP 1.0 too, and the rabbitmq-stream flows its stream plugin on port 5552)
 make test-e2e-pgsrc            # the pgoutput source tests (`pg_*`) against the opt-in `pgsrc` service: a PostgreSQL 17 with wal_level=logical, its own container (not started by `make servers`) — the engine cannot read a PostgreSQL source yet; CI's postgres-src job is advisory
+make test-e2e-purge            # the purged-binlog reset tests (`purged_binlog_*`) against the opt-in `mysql84purge` service: a MySQL 8.4 of the tests' own (same image and server options as `mysql84`, its own named volume), its own container (not started by `make servers`) — these tests run real `PURGE BINARY LOGS`, so the server they purge exists for the run alone and no shared server loses a file another session's engine is reading; CI's `mysql-purge` job is advisory
 make coverage                  # unit tests, the e2e suite, the queue kinds, `grpc_stream`, `reserved` and `log_secrets` under cargo-llvm-cov 0.9.1 into tmp/coverage (informational, not a gate; the instrumented build and its profile data stay in this checkout's own tmp/llvm-cov-target, so a report sees only this tree's binaries — COV_TARGET_DIR moves it)
 docker buildx build -t lazywf:dev --load .   # static musl binary on distroless
 make docker-smoke docker-e2e   # the loaded lazywf:dev: no shell, uid 65532; a row fires through Redis
@@ -593,7 +616,7 @@ Docker for the test servers.
 The compose project these targets bring up has fixed container names and fixed host ports, so it is
 one host's resource rather than a run's own: every target that brings it up or runs its tests
 against it — `servers`, `servers-down`, `test-e2e`, `test-e2e-all`, `test-e2e-search`,
-`test-e2e-queues`, `test-e2e-pgsrc`, `test-chaos`, `test-chaos-all`, `test-matrix`
+`test-e2e-queues`, `test-e2e-pgsrc`, `test-e2e-purge`, `test-chaos`, `test-chaos-all`, `test-matrix`
 (`test-prerelease` delegates to it), `coverage-e2e`, `docker-e2e` — holds one **suite lock** for its
 whole body, `up`, tests and teardown alike, so two runs take turns instead of colliding on a port or
 recreating each other's containers. The lock is `tmp/out/lwf-heavy-suite.lock` of the main checkout
@@ -644,12 +667,15 @@ suite on the default servers (Varnish included; the twelve unit tests that need 
 there too, one run per server, so one that skipped fails CI), on every other server (one runner
 each, the MariaDB pre-release advisory), with the search engines, with the queue emulators (SQS,
 Kinesis, AMQP, Service Bus, RabbitMQ Streams, Pub/Sub, SMTP, Kafka (Redpanda), EventBridge (moto)
-and SNS (moto)), with the PostgreSQL
-source tests (`make test-e2e-pgsrc` in the advisory `postgres-src` job: the pgoutput `pg_*` tests
-against a logical-decoding PostgreSQL 17 — the engine cannot read a PG source yet), and the image
-for both platforms. Two jobs run on narrower triggers: the `coverage (informational)` job (pull
-requests and pushes to `main`; `make coverage` — the unit tests and every suite that talks to a
-server, merged into one table in the job summary, the lcov and HTML in the `coverage` artifact for
+and SNS (moto)), with the PostgreSQL source tests (`make test-e2e-pgsrc` in the advisory
+`postgres-src` job: the pgoutput `pg_*` tests against a logical-decoding PostgreSQL 17 —
+the engine cannot read a PG source yet), with the purged-binlog reset tests (`make
+test-e2e-purge` in the advisory `mysql-purge` job: the `purged_binlog_*` tests, which run
+real `PURGE BINARY LOGS` on a throwaway MySQL 8.4 of their own), and the image for both
+platforms. Two jobs run on narrower triggers: the `coverage (informational)` job (pull
+requests and pushes to `main`; `make coverage` — the unit tests and every suite that talks
+to a server, merged into one table in the job summary, the lcov and HTML in the `coverage`
+artifact for
 14 days; the queue emulators come up and go away inside `make coverage-e2e`, which holds the suite
 lock for its whole run) and the weekly `lazyview rev (advisory)` job (`lazyview-rev`: it reads the
 `rev` pinned in `Cargo.toml`, compares it with lazyview's `main` and writes a step summary saying how
