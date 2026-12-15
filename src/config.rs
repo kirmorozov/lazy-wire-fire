@@ -29,6 +29,19 @@ pub struct Config {
     /// default) keeps the whole surface off — no listener, no counters maintained.
     pub metrics_addr: Option<SocketAddr>,
     pub heartbeat: Duration,
+    /// `LAZYWF_NET_WRITE_TIMEOUT_MS` (unset by default): how long the server waits on a **blocked
+    /// write to the binlog dump connection** before it ends the dump thread. The server takes the
+    /// timeout from the *session* of the connection the dump was requested on, so an instance whose
+    /// backpressure pause (BP-1) can outlast the server's global (both families default to 60 s)
+    /// sets this above the worst pause and keeps the stream instead of losing the dump thread and
+    /// reconnecting. It rides to the server as a connect-time session setting of the replication
+    /// connection ([`lazyview::binlog::SessionVar`], issued by
+    /// [`lazyview::binlog::BinlogReader::connect_session`]) before the dump is requested (lazyview
+    /// #567). Unset or `0` issues no statement at all: the connect is exactly what it was. A set
+    /// value is at least 1000 ms, and the server's unit is the second, so what the server is told
+    /// is that many milliseconds **rounded up** to whole seconds — never fewer, since the timeout
+    /// that can cost anything is the one that ends a dump too early.
+    pub net_write_timeout: Option<Duration>,
     pub visibility_delay: Duration,
     pub pool_size: usize,
     pub send_concurrency: usize,
@@ -80,6 +93,7 @@ impl std::fmt::Debug for Config {
             .field("health_addr", &self.health_addr)
             .field("metrics_addr", &self.metrics_addr)
             .field("heartbeat", &self.heartbeat)
+            .field("net_write_timeout", &self.net_write_timeout)
             .field("visibility_delay", &self.visibility_delay)
             .field("pool_size", &self.pool_size)
             .field("send_concurrency", &self.send_concurrency)
@@ -223,6 +237,12 @@ impl Config {
             health_addr,
             metrics_addr,
             heartbeat: ms("LAZYWF_HEARTBEAT_MS", 5_000)?,
+            // Unset (or 0) is no statement at all on the replication connection; a set value is
+            // carried as a session setting of the dump connection (BP-2, see the field's doc).
+            net_write_timeout: match num("LAZYWF_NET_WRITE_TIMEOUT_MS", 0)? {
+                0 => None,
+                ms => Some(Duration::from_millis(ms.max(1_000))),
+            },
             visibility_delay: ms("LAZYWF_VISIBILITY_DELAY_MS", 20)?,
             pool_size: num("LAZYWF_POOL_SIZE", 16)?.max(2) as usize,
             send_concurrency: num("LAZYWF_SEND_CONCURRENCY", 16)?.max(1) as usize,

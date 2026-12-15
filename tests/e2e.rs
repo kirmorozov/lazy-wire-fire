@@ -22959,3 +22959,604 @@ async fn reader_pauses_over_the_pending_budget_and_resumes_when_the_flushes_drai
     );
     assert_eq!(docs.len(), 245, "one document per key");
 }
+
+// ---------------------------------------------------------------------------------------------
+// BP-2 (lazyview #567 on this side): the paused consumer and its session `net_write_timeout`.
+
+/// Seconds of session `net_write_timeout` for the reader the server has to end, and for the one it
+/// must leave alone. Far apart on purpose (the numbers lazyview's own case #764 pinned): the low
+/// one is what the server has to obey, the high one sits so far above it that the second reader
+/// is still blocked in the same write on the same source at the same moment the first is gone.
+const NWT_DIED_S: i64 = 2;
+const NWT_LIVES_S: i64 = 600;
+/// How far the server's own global has to sit above [`NWT_DIED_S`] for the case to prove anything:
+/// at a global near the session value, "killed at the session value" and "killed at the global"
+/// are the same observation. Both families ship 60; the case reads the real number and refuses to
+/// run below this floor rather than report a proof it did not make. Never `SET GLOBAL` here — the
+/// servers are shared, and the proof is a SESSION value from the first line down.
+const NWT_GLOBAL_FLOOR_S: i64 = 30;
+/// The rows both readers deliver before they stop polling for good (their ids are `1..=NWT_SEEN`).
+const NWT_SEEN: i64 = 5;
+/// The backlog that fills a dump connection's socket buffers — the only state in which the
+/// server's blocked write and `net_write_timeout` mean anything — written **before** the readers
+/// connect, so the block starts at the dump request and no concurrent writer sits in the clock.
+/// [`NWT_BULK`] × 4 KB is more than the two socket buffers, the server's dump queue and the
+/// client's read buffer together can hold still (lazyview #764 measured the same shape).
+const NWT_BULK: i64 = 6_000;
+/// Rows per statement of the backlog: one rows event of about 1 MB, under every server's
+/// `max_allowed_packet` (MariaDB 10.11's default is 16 MB).
+const NWT_BATCH: usize = 250;
+/// Bytes of pad per row of the backlog.
+const NWT_PAD: usize = 4_000;
+/// What the witness allows above the timeout it is proving: the process list is read per poll and
+/// the server rounds its own timer. The bound that has to hold tightly is the *lower* one (no
+/// kill may precede the timeout it obeys); this one only has to stay clear of the global.
+const NWT_SLACK: Duration = Duration::from_secs(15);
+
+/// The same `rows` of the backlog, `NWT_BATCH` statements' worth at a time: one rows event of
+/// about 1 MB each, ids `from..=to`, every row carrying a pad of [`NWT_PAD`] bytes.
+async fn nwt_insert(db: &Db, table: &str, from: i64, to: i64) {
+    let pad = "x".repeat(NWT_PAD);
+    let mut id = from;
+    while id <= to {
+        let mut sql = format!("INSERT INTO `{table}` (id, pad) VALUES ");
+        let mut n = 0usize;
+        while id <= to {
+            if n > 0 {
+                sql.push_str(", ");
+            }
+            sql.push_str(&format!("({id}, '{pad}')"));
+            id += 1;
+            n += 1;
+            if n == NWT_BATCH {
+                break;
+            }
+        }
+        db.exec(&sql).await;
+    }
+}
+
+/// The server's dump sessions of one replication account: `(id, user, host)` of every
+/// `Binlog Dump` thread it owns. The process list names the **replica user** of a dump session
+/// and nothing else of the connection that asked for the dump — the only thing that tells two
+/// paused readers apart, which is why every case here connects as accounts of its own.
+async fn dump_sessions(db: &Db, user: &str) -> Vec<(u64, String, String)> {
+    // The name is this case's own (`lwbp2*` + a suffix from the clock), never input, so the
+    // literal is the only way to put it in a statement the harness's `query` can take.
+    db.query::<(u64, String, String)>(&format!(
+        "SELECT id, IFNULL(user, ''), IFNULL(host, '') FROM information_schema.processlist \
+         WHERE command LIKE 'Binlog Dump%' AND user = '{user}'"
+    ))
+    .await
+}
+
+/// The dsn of one of the case's replication accounts: the suite's server, the account's own
+/// credentials, and no default database (a dump asks for nothing else and uses none).
+fn account_dsn(db: &Db, user: &str) -> String {
+    let rest = db.dsn.split_once("://").map(|(_, r)| r).unwrap_or(&db.dsn);
+    let authority = rest.rsplit_once('@').map(|(_, a)| a).unwrap_or(rest);
+    format!("mysql://{user}:pw@{authority}")
+}
+
+/// Reads the case's rows off `r` until the row `stop` has been delivered, and returns every id
+/// this reader delivered together with the position of the `Commit` that follows `stop` — the
+/// position a consumer would save, and the one it resumes from.
+///
+/// The caller stops polling `r` when it wants the reader paused: that is the whole pause, no
+/// thread parked and no clock held — the server simply finds nobody reading the socket.
+async fn nwt_read(
+    r: &mut lazyview::binlog::BinlogReader,
+    schema: &str,
+    stop: i64,
+    tag: &str,
+) -> (Vec<i64>, lazyview::source::Position) {
+    use lazyview::source::{Item, RowsKind};
+    // The one column this case reads is the id, decoded the way the engine decodes it (the
+    // crate's own layout for the two columns the case creates: a plain BIGINT and a plain
+    // VARCHAR). Values are read by ordinal, which is what a full image is: an INSERT's image is
+    // never the minimized one (`binlog_row_image` minimizes the *before* image), so every row
+    // this case reads carries both its columns.
+    let layout = lazy_wire_fire::rows::Layout::new(
+        vec!["id".into(), "pad".into()],
+        vec![
+            lazy_wire_fire::rows::ColKind::Plain,
+            lazy_wire_fire::rows::ColKind::Plain,
+        ],
+    );
+    let mut ours: std::collections::BTreeSet<u64> = std::collections::BTreeSet::new();
+    let mut ids: Vec<i64> = Vec::new();
+    let mut at_stop = false;
+    let mut saved: Option<lazyview::source::Position> = None;
+    let deadline = std::time::Instant::now() + Duration::from_secs(120);
+    while saved.is_none() {
+        let left = deadline.saturating_duration_since(std::time::Instant::now());
+        let item = match tokio::time::timeout(left, r.next()).await {
+            Ok(Ok(Some(i))) => i,
+            Ok(Ok(None)) => panic!(
+                "{tag}: the server closed the stream after {} ids",
+                ids.len()
+            ),
+            Ok(Err(e)) => panic!("{tag}: the stream failed after {} ids: {e:#}", ids.len()),
+            Err(_) => panic!(
+                "{tag}: nothing to read for 120s after {} ids (want {stop})",
+                ids.len()
+            ),
+        };
+        match item {
+            Item::TableMap {
+                table_id,
+                schema: s,
+                table,
+                ..
+            } if s == schema && table == "t" => {
+                ours.insert(table_id);
+            }
+            Item::Rows {
+                table_id,
+                kind,
+                event,
+            } if ours.contains(&table_id) => {
+                assert_eq!(
+                    kind,
+                    RowsKind::Insert,
+                    "{tag}: only inserts are written to t"
+                );
+                let rows = r
+                    .decoded_rows(table_id, &event)
+                    .unwrap_or_else(|e| panic!("{tag}: decoding a rows event: {e:#}"));
+                for (before, after) in &rows.rows {
+                    assert!(
+                        before.is_none(),
+                        "{tag}: an insert event carries a before image"
+                    );
+                    let id = layout
+                        .value(
+                            after
+                                .as_ref()
+                                .unwrap_or_else(|| panic!("{tag}: an insert with no after image")),
+                            0,
+                        )
+                        .as_i64()
+                        .unwrap_or_else(|| panic!("{tag}: the id column is not an integer"));
+                    ids.push(id);
+                    at_stop |= id == stop;
+                }
+            }
+            // The first boundary after our last row is our own group's: binlog groups are atomic,
+            // so no other session's commit can come between our rows event and its XID.
+            Item::Commit { pos } if at_stop => saved = Some(pos),
+            _ => {}
+        }
+    }
+    (ids, saved.expect("the loop ends on a saved position"))
+}
+
+/// The one way these cases ask the server who it is and what its global write timeout is.
+async fn nwt_server_facts(db: &Db) -> (lazyview::source::Flavor, String, i64) {
+    let mut c = db.conn().await;
+    let info = lazyview::binlog::server_info(&mut c)
+        .await
+        .expect("reading the server's identity");
+    let global: i64 = c
+        .query_first::<i64, _>("SELECT @@GLOBAL.net_write_timeout")
+        .await
+        .expect("reading @@GLOBAL.net_write_timeout")
+        .expect("the variable exists on both families");
+    drop(c);
+    (info.flavor, info.version, global)
+}
+
+/// #567 on the host side, at the reader level (the engine-level twin is the backpressure case
+/// below): a consumer that stops polling `next()` while its target drains must not pay for its
+/// own pause with the server's **global** `net_write_timeout` — it asks for a session value at
+/// connect (lazyview #764's `connect_session`) and the server obeys it for its dump thread.
+///
+/// Two readers pause on the same source, on the same 24 MB of backlog the server has to write to
+/// each of them, so both dump threads sit blocked in their write. One asked for 2 s of session
+/// `net_write_timeout` at connect, the other for 600 s:
+///
+/// * the 2 s reader's dump thread is gone from the process list, and the time it took sits inside
+///   `[2s, 2s + slack]` — a kill that cannot have come from the global, which the case reads and
+///   requires at 30 s at least;
+/// * at that same instant the 600 s reader's dump thread is still there, and its stream still
+///   delivers every id it had not polled: two identically paused readers, one dead and one alive,
+///   is the SESSION-not-GLOBAL half of the proof (a global timeout takes both);
+/// * the dead one reconnects from the position it saved before the pause and reads the backlog
+///   through the sentinel: its ids before the pause and its ids after the resume are one
+///   contiguous run with nothing lost and nothing repeated.
+///
+/// What each family's dump thread is caught doing while it blocks is printed, not assumed — the
+/// states differ (MySQL's `Sending to client` against MariaDB's queue thread) and the measured
+/// difference belongs in the PR body, not in a skip.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stalled_reader_dies_at_its_session_timeout_while_its_twin_survives() {
+    let root = need_db!();
+    let db = Db::fresh(&root, "bp2_pair").await;
+    let (flavor, version, global) = nwt_server_facts(&db).await;
+    assert_ne!(
+        flavor,
+        lazyview::source::Flavor::Postgres,
+        "no binlog dump thread here"
+    );
+    assert!(
+        global >= NWT_GLOBAL_FLOOR_S,
+        "@@GLOBAL.net_write_timeout is {global}s on {version} and the case needs at least \
+         {NWT_GLOBAL_FLOOR_S}s to tell a session kill from a global one (both families default \
+         to 60; raise it for this run instead of losing the proof)"
+    );
+
+    // Two accounts, because the process list tells dump threads apart by their replica user and
+    // nothing else. REPLICATION SLAVE only: a dump asks for nothing else.
+    let sfx = format!(
+        "{:x}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+            & 0xff_ffff
+    );
+    let user_a = format!("lwbp2a{sfx}");
+    let user_b = format!("lwbp2b{sfx}");
+    db.exec("CREATE TABLE t (id BIGINT PRIMARY KEY, pad VARCHAR(4000) NOT NULL)")
+        .await;
+    for u in [&user_a, &user_b] {
+        db.exec(&format!("CREATE USER '{u}'@'%' IDENTIFIED BY 'pw'"))
+            .await;
+        db.exec(&format!("GRANT REPLICATION SLAVE ON *.* TO '{u}'@'%'"))
+            .await;
+    }
+
+    let opts = |user: &str| -> mysql_async::Opts {
+        let b = mysql_async::OptsBuilder::from_opts(
+            lazyview::binlog::replica_opts(&account_dsn(&db, user)).unwrap(),
+        )
+        .db_name(None::<String>);
+        mysql_async::Opts::from(b)
+    };
+    let died = lazyview::binlog::SessionVar::new("net_write_timeout", NWT_DIED_S).unwrap();
+    let lives = lazyview::binlog::SessionVar::new("net_write_timeout", NWT_LIVES_S).unwrap();
+    let last_id = NWT_SEEN + NWT_BULK + 1;
+
+    // The backlog first, with nobody connected: nothing blocks while it is written.
+    let mut c = db.conn().await;
+    let start = lazyview::binlog::current_position(&mut c).await.unwrap();
+    drop(c);
+    nwt_insert(&db, "t", 1, NWT_SEEN).await;
+    nwt_insert(&db, "t", NWT_SEEN + 1, NWT_SEEN + NWT_BULK).await;
+    nwt_insert(&db, "t", last_id, last_id).await;
+
+    // A pauses here, at 2 s. Its clock starts at the connect, because that is the request the
+    // server's dump thread starts writing on.
+    let t0 = std::time::Instant::now();
+    let mut a = lazyview::binlog::BinlogReader::connect_session(
+        opts(&user_a),
+        test_server_id(),
+        flavor,
+        &start,
+        None,
+        Duration::ZERO,
+        None,
+        std::slice::from_ref(&died),
+    )
+    .await
+    .expect("connecting the reader that must be killed");
+    let (seen_a, saved) = nwt_read(&mut a, &db.schema, NWT_SEEN, "A(paused)").await;
+    assert_eq!(
+        seen_a,
+        (1..=NWT_SEEN).collect::<Vec<_>>(),
+        "A delivered its first ids"
+    );
+
+    // B pauses the same way at 600 s: same source, same backlog, same blocked write.
+    let mut b = lazyview::binlog::BinlogReader::connect_session(
+        opts(&user_b),
+        test_server_id(),
+        flavor,
+        &start,
+        None,
+        Duration::ZERO,
+        None,
+        std::slice::from_ref(&lives),
+    )
+    .await
+    .expect("connecting the reader that must survive");
+    let (seen_b, _) = nwt_read(&mut b, &db.schema, NWT_SEEN, "B(paused)").await;
+    assert_eq!(
+        seen_b,
+        (1..=NWT_SEEN).collect::<Vec<_>>(),
+        "B delivered its first ids"
+    );
+
+    // Wait for the server to end A's dump thread, and take B's state in the same read: that
+    // instant is the whole proof, so nothing may run between the two observations.
+    let with_a_gone = wait_for(
+        Duration::from_secs(90),
+        "the server to end A's dump thread while B's stays",
+        || async {
+            let all = dump_sessions(&db, &user_a).await;
+            if !all.is_empty() {
+                return None;
+            }
+            let with_a_gone = dump_sessions(&db, &user_b).await;
+            with_a_gone.len().eq(&1).then_some(with_a_gone)
+        },
+    )
+    .await;
+    let after = t0.elapsed();
+    println!(
+        "[bp2] {flavor:?} v{version}: global net_write_timeout {global}s, A's session \
+         {NWT_DIED_S}s, B's session {NWT_LIVES_S}s; B's dump thread alive {after:?} after A's \
+         connect, when A's own was ended: {with_a_gone:?}"
+    );
+    assert!(
+        after >= Duration::from_secs(NWT_DIED_S as u64 - 1),
+        "A's dump thread was ended after {after:?}, sooner than the {NWT_DIED_S}s its own session \
+         was set to: something other than net_write_timeout ended it"
+    );
+    assert!(
+        after <= Duration::from_secs(NWT_DIED_S as u64) + NWT_SLACK,
+        "A's dump thread lived {after:?} on a {NWT_DIED_S}s session timeout while the global is \
+         {global}s: the session value did not govern the kill"
+    );
+
+    // And not only in the process list: B's stream is live at the reader level too, with the
+    // whole backlog it never polled still in order behind it.
+    let (b_ids, _) = nwt_read(&mut b, &db.schema, NWT_SEEN + NWT_BULK, "B(resumed)").await;
+    assert_eq!(
+        b_ids,
+        ((NWT_SEEN + 1)..=(NWT_SEEN + NWT_BULK)).collect::<Vec<_>>(),
+        "B read {} ids after its pause, the whole backlog in order",
+        b_ids.len()
+    );
+    b.close().await.ok();
+
+    // The resume: the dead reader comes back at the position it saved before the pause. It asks
+    // for the long timeout again — this is the connection a consumer keeps, and it is about to
+    // read again under the same conditions; A's 2 s was the one that had to die.
+    drop(a);
+    let mut a2 = lazyview::binlog::BinlogReader::connect_session(
+        opts(&user_a),
+        test_server_id(),
+        flavor,
+        &saved,
+        None,
+        Duration::ZERO,
+        None,
+        std::slice::from_ref(&lives),
+    )
+    .await
+    .expect("resuming the killed reader from its saved position");
+    let (a2_ids, end) = nwt_read(&mut a2, &db.schema, last_id, "A(resumed)").await;
+    let mut stitched = seen_a.clone();
+    stitched.extend(a2_ids.iter().copied());
+    let want: Vec<i64> = (1..=last_id).collect();
+    let first_missing = want
+        .iter()
+        .zip(stitched.iter())
+        .find(|(w, g)| w != g)
+        .map(|(w, g)| format!("expected {w}, got {g}"))
+        .unwrap_or_else(|| "none".into());
+    assert_eq!(
+        stitched,
+        want,
+        "the pause lost or repeated rows: {} ids before it (1..={NWT_SEEN}) and {} after the \
+         resume at {saved}, want the contiguous run 1..={last_id}; first difference: \
+         {first_missing}",
+        seen_a.len(),
+        a2_ids.len(),
+    );
+    assert_ne!(
+        end, saved,
+        "the resume from {saved} read {last_id} rows and did not move the \
+                            position"
+    );
+    println!("[bp2] resumed at {saved}, converged at {end}: {last_id} rows, none lost or repeated");
+    a2.close().await.ok();
+    for u in [&user_a, &user_b] {
+        db.exec(&format!("DROP USER IF EXISTS '{u}'@'%'")).await;
+    }
+}
+
+/// #567's lazywf half, at the engine: the BP-1 pause (the reader stops polling while the flushes
+/// drain) may outlast the server's own `net_write_timeout`, and with it the server would end the
+/// dump thread in the middle of the pause and the engine would pay for a pause it chose with a
+/// reconnect. With `LAZYWF_NET_WRITE_TIMEOUT_MS` above the worst pause the same session setting
+/// #764 put on the reader's connect keeps the stream: this case pauses the reader over the
+/// pending budget, feeds the dump 24 MB it cannot write, holds that state past the server's
+/// global plus margin, and demands of the engine's own dump session that it never left the
+/// process list — the same `(id, host)` the pause started on — and then that the reader reads
+/// the whole backlog on that same connection and every key arrives.
+///
+/// A real backpressure pause, not a parked socket: the budget is 100 keys, one flush is held in
+/// flight by the slow target, and the burst carries the buffer past the budget while it sits.
+/// Nothing here touches the server's globals: the proof is that the engine's own SESSION value
+/// outran them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn backpressure_pause_outlasts_the_server_timeout_when_the_session_value_is_higher() {
+    let root = need_db!();
+    let db = Db::fresh(&root, "bp2_hold").await;
+    shop(&db).await;
+    let mock = Mock::start().await;
+    mock.respond(|_| (200, r#"{"errors":false,"items":[]}"#.into()));
+    order_rule(&db, &mock).await;
+    let (flavor, version, global) = nwt_server_facts(&db).await;
+    assert_ne!(
+        flavor,
+        lazyview::source::Flavor::Postgres,
+        "no binlog dump thread here"
+    );
+    assert!(
+        global >= NWT_GLOBAL_FLOOR_S,
+        "@@GLOBAL.net_write_timeout is {global}s on {version}: the case needs a global above \
+         its session kill to tell the two apart"
+    );
+
+    // The engine's binlog account, so its dump thread is the only one the process-list reads
+    // attribute to `user`: the proof follows that one session through the whole hold.
+    let sfx = format!(
+        "{:x}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+            & 0xff_ffff
+    );
+    let user = format!("lwbp2e{sfx}");
+    db.exec(&format!("CREATE USER '{user}'@'%' IDENTIFIED BY 'pw'"))
+        .await;
+    db.exec(&format!(
+        "GRANT REPLICATION SLAVE, REPLICATION CLIENT, SELECT ON *.* TO '{user}'@'%'"
+    ))
+    .await;
+
+    // The target holds one flush in flight past the whole hold: the server's global plus margin
+    // (the mock answers late but in time, and the target row's timeout outruns the answer).
+    let hold_ms = (global as u64 + 25) * 1_000;
+    let delay_ms = (global as u64 + 70) * 1_000;
+    db.exec(&format!(
+        "UPDATE lazy_wire_fire_target SET timeout_ms = {} WHERE name = 'search'",
+        delay_ms + 30_000
+    ))
+    .await;
+
+    let metrics = Arc::new(lazy_wire_fire::metrics::Metrics::default());
+    let inst = Instance::ready_with_metrics(
+        config(
+            &db,
+            &[
+                ("LAZYWF_PENDING_BUDGET", "100"),
+                ("LAZYWF_NET_WRITE_TIMEOUT_MS", "300000"),
+                ("LAZYWF_BINLOG_USER", &user),
+                ("LAZYWF_BINLOG_PASSWORD", "pw"),
+            ],
+        ),
+        metrics.clone(),
+    )
+    .await;
+
+    let gauge = {
+        let m = Arc::clone(&metrics);
+        move || -> u64 {
+            m.render()
+                .lines()
+                .find_map(|l| l.strip_prefix("lazywf_backpressure_paused "))
+                .and_then(|v| v.trim().parse().ok())
+                .expect("the backpressure gauge is on the exposition")
+        }
+    };
+    let bp = || -> serde_json::Value {
+        inst.health
+            .status()
+            .get("backpressure")
+            .cloned()
+            .unwrap_or(serde_json::Value::Null)
+    };
+
+    // (1) The engine's own dump session: exactly one, identified by its account and its `(id,
+    // host)`, the handle the whole case follows.
+    let session = wait_for(
+        Duration::from_secs(60),
+        "the engine's binlog dump session to appear",
+        || async {
+            let s = dump_sessions(&db, &user).await;
+            (s.len() == 1).then(|| s[0].clone())
+        },
+    )
+    .await;
+    println!(
+        "[bp2] {flavor:?} v{version}: global net_write_timeout {global}s, the engine's \
+              session asks for 300s; dump session {session:?}"
+    );
+
+    // (2) One small transaction, its flush slow (armed to answer only at `delay_ms`), and the
+    // burst that carries the buffer past the budget while that flush sits: the pause is BP-1's
+    // own, exactly as `reader_pauses_over_the_pending_budget...` builds it.
+    mock.delay(delay_ms, delay_ms + 30_000);
+    db.exec("INSERT INTO orders VALUES (1, 1, 'new', 1.00),(2, 1, 'new', 1.00),(3, 1, 'new', 1.00),(4, 1, 'new', 1.00),(5, 1, 'new', 1.00)")
+        .await;
+    wait_for(
+        Duration::from_secs(30),
+        "the first flush to reach the (slow) target",
+        || async { mock.arrived("/orders/_bulk").map(|_| ()) },
+    )
+    .await;
+    let mut next = 6u32;
+    for _ in 0..24 {
+        let rows: Vec<String> = (next..next + 10)
+            .map(|i| format!("({i}, 1, 'new', 1.00)"))
+            .collect();
+        db.exec(&format!("INSERT INTO orders VALUES {}", rows.join(",")))
+            .await;
+        next += 10;
+    }
+    assert_eq!(next, 246);
+    wait_for(
+        Duration::from_secs(60),
+        "the reader to pause over the pending budget (the gauge at 1)",
+        || async { (gauge() == 1).then_some(()) },
+    )
+    .await;
+
+    // (3) The backlog, written while the reader stands still: the dump thread now has 24 MB to
+    // hand to a socket nobody reads, and sits blocked in its write for the rest of the case.
+    // Its session says `net_write_timeout = 300`; the server's global says `{global}`.
+    db.exec("CREATE TABLE items (id BIGINT PRIMARY KEY, pad VARCHAR(4000) NOT NULL)")
+        .await;
+    nwt_insert(&db, "items", 1, NWT_BULK).await;
+    let blocked = std::time::Instant::now();
+
+    // (4) The hold: past the server's own timeout plus margin, the engine's dump session is the
+    // one instant it started the pause on — same id, same host — while the reader is still
+    // paused. A dump thread the server ended does not come back with its id, and a reconnect
+    // opens a new one: the pair `(id, host)` cannot survive either.
+    wait_for(
+        Duration::from_secs(global as u64 + 120),
+        "the engine's dump session to outlast the server's own net_write_timeout while paused",
+        || async {
+            if blocked.elapsed() < Duration::from_millis(hold_ms) {
+                return None;
+            }
+            let now = dump_sessions(&db, &user).await;
+            (gauge() == 1 && now.first() == Some(&session)).then_some(())
+        },
+    )
+    .await;
+    println!(
+        "[bp2] the dump session survived {} of blocked write (global {global}s, session 300s) \
+         on {session:?}",
+        blocked.elapsed().as_secs()
+    );
+
+    // (5) The drain and the resume: the held flush answers (the mock's delay has nearly run by
+    // now, and later flushes go fast again), the reader resumes from where it stopped — the same
+    // connection, the whole backlog in front of it — and every key arrives. Nothing is lost or
+    // repeated by a pause the dump thread survived.
+    mock.heal();
+    wait_for(
+        Duration::from_secs(delay_ms / 1_000 + 90),
+        "the reader to resume once the flush drained (the gauge at 0 with /status running)",
+        || async { (bp()["paused"] == false && gauge() == 0).then_some(()) },
+    )
+    .await;
+    assert_eq!(
+        dump_sessions(&db, &user).await.first(),
+        Some(&session),
+        "the resumed reader runs on the dump connection the pause started on, not a new one"
+    );
+    wait_for(
+        Duration::from_secs(120),
+        "all 245 keys to be delivered",
+        || async {
+            let d = last_docs(&mock.requests());
+            let all = (1..246u32).all(|i| {
+                d.get(&i.to_string())
+                    .filter(|v| v.as_ref().is_some_and(|v| v["status"] == "new"))
+                    .is_some()
+            });
+            all.then_some(())
+        },
+    )
+    .await;
+    db.exec(&format!("DROP USER IF EXISTS '{user}'@'%'")).await;
+    inst.stop().await;
+}

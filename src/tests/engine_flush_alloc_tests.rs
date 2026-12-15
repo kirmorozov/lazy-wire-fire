@@ -98,6 +98,7 @@ pub(super) async fn engine_with_flush_ready(
         health_addr: None,
         metrics_addr: None,
         heartbeat: std::time::Duration::from_secs(30),
+        net_write_timeout: None,
         visibility_delay: std::time::Duration::ZERO,
         pool_size: 2,
         send_concurrency: 1,
