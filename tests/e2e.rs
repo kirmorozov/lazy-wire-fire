@@ -1134,6 +1134,11 @@ struct Flaky {
     down: std::sync::Arc<std::sync::atomic::AtomicBool>,
     refused: std::sync::Arc<std::sync::atomic::AtomicUsize>,
     live: std::sync::Arc<std::sync::Mutex<Vec<tokio::task::AbortHandle>>>,
+    /// Set: the answers to requests the engine writes *from here on* are swallowed — the
+    /// request reaches the target, its reply never comes back. Bytes the engine had already
+    /// written keep their answers, so an engine that is fully caught up is not forced into
+    /// anything. `heal` and `cut` clear it.
+    hold: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl Flaky {
@@ -1145,17 +1150,71 @@ impl Flaky {
             down: Default::default(),
             refused: Default::default(),
             live: Default::default(),
+            hold: Default::default(),
         };
-        let (down, refused, live) = (f.down.clone(), f.refused.clone(), f.live.clone());
+        let (down, refused, live, hold) = (
+            f.down.clone(),
+            f.refused.clone(),
+            f.live.clone(),
+            f.hold.clone(),
+        );
         tokio::spawn(async move {
-            while let Ok((mut client, _)) = listener.accept().await {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            while let Ok((client, _)) = listener.accept().await {
                 if down.load(SeqCst) {
                     refused.fetch_add(1, SeqCst);
                     continue; // the socket closes here: the engine reads end of stream
                 }
+                let hold = hold.clone();
                 let task = tokio::spawn(async move {
-                    if let Ok(mut server) = tokio::net::TcpStream::connect(upstream).await {
-                        let _ = tokio::io::copy_bidirectional(&mut client, &mut server).await;
+                    if let Ok(server) = tokio::net::TcpStream::connect(upstream).await {
+                        // A hand-rolled pump rather than `copy_bidirectional`, for one reason: the
+                        // s2c direction must be able to swallow bytes mid-session while c2s keeps
+                        // flowing, so a reply can die although its request really was delivered.
+                        // Both halves live in this one task (a `select!` over the two reads, never
+                        // one read after the other: bytes must move the instant they arrive): `cut`
+                        // aborts the task and every socket of the session closes with it, so the
+                        // engine reads the EOF its retry waits on.
+                        let (mut cr, mut cw) = client.into_split();
+                        let (mut sr, mut sw) = server.into_split();
+                        let mut buf = vec![0u8; 8 * 1024];
+                        let mut sbuf = vec![0u8; 8 * 1024];
+                        // Was the last client chunk one the engine wrote while held? Then the
+                        // answer coming back for it is the answer the fault owes, and it is lost.
+                        let mut during = false;
+                        // Has this session been answered once? A session that never was is still
+                        // handshaking, and swallowing its very first reply would hang the engine
+                        // before it ever wrote the flush the fault is about.
+                        let mut answered = false;
+                        loop {
+                            tokio::select! {
+                                r = cr.read(&mut buf) => {
+                                    match r {
+                                        Ok(0) | Err(_) => break,
+                                        Ok(n) => {
+                                            during = hold.load(SeqCst);
+                                            if sw.write_all(&buf[..n]).await.is_err() {
+                                                break;
+                                            }
+                                        }
+                                    }
+                                }
+                                r = sr.read(&mut sbuf) => {
+                                    match r {
+                                        Ok(0) | Err(_) => break,
+                                        Ok(n) => {
+                                            if during && answered && hold.load(SeqCst) {
+                                                continue; // the reply of a held request is lost
+                                            }
+                                            if cw.write_all(&sbuf[..n]).await.is_err() {
+                                                return;
+                                            }
+                                            answered = true;
+                                        }
+                                    }
+                                }
+                            }
+                        }
                     }
                 });
                 live.lock().unwrap().push(task.abort_handle());
@@ -1164,8 +1223,17 @@ impl Flaky {
         f
     }
 
+    /// Swallow the answers to every request the engine writes from now on (its bytes still
+    /// reach the target): the shape of an outage that starts between a request and its reply,
+    /// which is what leaves a flush owed at a later `cut` — and, waited behind a
+    /// flushed-and-acked point, forces that owed flush to be exactly the change written next.
+    fn hold_s2c(&self) {
+        self.hold.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
     fn cut(&self) {
         self.down.store(true, std::sync::atomic::Ordering::SeqCst);
+        self.hold.store(false, std::sync::atomic::Ordering::SeqCst);
         for h in self.live.lock().unwrap().drain(..) {
             h.abort();
         }
@@ -1173,6 +1241,7 @@ impl Flaky {
 
     fn heal(&self) {
         self.down.store(false, std::sync::atomic::Ordering::SeqCst);
+        self.hold.store(false, std::sync::atomic::Ordering::SeqCst);
     }
 
     fn refused(&self) -> usize {
@@ -1309,7 +1378,10 @@ async fn redis_stream_target() {
         ]
     );
 
-    // Each later change, waited for, is one more entry.
+    // Each later change, waited for, is one more entry. And before the fault is arranged, the
+    // engine must be provably caught up: `/status` — not the stream — is the witness that the
+    // entries so far are *acked*, because XRANGE sees an entry as soon as Redis stores it,
+    // which is before the reply of its XADD reaches the engine.
     db.exec("UPDATE orders SET qty = 4 WHERE id = 1").await;
     let s = entries_at_least(&direct, 3).await;
     assert_eq!(s.len(), 3);
@@ -1317,7 +1389,13 @@ async fn redis_stream_target() {
         change(&s[2].1),
         ("1".into(), "upsert".into(), json!({"sku": "A-1", "qty": 4}))
     );
+    inst.quiet().await;
 
+    // The arrangement that makes the owed flush deterministic (FLAKE-30): with every answer
+    // swallowed from here on, the key-2 delete is really delivered to Redis — the direct
+    // XRANGE sees it — and really never confirmed to the engine. The cut below therefore
+    // always finds that flush owed: the race #312 bounded by luck happens on every run.
+    proxy.hold_s2c();
     db.exec("DELETE FROM orders WHERE id = 2").await;
     let s = entries_at_least(&direct, 4).await;
     assert_eq!(s.len(), 4);
@@ -1325,25 +1403,17 @@ async fn redis_stream_target() {
         (change(&s[3].1).0, change(&s[3].1).1),
         ("2".into(), "delete".into())
     );
-    // The key-2 delete is the last settled flush at the cut — and the one whose reply the
-    // cut can still take: XRANGE on the direct client sees the entry as soon as Redis has
-    // stored it, which is before the reply of that XADD reaches the engine.
     let del2 = change(&s[3].1);
 
-    // Redis drops every connection and refuses new ones: the change is retried, and its
-    // entry arrives once Redis answers again. The drop is a cut in mid-wire, and lazywf is
-    // at-least-once: `Flaky::cut` aborts the relay task, and the flush whose reply died in
-    // that abort is owed — its retry appends the entry again once Redis answers (the
-    // FLAKE-28 failure: 6 entries, not 5). The flush still owed at the cut is the last
-    // settled one, the key-2 delete (one lane carries one flush at a time, so no earlier
-    // flush is un-acked and the key-3 change has not been sent yet); the key-3 upsert's own
-    // delivery may also read twice, as #312 allowed. So the tail past the four settled
-    // entries is asserted as a set, not an exact count: the key-3 entry present at least
-    // once, plus at most one duplicate of either delivery that could have been in flight at
-    // the cut — the key-2 delete or the key-3 upsert — each content-identical to the
-    // original. A lost entry fails the wait below; a stray, wrong content, or a third copy
-    // fails the asserts there (FLAKE-30: #312 allowed a duplicate only of the key-3 upsert,
-    // and the legitimately re-appended key-2 delete failed it).
+    // Redis drops every connection and refuses new ones, and lazywf is at-least-once: the
+    // flush whose reply died is owed, and its retry re-appends the entry once Redis answers
+    // (the FLAKE-28 shape: 6 entries, not 5). Nothing may land while Redis is cut off: a
+    // re-send needs a connection, every new one is refused, and the key-3 change — inserted
+    // after the cut — has not been sent and cannot be. The whole tail past the settled four
+    // is therefore the owed delete exactly once and then the key-3 change exactly once, in
+    // that order (one lane carries one flush at a time, so the retry of the owed flush is
+    // sent before the key-3 flush begins): any second copy of anything, stray entry or wrong
+    // content fails here.
     proxy.cut();
     db.exec("INSERT INTO orders VALUES (3, 'C-3', 7)").await;
     wait_for(Duration::from_secs(30), "a refused connection", || async {
@@ -1358,66 +1428,30 @@ async fn redis_stream_target() {
         )
     };
     let while_cut = entries_at_least(&direct, 0).await;
-    // The four settled entries are append-only history (asserted above, and XRANGE never
-    // loses them); everything past them at this instant can only be a delivery already on
-    // the wire when the relay was aborted. Nothing else may land while Redis is cut off.
-    assert!(
-        (4..=5).contains(&while_cut.len()),
-        "while Redis is cut off the stream holds the four settled entries and at most the \
-         one XADD that was already on the wire: {:?}",
+    assert_eq!(
+        while_cut.len(),
+        4,
+        "nothing may land past the four settled entries while Redis is cut off (a re-send \
+         needs a connection, and new ones are refused): {:?}",
         while_cut.iter().map(|(_, f)| change(f)).collect::<Vec<_>>()
     );
-    for (id, f) in &while_cut[4..] {
-        let c = change(f);
-        assert!(
-            c == c3() || c == del2,
-            "entry {id} landed while Redis was cut off, and it is not one of the deliveries \
-             that could have been in flight at the cut (the key-3 upsert, or the key-2 \
-             delete whose reply the cut took): {c:?}"
-        );
-    }
     proxy.heal();
-    // Wait for the retried key-3 change by its content, not by the entry count: the owed
-    // key-2 delete is re-sent first (the same lane holds the key-3 flush behind it), so a
-    // count of five is no witness that key 3 itself has landed (the FLAKE-30 shape — it
-    // read `("2", "delete", {})` where it demanded the key-3 upsert).
     let s = wait_for(
         Duration::from_secs(30),
-        "the retried key-3 entry in the stream",
+        "the owed delete re-appended and the key-3 entry",
         || async {
             let s = entries_at_least(&direct, 0).await;
-            (s.len() >= 5 && s[4..].iter().any(|(_, f)| change(f) == c3())).then_some(s)
+            (s.len() >= 6).then_some(s)
         },
     )
     .await;
-    assert!(
-        s.len() <= 6,
-        "one delivery was in flight at the cut, so past the four settled entries and the \
-         retried key-3 change at most one entry may read twice: {:?}",
-        s.iter().map(|(_, f)| change(f)).collect::<Vec<_>>()
-    );
-    let mut copies_of_3 = 0;
-    let mut copies_of_2 = 0;
-    for (id, f) in &s[4..] {
-        let c = change(f);
-        if c == c3() {
-            copies_of_3 += 1;
-        } else if c == del2 {
-            copies_of_2 += 1;
-        } else {
-            panic!(
-                "entry {id} follows the four settled entries and is neither the retried \
-                 key-3 change nor an at-least-once copy of a delivery that was in flight at \
-                 the cut: {c:?}"
-            );
-        }
-    }
-    assert!(
-        copies_of_3 <= 2 && copies_of_2 <= 1,
-        "the cut strands one XADD and the engine re-sends only the flush it owed, so the \
-         key-3 change may read twice at most and the key-2 delete never more than once past \
-         its settled entry: {:?}",
-        s.iter().map(|(_, f)| change(f)).collect::<Vec<_>>()
+    let tail: Vec<_> = s.iter().skip(4).map(|(_, f)| change(f)).collect();
+    eprintln!("forced owed tail: {tail:?}");
+    assert_eq!(
+        tail,
+        vec![del2, c3()],
+        "after the heal the lane re-sends the flush it owed at the cut — the key-2 delete, \
+         once — and then the key-3 change, once: {tail:?}"
     );
     inst.stop().await;
 }
@@ -6819,6 +6853,40 @@ struct Got {
     body: Value,
 }
 
+/// The keys of the messages a test read, sorted. Sorted because what the bounds below are about
+/// is which keys arrived how often, not the order the rows of one flush travelled in.
+fn keys(got: &[Got]) -> Vec<&str> {
+    let mut v: Vec<&str> = got.iter().map(|g| g.message_id.as_str()).collect();
+    v.sort_unstable();
+    v
+}
+
+/// What a `Flaky::cut` may leave behind on a target, for the tests that settle the pair (keys 1
+/// and 2) before the cut and change key 3 only after it.
+///
+/// The cut aborts the relay mid-wire and the kind is at-least-once, so the flush whose confirm
+/// died there is owed and the lane re-sends it once the target answers again: that is the only
+/// repeat the target may hold. Key 3's own publish came after the cut — while the target refused
+/// every connection — so it cannot have been on the wire, and it arrives exactly once. Of the
+/// pair, either both rows repeat (they travelled as one flush, or the lane owed the first of two
+/// and had not sent the second) or only the last row repeats; a lone extra key 1 would mean a
+/// flush was sent twice for no reason. A third copy, a stray key or a wrong body fails elsewhere
+/// in the test, next to this bound.
+fn assert_owed_tail(keys: &[&str]) {
+    let n = |k: &str| keys.iter().filter(|x| **x == k).count();
+    let (n1, n2, n3) = (n("1"), n("2"), n("3"));
+    assert_eq!(
+        n3, 1,
+        "the key-3 change arrives exactly once: it was written after the cut, so its flush is \
+         not the one the lane owed: {keys:?}"
+    );
+    assert!(
+        n1 >= 1 && n2 >= 1 && n1 <= 2 && n2 <= 2 && !(n1 == 2 && n2 == 1),
+        "past the settled pair only the flush owed at the cut may repeat — the pair, or only \
+         its last row when the rows travelled as two flushes: {keys:?}"
+    );
+}
+
 /// The test's own connection to the broker: an exchange, a durable queue bound to `order.changed`,
 /// and everything read from the queue so far.
 struct Amqp {
@@ -7123,18 +7191,6 @@ async fn amqp_restart() {
         (proxy.refused() >= 1).then_some(())
     })
     .await;
-    admin.pull().await;
-    // A cut is a drop in mid-wire and the kind is at-least-once: `Flaky::cut` aborts the
-    // relay task, and the flush whose confirm died in that abort is owed — the engine
-    // re-sends it when the broker answers again. `at_least(2)` proved the queue holds the
-    // pair, not that the engine read its confirm, so the flush still owed at the cut is
-    // the settled pair, and the key-3 flush waits behind it (one lane carries one flush at
-    // a time). Past the settled pair the queue may therefore hold at most one flush's
-    // delivery that was already on the wire when the relay was aborted: the pair again —
-    // each message exactly what the retry carries — or one key-3 message exactly what it
-    // delivers after the heal. Not both: only one flush can be in flight. Anything else
-    // past the settled pair while the broker is cut off is a stray or a third copy and
-    // fails here (FLAKE-30 widened #312's key-3-only bound to the owed flush too).
     let envelope = |k: &str, sku: &str, qty: i64| json!({"key": k, "op": "upsert", "doc": {"sku": sku, "qty": qty}});
     let want = |g: &Got| match g.message_id.as_str() {
         "1" => envelope("1", "A-1", 3),
@@ -7142,46 +7198,45 @@ async fn amqp_restart() {
         "3" => envelope("3", "C-3", 7),
         other => panic!("key {other} arrived from this test's three inserts: {g:?}"),
     };
-    let during: Vec<Got> = admin.got.lock().unwrap().iter().skip(2).cloned().collect();
-    for g in &during {
+    admin.pull().await;
+    // Nothing may arrive while the broker is cut off: a re-send needs a connection, every new
+    // one is refused, and the key-3 publish — inserted after the cut — has not been sent and
+    // cannot be. So the queue holds exactly the settled pair.
+    let settled = admin.got.lock().unwrap().clone();
+    assert_eq!(
+        keys(&settled),
+        ["1", "2"],
+        "nothing may arrive while the broker is cut off: a re-send needs a connection, new \
+         ones are refused, and key 3 has not been sent"
+    );
+    for g in &settled {
         assert_eq!(
             g.body,
             want(g),
-            "a message past the settled pair arrived while the \
-                                     broker was cut off with a body the retry does not carry"
+            "a settled message carries a body its flush does not: {g:?}"
         );
     }
-    let past = |k: &str| during.iter().filter(|g| g.message_id == k).count();
-    let (e1, e2, e3) = (past("1"), past("2"), past("3"));
-    assert!(
-        e1 <= 1 && e2 <= 1 && e3 <= 1 && !(e3 >= 1 && (e1 >= 1 || e2 >= 1)),
-        "at most one flush's delivery may sit in the queue while the broker is cut off \
-         (the owed pair, or key 3 — one lane carries one flush at a time), got {e1} extra \
-         of key 1, {e2} of key 2, {e3} of key 3: {during:?}",
-    );
     proxy.heal();
 
-    // Wait by content, not count: if the pair's confirm died in the cut, the engine's
-    // retry reaches the queue behind the settled pair and before key 3 (the same lane
-    // holds the key-3 flush behind the owed one), so three messages are no witness that
-    // every key has arrived. Then bound the tail the same way as during the cut: every
-    // message is what its key's flush carries, no key reads more than twice, and only one
-    // flush's worth may repeat.
+    // At-least-once (FLAKE-30): `Flaky::cut` aborts the relay, and the flush whose confirm
+    // died in that abort is owed — the lane re-sends it when the broker answers again. Key 3
+    // cannot be that flush (its change came after the cut), so the only repeat allowed is the
+    // owed flush and key 3 arrives exactly once; see [`assert_owed_tail`]. Every copy must be
+    // what its flush carried.
     let got = wait_for(
         Duration::from_secs(30),
-        "keys 1, 2 and 3 in the queue",
+        "the owed flush re-sent and the key-3 message",
         || async {
             admin.pull().await;
             let all = admin.got.lock().unwrap().clone();
-            let has = |k: &str| all.iter().any(|g| g.message_id == k);
-            (has("1") && has("2") && has("3")).then_some(all)
+            let got = keys(&all);
+            (got.contains(&"1") && got.contains(&"2") && got.contains(&"3")).then_some(all)
         },
     )
     .await;
-    let mut keys: Vec<&str> = got.iter().map(|g| g.message_id.as_str()).collect();
-    keys.sort();
-    keys.dedup();
-    assert_eq!(keys, vec!["1", "2", "3"], "every key arrives: {got:?}");
+    let all = keys(&got);
+    eprintln!("amqp_restart owed tail: {all:?}");
+    assert_owed_tail(&all);
     for g in &got {
         assert_eq!(
             g.body,
@@ -7189,16 +7244,6 @@ async fn amqp_restart() {
             "a message carries a body the flush does not: {g:?}"
         );
     }
-    let n = |k: &str| got.iter().filter(|g| g.message_id == k).count();
-    let (n1, n2, n3) = (n("1"), n("2"), n("3"));
-    assert!(
-        (1..=2).contains(&n1)
-            && (1..=2).contains(&n2)
-            && (1..=2).contains(&n3)
-            && !(n3 == 2 && (n1 == 2 || n2 == 2)),
-        "every key arrives, and only the flush that was in flight at the cut may read \
-         twice — the pair or key 3, never both: {n1}/{n2}/{n3} copies: {got:?}",
-    );
     inst.stop().await;
 }
 
@@ -7459,14 +7504,6 @@ async fn amqp_stream_queue_restart() {
         (proxy.refused() >= 1).then_some(())
     })
     .await;
-    // The same mid-wire drop as in `amqp_restart`, and the same owed flush: the confirm
-    // that died in the abort can be the settled pair's (`at_least(2)` proves the stream
-    // holds it, not that the engine read the confirm), and the key-3 flush waits behind it
-    // on the one lane. So past the settled pair the stream may hold at most one flush's
-    // delivery that was already on the wire when the relay was aborted — the pair again,
-    // each message exactly what the retry carries, or one key-3 message exactly what it
-    // delivers after the restart — and never both. Anything else past the settled pair is
-    // a stray or a third copy and fails here (FLAKE-30 widened #312's key-3-only bound).
     let envelope = |k: &str, sku: &str, qty: i64| json!({"key": k, "op": "upsert", "doc": {"sku": sku, "qty": qty}});
     let want = |g: &Got| match g.message_id.as_str() {
         "1" => envelope("1", "A-1", 3),
@@ -7474,45 +7511,44 @@ async fn amqp_stream_queue_restart() {
         "3" => envelope("3", "C-3", 7),
         other => panic!("key {other} arrived from this test's three inserts: {g:?}"),
     };
-    let during: Vec<Got> = admin.got.lock().unwrap().iter().skip(2).cloned().collect();
-    for g in &during {
+    // Nothing may arrive on the stream while the broker is cut off: a re-send needs a
+    // connection, every new one is refused, and the key-3 publish — inserted after the cut,
+    // with the instance stopped before the heal — has not been sent and cannot be.
+    let settled = admin.got.lock().unwrap().clone();
+    assert_eq!(
+        keys(&settled),
+        ["1", "2"],
+        "nothing may arrive on the stream while the broker is cut off: a re-send needs a \
+         connection, new ones are refused, and key 3 has not been sent"
+    );
+    for g in &settled {
         assert_eq!(
             g.body,
             want(g),
-            "a message past the settled pair arrived on the stream while the broker was \
-             cut off with a body the retry does not carry"
+            "a settled message carries a body its flush does not: {g:?}"
         );
     }
-    let past = |k: &str| during.iter().filter(|g| g.message_id == k).count();
-    let (e1, e2, e3) = (past("1"), past("2"), past("3"));
-    assert!(
-        e1 <= 1 && e2 <= 1 && e3 <= 1 && !(e3 >= 1 && (e1 >= 1 || e2 >= 1)),
-        "at most one flush's delivery may sit on the stream while the broker is cut off \
-         (the owed pair, or key 3 — one lane carries one flush at a time), got {e1} extra \
-         of key 1, {e2} of key 2, {e3} of key 3: {during:?}",
-    );
     inst.stop().await;
     proxy.heal();
 
     let inst = Instance::ready(cfg).await;
-    // Wait by content, not count: with the pair's confirm owed at the stop, the restarted
-    // instance replays it (and key 3) from the saved position, so the count can pass three
-    // while the replay is still arriving key by key — three messages are no witness that
-    // every key has arrived. Then bound the stream the same way as during the cut.
+    // Wait by content, not count: the restarted instance replays the flush its lane owed at
+    // the cut before key 3, so three messages are no witness that every key has arrived. The
+    // bound is the one in `amqp_restart`: only the owed flush may read twice, key 3 exactly
+    // once, and every copy content-identical.
     let got = wait_for(
         Duration::from_secs(30),
         "keys 1, 2 and 3 on the stream",
         || async {
             let all = admin.got.lock().unwrap().clone();
-            let has = |k: &str| all.iter().any(|g| g.message_id == k);
-            (has("1") && has("2") && has("3")).then_some(all)
+            let got = keys(&all);
+            (got.contains(&"1") && got.contains(&"2") && got.contains(&"3")).then_some(all)
         },
     )
     .await;
-    let mut keys: Vec<&str> = got.iter().map(|g| g.message_id.as_str()).collect();
-    keys.sort();
-    keys.dedup();
-    assert_eq!(keys, vec!["1", "2", "3"], "every key arrives: {got:?}");
+    let all = keys(&got);
+    eprintln!("amqp_stream_queue_restart owed tail: {all:?}");
+    assert_owed_tail(&all);
     for g in &got {
         assert_eq!(
             g.body,
@@ -7520,16 +7556,6 @@ async fn amqp_stream_queue_restart() {
             "a message carries a body the flush does not: {g:?}"
         );
     }
-    let n = |k: &str| got.iter().filter(|g| g.message_id == k).count();
-    let (n1, n2, n3) = (n("1"), n("2"), n("3"));
-    assert!(
-        (1..=2).contains(&n1)
-            && (1..=2).contains(&n2)
-            && (1..=2).contains(&n3)
-            && !(n3 == 2 && (n1 == 2 || n2 == 2)),
-        "every key arrives, and only the flush owed at the cut may read twice — the pair or \
-         key 3, never both: {n1}/{n2}/{n3} copies: {got:?}",
-    );
     inst.stop().await;
 }
 
@@ -11314,6 +11340,16 @@ struct SRec {
     value: Value,
 }
 
+/// The keys of the records a test read, sorted; see [`keys`].
+fn stream_keys(got: &[SRec]) -> Vec<&str> {
+    let mut v: Vec<&str> = got
+        .iter()
+        .map(|r| r.key.as_deref().unwrap_or_default())
+        .collect();
+    v.sort_unstable();
+    v
+}
+
 /// A reader over one stream: a consumer from its first offset with a prefetch and an ack per
 /// delivery, collecting everything without removing anything from the log.
 struct StreamRead {
@@ -11611,14 +11647,6 @@ async fn rabbitmq_stream_restart() {
         (proxy.refused() >= 1).then_some(())
     })
     .await;
-    // The same mid-wire drop as in `amqp_restart`, and the same owed flush: the confirm
-    // that died in the abort can be the settled pair's (`at_least(2)` proves the stream
-    // holds it, not that the engine read the confirm), and the key-3 flush waits behind it
-    // on the one lane. So past the settled pair the stream may hold at most one flush's
-    // delivery that was already on the wire when the relay was aborted — the pair again,
-    // each record exactly what the retry carries, or one key-3 record exactly what it
-    // delivers after the restart — and never both. Anything else past the settled pair is
-    // a stray or a third copy and fails here (FLAKE-30 widened #312's key-3-only bound).
     let envelope = |k: &str, sku: &str, qty: i64| json!({"key": k, "op": "upsert", "doc": {"sku": sku, "qty": qty}});
     let want = |r: &SRec| match r.key.as_deref() {
         Some("1") => envelope("1", "A-1", 3),
@@ -11626,50 +11654,44 @@ async fn rabbitmq_stream_restart() {
         Some("3") => envelope("3", "C-3", 7),
         other => panic!("key {other:?} arrived from this test's three inserts: {r:?}"),
     };
-    let during: Vec<SRec> = read.got.lock().unwrap().iter().skip(2).cloned().collect();
-    for r in &during {
+    // Nothing may land on the stream while the broker is cut off: a re-send needs a
+    // connection, every new one is refused, and the key-3 publish — inserted after the cut,
+    // with the instance stopped before the heal — has not been sent and cannot be.
+    let settled = read.got.lock().unwrap().clone();
+    assert_eq!(
+        stream_keys(&settled),
+        ["1", "2"],
+        "nothing may land on the stream while the broker is cut off: a re-send needs a \
+         connection, new ones are refused, and key 3 has not been sent"
+    );
+    for r in &settled {
         assert_eq!(
             r.value,
             want(r),
-            "a record past the settled pair arrived on the stream while the broker was cut \
-             off with a value the retry does not carry"
+            "a settled record carries a value its flush does not: {r:?}"
         );
     }
-    let past = |k: &str| {
-        during
-            .iter()
-            .filter(|r| r.key.as_deref() == Some(k))
-            .count()
-    };
-    let (e1, e2, e3) = (past("1"), past("2"), past("3"));
-    assert!(
-        e1 <= 1 && e2 <= 1 && e3 <= 1 && !(e3 >= 1 && (e1 >= 1 || e2 >= 1)),
-        "at most one flush's delivery may sit on the stream while the broker is cut off \
-         (the owed pair, or key 3 — one lane carries one flush at a time), got {e1} extra \
-         of key 1, {e2} of key 2, {e3} of key 3: {during:?}",
-    );
     inst.stop().await;
     proxy.heal();
 
     let inst = Instance::ready(cfg).await;
-    // Wait by content, not count: with the pair's confirm owed at the stop, the restarted
-    // instance replays it (and key 3) from the saved position, so the count can pass three
-    // while the replay is still arriving record by record — three records are no witness
-    // that every key has arrived. Then bound the stream the same way as during the cut.
+    // Wait by content, not count: the restarted instance replays the flush its lane owed at
+    // the cut before key 3, so three records are no witness that every key has arrived. The
+    // bound is the one in `amqp_restart`: only the owed flush may read twice, key 3 exactly
+    // once, and every copy content-identical.
     let got = wait_for(
         Duration::from_secs(30),
         "keys 1, 2 and 3 on the stream",
         || async {
             let all = read.got.lock().unwrap().clone();
-            let has = |k: &str| all.iter().any(|r| r.key.as_deref() == Some(k));
-            (has("1") && has("2") && has("3")).then_some(all)
+            let got = stream_keys(&all);
+            (got.contains(&"1") && got.contains(&"2") && got.contains(&"3")).then_some(all)
         },
     )
     .await;
-    let mut keys: Vec<String> = got.iter().filter_map(|r| r.key.clone()).collect();
-    keys.sort();
-    keys.dedup();
-    assert_eq!(keys, ["1", "2", "3"], "every key arrives: {got:?}");
+    let all = stream_keys(&got);
+    eprintln!("rabbitmq_stream_restart owed tail: {all:?}");
+    assert_owed_tail(&all);
     for r in &got {
         assert_eq!(
             r.value,
@@ -11677,16 +11699,6 @@ async fn rabbitmq_stream_restart() {
             "a record carries a value the flush does not: {r:?}"
         );
     }
-    let n = |k: &str| got.iter().filter(|r| r.key.as_deref() == Some(k)).count();
-    let (n1, n2, n3) = (n("1"), n("2"), n("3"));
-    assert!(
-        (1..=2).contains(&n1)
-            && (1..=2).contains(&n2)
-            && (1..=2).contains(&n3)
-            && !(n3 == 2 && (n1 == 2 || n2 == 2)),
-        "every key arrives, and only the flush owed at the cut may read twice — the pair or \
-         key 3, never both: {n1}/{n2}/{n3} copies: {got:?}",
-    );
     inst.stop().await;
 }
 
