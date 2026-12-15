@@ -192,6 +192,9 @@ async fn an_existing_kind_handshakes_on_ring_with_aws_lc_in_the_tree() {
     // no provider passed, `client/options.rs`): with two providers compiled in that panics
     // unless one is installed as the process default, and it takes that default. Building it
     // is the check; the handshake below runs on it through the kind's own `Connector`.
+    // rustls 0.23.49 deprecated this builder entry point; the test calls it on purpose —
+    // being dependency-style is the point — so only the warning is silenced here.
+    #[allow(deprecated)]
     let dep_style = ClientConfig::builder()
         .with_root_certificates(RootCertStore::empty())
         .with_no_client_auth();
