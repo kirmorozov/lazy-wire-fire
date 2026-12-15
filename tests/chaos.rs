@@ -8663,3 +8663,123 @@ async fn the_saved_pair_never_attests_past_its_position() {
         s.row_file, s.row_pos
     );
 }
+
+/// Reads `n` bytes through the proxy's port and returns how long they took and how many arrived.
+/// The client reads as fast as it can: the only thing allowed to pace this transfer is the proxy.
+async fn pull_through_proxy(addr: SocketAddr, n: usize) -> (Duration, usize) {
+    use tokio::io::AsyncReadExt;
+    let t0 = Instant::now();
+    let mut c = tokio::net::TcpStream::connect(addr).await.unwrap();
+    let mut got = 0usize;
+    let mut buf = [0u8; 8192];
+    while got < n {
+        let k = c.read(&mut buf).await.unwrap();
+        assert_ne!(k, 0, "the proxy closed the stream after {got} of {n} bytes");
+        got += k;
+    }
+    (t0.elapsed(), got)
+}
+
+/// The harness's own proof of the `throttle` mode, which the silence seeds of #669 rest on: a role's
+/// link that is **live but slow** has to relay no more than `rate × T` bytes in any window of `T`
+/// seconds, in the direction that was armed and not in the other, and the proxy has to say so about
+/// itself (`ProxyStat::mode`, `rate_s2c`, `rate_c2s`) — the rule every other fault of this file
+/// follows: a claim about the wire is proved at the wire, never from what the test meant to arm.
+///
+/// The control run beside it is what keeps the timing assert from passing vacuously: the same
+/// server, the same bytes, the same client, unthrottled after `heal()`. A "throttle" that was really
+/// a slow harness, or a bucket that charges per chunk (so a peer sending few large chunks outruns
+/// the rate), fails one of the two halves.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_throttle_mode_paces_the_direction_it_arms() {
+    const N: usize = 64 * 1024;
+    /// bytes/second, so the honest transfer costs ~2 s: long enough that a per-chunk charge and a
+    /// byte rate are not the same claim, short enough to stay a cheap self-test.
+    const RATE: u64 = 32 * 1024;
+    let want = Duration::from_secs_f64(N as f64 / RATE as f64);
+
+    // The "server": two connections, each handed all of N bytes in one write — the pacing is the
+    // proxy's business, and a server that slept between its own writes would be testing itself.
+    let srv = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let upstream = srv.local_addr().unwrap().to_string();
+    tokio::spawn(async move {
+        use tokio::io::AsyncWriteExt;
+        for _ in 0..2 {
+            let (mut c, _) = srv.accept().await.unwrap();
+            tokio::spawn(async move {
+                let blob = vec![0xa5u8; N];
+                let _ = c.write_all(&blob).await;
+                // Stay until the peer is finished: an early drop would look like a cut, not a slow link.
+                let _ = c.readable().await;
+            });
+        }
+    });
+    let proxy = FaultProxy::start(&upstream, "throttle-selftest", None).await;
+
+    proxy.throttle_s2c(RATE);
+    let armed = proxy.stat();
+    assert_eq!(
+        armed.mode, "throttle",
+        "the proxy does not call itself throttled"
+    );
+    assert_eq!(
+        armed.rate_s2c, RATE,
+        "the rate the proxy enforces is not the one it was given"
+    );
+    assert_eq!(
+        armed.rate_c2s, 0,
+        "arming one direction restrained the other, so a seed could not read a client write back as \
+         proof the uplink was free"
+    );
+
+    let (slow, got) = pull_through_proxy(proxy.addr(), N).await;
+    assert_eq!(
+        got, N,
+        "a throttled link has to deliver everything eventually"
+    );
+    assert!(
+        slow >= want * 9 / 10,
+        "{N} bytes at {}B/s took {slow:?}, under the {want:?} the bucket owes: the mode is not \
+         charging for bytes",
+        RATE,
+    );
+    assert!(
+        slow <= want * 4 + Duration::from_millis(500),
+        "{N} bytes took {slow:?} against a {want:?} floor: that is a stall, not a pace, and a seed \
+         could not tell a slow dump from a dead one with this mode"
+    );
+    let paced = proxy.stat();
+    assert_eq!(
+        paced.delivered_s2c,
+        N as u64,
+        "what the paced connection was ALLOWED to see is not what it read: the throttle drops bytes"
+    );
+    assert!(
+        paced.bytes_s2c >= N as u64,
+        "the server sent less than the client read ({})",
+        paced.bytes_s2c
+    );
+
+    // The control: the same bytes, unthrottled, on the same proxy and server.
+    let before = proxy.stat().delivered_s2c;
+    proxy.heal();
+    let healed = proxy.stat();
+    assert_eq!(healed.mode, "live", "heal() left a throttle armed");
+    assert_eq!(
+        healed.rate_s2c, 0,
+        "heal() left {}B/s armed",
+        healed.rate_s2c
+    );
+    let (fast, got) = pull_through_proxy(proxy.addr(), N).await;
+    assert_eq!(got, N, "the control transfer lost bytes");
+    assert!(
+        fast < want / 4,
+        "unthrottled, the same {N} bytes took {fast:?} against a throttled {slow:?}: the harness is \
+         what was slow, so the timing assert above proved nothing"
+    );
+    assert_eq!(
+        proxy.stat().delivered_s2c - before,
+        N as u64,
+        "the control run's bytes are missing from the proxy's own count"
+    );
+}
