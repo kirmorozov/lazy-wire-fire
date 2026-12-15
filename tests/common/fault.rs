@@ -111,6 +111,13 @@ pub struct ProxyStat {
     /// the claim S2 asserts (the engine's own position can still advance on bytes the proxy had
     /// already delivered a moment earlier, so the stall has to be proved at the proxy).
     pub delivered_s2c: u64,
+    /// The bytes/second each direction is throttled to (`0`: that direction is unrestrained), read
+    /// from the mode the relay tasks are living on. A seed that claims "this link was a trickle"
+    /// names the number the proxy is enforcing, and the number it waits on is the one it armed —
+    /// the same discipline as [`ProxyStat::refusals`]: a claim about the wire is proved at the wire.
+    pub rate_c2s: u64,
+    /// The server→client half of [`ProxyStat::rate_c2s`].
+    pub rate_s2c: u64,
     /// Dump connections reset by `flap` so far.
     pub flap_cuts: u64,
     /// Dump connections the flap actually gave an RST to (`flap_cuts` is decremented before the
@@ -173,6 +180,15 @@ struct Mode {
     hold_s2c_from: u64,
     /// `Kind::Flap`: connections still to reset before the proxy goes live by itself.
     flap_left: u64,
+    /// `throttle`: the bytes/second each direction may relay, `0` = that direction unrestrained.
+    /// Enforced as a leaky bucket per direction in the relay task (see the `due_*` clocks there),
+    /// not as a per-chunk sleep: [`Mode::latency_ms`] charges every chunk the same fixed cost, so a
+    /// peer that sends few large chunks relays faster than the "rate" claims — and a stream that has
+    /// to stay *under* a byte rate is a claim about bytes, not about chunks. The unit is the byte and
+    /// the unit of time the second, because that is what a test writes its bound in.
+    rate_c2s: u64,
+    /// The server→client half of [`Mode::rate_c2s`]: the direction a dump's events travel in.
+    rate_s2c: u64,
 }
 
 struct Core {
@@ -241,6 +257,8 @@ impl FaultProxy {
                 latency_ms: 0,
                 flap_left: 0,
                 hold_s2c_from: 0,
+                rate_c2s: 0,
+                rate_s2c: 0,
             }),
             gen: AtomicU64::new(0),
             cut_arm: AtomicU64::new(0),
@@ -611,6 +629,33 @@ impl FaultProxy {
         });
     }
 
+    /// Restricts each direction of this role's link to `bytes/sec` (`0`: that direction unrestrained)
+    /// until [`FaultProxy::heal`]. A leaky bucket, so a burst is relayed at once and the debt is paid
+    /// back over the following seconds: what the mode guarantees is that no window of `T` seconds
+    /// carries more than `T × rate` bytes in that direction, which is the shape a test writes its
+    /// bound in. Unlike [`FaultProxy::latency`] it is a statement about **bytes**, so the peer's
+    /// chunking cannot outrun it.
+    ///
+    /// This is the fault a *live but slow* link is made of: bytes keep arriving on the dump
+    /// connection, so the stream is receiving, while a whole event takes seconds to come — the state
+    /// a silence timeout that only counts completed items cannot tell apart from a dead server.
+    pub fn throttle(&self, c2s_bps: u64, s2c_bps: u64) {
+        self.set(
+            &format!("throttle(c2s={c2s_bps}B/s, s2c={s2c_bps}B/s)"),
+            |m| {
+                m.rate_c2s = c2s_bps;
+                m.rate_s2c = s2c_bps;
+                m.kind = Kind::Live;
+            },
+        );
+    }
+
+    /// The usual case: only the direction the server's bytes travel in is slowed (see
+    /// [`FaultProxy::throttle`]).
+    pub fn throttle_s2c(&self, s2c_bps: u64) {
+        self.throttle(0, s2c_bps);
+    }
+
     pub fn heal(&self) {
         // Ends a `flap_refuse` storm for good (design §2 T5: the test heals permanently).
         self.core.flipping.store(false, Ordering::Relaxed);
@@ -620,6 +665,8 @@ impl FaultProxy {
             m.latency_ms = 0;
             m.flap_left = 0;
             m.hold_s2c_from = 0;
+            m.rate_c2s = 0;
+            m.rate_s2c = 0;
         });
     }
 
@@ -632,6 +679,7 @@ impl FaultProxy {
                 Kind::Live if flipping => "flap_refuse(alive)",
                 Kind::Live if m.cut_after_bytes.is_some() => "cut_after_bytes",
                 Kind::Live if m.hold_s2c_from > 0 => "hold_s2c",
+                Kind::Live if m.rate_c2s > 0 || m.rate_s2c > 0 => "throttle",
                 Kind::Live if m.latency_ms > 0 => "latency",
                 Kind::Live => "live",
                 Kind::CutAll => "cut_all",
@@ -645,6 +693,8 @@ impl FaultProxy {
             bytes: self.bytes(),
             bytes_s2c: self.core.bytes_s2c.load(Ordering::Relaxed),
             delivered_s2c: self.core.delivered_s2c.load(Ordering::Relaxed),
+            rate_c2s: m.rate_c2s,
+            rate_s2c: m.rate_s2c,
             flap_cuts: self.core.flap_cuts.load(Ordering::Relaxed),
             flap_resets: self.core.flap_resets.load(Ordering::Relaxed),
             byte_cuts: self.core.byte_cuts.load(Ordering::Relaxed),
@@ -726,6 +776,29 @@ async fn probe_request(cli: &TcpStream) -> bool {
     matches!(cli.try_read(&mut buf), Ok(n) if n > 0)
 }
 
+/// Waits for the leaky bucket of one relayed direction to accept `n` more bytes at `rate_bps`
+/// (`0`: unrestrained, returns at once) and records the debt. One `Instant` per direction, held by
+/// the relay task that owns it: the bucket is what makes [`Mode::rate_s2c`] a bound on **bytes per
+/// second** rather than the per-chunk charge [`Mode::latency_ms`] is. A direction that was idle
+/// starts its debt from now, so an idle link is not paid back a burst it never used — the guarantee
+/// a test leans on is "any window of `T` seconds carried at most `T × rate`", and credit for quiet
+/// time would break exactly that.
+async fn pace(due: &mut Instant, rate_bps: u64, n: usize) {
+    if rate_bps == 0 {
+        return;
+    }
+    // The price of `n` bytes at `rate_bps` bytes/second, in nanoseconds. A relayed chunk is at most
+    // the read buffer (16 KB), so this cannot overflow, and `saturating_mul` keeps a future, larger
+    // buffer a slow link rather than a panic.
+    let price = Duration::from_nanos((n as u64).saturating_mul(1_000_000_000) / rate_bps.max(1));
+    let now = Instant::now();
+    let start = (*due).max(now);
+    *due = start + price;
+    if *due > now {
+        tokio::time::sleep(*due - now).await;
+    }
+}
+
 async fn relay(cli: TcpStream, core: Arc<Core>, my_gen: u64, my_seq: u64) {
     let (mut cli, mut up) = match tokio::time::timeout(
         Duration::from_secs(5),
@@ -759,6 +832,11 @@ async fn relay(cli: TcpStream, core: Arc<Core>, my_gen: u64, my_seq: u64) {
     // it is held in order and flushed before anything newer.
     let mut held_s2c: Vec<u8> = Vec::new();
     let mut held_c2s: Vec<u8> = Vec::new();
+    // The `throttle` buckets of the two directions (see [`pace`]). Per *connection*, on purpose: the
+    // rate is a property of one wire, so two dump connections of the same role must not pay for
+    // each other's burst, and a task that owns its clock needs no lock on the hot path.
+    let mut due_c2s = Instant::now();
+    let mut due_s2c = Instant::now();
     // A request the client has committed to the wire that the server has not answered yet: set
     // when bytes go upstream, cleared by the first byte of the answer coming back. It is what tells
     // a refusal that killed an idle keep-alive connection (harmless to the caller) from one that
@@ -836,6 +914,8 @@ async fn relay(cli: TcpStream, core: Arc<Core>, my_gen: u64, my_seq: u64) {
         // out of order whenever a seed arms both.
         let held_for_me = my_seq <= mode.hold_s2c_from;
         if !held_s2c.is_empty() && !held_for_me {
+            // Held bytes are still bytes onto the wire, so they are bought from the same bucket.
+            pace(&mut due_s2c, mode.rate_s2c, held_s2c.len()).await;
             if cli.write_all(&held_s2c).await.is_err() {
                 return;
             }
@@ -849,6 +929,7 @@ async fn relay(cli: TcpStream, core: Arc<Core>, my_gen: u64, my_seq: u64) {
             // that stopped *answering*, not one that stopped reading, and a seed that wants both
             // has `stall`. Gating this on the hold as well would park the statement's own request
             // upstream of the server, and the seed would be proving nothing about a running one.
+            pace(&mut due_c2s, mode.rate_c2s, held_c2s.len()).await;
             if up.write_all(&held_c2s).await.is_err() {
                 return;
             }
@@ -873,6 +954,7 @@ async fn relay(cli: TcpStream, core: Arc<Core>, my_gen: u64, my_seq: u64) {
                     if mode.latency_ms > 0 {
                         tokio::time::sleep(Duration::from_millis(mode.latency_ms)).await;
                     }
+                    pace(&mut due_c2s, mode.rate_c2s, n).await;
                     if up.write_all(&buf_c2s[..n]).await.is_err() {
                         return;
                     }
@@ -925,6 +1007,7 @@ async fn relay(cli: TcpStream, core: Arc<Core>, my_gen: u64, my_seq: u64) {
                     if mode.latency_ms > 0 {
                         tokio::time::sleep(Duration::from_millis(mode.latency_ms)).await;
                     }
+                    pace(&mut due_s2c, mode.rate_s2c, n).await;
                     if cli.write_all(&buf_s2c[..n]).await.is_err() {
                         return;
                     }
