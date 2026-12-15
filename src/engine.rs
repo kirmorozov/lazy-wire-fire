@@ -3684,11 +3684,11 @@ impl Engine {
         // byte what it was. Cost: one statement per connect, at most. Built once for the run:
         // every reconnect of this loop asks for the same session (see [`Engine::binlog_session`]).
         let session = binlog_session(&self.cfg)?;
-        // One dead-stream detector for this stream loop, held across its reconnect rounds (a round
-        // that reconnects has not proven anything about the socket, so its last proof of life
-        // carries into the next round's first deadline). The read branch drives it, the silence arm
-        // asks it, and `proved()` re-bases it at each round's start and at the end of a BP-1 pause
-        // — lazyview's own engine loop is the twin (`source::liveness`, #669).
+        // One dead-stream detector for the whole stream loop, held across its reconnect rounds: it is
+        // the loop that owns the connection, and the counting waker is one allocation per task rather
+        // than one per round. The read branch drives it, the silence arm asks it, and `proved()`
+        // re-bases it at each round's start and at the end of a BP-1 pause — lazyview's own engine
+        // loop is the twin (`source::liveness`, #669).
         let mut live = Liveness::new();
         self.health.set_phase("streaming");
         'reconnect: loop {
@@ -3831,12 +3831,13 @@ impl Engine {
                     _ = shutdown.changed() => if *shutdown.borrow() { break 'reconnect; },
                     Some(done) = rx.recv() => self.on_done(done),
                     item = live.read(reader.next()), if !paused => {
-                        // The item is the source answering: it proves the stream alive NOW (both the
-                        // deadline and the wake count re-base) and it is the instant the gauge below
-                        // ages from. Two clock reads per item, the same two the loop took before this
-                        // branch existed — one inside `proved()`, one here — and nothing per byte.
+                        // The item is the source answering: `proved()` re-bases the deadline and the
+                        // wake count from NOW, and the instant it stored is the one the silence gauge
+                        // below ages from — taken back off the detector with `deadline(ZERO)`, so the
+                        // branch costs the one clock read `proved()` already makes, exactly as the old
+                        // `last_event` did, and nothing per byte.
                         live.proved();
-                        let answered_at = Instant::now();
+                        let answered_at = live.deadline(Duration::ZERO);
                         match item {
                             Ok(Some(item)) => {
                                 if !delivered {
@@ -3846,8 +3847,8 @@ impl Engine {
                                     }
                                 }
                                 // An item off the dump is the source answering on the binlog
-                                // role. The stamp reuses the instant read two statements above,
-                                // so the hot path pays for no second clock read.
+                                // role. The stamp is the instant `proved()` took above, read back off
+                                // the detector, so the hot path pays for no second clock read.
                                 self.env.note_source_answered_at(answered_at);
                                 // The time a rows event was logged (statement start); 0 is unknown.
                                 if let Item::Rows { event, .. } = &item {
@@ -3955,8 +3956,11 @@ impl Engine {
                     // used to be answered with a reconnect, a re-read from the boundary, and another
                     // reconnect: no progress, forever. What separates that from a half-open socket is
                     // whether the socket received anything, which is what the counting waker counted.
-                    // Bytes: re-arm for another bound and let the event finish. Nothing: dead, at the
-                    // same instant this arm always fired, so a stalled source still costs one bound.
+                    // Bytes: re-arm for another bound and let the event finish. Nothing at all since
+                    // the last proof of life: dead, at the same instant this arm always fired, so an
+                    // idle source that went quiet still costs one bound. A connection that died *while*
+                    // bytes were arriving is noticed within **two** bounds of its last byte — the bound
+                    // that saw them re-arms once — which is what the second silence seed measures.
                     _ = tokio::time::sleep_until(silent_at.into()), if !paused => {
                         if live.receiving() {
                             info!(
