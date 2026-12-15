@@ -12,6 +12,7 @@
 #   scripts/compose-suite.sh --profile smtp up -d --wait                         # + Mailpit (the smtp target tests)
 #   scripts/compose-suite.sh --profile kafka up -d --wait                        # + Redpanda (the kafka target tests, host network)
 #   make test-e2e-pgsrc      # + the source PostgreSQL (profile `pgsrc`: logical decoding, the pgoutput tests)
+#   make test-e2e-purge      # + the throwaway MySQL 8.4 (profile `purge`: the purged-binlog tests, the one server a test may `PURGE BINARY LOGS` on)
 #   make servers-down        # every profile, volumes included
 #
 # Each `make test-e2e*` and `make test-matrix` run starts exactly the services it talks to and
@@ -74,6 +75,27 @@ services:
               "--max-connections=500", "--innodb-buffer-pool-size=128M", "--performance-schema=OFF"]
     environment: { MYSQL_ROOT_PASSWORD: root }
     ports: ["127.0.0.1:34184:3306"]
+    healthcheck: { test: ["CMD", "mysqladmin", "ping", "-h127.0.0.1", "-uroot", "-proot", "--silent"], interval: 2s, retries: 200 }
+
+  # MySQL 8.4 the tests are allowed to destroy (backlog C-9): the purged-binlog reset paths need a
+  # real `PURGE BINARY LOGS`, and on the `mysql84` above that statement would take the binlog every
+  # other worker's suite is reading from. Same image, same server options, its own port and its own
+  # named volume, so nothing it loses is anything else's. Not started by `make servers`:
+  # `make test-e2e-purge`, or `scripts/compose-suite.sh --profile purge up -d --wait mysql84purge`.
+  # The data lives in a named volume of this service alone (not in the container's writable layer,
+  # where a `docker rm` of the container would orphan it): the binlog a test purged has to stay
+  # purged across the engine's own restarts, which is the whole test, and `make servers-down`
+  # (`down -v`, the purge profile included) is what clears the datadir. Each test runs in its own
+  # `lwf_*` schema, which it drops and recreates, so a run never inherits a row from the last one.
+  mysql84purge:
+    image: mysql:8.4.13
+    network_mode: bridge
+    profiles: ["purge"]
+    command: ["--server-id=1", "--gtid-mode=ON", "--enforce-gtid-consistency=ON", "--log-bin=binlog",
+              "--max-connections=500", "--innodb-buffer-pool-size=128M", "--performance-schema=OFF"]
+    environment: { MYSQL_ROOT_PASSWORD: root }
+    volumes: ["mysql84purge_data:/var/lib/mysql"]
+    ports: ["127.0.0.1:34140:3306"]
     healthcheck: { test: ["CMD", "mysqladmin", "ping", "-h127.0.0.1", "-uroot", "-proot", "--silent"], interval: 2s, retries: 200 }
 
   mariadb1011:
@@ -491,3 +513,8 @@ services:
     environment: { MARIADB_ROOT_PASSWORD: root }
     ports: ["127.0.0.1:34191:3306"]
     healthcheck: { test: ["CMD", "healthcheck.sh", "--connect", "--innodb_initialized"], interval: 2s, retries: 200 }
+
+# The one service with data of its own: `mysql84purge` above. Every other service keeps its data in
+# the container's writable layer, because nothing needs a file to survive its container.
+volumes:
+  mysql84purge_data: {}

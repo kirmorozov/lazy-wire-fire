@@ -8,7 +8,7 @@ IMAGE ?= lazywf:dev
 BASE_IMAGES := docker.io/library/rust:1.100.1-slim-bookworm gcr.io/distroless/static-debian12:nonroot
 
 .PHONY: build release test test-roaring test-grpc lint servers servers-down test-e2e test-e2e-all test-e2e-search \
-	test-e2e-queues test-e2e-pgsrc test-chaos test-chaos-all test-matrix test-prerelease coverage coverage-unit coverage-e2e coverage-report \
+	test-e2e-queues test-e2e-pgsrc test-e2e-purge test-chaos test-chaos-all test-matrix test-prerelease coverage coverage-unit coverage-e2e coverage-report \
 	docker-smoke docker-e2e image-digests
 
 build:
@@ -85,7 +85,8 @@ servers-down:
 	$(SUITE_GUARD); \
 	$(COMPOSE) --profile search --profile varnish --profile matrix --profile prerelease \
 	  --profile sqs --profile kinesis --profile amqp --profile pubsub --profile smtp \
-	  --profile kafka --profile eventbridge --profile sns --profile pgsrc --profile fences down -v
+	  --profile kafka --profile eventbridge --profile sns --profile pgsrc --profile fences \
+	  --profile purge down -v
 
 # The integration servers and test threads; override them to run against other servers.
 E2E_DSN ?= mysql://root:root@127.0.0.1:34184
@@ -321,6 +322,23 @@ test-e2e-pgsrc:
 	trap 'exit 1' INT TERM; \
 	$(COMPOSE) --profile pgsrc up -d --wait pgsrc; \
 	LAZYWF_TEST_PG=1 LAZYWF_TEST_PG_DSN="$(E2E_PG_DSN)" $(CARGO) test --test e2e pg_ -- --test-threads=$(E2E_THREADS)
+
+# The purged-binlog reset paths (backlog C-9) against the `mysql84purge` compose service: a MySQL 8.4
+# of the tests' own, because these tests run real `PURGE BINARY LOGS` statements and no shared server
+# may lose a file another session's engine is reading. Opt-in like the queue kinds and `pgsrc`: the
+# tests gate on LAZYWF_TEST_PURGE (absent: they skip and say why), they carry their own DSN (they
+# never touch the default set's MySQL), and this joins neither test-e2e nor the matrix — the purge
+# is an act on a server, not a setting, so the server exists for the run alone. The filter is the
+# tests' prefix, not `purge_`: that would also take `sqs_reset_once_purge_queue_step_empties_the_queue`,
+# a test of the shared servers, which this target deliberately does not start.
+E2E_PURGE_DSN ?= mysql://root:root@127.0.0.1:34140
+test-e2e-purge:
+	@set -e; \
+	$(SUITE_GUARD); \
+	trap '[ -n "$(KEEP_SERVERS)" ] || $(COMPOSE) --profile purge rm -sfv mysql84purge >/dev/null 2>&1 || true' EXIT; \
+	trap 'exit 1' INT TERM; \
+	$(COMPOSE) --profile purge up -d --wait mysql84purge; \
+	LAZYWF_TEST_PURGE=1 LAZYWF_TEST_PURGE_DSN="$(E2E_PURGE_DSN)" $(CARGO) test --test e2e purged_binlog_ -- --test-threads=$(E2E_THREADS)
 
 # The integration tests on every other required line (README "Supported servers"), one server
 # at a time (service:port; the target services of $(E2E_TARGETS) come up with the run and go with it).

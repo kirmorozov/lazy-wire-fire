@@ -20,6 +20,10 @@ name: ci
 #                PostgreSQL 17.12 publisher (wal_level=logical, compose profile `pgsrc`),
 #                advisory (continue-on-error, never blocking, not in the edge/release needs):
 #                the engine cannot read a PG source yet (issue #57)
+#   mysql-purge  make test-e2e-purge: the purged-binlog reset paths (tests/e2e.rs
+#                `purged_binlog_*`) against a MySQL 8.4 the tests may destroy (compose profile
+#                `purge`), since they run real `PURGE BINARY LOGS` and no shared server may lose a
+#                file another session reads; advisory (continue-on-error) like the other profiles
 #   image        linux/amd64 + linux/arm64 cross-compiled (cargo-zigbuild, no QEMU in the build),
 #                make docker-smoke on both, then make docker-e2e on amd64
 # Two jobs run on narrower triggers:
@@ -505,6 +509,76 @@ jobs:
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: postgres-src-logs
+          path: |
+            server-logs/
+            e2e.log
+          retention-days: 7
+          if-no-files-found: ignore
+      - name: stop the servers
+        if: always()
+        run: make servers-down
+
+  mysql-purge:
+    # The purged-binlog reset paths (backlog C-9). These tests run real `PURGE BINARY LOGS`, so
+    # they get a MySQL 8.4 of their own: `make test-e2e-purge` starts the `mysql84purge` compose
+    # service (profile `purge`, its own port and named volume) and runs the e2e binary with
+    # LAZYWF_TEST_PURGE=1. Without that variable the same three tests skip with a message naming the
+    # target, so the integration job is unaffected. Advisory like the other profile jobs: it reports,
+    # it never blocks — whether a lost binlog should gate a merge is the owner's call, not this
+    # job's. `make test-e2e-purge` keeps the server (KEEP_SERVERS) so the job can read its logs, and
+    # ends with `make servers-down`, which takes the purge profile's container and volume with it.
+    name: purged binlog (MySQL 8.4, advisory)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    continue-on-error: true
+    env:
+      KEEP_SERVERS: "1"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: reserve the test ports
+        run: sudo sysctl -w net.ipv4.ip_local_reserved_ports=34070-34881
+      - name: start the throwaway MySQL (in the background)
+        run: docker compose --profile purge up -d --quiet-pull mysql84purge
+      - name: rust ${{ env.RUST_TOOLCHAIN }}
+        run: |
+          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal
+          rustup default "$RUST_TOOLCHAIN"
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          # Reads the integration job's cache (same test binary).
+          shared-key: e2e
+          save-if: false
+      - name: build the integration tests
+        run: CARGO_BUILD_JOBS=4 cargo test --locked --test e2e --no-run
+      - name: wait for the throwaway MySQL
+        run: docker compose --profile purge up -d --wait --wait-timeout 300 mysql84purge
+      - name: server version
+        run: |
+          echo "| \`mysql84purge\` | $(docker compose --profile purge exec -T -e MYSQL_PWD=root mysql84purge mysql --protocol=TCP -h127.0.0.1 -uroot -NB -e 'SELECT VERSION()') |" > versions.md
+      - name: make test-e2e-purge
+        timeout-minutes: 15
+        run: make test-e2e-purge 2>&1 | tee e2e.log
+      - name: summary
+        if: always()
+        run: |
+          scripts/ci-summary.sh report "Purged binlog: MySQL 8.4.13, a server of the tests' own (advisory)" e2e.log versions.md \
+            >> "$GITHUB_STEP_SUMMARY"
+      - name: advisory failure
+        if: failure()
+        run: |
+          echo "::warning title=purged binlog (advisory) failed::the purged-binlog reset tests failed: advisory, does not block edge or a release: see the logs"
+      - name: collect server logs
+        if: failure()
+        run: |
+          mkdir -p server-logs
+          docker compose --profile purge logs --no-color --timestamps > server-logs/compose.log 2>&1 || true
+      - name: upload logs
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: mysql-purge-logs
           path: |
             server-logs/
             e2e.log
