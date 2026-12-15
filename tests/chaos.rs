@@ -8783,3 +8783,388 @@ async fn the_throttle_mode_paces_the_direction_it_arms() {
         "the control run's bytes are missing from the proxy's own count"
     );
 }
+
+/// One row per statement, each with a `payload` of `bytes` bytes. One row per transaction is what
+/// makes "one event larger than the link can carry inside the silence bound" real: a rows event is
+/// split at `binlog_row_event_max_size` (8 KB) when it holds many rows, but a **single row is never
+/// split**, so each of these writes is ONE binlog event of about `bytes` — not a group of small ones
+/// that would each re-base the silence timer and let the seed pass without ever reaching the arm.
+async fn fat_parcels(db: &Db, from: u32, to: u32, bytes: usize) {
+    let payload = vec![0x5au8; bytes];
+    for i in from..=to {
+        db.exec_params(
+            "INSERT INTO parcels VALUES (?, ?)",
+            (i64::from(i), payload.clone()),
+        )
+        .await;
+    }
+}
+
+/// The dump direction's byte rate for both silence seeds: 1 MB of event is ~32 s of the link's whole
+/// capacity, twice the 15 s floor, so the arm fires with bytes still arriving before the event ends.
+const SLOW_LINK_BPS: u64 = 32 * 1024;
+/// The fat row's payload: comfortably over a megabyte, so its single event cannot be carried inside
+/// one bound at [`SLOW_LINK_BPS`] — the #669 state.
+const FAT_EVENT_BYTES: usize = 1024 * 1024;
+
+/// The host side of #669: a link that is **slow but alive** is not a dead stream.
+///
+/// One row whose single `WRITE_ROWS` event is larger than the link carries inside the silence bound
+/// (`max(3 x heartbeat, 15 s)`; the suite's heartbeat is 1 s, so the floor), relayed at
+/// [`SLOW_LINK_BPS`] by the binlog role's proxy. The engine then sees no whole item for several
+/// bounds while bytes keep arriving — the state it used to answer with a reconnect, a re-read from
+/// the boundary and another reconnect, forever, because the re-read hit the same slow link.
+///
+/// Properties, each with the assertion that says it:
+/// * the link really was throttled at the rate the seed armed, and only in the dump direction
+///   (`FaultProxy::stat` at the proxy, the rule every fault here follows);
+/// * the engine reached the arm and found the socket receiving: its own
+///   `no complete binlog event ... still receiving` line, which the old code could not print — so
+///   the seed cannot pass by never getting to the arm;
+/// * it never called the connection dead: no `no binlog event or heartbeat` line since the fat write,
+///   and **no new dump connection** at the proxy (`conns()`), which is the reconnect made visible;
+/// * the key arrives anyway: a slow link costs time, never a key (P5: no `lazywf::undelivered`).
+///
+/// Mutation probe, recorded in the PR body: with the silence arm reverted to `last_event + silence`
+/// (origin/main's `src/engine.rs`) this seed fails the third property ~15 s into a ~32 s transfer,
+/// with a new dump connection at the proxy.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_slow_link_that_keeps_receiving_is_not_a_dead_stream() {
+    let root = need_db!();
+    let db = Db::fresh(&root, "chaos_slowlink").await;
+    chaos_shop(&db).await;
+    db.exec("CREATE TABLE parcels (id INT PRIMARY KEY, payload MEDIUMBLOB)")
+        .await;
+    let log = FaultLog::new();
+    let mock = Mock::start().await;
+    mock.set_fault_log(log.clone());
+    mock.tag("slowlink-hook");
+    let host = server_addr(&root);
+    let mainp = FaultProxy::start(&host, "main", Some(log.clone())).await;
+    let binp = FaultProxy::start(&host, "binlog", Some(log.clone())).await;
+    let qp = FaultProxy::start(&host, "query", Some(log.clone())).await;
+    db.target("hook", "http", &mock.url(), None, "{}").await;
+    join_rule(&db, "p", "hook", "parcels").await;
+    let (dsn_main, dsn_bin, dsn_q) = (
+        via(&root, mainp.addr(), &db.schema),
+        via(&root, binp.addr(), &db.schema),
+        via(&root, qp.addr(), &db.schema),
+    );
+    let mut lazy = Lazy::start(
+        "a_slow_link_that_keeps_receiving_is_not_a_dead_stream",
+        &db,
+        &proxy_env(&dsn_main, &dsn_bin, &dsn_q),
+        Some(log.clone()),
+    );
+    ready_or_skip!(lazy, 60);
+    let sp = Sampler::start(&db, log.clone());
+    sp.add_proxy(&mainp);
+    sp.add_proxy(&binp);
+    sp.add_proxy(&qp);
+    sp.add_log(&lazy.log_path);
+
+    // Known-good BEFORE the fault: the rule, the stream and this one dump connection all work, so
+    // the reconnect the seed forbids below is the fault's doing and not a cold start.
+    fat_parcels(&db, 1, 20, 1024).await;
+    let cp1 = binlog_end(&db).await;
+    db.tick().await;
+    sp.add_phase(
+        "p",
+        "small rows, unthrottled",
+        cp1.clone(),
+        keyset(1, 20),
+        &mock,
+    );
+    drain(&sp, &lazy, &db, "p", cp1.clone(), 60).await;
+
+    // The fault, proved at the wire before anything leans on it.
+    binp.throttle_s2c(SLOW_LINK_BPS);
+    let armed = binp.stat();
+    assert_eq!(
+        armed.mode, "throttle",
+        "the dump role does not call itself throttled, so the seed is measuring a normal link"
+    );
+    assert_eq!(
+        armed.rate_s2c, SLOW_LINK_BPS,
+        "the proxy enforces {}B/s, not the {}B/s the seed's timing assumes",
+        armed.rate_s2c, SLOW_LINK_BPS
+    );
+    assert_eq!(
+        armed.rate_c2s, 0,
+        "the client's direction is restrained too, so a stalled write would be confounded with a \
+         stalled dump"
+    );
+
+    let conns = binp.conns();
+    let warned_before = lazy
+        .log_lines_matching("no binlog event or heartbeat")
+        .len();
+    let delivered_before = binp.delivered_s2c();
+
+    // The one fat row: one event, ~32 s of this link.
+    fat_parcels(&db, 9001, 9001, FAT_EVENT_BYTES).await;
+    let cp2 = binlog_end(&db).await;
+    db.tick().await;
+    sp.add_phase(
+        "p",
+        "the fat event over a slow link",
+        cp2.clone(),
+        keyset(9001, 9001),
+        &mock,
+    );
+
+    // The fix's own line, at least one bound into the transfer: the arm fired, the socket had
+    // received, so the engine read on instead of dialing. Waiting on the engine's line (not on a
+    // sleep) is what makes the seed's timing irrelevant to its correctness.
+    let line = wait_for(
+        3 * SILENCE_FLOOR,
+        "the silence arm to find the socket still receiving",
+        || async {
+            lazy.log_lines_matching("but the binlog socket is still receiving")
+                .into_iter()
+                .next()
+        },
+    )
+    .await;
+    let v: serde_json::Value = serde_json::from_str(&line).expect("json log line");
+    let msg = v["fields"]["message"]
+        .as_str()
+        .unwrap_or_default()
+        .to_string();
+    assert!(
+        msg.contains("15s"),
+        "the arm did not wait the {SILENCE_FLOOR:?} floor before it looked at the socket \
+         (max(3x heartbeat, 15 s) in src/engine.rs): {msg}"
+    );
+
+    // The claim the fix exists for, measured where a reconnect is visible: the proxy's connection
+    // count, and the absence of the dead-stream line. Either one failing means the engine dropped a
+    // live connection in the middle of an event that was arriving.
+    let warned = lazy
+        .log_lines_matching("no binlog event or heartbeat")
+        .len();
+    assert_eq!(
+        warned,
+        warned_before,
+        "{} dead-stream line(s) while a slow event was arriving: the engine reconnected on a live \
+         connection (the #669 bug, host side)",
+        warned - warned_before
+    );
+    assert_eq!(
+        binp.conns(),
+        conns,
+        "the engine opened {} new dump connection(s) while one was delivering bytes at {}B/s",
+        binp.conns() - conns,
+        SLOW_LINK_BPS
+    );
+    assert!(
+        binp.delivered_s2c() > delivered_before,
+        "the proxy delivered nothing at all during the episode, so 'still receiving' was proved \
+         about a link that was not receiving ({delivered_before} bytes both times)"
+    );
+
+    // And the key arrives: the slow link cost time, never a key. The bound is the transfer's own
+    // ~32 s at the armed rate on top of the suite's usual 60 s drain.
+    drain(
+        &sp,
+        &lazy,
+        &db,
+        "p",
+        cp2.clone(),
+        90 + (FAT_EVENT_BYTES as u64 / SLOW_LINK_BPS),
+    )
+    .await;
+    assert_all_keys(&mock, 9001, 9001, "the fat row over a throttled dump link");
+    eprintln!(
+        "slow link: 1 event of ~{}B at {}B/s was read on one connection, {} dead-stream line(s), \
+         key 9001 delivered",
+        FAT_EVENT_BYTES,
+        SLOW_LINK_BPS,
+        warned - warned_before
+    );
+}
+
+/// The other half of #669: counting bytes must not hide a half-open socket.
+///
+/// The same slow link as the seed above, killed partway through the fat event's transfer: bytes are
+/// trickling (so a deadline that finds them re-arms once, exactly as it should), and then the dump
+/// port relays nothing at all. Detection is still owed — within **two** bounds of the last byte, not
+/// one: the bound that saw those bytes re-arms, so the second bound is the honest promise.
+///
+/// Properties, each with the assertion that says it:
+/// * the link was alive when it died — bytes the engine had not finished reading were on their way
+///   (`delivered_s2c` moved after the write and before the kill), so this is a half-open socket and
+///   not a link that was dead from the start;
+/// * the engine was fooled once, and only once: a `still receiving` line appears **after** the kill
+///   (the re-arm really happened post-death), which is what makes the two-bound wait the right one;
+/// * the dead-stream line still comes, within `2 x 15 s` of the kill plus the slack of a loaded host
+///   — a byte counter that never let go is the failure mode this seed exists for;
+/// * after the heal the event completes and the key is delivered (the detector's caution costs no
+///   key either).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_link_that_stops_receiving_is_dead_within_two_bounds() {
+    let root = need_db!();
+    let db = Db::fresh(&root, "chaos_halfopen").await;
+    chaos_shop(&db).await;
+    db.exec("CREATE TABLE parcels (id INT PRIMARY KEY, payload MEDIUMBLOB)")
+        .await;
+    let log = FaultLog::new();
+    let mock = Mock::start().await;
+    mock.set_fault_log(log.clone());
+    mock.tag("halfopen-hook");
+    let host = server_addr(&root);
+    let mainp = FaultProxy::start(&host, "main", Some(log.clone())).await;
+    let binp = FaultProxy::start(&host, "binlog", Some(log.clone())).await;
+    let qp = FaultProxy::start(&host, "query", Some(log.clone())).await;
+    db.target("hook", "http", &mock.url(), None, "{}").await;
+    join_rule(&db, "p", "hook", "parcels").await;
+    let (dsn_main, dsn_bin, dsn_q) = (
+        via(&root, mainp.addr(), &db.schema),
+        via(&root, binp.addr(), &db.schema),
+        via(&root, qp.addr(), &db.schema),
+    );
+    let mut lazy = Lazy::start(
+        "a_link_that_stops_receiving_is_dead_within_two_bounds",
+        &db,
+        &proxy_env(&dsn_main, &dsn_bin, &dsn_q),
+        Some(log.clone()),
+    );
+    ready_or_skip!(lazy, 60);
+    let sp = Sampler::start(&db, log.clone());
+    sp.add_proxy(&mainp);
+    sp.add_proxy(&binp);
+    sp.add_proxy(&qp);
+    sp.add_log(&lazy.log_path);
+
+    fat_parcels(&db, 1, 5, 1024).await;
+    let cp1 = binlog_end(&db).await;
+    db.tick().await;
+    sp.add_phase(
+        "p",
+        "small rows, unthrottled",
+        cp1.clone(),
+        keyset(1, 5),
+        &mock,
+    );
+    drain(&sp, &lazy, &db, "p", cp1.clone(), 60).await;
+
+    // Slow, but alive: the fat event starts crossing the link at the armed rate.
+    binp.throttle_s2c(SLOW_LINK_BPS);
+    let fat_cp = {
+        fat_parcels(&db, 9001, 9001, FAT_EVENT_BYTES).await;
+        binlog_end(&db).await
+    };
+    db.tick().await;
+    sp.add_phase(
+        "p",
+        "the fat event, killed mid-transfer",
+        fat_cp.clone(),
+        keyset(9001, 9001),
+        &mock,
+    );
+    // Wait for the link to be demonstrably carrying the event, then kill it. `wait` on the proxy's own
+    // counter, at the proxy: the bytes the engine has not finished reading are the ones in flight.
+    let flowing = binp.delivered_s2c();
+    binp.wait(
+        |s| s.delivered_s2c > flowing + 64 * 1024,
+        "at least 64 KB of the fat event to have reached the engine before the kill",
+    )
+    .await;
+    let info_before = lazy
+        .log_lines_matching("but the binlog socket is still receiving")
+        .len();
+    let warned_before = lazy
+        .log_lines_matching("no binlog event or heartbeat")
+        .len();
+
+    // The death, and the clock it is measured against: nothing more is relayed from this instant, so
+    // the last byte is at or before it (the proxy holds back what it had already read).
+    binp.stall(true);
+    let killed = Instant::now();
+    let died_at = binp.delivered_s2c();
+    assert!(
+        died_at > flowing,
+        "the link carried nothing between the write and the kill ({flowing} -> {died_at}), so this \
+         is not the half-open socket the seed is about"
+    );
+
+    // Fooled once, on purpose: the bound that saw those bytes must re-arm. Without this line the
+    // seed would be proving a one-bound wait and would not be about the correction at all.
+    wait_for(
+        2 * SILENCE_FLOOR,
+        "one more 'still receiving' bound AFTER the link died (the re-arm)",
+        || async {
+            (lazy
+                .log_lines_matching("but the binlog socket is still receiving")
+                .len()
+                > info_before)
+                .then_some(())
+        },
+    )
+    .await;
+
+    // And still noticed, within two bounds of the last byte plus the slack of a loaded host.
+    let line = wait_for(
+        2 * SILENCE_FLOOR + Duration::from_secs(30),
+        "the dead-stream line for a link that stopped receiving",
+        || async {
+            lazy.log_lines_matching("no binlog event or heartbeat")
+                .into_iter()
+                .next_back()
+        },
+    )
+    .await;
+    let noticed = killed.elapsed();
+    assert!(
+        noticed <= 2 * SILENCE_FLOOR + Duration::from_secs(20),
+        "a link that stopped receiving was declared dead only {noticed:?} after the last byte: \
+         the byte counter is hiding a half-open socket"
+    );
+    let v: serde_json::Value = serde_json::from_str(&line).expect("json log line");
+    let msg = v["fields"]["message"]
+        .as_str()
+        .unwrap_or_default()
+        .to_string();
+    assert!(
+        msg.contains("15s"),
+        "the dead-stream line did not name the {SILENCE_FLOOR:?} bound: {msg}"
+    );
+    assert_eq!(
+        lazy.log_lines_matching("no binlog event or heartbeat")
+            .len(),
+        warned_before + 1,
+        "the dead stream was announced {} time(s) beyond the first: the engine re-declared the \
+         same death instead of reconnecting once",
+        lazy.log_lines_matching("no binlog event or heartbeat")
+            .len()
+            - warned_before
+            - 1
+    );
+    eprintln!(
+        "half-open: declared dead {noticed:?} after the kill (bound {SILENCE_FLOOR:?}, promised \
+         <= {:?}), after {} post-death 'still receiving' bound(s)",
+        2 * SILENCE_FLOOR,
+        lazy.log_lines_matching("but the binlog socket is still receiving")
+            .len()
+            - info_before,
+    );
+
+    // The heal resumes it: the re-read from the boundary is unthrottled now (`heal` clears the rate
+    // with the stall), and the key that was mid-event reaches the target.
+    binp.heal();
+    drain(
+        &sp,
+        &lazy,
+        &db,
+        "p",
+        fat_cp.clone(),
+        60 + (FAT_EVENT_BYTES as u64 / SLOW_LINK_BPS),
+    )
+    .await;
+    assert_all_keys(
+        &mock,
+        9001,
+        9001,
+        "the fat row whose link died mid-transfer",
+    );
+}

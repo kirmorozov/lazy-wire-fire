@@ -45,7 +45,7 @@ use lazyview::binlog::{self, BinlogReader, DecodedRows};
 use lazyview::dedup::{buffer, key};
 use lazyview::fence;
 use lazyview::otel;
-use lazyview::source::{self, Flavor, Item, Position, RowsKind};
+use lazyview::source::{self, liveness::Liveness, Flavor, Item, Position, RowsKind};
 
 const BINLOG_CONNECT_TIMEOUT: Duration = Duration::from_secs(60);
 /// An XA transaction prepared longer ago stops holding the saved position back.
@@ -3684,6 +3684,12 @@ impl Engine {
         // byte what it was. Cost: one statement per connect, at most. Built once for the run:
         // every reconnect of this loop asks for the same session (see [`Engine::binlog_session`]).
         let session = binlog_session(&self.cfg)?;
+        // One dead-stream detector for the whole stream loop, held across its reconnect rounds: it is
+        // the loop that owns the connection, and the counting waker is one allocation per task rather
+        // than one per round. The read branch drives it, the silence arm asks it, and `proved()`
+        // re-bases it at each round's start and at the end of a BP-1 pause — lazyview's own engine
+        // loop is the twin (`source::liveness`, #669).
+        let mut live = Liveness::new();
         self.health.set_phase("streaming");
         'reconnect: loop {
             self.health.beat();
@@ -3765,7 +3771,10 @@ impl Engine {
                 ..SourceClock::default()
             };
             self.refresh_source_clock().await;
-            let mut last_event = Instant::now();
+            // Each round's start proves the stream alive: the connect and the position handshake
+            // just answered, so the first deadline of a reconnected stream is one bound from here,
+            // not from wherever the previous round last saw a byte.
+            live.proved();
             let mut delivered = false;
             let mut hit_1236 = false;
             let mut hit_undecodable = false;
@@ -3806,19 +3815,29 @@ impl Engine {
                         }
                         // The silence timer counts from now, not from the last real event: a
                         // pause may outlive the timer, and re-arming the arm against a stale
-                        // `last_event` would have the loop reconnect on the very first turn
+                        // proof of life would have the loop reconnect on the very first turn
                         // back.
-                        last_event = Instant::now();
+                        live.proved();
                         false
                     }
                     BpEvent::None => self.bp.paused,
                 };
+                // The silence arm's deadline is read from the detector before the `select!`, so the
+                // read branch can hold the detector mutably (its counting waker rides the read
+                // future) while this arm holds only the `Instant` copy.
+                let silent_at = live.deadline(silence);
                 tokio::select! {
                     biased;
                     _ = shutdown.changed() => if *shutdown.borrow() { break 'reconnect; },
                     Some(done) = rx.recv() => self.on_done(done),
-                    item = reader.next(), if !paused => {
-                        last_event = Instant::now();
+                    item = live.read(reader.next()), if !paused => {
+                        // The item is the source answering: `proved()` re-bases the deadline and the
+                        // wake count from NOW, and the instant it stored is the one the silence gauge
+                        // below ages from — taken back off the detector with `deadline(ZERO)`, so the
+                        // branch costs the one clock read `proved()` already makes, exactly as the old
+                        // `last_event` did, and nothing per byte.
+                        live.proved();
+                        let answered_at = live.deadline(Duration::ZERO);
                         match item {
                             Ok(Some(item)) => {
                                 if !delivered {
@@ -3828,9 +3847,9 @@ impl Engine {
                                     }
                                 }
                                 // An item off the dump is the source answering on the binlog
-                                // role. The stamp reuses the instant read two statements above,
-                                // so the hot path pays for no second clock read.
-                                self.env.note_source_answered_at(last_event);
+                                // role. The stamp is the instant `proved()` took above, read back off
+                                // the detector, so the hot path pays for no second clock read.
+                                self.env.note_source_answered_at(answered_at);
                                 // The time a rows event was logged (statement start); 0 is unknown.
                                 if let Item::Rows { event, .. } = &item {
                                     let ts = event.header().timestamp();
@@ -3930,9 +3949,29 @@ impl Engine {
                         }
                     }
                     _ = tokio::time::sleep_until(wake.into()) => quiet = true,
-                    _ = tokio::time::sleep_until((last_event + silence).into()), if !paused => {
-                        warn!("no binlog event or heartbeat for {silence:?}; reconnecting");
-                        break;
+                    // #669, and the reason the arm asks the detector instead of a timer of its own:
+                    // a bound with no completed item is not yet a dead source. The server sends no
+                    // heartbeat while it is sending an event, so one event the link cannot carry
+                    // inside the bound — a fat row, a compressed group, a slow cross-region hop —
+                    // used to be answered with a reconnect, a re-read from the boundary, and another
+                    // reconnect: no progress, forever. What separates that from a half-open socket is
+                    // whether the socket received anything, which is what the counting waker counted.
+                    // Bytes: re-arm for another bound and let the event finish. Nothing at all since
+                    // the last proof of life: dead, at the same instant this arm always fired, so an
+                    // idle source that went quiet still costs one bound. A connection that died *while*
+                    // bytes were arriving is noticed within **two** bounds of its last byte — the bound
+                    // that saw them re-arms once — which is what the second silence seed measures.
+                    _ = tokio::time::sleep_until(silent_at.into()), if !paused => {
+                        if live.receiving() {
+                            info!(
+                                "no complete binlog event for {silence:?}, but the binlog socket is \
+                                 still receiving: one large event is arriving over a slow link; \
+                                 reading on"
+                            );
+                        } else {
+                            warn!("no binlog event or heartbeat for {silence:?}; reconnecting");
+                            break;
+                        }
                     }
                 }
                 if quiet && !self.in_txn {
