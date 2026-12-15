@@ -6859,6 +6859,30 @@ async fn q2_query_role_stall_of_a_running_statement_ends_the_flush() {
         want
     }
 
+    /// The server's own claim that the statement the hold must catch is working right now: a
+    /// row of this schema carrying the seed's statement text in its processlist. Both servers
+    /// put a prepared statement's text into `INFO` while it executes (verified on MySQL 8.4 and
+    /// MariaDB 10.11), so this is the strongest witness there is that the freeze lands on a
+    /// running statement. `COMMAND` is deliberately not filtered: over the binary protocol — how
+    /// the query account prepares — MySQL 8.4 reports the executing session as `Execute`, not
+    /// `Query`, and the column must not be what decides whether the statement is running.
+    /// `id <> CONNECTION_ID()` keeps this seed's own polling row (which names the column in its
+    /// `LIKE`) out of its own count.
+    async fn statement_running(db: &Db) -> bool {
+        let mut c = db.conn().await;
+        let n: Option<Option<u64>> = c
+            .exec_first(
+                "SELECT COUNT(*) FROM information_schema.processlist \
+                 WHERE db = ? AND id <> CONNECTION_ID() \
+                 AND info LIKE '%liveness_hold%'",
+                (&db.schema,),
+            )
+            .await
+            .ok();
+        quit(c).await;
+        n.flatten().unwrap_or(0) > 0
+    }
+
     // Phase 1 with the role live: the proxy is known-good, the keys have a real baseline, and the
     // hold can be the only thing that stops phase 2.
     bulk_items(&db, 1, 50).await;
@@ -6881,6 +6905,16 @@ async fn q2_query_role_stall_of_a_running_statement_ends_the_flush() {
             // landed on a statement that is already running" a fact and not a hope.
             (qp.bytes() >= bytes_before + 60).then_some(())
         },
+    )
+    .await;
+    // And the proxy's counter says the engine wrote the bytes, not that the server took them
+    // up: a flush can still fail its checkout and redial the statement behind this gate. Ask
+    // the server itself before freezing the role, so the hold lands on a session whose
+    // statement is provably running, and not on one that is about to be abandoned.
+    wait_for(
+        Duration::from_secs(30),
+        "the server to put the held statement in its processlist",
+        || async { statement_running(&db).await.then_some(()) },
     )
     .await;
     let conns_at_arm = qp.conns();
@@ -7068,19 +7102,27 @@ async fn q2_query_role_stall_of_a_running_statement_ends_the_flush() {
     );
     // The flush came back by itself: the retry's own line carries the record of the statement that
     // was abandoned. A task parked on the answer it never gets logs nothing at all — that is the
-    // shape of the bug this seed exists for.
-    let retry_tail: Vec<String> = lazy
-        .log_lines_matching("flush failed")
-        .into_iter()
-        .rev()
-        .take(8)
-        .collect();
-    assert!(
-        retry_tail
-            .iter()
-            .any(|l| l.contains("answered nothing") && l.contains("keys_sql")),
-        "no flush reported the silent statement as the reason it failed: {retry_tail:?}"
-    );
+    // shape of the bug this seed exists for. The lane writes the verdict above and this line a
+    // few hundred microseconds apart (the failed chaos run 49480301436 attempt 1: 0.6 ms), and a
+    // single read that lands between the two reports `[]` — so the line is waited for as the
+    // event it is, the way the verdict itself is: the assert is the predicate, and a flush that
+    // never reports the silent statement as its reason still fails, bounded and by name.
+    wait_for(
+        Duration::from_secs(10),
+        "the flush's `flush failed` line naming the silent statement as its reason",
+        || async {
+            let tail: Vec<String> = lazy
+                .log_lines_matching("flush failed")
+                .into_iter()
+                .rev()
+                .take(8)
+                .collect();
+            tail.iter()
+                .any(|l| l.contains("answered nothing") && l.contains("keys_sql"))
+                .then_some(tail)
+        },
+    )
+    .await;
     // Still nothing sent, still no position spent, still no strike, still alive.
     let got = mock.keys_received();
     let early: Vec<String> = owed().into_iter().filter(|k| got.contains(k)).collect();
