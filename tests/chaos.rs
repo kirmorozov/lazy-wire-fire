@@ -9702,3 +9702,259 @@ async fn a_lock_takeover_midway_through_an_event_is_fatal_at_once() {
     );
     drop(lazy);
 }
+
+// -------------------------------------------------------------------- OBS-2: the instruments
+// -------------------------------------------------------------------- during a whole-source outage (the
+// -------------------------------------------------------------------- commonest outage there is)
+
+/// How long the source stays down: past the engine's own silence bound ([`SILENCE_FLOOR`], with
+/// room for several status cadences on top of it) and short enough that the drain after the heal
+/// fits its bound.
+const OUTAGE: Duration = Duration::from_secs(30);
+
+/// OBS-2: every status figure keeps moving while the SOURCE SERVER ITSELF is down.
+///
+/// #330 made the lag figure honest and OBS-1 made the loop publish it inside an open transaction;
+/// this is the case neither of them could reach, because the fault takes everything at once — the
+/// seed refuses the dump, the control and the query ports together, which is what a source host
+/// going away looks like from here. It is the commonest outage there is, and the one the loop
+/// answered least: outside a transaction the figures went out only from `persist`, AFTER the
+/// instance-lock question had answered, and the parked fire gate returned before it. The
+/// connect-backoff waits call the same `housekeeping` (`Engine::idle`'s loop wakes on
+/// `next_wakeup`), so on `main` the whole outage published nothing: `/status` and `/metrics` kept
+/// the reading of the last round that ran, which for a source that was idle when it died is
+/// `stream_lag_ms = 0` and `lazywf_binlog_lag_seconds = 0` — the one reading that says nothing is
+/// wrong, from an instance that had not heard from the source in half a minute. The two
+/// instruments that were never frozen are exactly the two that do not come from a save:
+/// `lazywf_source_silence_seconds`, which ages at read time from the last answered round trip, and
+/// `/livez`, which a task of its own beats.
+///
+/// Properties, each with the assertion that says it:
+/// * the fault is real and not a mis-read: the child's own log says both `binlog connect failed`
+///   and `control connection:` — the two connections OBS-2 is about, both refused — the proxies
+///   count the child's refused connections, and every probe of the hold reads the three roles
+///   still armed `refuse`;
+/// * the instruments move with the length of the outage: `stream_lag_ms` and
+///   `lazywf_binlog_lag_seconds` reach the hold's length (bounded from below, so the frozen figure
+///   of `main` fails, and from above, so a figure that read the epoch rather than the outage would
+///   fail too), and `lazywf_source_silence_seconds` passes the watchdog's own floor;
+/// * the process is alive and its instruments are not a lie: `/livez` answers 200 at every probe
+///   and `/status` still names the rule;
+/// * the outage costs no confirmation: the rule's status row does not move during the hold — a
+///   publish is not a write, and nothing is confirmed to a server that is not there — while 100
+///   orders committed *during* the outage wait for the heal;
+/// * the heal is real: all 101 orders reach the hook, the rule's saved position moves past the
+///   checkpoint of the phase written during the outage, and no key took a strike for the outage.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn o2_figures_keep_moving_while_the_source_is_down() {
+    let root = need_db!();
+    let db = Db::fresh(&root, "chaos_o2").await;
+    chaos_shop(&db).await;
+    let log = FaultLog::new();
+    let mock = Mock::start().await;
+    mock.set_fault_log(log.clone());
+    mock.tag("o2-hook");
+    let host = server_addr(&root);
+    let mainp = FaultProxy::start(&host, "main", Some(log.clone())).await;
+    let binp = FaultProxy::start(&host, "binlog", Some(log.clone())).await;
+    let qp = FaultProxy::start(&host, "query", Some(log.clone())).await;
+    db.target("hook", "http", &mock.url(), None, "{}").await;
+    join_rule(&db, "o", "hook", "orders").await;
+    let (dsn_main, dsn_bin, dsn_q) = (
+        via(&root, mainp.addr(), &db.schema),
+        via(&root, binp.addr(), &db.schema),
+        via(&root, qp.addr(), &db.schema),
+    );
+    let metrics_addr = format!("127.0.0.1:{}", common::fault::free_port());
+    let mut lazy = Lazy::start(
+        "o2_figures_keep_moving_while_the_source_is_down",
+        &db,
+        &[
+            ("LAZYWF_DSN", dsn_main.as_str()),
+            ("LAZYWF_BINLOG_DSN", dsn_bin.as_str()),
+            ("LAZYWF_QUERY_DSN", dsn_q.as_str()),
+            ("LAZYWF_METRICS_ADDR", metrics_addr.as_str()),
+        ],
+        Some(log.clone()),
+    );
+    ready_or_skip!(lazy, 60);
+    let sp = Sampler::start(&db, log.clone());
+    sp.add_proxy(&mainp);
+    sp.add_proxy(&binp);
+    sp.add_proxy(&qp);
+    sp.add_log(&lazy.log_path);
+
+    // Phase 1 flows first, and the seed reads the instruments WHILE THE SOURCE IS THERE: what the
+    // fault takes away is the reading this leaves behind, and an idle dump is exactly the case
+    // where a frozen figure looks like a healthy one (`stream_lag_ms = 0` is true now).
+    bulk_orders(&db, 1, 1).await;
+    let cp1 = binlog_end(&db).await;
+    db.tick().await;
+    sp.add_phase(
+        "o",
+        "phase 1 (before the outage)",
+        cp1.clone(),
+        keyset(1, 1),
+        &mock,
+    );
+    drain(&sp, &lazy, &db, "o", cp1.clone(), 60).await;
+    wait_for(
+        Duration::from_secs(20),
+        "stream_lag_ms = 0 while the dump is live",
+        || async { (lazy.status().await["stream_lag_ms"].as_u64() == Some(0)).then_some(()) },
+    )
+    .await;
+    let saved_before = db.status("o").await.expect("the rule's status row");
+
+    // The outage: the source host is gone, which from here is every role's port dead at once.
+    // Phase 2 is written while it holds, so its confirmation is genuinely blocked.
+    mainp.refuse(true);
+    binp.refuse(true);
+    qp.refuse(true);
+    log.add("the source is down: dump, control and query all refuse");
+    bulk_orders(&db, 2, 101).await;
+    let cp2 = binlog_end(&db).await;
+    db.tick().await;
+    sp.add_phase(
+        "o",
+        "phase 2 (written during the outage)",
+        cp2.clone(),
+        keyset(2, 101),
+        &mock,
+    );
+
+    // The fault reached the child as an outage on both of the connections OBS-2 is about: the
+    // reader's dump connect is refused, and the control plane answers nothing so the heal path
+    // says so. The engine's silence watchdog is NOT one of this seed's proofs, and its absence is
+    // worth stating: that detector lives in the round loop's `select!`, and a refused connect never
+    // gets a round at all — the reconnect ladder's `idle` owns the wait — so the ladder's own line
+    // is the story of this shape (S2's stall, which holds a round open and deaf, is the shape the
+    // watchdog answers for). What says the hold was an outage here is the silence gauge, which ages
+    // from the last answered round trip at read time, and the proxies' refusal count.
+    wait_for(
+        Duration::from_secs(60),
+        "the child's `binlog connect failed`",
+        || async {
+            lazy.log_text()
+                .contains("binlog connect failed")
+                .then_some(())
+        },
+    )
+    .await;
+    wait_for(
+        Duration::from_secs(60),
+        "the child's `control connection:` heal line",
+        || async {
+            lazy.log_text()
+                .contains("control connection:")
+                .then_some(())
+        },
+    )
+    .await;
+
+    // The hold, read at about the cadence the instance publishes at (`LAZYWF_STATUS_MS=200` in the
+    // harness, so anything the loop published is visible here within a fifth of a second).
+    let until = Instant::now() + OUTAGE;
+    let (mut probes, mut refusals_max) = (0u32, 0u64);
+    let (mut lag_ms_max, mut lag_secs_max, mut silence_max) = (0u64, 0f64, 0f64);
+    while Instant::now() < until {
+        let s = lazy.status().await;
+        let m = lazy.metrics().await;
+        lag_ms_max = lag_ms_max.max(s["stream_lag_ms"].as_u64().unwrap_or(0));
+        lag_secs_max =
+            lag_secs_max.max(metric_value(&m, "lazywf_binlog_lag_seconds").unwrap_or(0.0));
+        silence_max =
+            silence_max.max(metric_value(&m, "lazywf_source_silence_seconds").unwrap_or(0.0));
+        assert!(
+            s["rules"]["o"].is_object(),
+            "/status no longer names the rule {probes} s into the outage: {s}"
+        );
+        assert!(
+            lazy_wire_fire::health::probe(lazy.health, "/livez").await,
+            "/livez stopped answering {probes} s into the outage: the loop is waiting on the dead \
+             source instead of beating",
+        );
+        for p in [&mainp, &binp, &qp] {
+            let st = p.stat();
+            assert_eq!(
+                st.mode, "refuse",
+                "the fault leaked {probes} s into the hold (proxy {} is serving again)",
+                st.label,
+            );
+        }
+        // Counted inside the hold, not after it: the claim is that the child kept knocking on
+        // three dead ports for the window, not that it knocked once when the fault was armed.
+        refusals_max =
+            refusals_max.max(mainp.stat().refusals + binp.stat().refusals + qp.stat().refusals);
+        probes += 1;
+        sleep_ms(1_000).await;
+    }
+    let refused = refusals_max;
+    assert!(
+        probes >= 20 && refused >= 3,
+        "{probes} probes of a {OUTAGE:?} hold and {refused} refused connections at the proxies: \
+         the outage did not stay armed for the whole window, so nothing below proves anything"
+    );
+
+    // The instruments moved with the length of the outage — bounded from below, because the figure
+    // of `main` stands at the `0` an idle source leaves behind, and from above, because a figure
+    // that fell back to the epoch instead of the last heartbeat would read absurd, not frozen.
+    let low = (OUTAGE - Duration::from_secs(10)).as_millis() as u64;
+    let high = (OUTAGE + Duration::from_secs(120)).as_millis() as u64;
+    assert!(
+        (low..high).contains(&lag_ms_max),
+        "/status stream_lag_ms peaked at {lag_ms_max} ms during a {OUTAGE:?} outage of a source \
+         that had been idle: expected between {low} and {high} ms — the frozen reading of a build \
+         that publishes nothing while the control connection is down is 0",
+    );
+    assert!(
+        (low as f64 / 1000.0..high as f64 / 1000.0).contains(&lag_secs_max),
+        "lazywf_binlog_lag_seconds peaked at {lag_secs_max} during the same hold: expected \
+         between {}/1000 and {}/1000",
+        low,
+        high,
+    );
+    assert!(
+        silence_max >= SILENCE_FLOOR.as_secs() as f64,
+        "lazywf_source_silence_seconds peaked at {silence_max} during a {OUTAGE:?} hold: the \
+         gauge ages at read time from the last answered round trip, so this is not the figure \
+         OBS-2 froze — it is the proof the hold was an outage"
+    );
+
+    // A publish is not a write: while the source was down the instance confirmed nothing, because
+    // there was no server to confirm it to.
+    let saved_during = db.status("o").await.expect("the rule's status row");
+    assert_eq!(
+        saved_during, saved_before,
+        "the rule's status row moved during the outage: {:?} -> {:?}",
+        saved_before, saved_during,
+    );
+
+    // The heal is real: the phase written during the outage is delivered, and its position is
+    // confirmed only now.
+    mainp.heal();
+    binp.heal();
+    qp.heal();
+    log.add("the source is back");
+    drain(&sp, &lazy, &db, "o", cp2.clone(), 75).await;
+    sp.check();
+    assert_all_keys(&mock, 1, 101, "OBS-2 whole-source outage");
+    assert_no_undelivered(&lazy);
+    let saved_after = db.status("o").await.expect("the rule's status row");
+    assert!(
+        (saved_after.0.as_str(), saved_after.1) >= (cp2.0.as_str(), cp2.1),
+        "the rule's saved position after the heal is {}:{}, below the checkpoint {}:{} of the \
+         phase the outage held back",
+        saved_after.0,
+        saved_after.1,
+        cp2.0,
+        cp2.1,
+    );
+    eprintln!(
+        "OBS-2: {probes} probes of a {OUTAGE:?} outage — peak stream_lag_ms={lag_ms_max}, peak \
+         lazywf_binlog_lag_seconds={lag_secs_max}, peak lazywf_source_silence_seconds={silence_max}, \
+         {refused} refused connections at the proxies; the row moved only after the heal ({})",
+        saved_after.0,
+    );
+    drop(lazy);
+}
