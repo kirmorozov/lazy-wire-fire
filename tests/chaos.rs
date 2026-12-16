@@ -7282,6 +7282,22 @@ async fn b1_backpressure_pause_outlives_a_dump_cut() {
     // and then the one-transaction overshoot asserted below would be measuring a position no
     // boundary ever promised. Margin: four measured writes, never under 2.5 s.
     let timeout_ms = delay_ms + (4 * write.as_millis() as u64).max(2500);
+    // ONE RULE for every wait that comes after the dump is cut below, so no fixed timeout is
+    // left to be measured against the derived `delay_ms`. The slow hook is retired the instant
+    // the pause's premise is proven — at the FIRST "reader resumed" line after the cut (see
+    // below) — and at that instant at most ONE flush can still be held by the old delay: the
+    // engine runs one lane, so the flush already in flight keeps the `delay_ms` it was taken
+    // with, and only one later `begin` can win the race against the disarm and be taken slow too
+    // (the 5 ms resume/re-pause gap seen on the load run is exactly that race). So every wait
+    // after the cut costs its suite constant PLUS the worst remaining cost of that one held
+    // flush: the resume wait 90 s + `delay`, the reconnect wait 60 s + `delay`, the drain 120 s +
+    // `delay`. A slow disk drove the derived `delay_ms` to tens of seconds and a couple of such
+    // held flushes overran the suite's fixed budgets while the engine did nothing wrong
+    // (FLAKE-32); carrying the one delay is what retires the class. `drain` in particular takes
+    // a hard budget (it does not scale with the host the way `wait_for` does), so the delay has
+    // to be added there by hand. On an idle host `delay_ms` is the 2500 ms floor, so each wait is
+    // its constant + 3 s — the numbers the seed has always effectively had.
+    let slow_flush_secs = delay_ms.div_ceil(1000);
     db.exec(&format!(
         "UPDATE lazy_wire_fire_target SET timeout_ms = {timeout_ms} WHERE name = 'hook'"
     ))
@@ -7357,23 +7373,65 @@ async fn b1_backpressure_pause_outlives_a_dump_cut() {
     binp.cut_all();
 
     // The drain does not need the reader: the in-flight flush answers, the next `begin`
-    // takes the buffer, and the pause ends by itself — with the dump role still cut.
+    // takes the buffer, and the pause ends by itself — with the dump role still cut. The
+    // witness is the child's OWN "reader resumed" line (the INFO the shipped binary prints in
+    // the same instant `/status` would flip to `paused == false`, carrying `held_ms` and
+    // `buffered`), the first one written AFTER the cut was issued — not a poll of `/status`. The
+    // poll is the wrong witness here: a pause can end and be taken again a few milliseconds
+    // later (the reader resumes, re-reads from the applied position and crosses the budget again
+    // before the next status publish), and a 200 ms `/status` tick then never carries
+    // `paused == false` at all — a slow-disk run (2026-12-16) caught the resume and a fresh pause
+    // 5 ms apart, and the poll died on its timeout while the engine did nothing wrong. The log
+    // line is said once, in the instant the claim is about, whatever the next turn does. The
+    // claim is exactly as strict as the old one: the resume is counted from after the cut (so it
+    // cannot be an older pause ending), and it is observed while the binlog proxy is still in
+    // `cut_all` — the seed heals it only below — so the pause really ended with the dump
+    // connection gone. Both are asserted. Its budget is the rule at the top of the seed: the
+    // suite's 90 s plus the one flush that can still be held when the cut lands, which must be
+    // answered before the reader can resume.
+    let resumed_before_cut = lazy.log_lines_matching("reader resumed").len();
     wait_for(
-        Duration::from_secs(90),
-        "the pause to end on the drain alone (dump still cut)",
+        Duration::from_secs(90 + slow_flush_secs),
+        "the pause to end on the drain alone (dump still cut): the child's own 'reader resumed' line, the first one after the cut",
         || async {
-            let s = lazy.status().await;
-            (s["backpressure"]["paused"] == false).then_some(())
+            (lazy.log_lines_matching("reader resumed").len() > resumed_before_cut).then_some(())
         },
     )
     .await;
+    assert!(
+        binp.stat().mode == "cut_all",
+        "B1: the pause's 'reader resumed' line had to arrive while the dump role was still cut \
+         — the seed heals the binlog proxy only below, and it is the drain alone (not a \
+         reconnect) that ends the pause; the binlog proxy stood in mode {:?}",
+        binp.stat().mode
+    );
 
-    // The dead socket is noticed on the reader's next poll, and the engine reconnects on
-    // its own (S1's gate: the attempt counted at the proxy). Healing comes after the
-    // attempt, as everywhere in this suite.
-    binp.wait(
-        |st| st.conns > conns,
+    // The slow hook is retired HERE, at the first resume after the cut, not at the heal. By this
+    // instant everything the slow delay exists to prove is already a fact witnessed above: the
+    // pause began (its WARN line pinned to the 100-key budget), the dump was cut DURING that
+    // pause, and the pause ended by itself with the dump connection still `cut_all` (the child's
+    // own "reader resumed" line, asserted above while the binlog proxy was still cut). Nothing
+    // below re-asks the mock to be slow, so disarming here weakens no claim. The mock reads each
+    // request's delay in the instant it answers it (common's `MockFault::Delay` arm), so the one
+    // generation already in flight keeps the `delay_ms` it was taken with and only generations
+    // that arrive from here go out at once — which is why every wait below is a suite constant
+    // plus the one delay (the rule at the top). `mock.heal()` is deliberately NOT used: it RSTs
+    // held requests, which would fail the very in-flight flush that has to answer to end the
+    // pause and carry the drain.
+    mock.delay(0, timeout_ms);
+
+    // The dead socket is noticed on the reader's next poll, and the engine reconnects on its own
+    // (S1's gate: the attempt counted at the proxy). Healing comes after the attempt, as
+    // everywhere in this suite. The budget is the rule at the top: 60 s plus the one flush that
+    // can still be held when the reader finally polls the socket — the reader first drains the
+    // read-ahead it already holds (a re-mark can re-pause it once more before it ever touches the
+    // socket, which the fixed 60 s `binp.wait` counted too tight on a fast box). Same witness and
+    // predicate as the suite's other reconnect gates — the proxy's own connection counter —
+    // through `wait_for`, so the budget carries the host's load the way the seed's waits do.
+    wait_for(
+        Duration::from_secs(60 + slow_flush_secs),
         "the engine's reconnect attempt on the dump role after the pause",
+        || async { (binp.conns() > conns).then_some(()) },
     )
     .await;
     binp.heal();
@@ -7387,8 +7445,12 @@ async fn b1_backpressure_pause_outlives_a_dump_cut() {
         keyset(1, 245),
         &mock,
     );
-    // 90 s drain + the reconnect backoff + the seconds each held flush costs.
-    drain(&sp, &lazy, &db, "o", cp.clone(), 120).await;
+    // The drain budget is the rule at the top: the suite's 120 s plus the one flush that can
+    // still be held from the disarm at the resume above (the mock answers it at most `delay_ms`
+    // after it arrived). `drain` takes a hard budget — it does not scale with the host the way
+    // `wait_for` does — so that one delay has to be carried here by hand; a slow disk where the
+    // held flushes ran past the fixed 120 s is the FLAKE-32 this retires.
+    drain(&sp, &lazy, &db, "o", cp.clone(), 120 + slow_flush_secs).await;
     sp.check();
 
     assert_all_keys(&mock, 1, 245, "B1");
