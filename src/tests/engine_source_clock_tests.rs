@@ -594,6 +594,87 @@ fn an_hour_of_backlog_on_a_two_second_old_connection_keeps_reading_an_hour() {
     );
 }
 
+/// (c), and the round end. An idle source — five hours since its last row, heartbeats up to two
+/// seconds ago — and then the dump dies. [`end_stream_round`] takes the caught-up claim down with the
+/// round, and the figure ages from the last heartbeat: about two seconds, and growing with the
+/// outage.
+///
+/// Red on `origin/main`, which is where OBS-1 was found: `caught_up` was set by the heartbeats and by
+/// the quiet arm and cleared by NOTHING, so an instance between two rounds published
+/// `lag_ms = 0` and `lazywf_binlog_lag_seconds = 0` for the whole outage while
+/// `lazywf_source_silence_seconds` climbed and `/livez` went red.
+#[test]
+fn between_rounds_the_caught_up_claim_goes_and_the_figure_ages_from_the_heartbeat() {
+    let now = crate::time::unix_now();
+    let five_h = 5 * 3600;
+    let mut clock = SourceClock {
+        fed_ts: now - five_h,
+        gap_ts: now - five_h,
+        head_ts: now - 2,
+        empty_ts: now - 2,
+        at_head: true,
+        reading: true,
+        pending_read: false,
+        offset: 0,
+    };
+    // The idle round, still answering: the caught-up claim is true while the dump is talking.
+    let mut caught_up = true;
+    let mut in_txn = true;
+    let mut table_ids = HashMap::from([(7, Route::Ignore)]);
+    let mut txn_marks = HashMap::from([("orders_sync".to_string(), Marks::default())]);
+    let mut xa_current = Some((
+        "orders_sync".to_string(),
+        XaTxn {
+            start: pos("mysql-bin.000001", 4),
+            marks: HashMap::new(),
+            prepared_at: Instant::now(),
+            gtid: None,
+        },
+    ));
+    assert_eq!(
+        stream_lag_source_ms(caught_up, (now - five_h) as u32, &clock),
+        0,
+        "the round still holds the head: 0, which is what an idle source owes"
+    );
+    end_stream_round(
+        &mut clock,
+        &mut caught_up,
+        &mut in_txn,
+        &mut table_ids,
+        &mut txn_marks,
+        &mut xa_current,
+    );
+    assert!(!caught_up, "the caught-up claim survived the round");
+    assert!(!clock.reading && !clock.at_head);
+    assert!(
+        !in_txn && table_ids.is_empty() && txn_marks.is_empty() && xa_current.is_none(),
+        "what belongs to one transaction has to go with the round that read it"
+    );
+    assert_eq!(
+        clock.empty_ts, now - 2,
+        "`empty_ts` is the server's own answer, not this connection's: it rides the reconnect, and \
+         it is the only reason clearing `caught_up` is honest rather than a five-hour page"
+    );
+    let lag = stream_lag_source_ms(caught_up, (now - five_h) as u32, &clock);
+    assert!(
+        (1..=4).contains(&(lag / 1000)),
+        "an idle source that was then cut reads {lag} ms: the age of the LAST HEARTBEAT (~2 s), \
+         not the 0 `origin/main` read for the whole outage and not the five hours of the last row",
+    );
+    // "And it grows with the outage", with nothing but the stamp moved: thirty seconds more without
+    // a heartbeat is thirty seconds more of lag. No wall clock is slept and no task is raced.
+    clock.empty_ts = now - 32;
+    let later = stream_lag_source_ms(caught_up, (now - five_h) as u32, &clock);
+    assert!(
+        (31..=34).contains(&(later / 1000)),
+        "the figure did not grow with the silence: {lag} ms then {later} ms"
+    );
+    // And the case the clear must not turn into a false alarm: a first round that has read nothing
+    // and heard nothing is 0, never the epoch (`caught_up` starts false at the engine's own
+    // construction, so this is the state a boot is really in).
+    assert_eq!(stream_lag_source_ms(false, 0, &SourceClock::default()), 0);
+}
+
 /// (d) An outage that opens in the middle of a backlog: the reader had got fifteen minutes into an
 /// hour of changes when the round ended. The figure is the BACKLOG'S age — fifteen minutes — neither
 /// the 33 minutes of the last heartbeat (which died before the backlog began) nor the instant of the

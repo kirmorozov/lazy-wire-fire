@@ -563,6 +563,40 @@ fn stream_lag_source_ms(caught_up: bool, last_event_ts: u32, clock: &SourceClock
 /// prove what the figures are handed at the end of a round without a live engine, the way
 /// [`on_item_failure`] is split out for the same reason.
 ///
+/// The three claims the figures rest on go first, and one of them is the reason this is a function
+/// with a test rather than four statements in a loop: `caught_up` used to survive the round, so an
+/// instance that read an idle source for hours and then lost it kept publishing
+/// `lazywf_binlog_lag_seconds = 0` and `lag_ms = 0` for the whole outage — the one claim
+/// (`lag_ms` ages while the dump is down) that made the frozen row look idle. "Caught up" is a
+/// property of the dump this connection had, not of the instance, so it goes with the two head
+/// proofs it rode: [`SourceClock::reading`] and [`SourceClock::at_head`]. Clearing it is honest —
+/// rather than a five-hour page for a two-second cut — only because what the instance does know
+/// survives: [`SourceClock::empty_ts`] is the server's own last "my dump was empty", carried across
+/// the reconnect, and clause 2 of [`SourceClock::lag_with`]'s rule reads the per-rule figure off it
+/// and [`Engine::last_event_ts`] while the reader is not reading.
+///
+/// Then everything that belongs to ONE transaction, because the next round reads it again from its
+/// start: `in_txn`, the table map, the marks collected for it, and an XA body half read.
+fn end_stream_round(
+    clock: &mut SourceClock,
+    caught_up: &mut bool,
+    in_txn: &mut bool,
+    table_ids: &mut HashMap<u64, Route>,
+    txn_marks: &mut HashMap<String, Marks>,
+    xa_current: &mut Option<(String, XaTxn)>,
+) {
+    // The reader stands between rounds: not reading, and no head proof survives a reconnect — a
+    // source that keeps writing while nothing is read is a growing lag, not a caught-up reader.
+    clock.reading = false;
+    clock.at_head = false;
+    *caught_up = false;
+    // A partly read transaction is read again from its start.
+    *in_txn = false;
+    table_ids.clear();
+    txn_marks.clear();
+    *xa_current = None;
+}
+
 /// Whether a rule has settled: it holds nothing that could still be applied later — no buffered
 /// keys, no lane (a flush or reset run of its own), no prep job, no pending reset run, no sink
 /// or trigger error (the retry timer holds its keys), no freeze, its own backoff is open, and
@@ -4143,16 +4177,15 @@ impl Engine {
                 }
             }
             self.health.set_streaming(false);
-            // The reader stands between rounds: not reading, and no head proof survives a
-            // reconnect — a source that keeps writing while nothing is read is a growing lag.
-            self.clock.reading = false;
-            self.clock.at_head = false;
+            end_stream_round(
+                &mut self.clock,
+                &mut self.caught_up,
+                &mut self.in_txn,
+                &mut self.table_ids,
+                &mut self.txn_marks,
+                &mut self.xa_current,
+            );
             let _ = reader.close().await;
-            // A partly read transaction is read again from its start.
-            self.in_txn = false;
-            self.table_ids.clear();
-            self.txn_marks.clear();
-            self.xa_current = None;
             pos = self.boundary.clone();
             // A connection that delivered events without a kept 1236 or a refused event: the
             // stream recovered, so the error is no longer current and the backoff starts over.
