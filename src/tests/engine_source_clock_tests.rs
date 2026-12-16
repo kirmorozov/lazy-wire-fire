@@ -30,18 +30,19 @@ fn idle_is_zero_even_under_clock_skew() {
         fed_ts: 2000,
         gap_ts: 2000,
         head_ts: 0,
+        empty_ts: 0,
         at_head: true,
         reading: true,
         pending_read: false,
         offset: 3600, // the source's clock runs an hour ahead of the host's
     };
     assert_eq!(
-        caught.lag_with(2000, true, caught.at_head),
+        caught.lag_with(2000, true, caught.at_head, 0),
         0,
         "caught up, at head: 0"
     );
     assert_eq!(
-        caught.lag_with(0, true, caught.at_head),
+        caught.lag_with(0, true, caught.at_head, 0),
         0,
         "nothing applied yet, measured against the gap head: 0"
     );
@@ -57,12 +58,13 @@ fn backlog_is_the_real_age() {
         fed_ts: now,
         gap_ts: applied,
         head_ts: 0,
+        empty_ts: 0,
         at_head: true,
         reading: true,
         pending_read: false,
         offset: 0,
     };
-    let lag = c.lag_with(applied, true, c.at_head);
+    let lag = c.lag_with(applied, true, c.at_head, 0);
     assert!(
         (29..=32).contains(&lag),
         "backlog lag {lag} is not ~30s of real age"
@@ -80,12 +82,13 @@ fn the_real_age_excludes_the_skew() {
         fed_ts: head,
         gap_ts: head,
         head_ts: 0,
+        empty_ts: 0,
         at_head: false, // not proven at the head: no zero branch, the age is what reads
         reading: true,
         pending_read: false,
         offset,
     };
-    let lag = c.lag_with(0, true, c.at_head);
+    let lag = c.lag_with(0, true, c.at_head, 0);
     assert!((43..=48).contains(&lag), "lag {lag} carries host skew");
     assert!(lag < 1_000, "the day of skew leaked into the age: {lag}");
 }
@@ -102,12 +105,13 @@ fn restarted_over_a_gap_reports_the_gap() {
         fed_ts: now,
         gap_ts: gap_start,
         head_ts: 0,
+        empty_ts: 0,
         at_head: true,
         reading: true,
         pending_read: true, // the queue still holds read-not-applied changes
         offset: 0,
     };
-    let lag = c.lag_with(0, true, c.at_head);
+    let lag = c.lag_with(0, true, c.at_head, 0);
     assert!(
         (38..=44).contains(&lag),
         "gap lag {lag} is not ~40s (the length of the gap)"
@@ -125,13 +129,14 @@ fn paused_reader_grows() {
         fed_ts: applied,
         gap_ts: applied,
         head_ts: 0,
+        empty_ts: 0,
         at_head: true,
         reading: true,
         pending_read: false,
         offset: 0,
     };
     assert_eq!(
-        caught.lag_with(applied, true, caught.at_head),
+        caught.lag_with(applied, true, caught.at_head, 0),
         0,
         "caught up while reading: 0"
     );
@@ -139,7 +144,7 @@ fn paused_reader_grows() {
         reading: false,
         ..caught
     };
-    let lag = held.lag_with(applied, true, held.at_head);
+    let lag = held.lag_with(applied, true, held.at_head, 0);
     assert!(
         (4..=8).contains(&lag),
         "held-reader lag {lag} is not ~5s and growing"
@@ -156,12 +161,13 @@ fn proven_behind_before_the_first_read_ages_from_the_heartbeat() {
         fed_ts: 0,
         gap_ts: 0,
         head_ts: now - 7,
+        empty_ts: 0,
         at_head: false,
         reading: true,
         pending_read: false,
         offset: 0,
     };
-    let lag = c.lag_with(0, true, c.at_head);
+    let lag = c.lag_with(0, true, c.at_head, 0);
     assert!(
         (5..=10).contains(&lag),
         "lag {lag} is not ~7s of age since the heartbeat (and never the age of the epoch)"
@@ -180,18 +186,19 @@ fn proven_behind_before_the_first_read_ages_from_the_heartbeat() {
 fn the_pre_connect_seed_is_load_bearing() {
     let seeded = SourceClock {
         head_ts: crate::time::unix_now(),
+        empty_ts: 0,
         ..SourceClock::default()
     };
     assert_eq!(
-        seeded.lag_with(0, false, seeded.at_head),
+        seeded.lag_with(0, false, seeded.at_head, 0),
         0,
         "age from the seeded head: ~now"
     );
     let unset = SourceClock::default();
     assert!(
-        unset.lag_with(0, false, unset.at_head) > 1_000_000,
+        unset.lag_with(0, false, unset.at_head, 0) > 1_000_000,
         "an unseeded clock reads the epoch ({}) — the seed must stay",
-        unset.lag_with(0, false, unset.at_head)
+        unset.lag_with(0, false, unset.at_head, 0)
     );
 }
 
@@ -208,16 +215,17 @@ fn keys_pending_with_no_applied_stamp_never_reads_zero() {
         fed_ts: head,
         gap_ts: head,
         head_ts: now,
+        empty_ts: 0,
         at_head: true,
         reading: true,
         pending_read: false,
         offset: 0,
     };
     // The settled rule at the proven head: the zero branch.
-    assert_eq!(c.lag_with(head, true, c.at_head), 0);
+    assert_eq!(c.lag_with(head, true, c.at_head, 0), 0);
     // Keys still pending, nothing ever applied: the fallback equals `fed_ts`, but the rule has
     // not settled — the real age of the head, not zero.
-    let lag = c.lag_with(0, false, c.at_head);
+    let lag = c.lag_with(0, false, c.at_head, 0);
     assert!(
         (295..=305).contains(&lag),
         "a rule with keys pending read {lag}, not the head's age"
@@ -229,7 +237,7 @@ fn keys_pending_with_no_applied_stamp_never_reads_zero() {
         ..c
     };
     assert!(
-        inflight.lag_with(head, true, inflight.at_head) >= 295,
+        inflight.lag_with(head, true, inflight.at_head, 0) >= 295,
         "a flush in flight read zero"
     );
     // Reconnecting: no head proof survives, and `reading` is off — zero would be a lie.
@@ -238,7 +246,7 @@ fn keys_pending_with_no_applied_stamp_never_reads_zero() {
         ..c
     };
     assert!(
-        reconn.lag_with(head, true, reconn.at_head) >= 295,
+        reconn.lag_with(head, true, reconn.at_head, 0) >= 295,
         "a disconnected reader read zero"
     );
 }
@@ -331,6 +339,7 @@ fn a_fresh_row_proves_the_head_without_a_heartbeat() {
         fed_ts: applied,
         gap_ts: applied,
         head_ts: 0,
+        empty_ts: 0,
         at_head: false, // no heartbeat: the dump was never empty for a whole period
         reading: true,
         pending_read: false,
@@ -341,7 +350,7 @@ fn a_fresh_row_proves_the_head_without_a_heartbeat() {
     let keeping_up = read_proves_head(c.now() - 3, c.now(), period);
     assert!(keeping_up, "the reader is keeping up with a writing source");
     assert_eq!(
-        c.lag_with(applied, true, keeping_up),
+        c.lag_with(applied, true, keeping_up, 0),
         0,
         "a caught-up rule on a source that keeps writing reads 0 with no heartbeat"
     );
@@ -349,7 +358,7 @@ fn a_fresh_row_proves_the_head_without_a_heartbeat() {
     // what the rule last applied again. An unproven head never buys a zero.
     assert!(!read_proves_head(applied, c.now(), period));
     assert!(
-        c.lag_with(applied, true, false) >= 9,
+        c.lag_with(applied, true, false, 0) >= 9,
         "the expired proof must age, not read 0"
     );
 }
@@ -393,6 +402,7 @@ fn the_heartbeat_proof_stands_without_any_row() {
         fed_ts: 0,
         gap_ts: 0,
         head_ts: 1_000,
+        empty_ts: 0,
         at_head: true,
         reading: true,
         pending_read: false,
@@ -403,12 +413,12 @@ fn the_heartbeat_proof_stands_without_any_row() {
         "with nothing read, the second proof cannot fire"
     );
     assert_eq!(
-        c.lag_with(0, true, c.at_head),
+        c.lag_with(0, true, c.at_head, 0),
         0,
         "the heartbeat proves the head alone"
     );
     assert!(
-        c.lag_with(0, true, false) > 0,
+        c.lag_with(0, true, false, 0) > 0,
         "without either proof the rule ages from the heartbeat instant"
     );
 }
@@ -421,6 +431,7 @@ fn nothing_read_and_no_heartbeat_ages() {
     let seeded = crate::time::unix_now() - 30;
     let c = SourceClock {
         head_ts: seeded,
+        empty_ts: 0,
         at_head: false,
         reading: true,
         ..Default::default()
@@ -429,10 +440,415 @@ fn nothing_read_and_no_heartbeat_ages() {
         !read_proves_head(0, c.now(), Duration::from_secs(5)),
         "a source nobody has read from proves nothing"
     );
-    let lag = c.lag_with(0, false, c.at_head);
+    let lag = c.lag_with(0, false, c.at_head, 0);
     assert!(
         (28..=33).contains(&lag),
         "a rule that has read nothing ages from the seed, not the epoch: {lag}"
+    );
+}
+
+// ---- the figures while one source transaction is open (OBS-1) ----
+//
+// The state OBS-1 is about: the reader sits inside ONE source transaction, which since #328 can last
+// minutes — a fat row or a compressed group over a slow link. Until OBS-1 the stream loop answered
+// nothing during it: no instance lock question, no status tick. Every figure therefore stood at the
+// value of the round that had OPENED the transaction, which is the last moment the reader was at its
+// head — so an hour of fat events read over a slow link published `lag_ms = 0`, and a source that
+// answered every lock question in the world read, on `/livez`, like a dead one.
+//
+// Four stamps on the source's clock decide the two figures, and the tests name all four every time:
+// `fed_ts` and `gap_ts`, the newest and the oldest WATCHED row read (the rules' feed);
+// `last_event_ts`, the newest event of ANY table the reader has read — and since OBS-1 the events
+// that OPEN a transaction carry it too, so the group still arriving says when it was written;
+// `empty_ts`, the last heartbeat, the last moment the SERVER said this dump was empty; and
+// `head_ts`, the connect's own instant, which every connect seeds and which NO figure reads (its
+// users on `origin/main` are untouched — leaving it seeded is what makes these tests tell the two
+// stamps apart instead of passing on both).
+//
+// `the_stream_lag_rule` and `the_per_rule_figure_is_bounded_by_the_reader` run the two doc rules
+// example by example; the tests between them are the states the review named (a)–(f). Each one's doc
+// says on which head it is red, and `tmp/red-run.py` is the script that recorded those runs.
+
+/// The reader inside ONE source transaction whose rows are still arriving: the round is open
+/// (`reading`), the transaction stands unread in the reader (`pending_read`, which the publish copies
+/// from `in_txn`), the event that OPENED it was logged `event_age` s ago, the last heartbeat said the
+/// dump was empty `empty_age` s ago, and the connect that started this round happened `connect_age`
+/// s ago — which is `head_ts`, the stamp none of the figures here may read.
+fn one_transaction_in_hand(
+    now: u64,
+    event_age: u64,
+    empty_age: u64,
+    connect_age: u64,
+) -> SourceClock {
+    SourceClock {
+        fed_ts: now - event_age,
+        gap_ts: now - event_age,
+        head_ts: now - connect_age,
+        empty_ts: now - empty_age,
+        at_head: false,
+        reading: true,
+        pending_read: true,
+        offset: 0,
+    }
+}
+
+/// The doc rule of [`stream_lag_source_ms`], one assertion per numbered clause on that clause's own
+/// example. The spec rather than a finding: what it buys is the other tests being read against a
+/// written rule instead of against this file.
+#[test]
+fn the_stream_lag_rule() {
+    let now = crate::time::unix_now();
+    let five_h = 5 * 3600;
+    // 1. Caught up reads 0: an idle source — its last row five hours ago — that is heartbeating now.
+    let idle = SourceClock {
+        fed_ts: now - five_h,
+        gap_ts: now - five_h,
+        head_ts: now - 2,
+        empty_ts: now - 2,
+        at_head: true,
+        reading: true,
+        pending_read: false,
+        offset: 0,
+    };
+    assert_eq!(
+        stream_lag_source_ms(true, (now - five_h) as u32, &idle),
+        0,
+        "clause 1: caught up is 0 whatever the age of the last row read"
+    );
+    // 2. Nothing proven reads 0: the boot before its first heartbeat, with nothing read.
+    assert_eq!(
+        stream_lag_source_ms(false, 0, &SourceClock::default()),
+        0,
+        "clause 2: neither stamp named is no proof at all, and never the age of the epoch"
+    );
+    // 3. Otherwise the source's clock minus the NEWER of the two proofs: the doc's own example — a
+    //    fat transaction logged four hours ago whose rows are still arriving, its dump last said it
+    //    was empty four hours and thirty seconds ago, and the connection carrying it is three seconds
+    //    old. Four hours, which is neither the age of the transfer nor the instant of the connect.
+    let fat = one_transaction_in_hand(now, 4 * 3600, 4 * 3600 + 30, 3);
+    let lag = stream_lag_source_ms(false, (now - 4 * 3600) as u32, &fat);
+    assert!(
+        (4 * 3600 - 2..=4 * 3600 + 2).contains(&(lag / 1000)),
+        "clause 3: a transaction logged four hours ago in hand read {lag} ms instead of four hours.          A figure that leaned on `head_ts` — the connect instant — reads ~0 here, which is the false          calm OBS-1 was reported as",
+    );
+}
+
+/// (a) A source idle for five hours writes ONE large transaction, logged two hours ago, and the
+/// reader is still inside it on a connection made two seconds ago. The figure is the transaction's
+/// own age: two hours — not the five of the idle spell, not the two seconds of the connection.
+///
+/// Red on `58ec0ce` (this change's first cut, which the review sent back): its transaction arm was
+/// bounded by `head_ts`, which is the CONNECT instant, so the same run published ~0 inside the
+/// transaction and two hours outside it. `origin/main` reads two hours here only by the accident of
+/// setting the host's clock against a header ts of the source's with no skew.
+#[test]
+fn one_large_transaction_in_hand_reads_its_own_age() {
+    let now = crate::time::unix_now();
+    let five_h = 5 * 3600;
+    let mut c = one_transaction_in_hand(now, 2 * 3600, 2 * 3600 + 30, 2);
+    // The last WATCHED row the rules ever saw was before the idle spell: the transaction in the
+    // reader's hands has not been handed to any of them (rules are marked at the commit).
+    c.fed_ts = now - five_h;
+    c.gap_ts = now - five_h;
+    let lag = stream_lag_source_ms(false, (now - 2 * 3600) as u32, &c);
+    assert!(
+        (2 * 3600 - 2..=2 * 3600 + 2).contains(&(lag / 1000)),
+        "one fat transaction in hand on a source idle for five hours read {lag} ms: the age of the \
+         transaction itself (~7200 s) is what the reader has in hand",
+    );
+    // ONE formula means the reader's state moves nothing: the same engine with the transaction
+    // committed (`pending_read` off) reads the same number. `58ec0ce` had two formulas, and these
+    // two calls were its two hours of disagreement.
+    let after_commit = SourceClock {
+        pending_read: false,
+        ..c
+    };
+    assert_eq!(
+        stream_lag_source_ms(false, (now - 2 * 3600) as u32, &after_commit),
+        lag,
+        "the figure moved because of what the reader was doing rather than because of the source"
+    );
+}
+
+/// (b) An hour of backlog, a connection made two seconds ago, and one transaction of that backlog in
+/// the reader's hands: the figure keeps reading an hour. The connect's instant is no proof about the
+/// source, and no heartbeat has been heard since the dump went non-empty.
+///
+/// Red on `58ec0ce`, where `max(last_event_ts, head_ts)` was that connect instant: the same run
+/// published ~0 inside a transaction and an hour outside it. The `origin/main` number for these
+/// fields is an hour, which is exactly why the test this replaces set `head_ts` old by hand and never
+/// saw the bug.
+#[test]
+fn an_hour_of_backlog_on_a_two_second_old_connection_keeps_reading_an_hour() {
+    let now = crate::time::unix_now();
+    let c = one_transaction_in_hand(now, 3600, 3600 + 20, 2);
+    assert!(
+        c.head_ts > now - 5,
+        "the premise this test exists for: the connect seeded `head_ts` with its own instant"
+    );
+    let lag = stream_lag_source_ms(false, (now - 3600) as u32, &c);
+    assert!(
+        (3598..=3602).contains(&(lag / 1000)),
+        "an hour of backlog, read on a connection made 2 s ago, gave {lag} ms: a figure that leans \
+         on the connect instant hides the backlog the moment the stream reconnects",
+    );
+}
+
+/// (c), and the round end. An idle source — five hours since its last row, heartbeats up to two
+/// seconds ago — and then the dump dies. [`end_stream_round`] takes the caught-up claim down with the
+/// round, and the figure ages from the last heartbeat: about two seconds, and growing with the
+/// outage.
+///
+/// Red on `origin/main`, which is where OBS-1 was found: `caught_up` was set by the heartbeats and by
+/// the quiet arm and cleared by NOTHING, so an instance between two rounds published
+/// `lag_ms = 0` and `lazywf_binlog_lag_seconds = 0` for the whole outage while
+/// `lazywf_source_silence_seconds` climbed and `/livez` went red.
+#[test]
+fn between_rounds_the_caught_up_claim_goes_and_the_figure_ages_from_the_heartbeat() {
+    let now = crate::time::unix_now();
+    let five_h = 5 * 3600;
+    let mut clock = SourceClock {
+        fed_ts: now - five_h,
+        gap_ts: now - five_h,
+        head_ts: now - 2,
+        empty_ts: now - 2,
+        at_head: true,
+        reading: true,
+        pending_read: false,
+        offset: 0,
+    };
+    // The idle round, still answering: the caught-up claim is true while the dump is talking.
+    let mut caught_up = true;
+    let mut in_txn = true;
+    let mut table_ids = HashMap::from([(7, Route::Ignore)]);
+    let mut txn_marks = HashMap::from([("orders_sync".to_string(), Marks::default())]);
+    let mut xa_current = Some((
+        "orders_sync".to_string(),
+        XaTxn {
+            start: pos("mysql-bin.000001", 4),
+            marks: HashMap::new(),
+            prepared_at: Instant::now(),
+            gtid: None,
+        },
+    ));
+    assert_eq!(
+        stream_lag_source_ms(caught_up, (now - five_h) as u32, &clock),
+        0,
+        "the round still holds the head: 0, which is what an idle source owes"
+    );
+    end_stream_round(
+        &mut clock,
+        &mut caught_up,
+        &mut in_txn,
+        &mut table_ids,
+        &mut txn_marks,
+        &mut xa_current,
+    );
+    assert!(!caught_up, "the caught-up claim survived the round");
+    assert!(!clock.reading && !clock.at_head);
+    assert!(
+        !in_txn && table_ids.is_empty() && txn_marks.is_empty() && xa_current.is_none(),
+        "what belongs to one transaction has to go with the round that read it"
+    );
+    assert_eq!(
+        clock.empty_ts, now - 2,
+        "`empty_ts` is the server's own answer, not this connection's: it rides the reconnect, and \
+         it is the only reason clearing `caught_up` is honest rather than a five-hour page"
+    );
+    let lag = stream_lag_source_ms(caught_up, (now - five_h) as u32, &clock);
+    assert!(
+        (1..=4).contains(&(lag / 1000)),
+        "an idle source that was then cut reads {lag} ms: the age of the LAST HEARTBEAT (~2 s), \
+         not the 0 `origin/main` read for the whole outage and not the five hours of the last row",
+    );
+    // "And it grows with the outage", with nothing but the stamp moved: thirty seconds more without
+    // a heartbeat is thirty seconds more of lag. No wall clock is slept and no task is raced.
+    clock.empty_ts = now - 32;
+    let later = stream_lag_source_ms(caught_up, (now - five_h) as u32, &clock);
+    assert!(
+        (31..=34).contains(&(later / 1000)),
+        "the figure did not grow with the silence: {lag} ms then {later} ms"
+    );
+    // And the case the clear must not turn into a false alarm: a first round that has read nothing
+    // and heard nothing is 0, never the epoch (`caught_up` starts false at the engine's own
+    // construction, so this is the state a boot is really in).
+    assert_eq!(stream_lag_source_ms(false, 0, &SourceClock::default()), 0);
+}
+
+/// (d) An outage that opens in the middle of a backlog: the reader had got fifteen minutes into an
+/// hour of changes when the round ended. The figure is the BACKLOG'S age — fifteen minutes — neither
+/// the 33 minutes of the last heartbeat (which died before the backlog began) nor the instant of the
+/// reconnect that follows.
+///
+/// Red on `58ec0ce` for that last reason: its bound took the fresh `head_ts` and published ~0 while
+/// the source stood an hour ahead and nobody was reading it at all.
+#[test]
+fn an_outage_that_opened_mid_backlog_reads_the_backlogs_age() {
+    let now = crate::time::unix_now();
+    let mut c = one_transaction_in_hand(now, 900, 2000, 1);
+    c.reading = false; // between rounds: this is the outage
+    let lag = stream_lag_source_ms(false, (now - 900) as u32, &c);
+    assert!(
+        (898..=902).contains(&(lag / 1000)),
+        "a reader cut 15 minutes into a backlog reads {lag} ms: the age of the newest event read, \
+         not the 2000 s of a heartbeat older than the backlog and not the connect instant",
+    );
+    // And it ages on while the outage lasts.
+    let later = stream_lag_source_ms(false, (now - 900) as u32, &c);
+    assert!(
+        later >= lag,
+        "a figure that shrinks while nothing is read is not a lag"
+    );
+}
+
+/// (e) An hour of host/source skew, in both directions. The source wrote a transaction ten minutes
+/// ago (on ITS clock) and the reader has it in hand; the host's clock is an hour off the source's,
+/// held as the signed `offset` the engine measures at connect and on each [`CLOCK_REFRESH`] tick.
+/// The figure is ten minutes either way.
+///
+/// Red on `origin/main`, whose outside-transaction arm set the HOST's clock against a stamp of the
+/// SOURCE's: the same engine read 70 minutes when the host ran ahead (a page for a backlog that is
+/// ten minutes old) and a saturating 0 when the source ran ahead (the false calm of OBS-1's report).
+/// Inside a transaction main read 0 for both — one gauge, two answers an hour apart.
+#[test]
+fn an_hour_of_host_skew_moves_neither_figure() {
+    let host_now = crate::time::unix_now();
+    let skew = 3600i64;
+    for (name, offset) in [("host ahead", -skew), ("source ahead", skew)] {
+        let src_now = (host_now as i64 + offset) as u64;
+        let c = SourceClock {
+            fed_ts: src_now - 600,
+            gap_ts: src_now - 600,
+            head_ts: src_now - 600,
+            empty_ts: src_now - 600,
+            at_head: false,
+            reading: true,
+            pending_read: true,
+            offset,
+        };
+        let lag = stream_lag_source_ms(false, (src_now - 600) as u32, &c);
+        assert!(
+            (598..=602).contains(&(lag / 1000)),
+            "{name}: a ten-minute backlog read {lag} ms. The figure is the source's clock minus the              source's own stamps, so the host's hour of skew must not walk in either way",
+        );
+        // What `origin/main`'s outside-transaction arm published for this same engine, kept here so
+        // the reason for the test stays checkable rather than rhetorical.
+        let main_reads = host_now.saturating_sub(src_now - 600);
+        assert!(
+            main_reads == 0 || (4198..=4202).contains(&main_reads),
+            "{name}: the host-minus-source mix this replaces reads {main_reads} s, which is neither              the false page nor the false calm this test is about"
+        );
+        // One formula: committing the transaction moves nothing.
+        assert_eq!(
+            stream_lag_source_ms(
+                false,
+                (src_now - 600) as u32,
+                &SourceClock {
+                    pending_read: false,
+                    ..c
+                }
+            ),
+            lag,
+            "{name}: the reader's state moved the figure"
+        );
+    }
+}
+
+/// (f) The per-rule doc rule ([`SourceClock::lag_with`]), one assertion per numbered clause on that
+/// clause's own example.
+///
+/// Clause 2 is the finding: red on `origin/main`, which had no reader bound for a settled rule at
+/// all (`now − applied`), so a rule that had applied everything five hours ago stood five hours
+/// behind while the only thing between it and the source was a transaction the reader picked up two
+/// hours ago on a connection two seconds old. It is red on `58ec0ce` too (this change's first cut),
+/// which had a bound and took the CONNECT instant for it: the same run read ~0, the false calm the
+/// report is about. Clauses 3 and 4 are the guards that keep the bound a bound and not a floor — a
+/// rule that owes something on its own account keeps its own age — so they are red on an
+/// implementation that bounds every rule, not on main.
+#[test]
+fn the_per_rule_figure_is_bounded_by_the_reader() {
+    let now = crate::time::unix_now();
+    let five_h = 5 * 3600;
+    // 1. Settled and at the head: 0. The source idle for five hours, this rule caught up with
+    //    everything it was handed, the reader reading on a heartbeat from two seconds ago.
+    let idle = SourceClock {
+        fed_ts: now - five_h,
+        gap_ts: now - five_h,
+        head_ts: now - 2,
+        empty_ts: now - 2,
+        at_head: true,
+        reading: true,
+        pending_read: false,
+        offset: 0,
+    };
+    assert_eq!(
+        idle.lag_with(now - five_h, true, true, now - five_h),
+        0,
+        "clause 1: a settled rule at the proven head is 0, whatever the age of its stamp"
+    );
+    // 2. Settled, and the reader cannot prove the head: the reader's own age. The same idle source,
+    //    and the reader sits inside a transaction the source logged two hours ago — on a connection
+    //    two seconds old, which is what makes this case tell `empty_ts` from `head_ts`.
+    let fat = one_transaction_in_hand(now, 2 * 3600, 2 * 3600 + 30, 2);
+    let lag = fat.lag_with(now - five_h, true, false, now - 2 * 3600);
+    assert!(
+        (2 * 3600 - 2..=2 * 3600 + 2).contains(&lag),
+        "clause 2: a settled rule while the reader is inside a transaction logged two hours ago read          {lag} s: the transaction's own age is what stands between the rule and the source, not the          five hours of a stamp taken before the reader picked it up, and not the two seconds of the          connection that is carrying it",
+    );
+    // 3. Not settled: the rule's own age, whatever the reader is doing — the same clock as clause 2
+    //    with this rule's keys still buffered.
+    let lag = fat.lag_with(now - five_h, false, false, now - 2 * 3600);
+    assert!(
+        (five_h - 2..=five_h + 2).contains(&lag),
+        "clause 3: an unsettled rule was quieted to {lag} s instead of keeping the age of its own          account; the bound is for the rule that owes nothing"
+    );
+    //    ... and with the reader at its head: still its own age. A fresh heartbeat is not this rule's
+    //    alibi while it holds a key (`rule_lag_ms` takes the max of the two figures anyway).
+    let lag = idle.lag_with(now - five_h, false, true, now - 2);
+    assert!(
+        (five_h - 2..=five_h + 2).contains(&lag),
+        "clause 3: a rule that still holds a key read {lag} s on an idle stream"
+    );
+    // 4. Anything else: the age of what it has applied. A settled rule an hour behind a source that
+    //    is writing (the head is NOT proven — no heartbeat, and nothing fresh to prove the reader is
+    //    keeping up), with no transaction standing in the reader's hands.
+    let behind = SourceClock {
+        fed_ts: now - 3600,
+        gap_ts: now - 3600,
+        head_ts: now - 3600,
+        empty_ts: now - 3600,
+        at_head: false,
+        reading: true,
+        pending_read: false,
+        offset: 0,
+    };
+    let lag = behind.lag_with(now - 3600, true, false, now - 3600);
+    assert!(
+        (3598..=3602).contains(&lag),
+        "clause 4: a settled rule an hour behind a source whose head is unproven read {lag} s",
+    );
+    //    The other shape of the same clause: the round has ENDED (the dump died mid-backlog) with an
+    //    hour of rows read and never handed over. The rule applied everything through five hours ago,
+    //    so its own stamp says five hours while the reader proves the source reached one hour ago:
+    //    one hour. Red on `origin/main`, which had no bound here and published the five hours of a
+    //    stamp the rules were not responsible for. (A rule cannot have applied anything NEWER than
+    //    the newest event the reader read — the rows come in order and marks are stamped at the
+    //    commit — so this bound only ever cuts a rule's age, never raises it.)
+    let cut_mid_backlog = SourceClock {
+        fed_ts: now - 3600,
+        gap_ts: now - 3600,
+        head_ts: now - 1,
+        empty_ts: now - 3620,
+        at_head: false,
+        reading: false,
+        pending_read: false,
+        offset: 0,
+    };
+    let lag = cut_mid_backlog.lag_with(now - five_h, true, false, now - 3600);
+    assert!(
+        (3598..=3602).contains(&lag),
+        "a settled rule between two rounds, with an hour of rows read and never handed over, read \
+         {lag} s: the reader proves how far the source got, and that is the rule's distance",
     );
 }
 
@@ -583,7 +999,7 @@ fn source_clock_costs_no_allocation() {
     assert_eq!(n, 0, "feeding the clock allocated {n} times for 1000 rows");
     let ((), n) = alloc_measure::count(|| {
         for i in 0..1000u64 {
-            std::hint::black_box(c.lag_with(std::hint::black_box(i), true, c.at_head));
+            std::hint::black_box(c.lag_with(std::hint::black_box(i), true, c.at_head, 0));
         }
     });
     assert_eq!(
@@ -600,7 +1016,7 @@ fn source_clock_costs_no_allocation() {
                     c.now(),
                     Duration::from_secs(5),
                 );
-            std::hint::black_box(c.lag_with(std::hint::black_box(i), true, head));
+            std::hint::black_box(c.lag_with(std::hint::black_box(i), true, head, 0));
         }
     });
     assert_eq!(

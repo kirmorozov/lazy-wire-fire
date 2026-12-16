@@ -3876,6 +3876,19 @@ async fn lock_holder(db: &Db, lock: &str) -> Option<String> {
     r.flatten()
 }
 
+/// Kills one connection of THIS suite's own engine by its processlist id — the id `IS_USED_LOCK`
+/// names, which is how a seed reaches "the session that holds my lock" without reaching for anyone
+/// else's. Every id this suite kills belongs to a session this test opened or to the child it
+/// spawned, and the seed says which by reading it out of the server first; nothing here kills a
+/// session it did not name, and no seed touches a server-wide setting.
+async fn kill_conn(db: &Db, id: u64) {
+    let mut c = db.conn().await;
+    c.query_drop(format!("KILL {id}"))
+        .await
+        .unwrap_or_else(|e| panic!("KILL {id}: {e}"));
+    quit(c).await;
+}
+
 /// Waits until no session holds the instance lock of the child `Lazy::start` called `name` any
 /// more. A seed that reads the saved rows after a SIGKILL has to wait for this first: the signal
 /// stops the process, not its session, and until the server has closed that connection a status
@@ -9209,4 +9222,483 @@ async fn a_link_that_stops_receiving_is_dead_within_two_bounds() {
         9001,
         "the fat row whose link died mid-transfer",
     );
+}
+
+// -------------------------------------------------------------------- OBS-1: the figures and
+// -------------------------------------------------------------------- the lock check INSIDE one open
+// -------------------------------------------------------------------- transaction (#328 made it ordinary)
+
+/// The value of one unlabelled Prometheus gauge in a `/metrics` body, by its bare name. The bare
+/// name only: the per-rule gauges carry `{rule="…"}` on their samples, and a needle that matched
+/// those would read a rule's figure for the instance's.
+fn metric_value(body: &str, name: &str) -> Option<f64> {
+    body.lines().find_map(|l| {
+        let l = l.trim();
+        l.strip_prefix(name)?
+            .split_whitespace()
+            .next()?
+            .parse()
+            .ok()
+    })
+}
+
+/// OBS-1: the lock check and the two lag figures keep going while ONE source transaction is open.
+///
+/// The state #328 made ordinary: one row whose single `WRITE_ROWS` event is larger than the link
+/// carries inside a silence bound ([`SLOW_LINK_BPS`], [`FAT_EVENT_BYTES`], [`fat_parcels`]), so the
+/// reader sits inside one transaction for ~32 s. Before OBS-1 the stream loop answered nothing
+/// while `in_txn` — no instance-lock question, no status tick — so every figure stood at the value
+/// of the round that OPENED the transaction. For a source that was idle before the fat write, that
+/// round had proved the head: `/status` and `/metrics` published `stream_lag_ms = 0` and
+/// `lazywf_binlog_lag_seconds = 0` for the whole transfer, of an instance that had not heard from
+/// the source in half a minute. The false calm is the report; the fix is that the tick runs.
+///
+/// Properties, each with the assertion that says it:
+/// * the reader is inside ONE transaction with the event STILL arriving, measured at the proxy
+///   (`delivered_s2c` short of the whole event by more than its last 128 KiB) — a seed that let the
+///   transfer end before reading the figures would fail here rather than pass;
+/// * the stream is neither reconnected nor declared dead while the figures are read: #669's own
+///   `still receiving` line came, `conns()` did not move, no dead-stream line appeared (the same
+///   three demands [`a_slow_link_that_keeps_receiving_is_not_a_dead_stream`] makes of itself);
+/// * `/status` moves: `stream_lag_ms` is the age of the fat event itself (bounded below by 4 s of
+///   transfer and above by the time since the write), and `source_silence_seconds` stands where an
+///   ANSWERED control question puts it. That is the other half of OBS-1: inside a transaction the
+///   tick's lock check is the ONLY thing that stamps the silence gauge, because bytes arriving on
+///   the dump socket deliberately do not (a half-open socket must not look alive);
+/// * `/metrics` moves with it — `lazywf_binlog_lag_seconds` and `lazywf_source_silence_seconds` are
+///   the same two in-memory figures an operator's scraper reads;
+/// * and the key arrives anyway: a transaction that takes half a minute to read costs time, never a
+///   key (P5, and the sampler's own P2/P4 run throughout).
+///
+/// Mutation probe, recorded in the PR body: with the stream loop's in-transaction tick removed
+/// (`origin/main`, which calls no tick while `in_txn`), this seed times out waiting for `/status`
+/// to move: `stream_lag_ms` stands at 0 for the whole transfer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_figures_keep_moving_while_one_transaction_is_open() {
+    let root = need_db!();
+    let db = Db::fresh(&root, "chaos_figures").await;
+    chaos_shop(&db).await;
+    db.exec("CREATE TABLE parcels (id INT PRIMARY KEY, payload MEDIUMBLOB)")
+        .await;
+    let log = FaultLog::new();
+    let mock = Mock::start().await;
+    mock.set_fault_log(log.clone());
+    mock.tag("figures-hook");
+    let host = server_addr(&root);
+    let mainp = FaultProxy::start(&host, "main", Some(log.clone())).await;
+    let binp = FaultProxy::start(&host, "binlog", Some(log.clone())).await;
+    let qp = FaultProxy::start(&host, "query", Some(log.clone())).await;
+    db.target("hook", "http", &mock.url(), None, "{}").await;
+    join_rule(&db, "p", "hook", "parcels").await;
+    let (dsn_main, dsn_bin, dsn_q) = (
+        via(&root, mainp.addr(), &db.schema),
+        via(&root, binp.addr(), &db.schema),
+        via(&root, qp.addr(), &db.schema),
+    );
+    // The metrics listener is the product's own, so the seed arms its address and the harness scrapes
+    // exactly what it was asked to serve (`Lazy::metrics`).
+    let metrics_addr = format!("127.0.0.1:{}", common::fault::free_port());
+    let name = "the_figures_keep_moving_while_one_transaction_is_open";
+    let mut lazy = Lazy::start(
+        name,
+        &db,
+        &[
+            ("LAZYWF_DSN", dsn_main.as_str()),
+            ("LAZYWF_BINLOG_DSN", dsn_bin.as_str()),
+            ("LAZYWF_QUERY_DSN", dsn_q.as_str()),
+            ("LAZYWF_METRICS_ADDR", metrics_addr.as_str()),
+        ],
+        Some(log.clone()),
+    );
+    ready_or_skip!(lazy, 60);
+    let sp = Sampler::start(&db, log.clone());
+    sp.add_proxy(&mainp);
+    sp.add_proxy(&binp);
+    sp.add_proxy(&qp);
+    sp.add_log(&lazy.log_path);
+
+    // Known-good BEFORE the fault, so the figures below are read from an instance that has already
+    // proved it can deliver, and `stream_lag_ms = 0` is something the seed takes away rather than a
+    // value it never had.
+    fat_parcels(&db, 1, 20, 1024).await;
+    let cp1 = binlog_end(&db).await;
+    db.tick().await;
+    sp.add_phase(
+        "p",
+        "small rows, unthrottled",
+        cp1.clone(),
+        keyset(1, 20),
+        &mock,
+    );
+    drain(&sp, &lazy, &db, "p", cp1.clone(), 60).await;
+    // The caught-up moment, waited for rather than read once: D made `caught_up` a claim about the
+    // round that read it, so an instance whose dump has just ended a round reads the age of its last
+    // heartbeat — honest, and not this seed's premise. A quiet source answers with a heartbeat every
+    // `LAZYWF_HEARTBEAT_MS`, so the 0 comes on a live dump; not getting it in two silence bounds is
+    // the finding, and the number the fault below takes away is the one this wait saw.
+    let idle = wait_for(
+        2 * SILENCE_FLOOR,
+        "the idle instance to read `stream_lag_ms = 0` on a live dump",
+        || async {
+            let v = lazy.status().await;
+            (v["stream_lag_ms"].as_u64() == Some(0) && v["streaming"].as_bool() == Some(true))
+                .then_some(v)
+        },
+    )
+    .await;
+    eprintln!(
+        "figures before the fault: /status reads stream_lag_ms={} on a live dump (the number the \
+         fault below takes away)",
+        idle["stream_lag_ms"]
+    );
+
+    // The fault, proved at the wire before anything leans on it (the slow-link seed's own check).
+    binp.throttle_s2c(SLOW_LINK_BPS);
+    let armed = binp.stat();
+    assert_eq!(armed.mode, "throttle", "the dump role is not throttled");
+    assert_eq!(armed.rate_s2c, SLOW_LINK_BPS, "the wrong rate is armed");
+
+    let conns = binp.conns();
+    let warned_before = lazy
+        .log_lines_matching("no binlog event or heartbeat")
+        .len();
+    let delivered_before = binp.delivered_s2c();
+
+    // The one fat row: one event, ~32 s of this link, and one transaction for the reader the whole
+    // while. `written_at` bounds the figure from ABOVE as well as below: `stream_lag_ms` is the age
+    // of the event, so it cannot exceed the age of the write that made it.
+    let written_at = Instant::now();
+    fat_parcels(&db, 9001, 9001, FAT_EVENT_BYTES).await;
+
+    // #669's arm is what keeps this one connection alive; requiring its line is what makes the
+    // figures below be read mid-transfer on a live stream (and it puts the read at least one bound,
+    // 15 s, into the transfer, so the lag has something to show).
+    wait_for(
+        3 * SILENCE_FLOOR,
+        "the silence arm to find the socket still receiving",
+        || async {
+            lazy.log_lines_matching("but the binlog socket is still receiving")
+                .into_iter()
+                .next()
+        },
+    )
+    .await;
+
+    // OBS-1's own claim: the published figures move while that same transaction is still open.
+    let st = wait_for(
+        Duration::from_secs(30),
+        "`/status` to publish a stream lag while one transaction is open",
+        || async {
+            let v = lazy.status().await;
+            (v["stream_lag_ms"].as_u64().unwrap_or(0) >= 4_000
+                && v["streaming"].as_bool() == Some(true))
+            .then_some(v)
+        },
+    )
+    .await;
+    let metrics = lazy.metrics().await;
+    let inflight = binp.delivered_s2c() - delivered_before;
+    // Saturating, because the message below has to survive the case it exists to report: the
+    // whole event delivered, and nothing left to subtract from it.
+    let unread = (FAT_EVENT_BYTES as u64).saturating_sub(inflight);
+    assert!(
+        inflight >= 128 * 1024 && inflight < FAT_EVENT_BYTES as u64 - 128 * 1024,
+        "the figures were read with {} B of the fat event still to arrive: the claim is about the \
+         open transaction, so a seed that read them after the transfer ended proves nothing \
+         (event {} B, link {} B/s)",
+        unread,
+        FAT_EVENT_BYTES,
+        SLOW_LINK_BPS,
+    );
+    let lag_ms = st["stream_lag_ms"].as_u64().expect("stream_lag_ms");
+    let wrote_for = written_at.elapsed().as_millis() as u64;
+    assert!(
+        lag_ms <= wrote_for + 2_000,
+        "`stream_lag_ms` is {lag_ms} ms for an event the server logged {wrote_for} ms ago: the \
+         figure may age with the event, not past it (an invented number is the other way this \
+         gauge fails)"
+    );
+    let silence = st["source_silence_seconds"]
+        .as_f64()
+        .expect("source_silence_seconds while a control question is being answered");
+    assert!(
+        silence <= SILENCE_FLOOR.as_secs() as f64 + 3.0,
+        "`/status` says the source has been silent for {silence} s while its dump is delivering \
+         bytes and its control connection is answering the lock question every {} ms: the tick is \
+         not running, or an answered question is not stamping the gauge",
+        200,
+    );
+    let m_lag = metric_value(&metrics, "lazywf_binlog_lag_seconds")
+        .expect("lazywf_binlog_lag_seconds on /metrics");
+    assert!(
+        m_lag >= 4.0 && m_lag <= (wrote_for as f64 / 1000.0) + 2.0,
+        "`lazywf_binlog_lag_seconds` reads {m_lag} for an event {} s old: the gauge an operator \
+         scrapes is not the figure `/status` publishes",
+        lag_ms / 1000,
+    );
+    let m_silence = metric_value(&metrics, "lazywf_source_silence_seconds")
+        .expect("lazywf_source_silence_seconds on /metrics");
+    assert!(
+        m_silence <= SILENCE_FLOOR.as_secs() as f64 + 3.0,
+        "`lazywf_source_silence_seconds` reads {m_silence} while the instance-lock question is \
+         being answered on the control connection: that is the gauge OBS-1 exists for"
+    );
+
+    // The stream survived the whole episode on the connection it had: #669's properties, restated
+    // here because OBS-1's tick runs on the same loop that must not decide the socket is dead.
+    assert_eq!(
+        binp.conns(),
+        conns,
+        "the engine opened {} new dump connection(s) while one was delivering bytes at {}B/s",
+        binp.conns() - conns,
+        SLOW_LINK_BPS
+    );
+    assert_eq!(
+        lazy.log_lines_matching("no binlog event or heartbeat")
+            .len(),
+        warned_before,
+        "a dead-stream line appeared while a slow event was arriving: OBS-1's tick made the loop \
+         give up on a live connection"
+    );
+    eprintln!(
+        "figures in txn: /status stream_lag_ms={lag_ms} (written {wrote_for} ms ago), \
+         source_silence_seconds={silence}; /metrics lag={m_lag}s silence={m_silence}s; {} B of the \
+         event still to arrive on {} connection(s)",
+        unread,
+        binp.conns() - conns,
+    );
+
+    // And the key arrives: the slow link and the tick both cost time, never a key.
+    let cp2 = binlog_end(&db).await;
+    db.tick().await;
+    sp.add_phase(
+        "p",
+        "the fat event, read while the figures moved",
+        cp2.clone(),
+        keyset(9001, 9001),
+        &mock,
+    );
+    drain(
+        &sp,
+        &lazy,
+        &db,
+        "p",
+        cp2.clone(),
+        90 + (FAT_EVENT_BYTES as u64 / SLOW_LINK_BPS),
+    )
+    .await;
+    assert_all_keys(
+        &mock,
+        9001,
+        9001,
+        "the fat row whose figures moved mid-transaction",
+    );
+    sp.stop();
+}
+
+/// OBS-1, the other half: the instance-lock question the tick asks inside an open transaction is
+/// what makes a TAKEOVER fatal at once, instead of at the end of whatever event is arriving.
+///
+/// Same fat event over the same slow link, so the reader sits inside one transaction for ~32 s.
+/// Mid-transfer the seed takes the instance lock away from the child: it stalls the CONTROL role
+/// (so the child can neither ask nor reconnect — reconnecting is exactly how a node re-takes a lock
+/// that fell, and an un-stalled seed would lose the race it exists to win), `KILL`s the session the
+/// server names as the holder (`IS_USED_LOCK`, this suite's own child's session), takes the lock on
+/// a session of its own, and un-stalls. The child's next lock question — which `origin/main` does
+/// not ask while `in_txn` — is the one that answers `IS_USED_LOCK(...) = CONNECTION_ID()` with 0,
+/// and the run ends there.
+///
+/// Properties, each with the assertion that says it:
+/// * the premise is proved, not assumed: the proxy had delivered over 128 KiB of the event (the
+///   child is inside the transaction, which begins with events small enough to have arrived), the
+///   holder the server named was the child's own session, and the seed's own `GET_LOCK` answered 1;
+/// * the death is the PRODUCT's fatal path, not the harness's: exit code 1 with no signal, the child
+///   never killed by this process ([`Lazy::wait_fatal`]), and the line names the instance lock of
+///   THIS schema (`lock::name`), so no other test's lock can satisfy it;
+/// * it is mid-transfer that it died — the proxy's byte counter is still short of the whole event by
+///   more than its last 128 KiB at the moment the child is gone. That single number is what
+///   `origin/main` cannot produce: with no tick inside a transaction it notices the stolen lock only
+///   when the round ends, i.e. after the event has been read to the last byte;
+/// * the dump connection was never re-dialled for the wrong reason (`conns()` grew by at most the
+///   one reconnect the heal path owes) and the key was never delivered — the child died with the
+///   transaction unread, which is what "at once" means here. Hence no declared phase: the sampler
+///   checks the invariants of a run that ends well, and this run is meant to die.
+///
+/// Mutation probe, recorded in the PR body: with `tick_inside_txn` removed this seed fails the third
+/// property — the child lives to the end of the transfer (~32 s, the whole event delivered) before
+/// it notices the lock and dies.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_lock_takeover_midway_through_an_event_is_fatal_at_once() {
+    let root = need_db!();
+    let db = Db::fresh(&root, "chaos_lockmid").await;
+    chaos_shop(&db).await;
+    db.exec("CREATE TABLE parcels (id INT PRIMARY KEY, payload MEDIUMBLOB)")
+        .await;
+    let log = FaultLog::new();
+    let mock = Mock::start().await;
+    mock.set_fault_log(log.clone());
+    mock.tag("lockmid-hook");
+    let host = server_addr(&root);
+    let mainp = FaultProxy::start(&host, "main", Some(log.clone())).await;
+    let binp = FaultProxy::start(&host, "binlog", Some(log.clone())).await;
+    let qp = FaultProxy::start(&host, "query", Some(log.clone())).await;
+    db.target("hook", "http", &mock.url(), None, "{}").await;
+    join_rule(&db, "p", "hook", "parcels").await;
+    let (dsn_main, dsn_bin, dsn_q) = (
+        via(&root, mainp.addr(), &db.schema),
+        via(&root, binp.addr(), &db.schema),
+        via(&root, qp.addr(), &db.schema),
+    );
+    let name = "a_lock_takeover_midway_through_an_event_is_fatal_at_once";
+    let mut lazy = Lazy::start(
+        name,
+        &db,
+        &proxy_env(&dsn_main, &dsn_bin, &dsn_q),
+        Some(log.clone()),
+    );
+    ready_or_skip!(lazy, 60);
+    let sp = Sampler::start(&db, log.clone());
+    sp.add_proxy(&mainp);
+    sp.add_proxy(&binp);
+    sp.add_proxy(&qp);
+    sp.add_log(&lazy.log_path);
+
+    // Known-good before the fault: the rule fires, so the takeover below is the only reason a key
+    // could go undelivered.
+    fat_parcels(&db, 1, 5, 512).await;
+    let cp1 = binlog_end(&db).await;
+    db.tick().await;
+    sp.add_phase(
+        "p",
+        "small rows, unthrottled",
+        cp1.clone(),
+        keyset(1, 5),
+        &mock,
+    );
+    drain(&sp, &lazy, &db, "p", cp1.clone(), 60).await;
+
+    let lock = lazy_wire_fire::lock::name(&db.schema, &format!("chaos_{name}"));
+    // The premise, waited for rather than read once: the child takes this lock at start and keeps it
+    // on its control session, so the server names a holder — but between a heal's reconnect and the
+    // take that follows it `IS_USED_LOCK` answers NULL for a moment, and that moment is no reason for
+    // the seed to give up. Nothing but this child's own session can hold a lock named for this
+    // schema and instance, so whoever the server names IS the child.
+    wait_for(
+        Duration::from_secs(30),
+        "the server to name the child's session as the instance lock's holder",
+        || async { lock_holder(&db, &lock).await.map(|_| ()) },
+    )
+    .await;
+
+    // The fault: the link goes slow and the fat row goes in, so the child is inside ONE transaction
+    // for ~32 s; the takeover then happens with the event's rows still on the wire.
+    binp.throttle_s2c(SLOW_LINK_BPS);
+    assert_eq!(
+        binp.stat().mode,
+        "throttle",
+        "the dump role is not throttled"
+    );
+    let delivered_before = binp.delivered_s2c();
+    fat_parcels(&db, 7001, 7001, FAT_EVENT_BYTES).await;
+    let in_txn_at = wait_for(
+        2 * SILENCE_FLOOR,
+        "128 KiB of the fat event to reach the child (one transaction, half read)",
+        || async { (binp.delivered_s2c() - delivered_before >= 128 * 1024).then(Instant::now) },
+    )
+    .await;
+
+    // Take the lock away, with the control role frozen so the child can neither ask a question nor
+    // reconnect and re-take what fell.
+    mainp.stall(true);
+    // Read again UNDER the freeze, and kill what the server names there: the child can ask nothing
+    // and connect nothing now, so its holder cannot move again, and a session that came and went
+    // between the read above and the freeze is named here rather than killed stale there.
+    let holder = wait_for(
+        Duration::from_secs(30),
+        "the frozen child to still hold the instance lock when the takeover comes",
+        || async { lock_holder(&db, &lock).await },
+    )
+    .await;
+    kill_conn(
+        &db,
+        holder.parse().expect("IS_USED_LOCK names a session id"),
+    )
+    .await;
+    wait_for(
+        Duration::from_secs(10),
+        "the instance lock to be released with the child's session",
+        || async { lock_holder(&db, &lock).await.is_none().then_some(()) },
+    )
+    .await;
+    let mut admin = db.conn().await;
+    let got: Option<Option<i64>> = admin
+        .exec_first("SELECT GET_LOCK(?, 5)", (&lock,))
+        .await
+        .unwrap();
+    assert_eq!(
+        got.flatten(),
+        Some(1),
+        "the seed could not take the instance lock it just freed: the premise is broken, so the \
+         death below could not be a takeover"
+    );
+    mainp.stall(false);
+
+    // The death, and it is the product's own: exit code 1, no signal, this harness's teeth sheathed.
+    let code = lazy
+        .wait_fatal(
+            90,
+            "the fatal for an instance lock taken by another instance mid-transfer",
+        )
+        .await;
+    let inflight = binp.delivered_s2c() - delivered_before;
+    // Saturating, because the message below has to survive the case it exists to report: the
+    // whole event delivered, and nothing left to subtract from it.
+    let unread = (FAT_EVENT_BYTES as u64).saturating_sub(inflight);
+    let died_after = in_txn_at.elapsed();
+    mainp.heal();
+    binp.heal();
+    admin
+        .exec_drop("DO RELEASE_LOCK(?)", (&lock,))
+        .await
+        .unwrap();
+    quit(admin).await;
+    sp.stop();
+
+    assert_eq!(code, 1, "the fatal path exits 1 by design (src/main.rs)");
+    let fatal = lazy
+        .log_lines_matching("instance lock")
+        .into_iter()
+        .find(|l| l.contains(&lock))
+        .unwrap_or_else(|| {
+            panic!(
+                "the child died without naming this schema's instance lock `{lock}`; the tail:\n{}",
+                lazy.tail(25).join("\n")
+            )
+        });
+    assert!(
+        fatal.contains("taken by another instance") || fatal.contains("lost the instance lock"),
+        "the line names the lock but not the loss of it (the two wordings `src/lock.rs` has for a \
+         peer in this node's place): {fatal}"
+    );
+    assert!(
+        inflight >= 128 * 1024 && inflight < FAT_EVENT_BYTES as u64 - 128 * 1024,
+        "the child died with {} B of the {} B event still to arrive, {died_after:?} into a ~{} s \
+         transfer: {} — the tick that asks the instance lock inside an open transaction is what \
+         OBS-1 added, and `origin/main` answers nothing until the round ends",
+        unread,
+        FAT_EVENT_BYTES,
+        FAT_EVENT_BYTES as u64 / SLOW_LINK_BPS,
+        if inflight >= FAT_EVENT_BYTES as u64 - 128 * 1024 {
+            "the whole event was read first, so this died at the END of the transaction, not inside it"
+        } else {
+            "the transfer had not even really begun"
+        },
+    );
+    eprintln!(
+        "lock takeover mid-transfer: fatal {died_after:?} into the transfer, {} B of the event \
+         still unread, exit {code}: {}",
+        unread,
+        fatal.chars().take(240).collect::<String>(),
+    );
+    drop(lazy);
 }

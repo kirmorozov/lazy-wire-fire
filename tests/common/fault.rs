@@ -1022,7 +1022,10 @@ async fn relay(cli: TcpStream, core: Arc<Core>, my_gen: u64, my_seq: u64) {
 
 // --------------------------------------------------------------------------- child launcher
 
-fn free_port() -> u16 {
+/// An unused loopback port, drawn from the kernel. Public for the seeds that arm a listener of the
+/// CHILD's own (`LAZYWF_METRICS_ADDR`), where the harness must not invent a port the product's
+/// listener then fails to bind and quietly retries.
+pub fn free_port() -> u16 {
     std::net::TcpListener::bind("127.0.0.1:0")
         .unwrap()
         .local_addr()
@@ -1644,6 +1647,48 @@ impl Lazy {
         panic!("no /status answer from the lazywf child {}", self.name);
     }
 
+    /// GET `/metrics` from the child's own metrics listener. The address is the one the SEED armed
+    /// (`LAZYWF_METRICS_ADDR` in `extra`) — the listener is the product's, so the harness never
+    /// invents a port for a child it did not ask to listen, and a seed that forgot to arm one hears
+    /// this panic rather than a scrape that is quietly empty. Retries like [`Lazy::status`], for the
+    /// same reason: the listener is a task of a child that may be mid-reconnect of its own.
+    pub async fn metrics(&self) -> String {
+        let addr: SocketAddr = self
+            .vars
+            .iter()
+            .find(|(k, _)| k == "LAZYWF_METRICS_ADDR")
+            .unwrap_or_else(|| {
+                panic!(
+                    "the lazywf child {} was started without LAZYWF_METRICS_ADDR, so it has no \
+                     metrics listener to scrape",
+                    self.name
+                )
+            })
+            .1
+            .parse()
+            .expect("LAZYWF_METRICS_ADDR is an address");
+        for i in 0..40 {
+            match http_get(addr, "/metrics").await {
+                Ok((200, body)) => {
+                    if i > 0 {
+                        eprintln!("lazy> metrics ok after {i} retries");
+                    }
+                    return body;
+                }
+                Ok((code, body)) => eprintln!(
+                    "lazy> metrics attempt {i}: code={code} body={}",
+                    short(&body)
+                ),
+                Err(e) => eprintln!("lazy> metrics attempt {i}: {e}"),
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        panic!(
+            "no /metrics answer from the lazywf child {} at {addr}",
+            self.name
+        );
+    }
+
     /// SIGKILL through `Child::kill`; the fault log records the window opener. Only ever this
     /// harness's own child, whose pid the log line names so a reviewer can see which process the
     /// seed was allowed to stop.
@@ -1851,6 +1896,54 @@ impl Lazy {
         }
     }
 
+    /// Watch the child exit of its own accord — the FATAL path's own death — and hand back its exit
+    /// code. [`Lazy::judge_stop`] panics on any nonzero exit, which is right for a child the harness
+    /// SIGTERMs and wrong here, where exiting nonzero IS the behaviour under test (the fatal path in
+    /// `src/main.rs`). Two things stay panics, because they are product failures rather than verdicts:
+    /// a child still running at the deadline (a fatal that never ends the process), and a death by
+    /// signal (a crash is not the fatal path, whatever it logged first).
+    pub async fn wait_fatal(&self, secs: u64, what: &str) -> i32 {
+        let deadline = Instant::now() + Duration::from_secs(secs);
+        loop {
+            let st = self
+                .child
+                .lock()
+                .unwrap()
+                .as_mut()
+                .and_then(|c| c.try_wait().ok().flatten());
+            if let Some(st) = st {
+                assert!(
+                    !self.harness_killed.load(Ordering::Relaxed),
+                    "the lazywf child {} was killed by this harness while waiting for {what}, so \
+                     nothing here proves the fatal path ended it",
+                    self.name
+                );
+                return match st.code() {
+                    Some(0) => panic!(
+                        "the lazywf child {} exited 0 waiting for {what}: the fatal path exits \
+                         nonzero by design ({})",
+                        self.name,
+                        self.log_path.display()
+                    ),
+                    Some(code) => code,
+                    None => panic!(
+                        "the lazywf child {} died of a signal waiting for {what} (a crash signal is \
+                         not the fatal path):\n{}",
+                        self.name,
+                        self.tail(20).join("\n")
+                    ),
+                };
+            }
+            assert!(
+                Instant::now() < deadline,
+                "the lazywf child {} was still running {secs} s after {what}:\n{}",
+                self.name,
+                self.tail(30).join("\n")
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
     /// SIGTERM the child and read *its own wait status* — not the exit code of the signal
     /// command, which means nothing here (see [`send_term`]).
     ///
@@ -1915,7 +2008,10 @@ impl Lazy {
         std::fs::read_to_string(&self.log_path).unwrap_or_default()
     }
 
-    fn tail(&self, n: usize) -> Vec<String> {
+    /// Public for the seeds whose subject is HOW the child died: a seed that waits for the fatal
+    /// path's own exit needs the last lines of the log in its failure message, and printing the
+    /// whole file there buries the finding.
+    pub fn tail(&self, n: usize) -> Vec<String> {
         let all = std::fs::read_to_string(&self.log_path).unwrap_or_default();
         all.lines()
             .rev()
