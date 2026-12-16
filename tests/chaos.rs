@@ -9712,6 +9712,22 @@ async fn a_lock_takeover_midway_through_an_event_is_fatal_at_once() {
 /// fits its bound.
 const OUTAGE: Duration = Duration::from_secs(30);
 
+/// How long an operator waits for the next status figure when the loop has parked and the source
+/// answers nothing: the bound of ONE turn of the parked loop, summed from the engine's own bounds.
+///
+/// OBS-2 puts the figures at the TOP of a due turn, so the distance between two publishes is one
+/// turn — and a turn of this shape waits inline on the dump handshake for its whole
+/// `BINLOG_CONNECT_TIMEOUT` (60 s; the held port accepts the socket, so nothing answers it sooner),
+/// then asks the control statements that follow it in `housekeeping`: the heal's connect and the
+/// lock question at `CONTROL_STATEMENT_TIMEOUT` (10 s), the source clock question at
+/// `CLOCK_PROBE_TIMEOUT` (5 s) — plus the status cadence the turn waits for and the slack of a host
+/// running other people's containers. Measured, this is what it costs: the first publish after the
+/// gate parked landed 70.18 s after the park on MariaDB 10.11 and 69.2 s on MySQL 8.4, which is the
+/// connect's 60 s with the statements' bounds on top of it. Nothing here is frozen; the reading is
+/// late by exactly the sum an honest turn has to be, and that sum — not one status cadence, which
+/// is what the refused-port shape costs — is what this bound says.
+const PARKED_TURN_BOUND: Duration = Duration::from_secs(60 + 10 + 5 + 5 + 20);
+
 /// The rule's status row once it has stopped moving: three consecutive seconds of the same value,
 /// or the bound with a panic that says what that means.
 ///
@@ -10055,9 +10071,10 @@ async fn o2_figures_keep_moving_while_the_source_is_down() {
 ///
 /// It does, and the seed says by how much rather than pretending it is instant. What a publish is
 /// delayed by is one turn of the loop, whose worst case is the sum of the bounds that turn can wait
-/// on; the seed records the instant every published figure changed and reports the first gap
-/// separately from the later ones — one long gap while the gate parks and the first statements burn
-/// their bounds is a different fact from a loop that never publishes again.
+/// on; the seed records the instant every published figure changed and measures from the moment the
+/// child's own log says the control connection is gone — the gap before that is the first statements
+/// burning their bounds, a different fact from the gaps after it, which are one per turn of the
+/// parked loop, and a loop that never publishes again is a third.
 ///
 /// Properties, each with the assertion that says it:
 /// * the fault is real at the wire: all three proxies read `stall` at every probe, the dump proxy
@@ -10066,9 +10083,10 @@ async fn o2_figures_keep_moving_while_the_source_is_down() {
 ///   (`control connection:`);
 /// * the instruments move: `stream_lag_ms` and `lazywf_binlog_lag_seconds` reach at least a minute
 ///   of a source that has not answered for four, the published value changes at least three times
-///   over the hold, the FIRST change comes within one dump connect's bound of arming, and no gap
-///   between changes exceeds one turn of this hold (the inline connect bound plus the statement
-///   bounds after it) — bounded, where `origin/main` freezes at the pre-hold reading;
+///   over the hold, and both the first change AFTER the gate parked and every later gap fit
+///   [`PARKED_TURN_BOUND`] — one turn of this hold, the inline connect bound plus the statement
+///   bounds after it, measured at 70.18 s on MariaDB and 69.2 s on MySQL 8.4 — bounded, where
+///   `origin/main` freezes at the pre-hold reading;
 /// * the child is alive and its instruments readable throughout: `/status` answers at every probe,
 ///   and `/livez` answers 200 on all but the probe that lands on the edge of a hang — the beat
 ///   cannot run inside the dump handshake the loop awaits inline, and the seed counts what it
@@ -10291,17 +10309,17 @@ async fn o3_figures_move_on_a_source_that_never_answers() {
         hold.as_secs(),
     );
     assert!(
-        first_after_park <= Duration::from_secs(60),
+        first_after_park <= PARKED_TURN_BOUND,
         "the first publish after the gate parked came {first_after_park:?} after the park (the \
-         hold's first publish was {first_gap:?} after arming, gaps {gaps:?}): a parked turn owes \
-         the figures at its top, so one status cadence plus one turn of bounded waits is the most \
-         an operator should wait to see the reading move",
+         hold's first publish was {first_gap:?} after arming, gaps {gaps:?}): that is more than one \
+         turn of this hold, so the loop is parked somewhere with no bound rather than publishing at \
+         the top of each due turn",
     );
     assert!(
-        later_gap <= Duration::from_secs(150),
-        "the longest gap between two publishes was {later_gap:?}: that is more than one turn of \
-         this hold (the inline connect bound plus the statement bounds after it), so the loop is \
-         not publishing once per turn — it is parked somewhere with no bound",
+        later_gap <= PARKED_TURN_BOUND,
+        "the longest gap between two publishes was {later_gap:?} (gaps {gaps:?}): more than one \
+         turn of this hold (the inline connect bound plus the statement bounds after it), so the \
+         loop is not publishing once per turn — it is parked somewhere with no bound",
     );
     // A minute of age, out of a hold of five: the frozen reading of a build that publishes nothing
     // is the `0` an idle source leaves behind (`origin/main` peaks here at 0, which is the red this
@@ -10326,7 +10344,9 @@ async fn o3_figures_move_on_a_source_that_never_answers() {
     );
     eprintln!(
         "OBS-2 stalled source: {probes} probes of a {} s hold, {} publishes, first gap \
-         {first_gap:?}, gaps {gaps:?}, peak stream_lag_ms={lag_ms_max}, peak \
+         {first_gap:?}, first after the park {first_after_park:?}, longest gap {later_gap:?} \
+         against a turn bound of {PARKED_TURN_BOUND:?}, gaps {gaps:?}, peak \
+         stream_lag_ms={lag_ms_max}, peak \
          lazywf_binlog_lag_seconds={lag_secs_max}, /livez {} of {probes} answered 200",
         hold.as_secs(),
         published_at.len(),
