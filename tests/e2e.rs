@@ -22893,6 +22893,19 @@ async fn reader_pauses_over_the_pending_budget_and_resumes_when_the_flushes_drai
     // stand further past the budget than the engine ever promised at a boundary, for a reason
     // the assertion says nothing about. Margin: four measured writes, never under 2.5 s.
     let timeout_ms = delay_ms + (4 * write.as_millis() as u64).max(2500);
+    // The same rule its chaos twin (b1_backpressure_pause_outlives_a_dump_cut) carries, stated
+    // once here and reused below: the slow hook is retired the instant the pause AND its own end
+    // are witnessed (the WARN at the boundary, then the running gauge + /status pair at the
+    // resume), so at most ONE flush is still held by the old delay, and every wait that follows
+    // pays that one flush's worst case on top of its suite constant. One lane: the flush already
+    // in flight keeps the `delay_ms` it was taken with, and only one later `begin` can be caught
+    // slow by the disarm race. So the resume wait is 90 s + `delay` and the delivery wait 60 s +
+    // `delay`: with the hook still slow after the resume a flush or more is left, so the fixed
+    // 60 s delivery wait breaks the moment one held flush costs more than it (a forced 75 s delay
+    // fails it, while the 90 s resume wait still stands — the 2026-12-16 slow-disk runs drove
+    // `delay_ms` high enough that even the resume wait was exposed). On an idle host `delay_ms`
+    // is the 2500 ms floor, so these are the 93 s / 63 s the test has always effectively had.
+    let slow_flush_secs = delay_ms.div_ceil(1000);
     db.exec(&format!(
         "UPDATE lazy_wire_fire_target SET timeout_ms = {timeout_ms} WHERE name = 'search'"
     ))
@@ -23072,18 +23085,32 @@ async fn reader_pauses_over_the_pending_budget_and_resumes_when_the_flushes_drai
     // disagree inside a transition. Accepting the pair in one poll keeps the claim exactly as
     // strong as the old assert: if the gauge stayed 1 while /status said running for the whole
     // wait, no poll would ever accept it and wait_for fails on its timeout.
+    // The witness here is the engine's OWN gauge counter (`lazywf_backpressure_paused`, flipped
+    // in the same BpEvent arm that decides the resume), not a bare /status poll; the /status read
+    // is the paired consistency check, demanded in the same poll. The budget is the rule above:
+    // 90 s plus the one flush that can still be held when the reader empties the buffer for good.
     wait_for(
-        Duration::from_secs(90),
+        Duration::from_secs(90 + slow_flush_secs),
         "the reader to resume once the flushes drained the buffer and the exposition to say \
          running once /status does (the gauge reads 0 while /status says running, same poll)",
         || async { (bp()["paused"] == false && gauge() == 0).then_some(()) },
     )
     .await;
 
+    // The pause and its own end are now both witnessed (the WARN at the boundary, the running
+    // gauge + /status pair above), so the slow hook has carried its whole premise and is retired
+    // here: nothing below re-asks the mock to be slow, so this weakens no claim, and from here
+    // flushes answer at once. `mock.heal()` is deliberately NOT used — it would RST a held
+    // request, and the one flush that may still be in flight from the disarm race has to answer
+    // to carry the delivery below.
+    mock.delay(0, timeout_ms);
+
     // (5) The pause cost nothing: every key arrived with the document it would have had
-    // without a budget, each exactly once.
+    // without a budget, each exactly once. The budget is the rule above: 60 s plus the one flush
+    // that can still be held from the disarm at the resume (the mock answers it at most
+    // `delay_ms` after it arrived).
     let docs = wait_for(
-        Duration::from_secs(60),
+        Duration::from_secs(60 + slow_flush_secs),
         "all 245 keys to be delivered",
         || async {
             let d = last_docs(&mock.requests());
