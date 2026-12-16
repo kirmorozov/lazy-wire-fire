@@ -1129,6 +1129,7 @@ async fn xa_engine(fence_flavor: Option<lazyview::source::Flavor>) -> Option<XaE
         undecodable: UndecodableWatch::default(),
         clock: SourceClock {
             head_ts: crate::time::unix_now(),
+            empty_ts: 0,
             ..SourceClock::default()
         },
         last_clock: now,

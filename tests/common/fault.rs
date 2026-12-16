@@ -1022,7 +1022,10 @@ async fn relay(cli: TcpStream, core: Arc<Core>, my_gen: u64, my_seq: u64) {
 
 // --------------------------------------------------------------------------- child launcher
 
-fn free_port() -> u16 {
+/// An unused loopback port, drawn from the kernel. Public for the seeds that arm a listener of the
+/// CHILD's own (`LAZYWF_METRICS_ADDR`), where the harness must not invent a port the product's
+/// listener then fails to bind and quietly retries.
+pub fn free_port() -> u16 {
     std::net::TcpListener::bind("127.0.0.1:0")
         .unwrap()
         .local_addr()
@@ -1642,6 +1645,48 @@ impl Lazy {
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
         panic!("no /status answer from the lazywf child {}", self.name);
+    }
+
+    /// GET `/metrics` from the child's own metrics listener. The address is the one the SEED armed
+    /// (`LAZYWF_METRICS_ADDR` in `extra`) — the listener is the product's, so the harness never
+    /// invents a port for a child it did not ask to listen, and a seed that forgot to arm one hears
+    /// this panic rather than a scrape that is quietly empty. Retries like [`Lazy::status`], for the
+    /// same reason: the listener is a task of a child that may be mid-reconnect of its own.
+    pub async fn metrics(&self) -> String {
+        let addr: SocketAddr = self
+            .vars
+            .iter()
+            .find(|(k, _)| k == "LAZYWF_METRICS_ADDR")
+            .unwrap_or_else(|| {
+                panic!(
+                    "the lazywf child {} was started without LAZYWF_METRICS_ADDR, so it has no \
+                     metrics listener to scrape",
+                    self.name
+                )
+            })
+            .1
+            .parse()
+            .expect("LAZYWF_METRICS_ADDR is an address");
+        for i in 0..40 {
+            match http_get(addr, "/metrics").await {
+                Ok((200, body)) => {
+                    if i > 0 {
+                        eprintln!("lazy> metrics ok after {i} retries");
+                    }
+                    return body;
+                }
+                Ok((code, body)) => eprintln!(
+                    "lazy> metrics attempt {i}: code={code} body={}",
+                    short(&body)
+                ),
+                Err(e) => eprintln!("lazy> metrics attempt {i}: {e}"),
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        panic!(
+            "no /metrics answer from the lazywf child {} at {addr}",
+            self.name
+        );
     }
 
     /// SIGKILL through `Child::kill`; the fault log records the window opener. Only ever this

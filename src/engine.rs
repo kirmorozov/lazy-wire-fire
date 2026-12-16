@@ -332,6 +332,17 @@ struct SourceClock {
     /// whether or not that heartbeat proved the head. A rule that has read nothing this
     /// connection ages from here, not from the epoch.
     head_ts: u64,
+    /// The instant of the last **heartbeat** this process has seen, on the source's clock: the last
+    /// moment the server said this dump was empty, and 0 until the first heartbeat of the process.
+    /// Unlike [`Self::head_ts`] — which every connect seeds with its own instant, because a
+    /// connection has read nothing and is believed at the head until its first heartbeat proves
+    /// otherwise — this stamp is the server's answer and nothing else, so it is carried over a
+    /// reconnect like [`Self::offset`]: a source that was idle a heartbeat ago is still idle while
+    /// its connection is replaced, and a figure aged from the reconnect instant would read a healthy
+    /// idle source as a backlog and page for it. The two figures that chase the source
+    /// ([`stream_lag_source_ms`], [`SourceClock::lag_with`]) read it beside
+    /// [`Engine::last_event_ts`]: both are lower bounds for the time of anything still unread.
+    empty_ts: u64,
     /// The reader is connected and able to deliver: false while reconnecting or between rounds —
     /// a source that keeps writing while nothing is read is a growing lag, not a growing head.
     reading: bool,
@@ -365,16 +376,43 @@ impl SourceClock {
         }
     }
 
-    /// Seconds `applied_ts` is behind the source, saturating, with the head proven by the caller:
+    /// A rule's distance behind the source, in seconds, on the source's clock: what the status
+    /// table's per-rule `source_lag_seconds` and `lazywf_source_lag_seconds{rule="…"}` carry.
+    /// `applied_ts`
+    /// is the rule's own stamp (the newest change it has applied; 0: none — see [`Self::applied`]),
+    /// `settled` is [`rule_settled`] (nothing buffered, no lane, no failing sink), `head` is the
+    /// caller's head proof (the heartbeat's or [`read_proves_head`], the engine ORs them), and
+    /// `last_event_ts` is [`Engine::last_event_ts`], the newest event the reader has read.
     ///
-    /// * `0` while the rule is [`rule_settled`], the stream is at its head, the reader is reading,
-    ///   nothing stands unread, and the rule has applied every change read — an idle source,
-    ///   however long idle, is 0 seconds behind;
-    /// * otherwise the age of the newest applied change on the source's clock, so a backlog after
-    ///   an outage, a reconnecting stream and a rule whose sink keeps failing all show a number
-    ///   that grows with the time the source has been ahead.
+    /// The rule, in four clauses — and the example under each is a case of
+    /// `the_per_rule_figure_is_bounded_by_the_reader`:
     ///
-    /// Two deviations from the reference's `lag(applied_ts)`, both ours deliberately:
+    /// 1. **Settled and at the head: 0.** Settled, the head proven, the reader reading, nothing
+    ///    standing unread, and the rule has applied every change read. *Example:* a source idle five
+    ///    hours (its last row then, its last heartbeat two seconds ago) and a rule caught up with
+    ///    everything it was handed: `0`, not 18 000.
+    /// 2. **Settled, and the reader cannot prove the head: the reader's own age.** The reader has a
+    ///    transaction in hand ([`Self::pending_read`]) or the round has ended ([`Self::reading`] is
+    ///    false), so the only thing between this rule and the source is what the reader has not
+    ///    handed over: the figure is the age of the NEWEST of the rule's stamp, the newest event read
+    ///    and the last heartbeat. Since a rule cannot have applied anything newer than the newest
+    ///    event the reader read (the rows come in order and marks are stamped at the commit), that is
+    ///    clause 4's plain age cut DOWN to what the reader can prove, never raised above it.
+    ///    *Example:* the same idle source and rule while the
+    ///    reader sits inside a transaction the source logged two hours ago, on a connection two
+    ///    seconds old: `7200`, the transaction's own age — not the 18 000 of a stamp taken before the
+    ///    reader picked it up, and not the `2` of the connection carrying it.
+    /// 3. **Not settled: the rule's own age, whatever the reader is doing.** Keys of its own waiting
+    ///    to fire, a lane, a sink on backoff: the age of what it has applied is this rule's honest
+    ///    distance and no reader proof may shorten it. *Example:* the same clock as clause 2's case
+    ///    with this rule's keys still buffered: 18 000, not 7200 — and the same on an idle stream with
+    ///    the head proven: a fresh heartbeat is not this rule's alibi while it holds a key.
+    /// 4. **Anything else: the age of what it has applied** (on the source's clock, so a backlog after
+    ///    an outage, a reconnecting stream and a rule whose sink keeps failing all grow). *Example:* a
+    ///    settled rule whose newest applied row was an hour old, on a source that is still writing so
+    ///    that nothing proves the reader at its head: 3600.
+    ///
+    /// Three deviations from the reference's `lag(applied_ts)`, all ours deliberately:
     ///
     /// * `settled` — a rule with keys still pending and no applied stamp (`applied_ts` 0) falls
     ///   back to `gap_ts`, which for a single-transaction backlog equals `fed_ts`; without the
@@ -384,11 +422,23 @@ impl SourceClock {
     ///   empty for a whole period, so on a source that never goes quiet for one, `at_head` would
     ///   never be set and a rule that has read and applied everything would age forever — the
     ///   false alarm this field exists to rule out. The engine passes the heartbeat proof OR
-    ///   [`read_proves_head`].
-    fn lag_with(&self, applied_ts: u64, settled: bool, head: bool) -> u64 {
+    ///   [`read_proves_head`];
+    /// * the bound above, which the reference never had to name: its publish ran between transactions
+    ///   only, and lazywf's figures are published inside an open transaction too (see
+    ///   [`Engine::tick_inside_txn`]), where the unread transaction is what every rule is behind.
+    fn lag_with(&self, applied_ts: u64, settled: bool, head: bool, last_event_ts: u64) -> u64 {
         let applied = self.applied(applied_ts);
         if settled && head && self.reading && !self.pending_read && applied >= self.fed_ts {
             0
+        } else if settled && (self.pending_read || !self.reading) {
+            // Nothing between this rule and the source but what the reader has not handed over: the
+            // newest event it read, and the last heartbeat that said the dump was empty. Both are
+            // lower bounds for the time of anything still unread, so neither can turn a real backlog
+            // into a quiet figure — the newest event of a backlog is itself old, and a dump that is
+            // delivering events heartbeats never. An unsettled rule keeps its own age: the age of its
+            // oldest pending mark is that rule's honest distance, whatever the reader is busy with.
+            self.now()
+                .saturating_sub(applied.max(last_event_ts).max(self.empty_ts))
         } else {
             self.now().saturating_sub(applied)
         }
@@ -456,6 +506,63 @@ fn read_proves_head(last_read_ts: u64, src_now: u64, within: Duration) -> bool {
     last_read_ts != 0 && src_now.saturating_sub(last_read_ts) <= within.as_secs()
 }
 
+/// The reader's own distance behind the server, in milliseconds: what
+/// [`lazywf_binlog_lag_seconds`](crate::metrics) and the instance row's `lag_ms` carry, and the
+/// floor of every rule's `lag_ms` (see [`Engine::rule_lag_ms`]). The name names the clock: this is
+/// the stream lag read on the SOURCE's clock, where a rule row's `lag_ms` is the local-clock age of
+/// that rule's own pending marks ([`Engine::rule_lag_ms`]) and [`SourceClock::lag_with`] is a rule's
+/// distance on this same clock. Split out of the method so the unit test can drive the decision
+/// without a live engine (the [`on_item_failure`] idiom) — and the example under each clause below is
+/// one of the three cases `the_stream_lag_rule` runs.
+///
+/// ONE formula, in every state the reader can be in — inside a transaction, between events, between
+/// rounds — because the state a figure is read in is not a fact about the source. The rule:
+///
+/// 1. **Caught up reads 0.** `caught_up` — the last thing this dump delivered was a heartbeat, or its
+///    read batch ended outside a transaction — is the server saying it has nothing this reader has
+///    not read. *Example:* a source idle for five hours (its last row was logged five hours ago) and
+///    heartbeating now: `0`, not 18 000 000.
+/// 2. **Nothing proven reads 0.** When neither stamp below has ever been set, this instance holds no
+///    evidence about this source at all, and an age against the epoch would be an invented number.
+///    *Example:* the first rounds of a boot that has read no event and heard no heartbeat: `0`.
+/// 3. **Otherwise: the source's own clock, minus the NEWER of the two proofs.** The proofs are
+///    [`Engine::last_event_ts`] — the header ts of the newest event read, and the events that OPEN a
+///    transaction carry it too, so the half-read transaction of #328 (a fat event over a slow link,
+///    a compressed group, a cross-region hop: any of them minutes to arrive) says when it was
+///    *logged — and [`SourceClock::empty_ts`], the last heartbeat, the last moment the server said
+///    this dump was empty. Each is a lower bound for the time of anything still unread, so the figure
+///    can be too calm only by the width of what the server has itself proven, and never about a
+///    backlog: a dump that is delivering events heartbeats never, so in a real backlog both proofs are
+///    as old as the backlog and the number keeps growing; catching up moves both and shrinks it.
+///    *Example:* a fat transaction logged four hours ago whose rows are still arriving over a link
+///    the reader last saw empty five seconds ago: four hours — the transaction's own age, not the age
+///    of the transfer and not the instant the connection was made.
+///
+/// Both proofs are on the source's clock (`BinlogReader::event_ts`; the heartbeat through
+/// [`SourceClock::now`], which is this host's clock carried onto the source's by the signed `offset`
+/// the engine measures at connect and on every [`CLOCK_REFRESH`] tick). An hour of host/source skew
+/// in either direction therefore neither walks an hour into the figure nor saturates it to 0, and
+/// mid-transaction reads the same as between events — which is why there is no `in_txn` argument
+/// here. A transaction longer than a tick reads on the offset taken before it opened: the refresh is
+/// one of the round's gates, and skew that drifts by itself mid-transaction is not what this figure
+/// is for.
+fn stream_lag_source_ms(caught_up: bool, last_event_ts: u32, clock: &SourceClock) -> u64 {
+    if caught_up {
+        return 0;
+    }
+    let proven = u64::from(last_event_ts).max(clock.empty_ts);
+    if proven == 0 {
+        0
+    } else {
+        clock.now().saturating_sub(proven) * 1000
+    }
+}
+
+/// What the stream loop leaves behind when it stands between two rounds (the tail of
+/// [`Engine::stream`], before the reconnect and the capped backoff). Split out so the unit test can
+/// prove what the figures are handed at the end of a round without a live engine, the way
+/// [`on_item_failure`] is split out for the same reason.
+///
 /// Whether a rule has settled: it holds nothing that could still be applied later — no buffered
 /// keys, no lane (a flush or reset run of its own), no prep job, no pending reset run, no sink
 /// or trigger error (the retry timer holds its keys), no freeze, its own backoff is open, and
@@ -2509,11 +2616,7 @@ impl Engine {
     }
 
     fn stream_lag_ms(&self) -> u64 {
-        if self.caught_up || self.last_event_ts == 0 {
-            0
-        } else {
-            crate::time::unix_now().saturating_sub(u64::from(self.last_event_ts)) * 1000
-        }
+        stream_lag_source_ms(self.caught_up, self.last_event_ts, &self.clock)
     }
 
     fn rule_lag_ms(&self, st: &RuleState) -> u64 {
@@ -3771,8 +3874,13 @@ impl Engine {
             // proves it either way within a heartbeat period) and ages from the connect instant,
             // never from the epoch.
             let head_ts = self.clock.now();
+            let empty_ts = self.clock.empty_ts;
             self.clock = SourceClock {
                 offset: self.clock.offset,
+                // The server's own answer, not this connection's: a source that was idle when the
+                // round ended is idle now, and the figure the instance publishes must not jump
+                // because the connection was replaced (`empty_ts`'s field doc is the whole case).
+                empty_ts,
                 reading: true,
                 at_head: true,
                 head_ts,
@@ -4175,9 +4283,27 @@ impl Engine {
     /// nothing the item's handling needs of the reader — may reach into an `await`). The
     /// TABLE_MAP's route lookup is the one async step, and the loop runs it after this returns,
     /// from the [`OnItem::Route`] plan (see [`Engine::on_table_map`]).
+    /// Records when the event the reader just handed over was logged: the newest change the reader
+    /// has in hand, on the source's clock, which [`stream_lag_source_ms`] and the per-rule figure of
+    /// [`SourceClock::lag_with`] read.
+    ///
+    /// Call it in every arm that consumes an event with a header ts of its own — the rows arm and the
+    /// three that OPEN a source transaction (`GTID`, `TABLE_MAP`, `XA START`, so the #328 state of a
+    /// group that takes minutes to arrive says when the group was WRITTEN, which is what
+    /// [`stream_lag_source_ms`]'s third clause needs), and nowhere else: the reader's `event_ts()` is
+    /// the last real event's header ts (a heartbeat and the artificial events of a fresh dump leave
+    /// it where it was) and 0 on a reader that has read nothing. `0` must not clear the stamp either
+    /// way: an unknown ts says nothing, and the last thing known is what the figures owe.
+    fn set_last_event_ts(&mut self, ts: u32) {
+        if ts != 0 {
+            self.last_event_ts = ts;
+        }
+    }
+
     fn on_item(&mut self, reader: &BinlogReader, item: Item) -> Result<OnItem> {
         match item {
             Item::Gtid { gtid } => {
+                self.set_last_event_ts(reader.event_ts());
                 self.txn_gtid = Some(gtid);
                 self.in_txn = true;
             }
@@ -4187,6 +4313,10 @@ impl Engine {
                 table,
                 ..
             } => {
+                // The event that opens the transaction answers for its time (see
+                // [`Engine::note_event_ts`]): the TABLE_MAP of the first watched table arrives with
+                // it, so a run that is reading a fat group knows when that group was written.
+                self.set_last_event_ts(reader.event_ts());
                 self.in_txn = true;
                 // The tool's own bookkeeping (status, commit fence) moves no position.
                 let own = schema == self.cfg.schema
@@ -4268,6 +4398,9 @@ impl Engine {
                 }
             }
             Item::XaStart { xid } => {
+                // The branch of a distributed transaction that opens it: same stamp question as the
+                // `GTID` and `TABLE_MAP` arms (see [`Engine::note_event_ts`]).
+                self.set_last_event_ts(reader.event_ts());
                 self.in_txn = true;
                 self.in_xa_txn = true;
                 let marks = std::mem::take(&mut self.txn_marks);
@@ -4372,8 +4505,14 @@ impl Engine {
                 // to exactly there, outside a transaction (the server drains its socket at once,
                 // so a backlog may still sit in the read buffer while it heartbeats). Either way
                 // the heartbeat is the last moment the server was known empty: a rule with
-                // nothing read yet ages from here, not from the epoch.
-                self.clock.head_ts = self.clock.now();
+                // nothing read yet ages from here, not from the epoch — and the figures that chase
+                // the source ([`stream_lag_source_ms`], [`SourceClock::lag_with`]) age from
+                // [`SourceClock::empty_ts`], the same instant, except that it survives the reconnect
+                // and this one does not: the connect above seeds `head_ts` with its own instant,
+                // which is a fact about the connection and not an answer from the server.
+                let answered = self.clock.now();
+                self.clock.head_ts = answered;
+                self.clock.empty_ts = answered;
                 if heartbeat_proves_head(
                     self.in_txn,
                     &self.boundary,
@@ -6705,9 +6844,12 @@ impl Engine {
                 .get(&st.rule.def.target)
                 .and_then(|b| b.blocked(now))
                 .is_some();
-            let source_lag_seconds =
-                self.clock
-                    .lag_with(st.applied_ts, rule_settled(st, target_blocked, now), head);
+            let source_lag_seconds = self.clock.lag_with(
+                st.applied_ts,
+                rule_settled(st, target_blocked, now),
+                head,
+                u64::from(self.last_event_ts),
+            );
             // The pending gauge reads the same source the status table shows: `pending_cached`,
             // the rule's share of the engine-wide buffered count, re-derived from the buffer
             // (`pending_keys`, which reads the dedup buffer's `pending_len`) on the tick above;

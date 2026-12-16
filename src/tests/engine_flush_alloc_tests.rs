@@ -228,6 +228,7 @@ pub(super) async fn engine_with_flush_ready(
         // seed, not from the epoch (see the clock tests).
         clock: SourceClock {
             head_ts: crate::time::unix_now(),
+            empty_ts: 0,
             ..SourceClock::default()
         },
         last_clock: Instant::now(),
