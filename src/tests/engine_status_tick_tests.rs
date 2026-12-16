@@ -151,8 +151,10 @@ fn every_wake_has_work_and_every_due_cadence_wakes() {
                             config_dirty: None,
                         };
                         // The rule, written out: the figures, or the heal the parked half owns, or
-                        // (outside a transaction) the poll. Nothing else wakes a turn.
-                        let owed = pub_due || (parked && heal_due) || (!in_txn && poll_due);
+                        // (outside a transaction AND with the gate open, where a turn reaches them)
+                        // the poll. Nothing else wakes a turn.
+                        let owed =
+                            pub_due || (parked && heal_due) || (!in_txn && !parked && poll_due);
                         assert_eq!(loop_is_owed(t0, in_txn, parked, &c), owed, "{what}");
                         let w = next_tick_wake(t0, in_txn, parked, &c);
                         // A turn owed NOW is never slept past.
@@ -233,6 +235,173 @@ fn a_parked_heal_attempt_is_work_though_no_tick_is_due() {
         loop_is_owed(woke_at, true, true, &c),
         "the heal attempt the loop woke for is work the guard must be able to see"
     );
+}
+
+/// What 60 s of one shape of the loop costs, counted turn by turn.
+#[derive(Debug, Default)]
+struct Sim {
+    turns: u32,
+    busy: u32,
+    idle: u32,
+    publishes: u32,
+    heals: u32,
+    polls: u32,
+}
+
+/// The loop's own shape, run on an integer clock: wake, run what [`Engine::housekeeping`] would run
+/// on this turn, sleep to the instant [`next_tick_wake`] chose (with the loop's own 5 ms floor).
+///
+/// The truth table above can only hold [`next_tick_wake`] and [`loop_is_owed`] to EACH OTHER; what
+/// turns a wake into a spin is what `housekeeping` DOES when the loop arrives, and that is a branch
+/// structure the table cannot see. So this models the branches in the order they run:
+///
+/// * the figures, due on `status_every` — above the parked return, so it runs in every state;
+/// * parked → the heal attempt if it is due, then RETURN. The poll, the reload and the write are
+///   below that return, so `next_poll` stands still for the whole outage: it moves only when a poll
+///   has actually run.
+/// * open → the poll on its cadence, and the write the tick owes.
+///
+/// `poll_needs_open_gate` is the fix. With it, the poll and the reload are a wake (and work) only
+/// where a turn reaches them. Without it is the previous head, where an overdue poll was a wake
+/// behind the parked return too — `housekeeping` answered it by returning, and the loop beat on its
+/// floor for the outage.
+fn simulate_the_loop(parked: bool, poll_needs_open_gate: bool) -> Sim {
+    // The cadences as the engine names them, on the default `status_every` and `config_poll`.
+    const FLOOR: u64 = 5; // `next_wakeup`'s `max(now + 5 ms)`
+    const STATUS_EVERY: u64 = 5_000; // cfg.status_every
+    const CONTROL_RETRY: u64 = 5_000; // CONTROL_RETRY_WAIT
+    const CONFIG_POLL: u64 = 30_000; // cfg.config_poll
+    const UNTIL: u64 = 60_000;
+
+    let t0 = Instant::now();
+    let at = |ms: u64| t0 + Duration::from_millis(ms);
+    // The state of an engine that has been parked for a while: the figures are due again, the heal
+    // attempt was armed by the attempt that parked the gate, and the poll went overdue BEHIND the
+    // parked return, where nothing moves it.
+    let (mut now, mut next_publish, mut next_control_try, mut next_poll) = (0u64, 0u64, 0u64, 0u64);
+    let mut s = Sim::default();
+    while now < UNTIL {
+        s.turns += 1;
+        // The guard's answer, read off the four fields as they are WHEN THE LOOP WAKES — before
+        // this turn re-arms anything, which is when the engine asks it.
+        let at_wake = LoopCadences {
+            next_publish: at(next_publish),
+            next_control_try: at(next_control_try),
+            next_poll: at(next_poll),
+            config_dirty: None,
+        };
+        let owed = loop_is_owed(at(now), false, parked, &at_wake);
+        let mut busy = false;
+        if now >= next_publish {
+            next_publish = now + STATUS_EVERY;
+            s.publishes += 1;
+            busy = true;
+        }
+        if parked {
+            if now >= next_control_try {
+                next_control_try = now + CONTROL_RETRY;
+                s.heals += 1;
+                busy = true;
+            }
+        } else if now >= next_poll {
+            next_poll = now + CONFIG_POLL;
+            s.polls += 1;
+            busy = true;
+        }
+        if busy {
+            s.busy += 1;
+        } else {
+            s.idle += 1;
+        }
+        // The guard and the branches must agree turn by turn: the guard calls a turn work exactly
+        // when a branch runs something. (Only the shipped pair is held to this: the old rule said
+        // "work" for a poll the parked return never reaches, which is the spin.)
+        if poll_needs_open_gate {
+            assert_eq!(
+                owed,
+                busy,
+                "turn {} of a {} gate: the guard said {} and the branches did {}",
+                s.turns,
+                if parked { "parked" } else { "open" },
+                if owed { "work" } else { "nothing" },
+                if busy { "something" } else { "nothing" },
+            );
+        }
+        // The instant the loop sleeps to is chosen from the cadences as this turn LEFT them, the
+        // way `next_wakeup` is asked at the end of a turn.
+        let woke_for = LoopCadences {
+            next_publish: at(next_publish),
+            next_control_try: at(next_control_try),
+            next_poll: at(next_poll),
+            config_dirty: None,
+        };
+        let wake = if poll_needs_open_gate {
+            next_tick_wake(at(now), false, parked, &woke_for)
+        } else {
+            // The previous head: the poll was a cadence whether or not a turn could reach it.
+            let mut w = at(next_publish).min(at(now + 3_600_000));
+            if parked {
+                w = w.min(at(next_control_try));
+            }
+            w.min(at(next_poll))
+        };
+        now = (wake.max(at(now + FLOOR)) - t0).as_millis() as u64;
+    }
+    s
+}
+
+/// The third place of the same spin, and the one the truth table could not see because it writes
+/// down what the two functions say and not what `housekeeping` does: outside a transaction with the
+/// gate PARKED, an overdue config poll is not work — the parked branch runs the heal attempt and
+/// returns, and `next_poll` only moves when a poll has run. So the moment the poll fell due behind
+/// that return, the wake question answered a instant in the past on every turn, the guard agreed
+/// there was work, and the loop sat on its 5 ms floor for the rest of the outage: twelve thousand
+/// turns a minute, doing nothing but reading four clocks.
+#[test]
+fn a_parked_gate_with_an_overdue_poll_does_not_spin_the_loop() {
+    let parked = simulate_the_loop(true, true);
+    assert_eq!(
+        parked.publishes, 12,
+        "the figures went out {}/12 times in 60 s of a parked gate: {parked:?}",
+        parked.publishes,
+    );
+    assert_eq!(
+        parked.heals, 12,
+        "the heal attempt ran {}/12 times on its own cadence: {parked:?}",
+        parked.heals,
+    );
+    assert_eq!(
+        parked.idle, 0,
+        "{}/{} turns of a parked gate did nothing but wake and sleep again: a wake with no work is \
+         the spin, and every cadence the loop wakes for has to be work a turn reaches \
+         ({parked:?})",
+        parked.idle, parked.turns,
+    );
+    assert!(
+        parked.turns <= 30,
+        "{} turns of a parked gate in 60 s: the loop should be sleeping to a cadence about every \
+         5 s, not beating on its 5 ms floor ({parked:?})",
+        parked.turns,
+    );
+    // And the shape this is a fix for, run through the same model with the previous head's rule:
+    // the publishes are the same — the spin was never about the figures, it was about the eleven
+    // thousand turns of nothing around them.
+    let old = simulate_the_loop(true, false);
+    assert_eq!(
+        old.publishes, parked.publishes,
+        "the old rule published a different number of times ({}/{}), so this is not the same \
+         outage",
+        old.publishes, parked.publishes,
+    );
+    assert!(
+        old.idle > 10_000 && old.turns > 10_000,
+        "the previous head did not spin on an overdue poll ({old:?}): then the fix above guards \
+         nothing, and this test is guarding a bug that does not exist",
+    );
+    // An open gate still polls: the fix gates the WAKE, not the poll.
+    let open = simulate_the_loop(false, true);
+    assert_eq!(open.polls, 2, "an open gate polled {open:?} in 60 s");
+    assert_eq!(open.idle, 0, "an open gate spun: {open:?}");
 }
 
 /// The sample value of one unlabelled metric line of [`Metrics::render`], by name.

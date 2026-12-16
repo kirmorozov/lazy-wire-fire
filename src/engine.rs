@@ -652,33 +652,48 @@ fn status_tick(now: Instant, next_publish: Instant, parked: bool, in_txn: bool) 
 /// The cadences a turn of the stream loop is built on, in one place so that the instant the loop
 /// sleeps to ([`next_tick_wake`]) and the reason it woke ([`loop_is_owed`]) are read off the same
 /// four fields. They are two halves of one question — *when*, and *what for* — and a cadence named
-/// by one and not the other is either a wake that does nothing (a spin: the loop slept to the heal
-/// attempt and the guard sent it straight back to sleep) or a cadence nobody wakes for (worse: the
-/// figures or the heal wait for the next event from a source that has stopped sending them). The
-/// table in `status_tick_tests` asserts both directions over these fields.
+/// by one and not the other is either a wake that does nothing (a spin: the loop slept to a
+/// cadence and its own guard sent it straight back to sleep) or a cadence nobody wakes for (worse:
+/// the figures or the heal wait for the next event from a source that has stopped sending them).
+/// The table in `status_tick_tests` asserts both directions over these fields, and the turn counter
+/// beside it asserts the pair against what [`Engine::housekeeping`] actually runs.
+///
+/// Which of them are work depends on the same two facts the branches depend on, and the rule is
+/// `housekeeping`'s own: **a parked turn runs the heal attempt and returns** — the poll, the reload
+/// and the write are all below that return. So the poll and the reload are work only where a turn
+/// can reach them at all, `!in_txn && !parked`. The clock refresh is deliberately absent: nothing
+/// wakes for it, so its being overdue can never cause a spin, and every turn that reaches it asks
+/// when its own throttle says it is due.
 #[derive(Debug, Clone, Copy)]
 struct LoopCadences {
     /// The status tick of either half: the figures, and the SQL the tick can ask.
     next_publish: Instant,
     /// The bounded heal attempt the parked branches own (`CONTROL_RETRY_WAIT`).
     next_control_try: Instant,
-    /// The config poll — one statement, outside a transaction only.
+    /// The config poll — one statement, outside a transaction and an open gate only.
     next_poll: Instant,
     /// The reload the poll found owed, when it found one.
     config_dirty: Option<Instant>,
 }
 
 /// The earliest instant the loop must wake for one of the tick's cadences — the tick half of
-/// [`Engine::next_wakeup`], split out so the table can drive it without a live engine. The gate
-/// parks the SQL, not the cadences: the heal attempt is owed while the gate is parked (it is the
-/// only thing the tick can ask then), and the poll is owed only where it can be asked at all.
+/// [`Engine::next_wakeup`], split out so the table and the turn counter can drive it without a live
+/// engine. The gate parks the SQL *and* the cadences that go with it: the heal attempt is owed while
+/// the gate is parked (it is the only statement a parked turn asks), the poll and the reload only
+/// where a turn can reach them, `!in_txn && !parked`.
+///
+/// Waking for an overdue poll while the gate was parked was the third spin of this kind: `next_poll`
+/// moves only when a poll has RUN, so once it fell due behind the parked return it sat in the past
+/// for the whole outage, this answered a moment behind `now` on every turn, the guard agreed there
+/// was work, and the loop beat on its 5 ms floor — twelve thousand turns a minute — until the gate
+/// opened. `origin/main` beats that floor for the same reason.
 fn next_tick_wake(now: Instant, in_txn: bool, parked: bool, c: &LoopCadences) -> Instant {
     let mut t = now + Duration::from_secs(3600);
     t = t.min(c.next_publish);
     if parked {
         t = t.min(c.next_control_try);
     }
-    if !in_txn {
+    if !in_txn && !parked {
         t = t.min(c.next_poll);
         if let Some(d) = c.config_dirty {
             t = t.min(d);
@@ -688,22 +703,25 @@ fn next_tick_wake(now: Instant, in_txn: bool, parked: bool, c: &LoopCadences) ->
 }
 
 /// Whether a turn of the loop woken at `now` has anything to do: the guard the read loop calls its
-/// halves behind, and the answer [`next_tick_wake`] wakes to.
+/// halves behind, and the answer [`next_tick_wake`] wakes to. The terms are `housekeeping`'s
+/// branches in the order it runs them, which is what makes them a rule and not a guess: a turn that
+/// returns from the parked branch has no work in the poll, however overdue the poll is.
 ///
 /// * the figures are due → the turn runs in either half of the loop, and publishes whatever the SQL
 ///   can ask (this is OBS-2: `parked` has no term here either, because the gate is a fact about the
 ///   connection and the figures are memory's);
 /// * the gate is parked and the heal is due → the turn runs to make the bounded reconnect attempt
 ///   the parked branches own, on `CONTROL_RETRY_WAIT` rather than on the status cadence — the case
-///   the loop's own guard missed before, and the spin this function exists to close;
-/// * outside a transaction, the turn owes SQL of its own: the config poll, and the reload the poll
-///   found. (The loop calls [`Engine::housekeeping`] unconditionally outside a transaction anyway —
-///   the flushes, the reload and the rewinds live there — so this term is what the *instant* is
-///   chosen by, not whether the call happens.)
+///   the loop's own guard missed first, and the spin this function exists to close;
+/// * outside a transaction AND with the gate open → the turn owes SQL of its own: the config poll,
+///   and the reload the poll found. (The loop calls [`Engine::housekeeping`] unconditionally outside
+///   a transaction anyway — the flushes, the reload and the rewinds live there — so this term is
+///   what the *instant* is chosen by, not whether the call happens. What it must never do is choose
+///   an instant for work the parked return will not run, which is the spin above.)
 fn loop_is_owed(now: Instant, in_txn: bool, parked: bool, c: &LoopCadences) -> bool {
     now >= c.next_publish
         || (parked && now >= c.next_control_try)
-        || (!in_txn && (now >= c.next_poll || c.config_dirty.is_some_and(|d| now >= d)))
+        || (!in_txn && !parked && (now >= c.next_poll || c.config_dirty.is_some_and(|d| now >= d)))
 }
 
 /// Whether a rule has settled: it holds nothing that could still be applied later — no buffered
@@ -6921,9 +6939,10 @@ impl Engine {
         // tick of either kind is owed one `status_every` from here, not before. (The tick that got
         // here already published at its top — `housekeeping` owes the figures before it asks
         // anything — so this second arm only says the write beat the clock.)
-        self.next_publish = Instant::now() + self.cfg.status_every; // The label names the SQL, not the lock: housekeeping's persist arm reads the
-                                                                    // "instance lock" phrase as "we lost the lock" and exits — a stalled statement is
-                                                                    // not a lost lock, and must go to the heal path instead.
+        self.next_publish = Instant::now() + self.cfg.status_every;
+        // The label names the SQL, not the lock: housekeeping's persist arm reads the
+        // "instance lock" phrase as "we lost the lock" and exits — a stalled statement is
+        // not a lost lock, and must go to the heal path instead.
         ctl(
             &self.gate.control_stalled,
             "SELECT IS_USED_LOCK",
