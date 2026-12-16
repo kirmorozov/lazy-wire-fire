@@ -6360,6 +6360,9 @@ impl Engine {
                 }
             }
         }
+        // The figures, on this same tick, whether or not the lock question could be asked: memory
+        // only, and the whole point is that they keep moving while the reader is busy.
+        self.publish_figures(false);
         self.next_publish = Instant::now() + self.cfg.status_every;
         Ok(())
     }
@@ -6568,16 +6571,25 @@ impl Engine {
     /// row at all, so `updated_at` in the status table is the time of the last CHANGE, not
     /// a heartbeat (lazyview's #625: an idle engine writes nothing). Liveness is `/livez`,
     /// the instance lock and `lazywf_source_silence_seconds`, never a DB column: the gauges
-    /// and `/status` are refreshed on EVERY call, below, before the empty-`rows` return,
-    /// and no engine code reads `updated_at` or `lag_ms` back from the table.
+    /// and `/status` are refreshed on EVERY call, by [`Engine::publish_figures`] below,
+    /// before the empty-`rows` return, and no engine code reads `updated_at` or `lag_ms`
+    /// back from the table.
     ///
     /// What an idle instance keeps on the instance row is a consistent pair: the last save
     /// at the settled boundary (`exact`) wrote the position and the cursor's set together,
     /// an idle engine moves neither, and the only transactions an idle instance logs are
     /// its own status writes, which `on_item` classifies `own` and never let move
     /// `settled` (#293). A restart therefore resumes at exactly that pair.
+    ///
+    /// So this is the half of the status tick that SPEAKS FOR A POSITION: the lock question,
+    /// then [`Engine::publish_figures`] (memory only, and the stream loop calls it inside an open
+    /// transaction too), then the write, which is owed only outside a transaction — where this
+    /// runs, since `housekeeping` is reached on `!in_txn` alone.
     async fn persist(&mut self, force: bool) -> Result<()> {
         self.last_persist = Instant::now();
+        // A write is a publish, and a better one than the in-transaction tick can offer: the next
+        // tick of either kind is owed one `status_every` from here, not before.
+        self.next_publish = self.last_persist + self.cfg.status_every;
         // The label names the SQL, not the lock: housekeeping's persist arm reads the
         // "instance lock" phrase as "we lost the lock" and exits — a stalled statement is
         // not a lost lock, and must go to the heal path instead.
@@ -6593,6 +6605,25 @@ impl Engine {
         // `lazywf_source_silence_seconds` ages on is this one when the stream and the flushes are
         // both idle.
         self.env.note_source_answered();
+        let rows = self.publish_figures(force);
+        self.write_status_rows(rows).await
+    }
+
+    /// The status tick's memory-only half: the gauges, `/status`, and the rows whose content moved
+    /// since the last write — which only [`Engine::write_status_rows`] writes, and whose return
+    /// value this hands to it. No SQL and no await anywhere in here, which is what lets the stream
+    /// loop publish from the middle of an open source transaction
+    /// ([`Engine::tick_inside_txn`]): since #328 one such read can last minutes, and a figure that
+    /// stands still for the length of a read lies at exactly the moment it is wanted.
+    ///
+    /// What stays gated on `!in_txn` is everything that speaks for a position — the status write,
+    /// the config fence and reload, the rewinds, the source clock question — plus the settle stamp
+    /// below, which carries its own guard: a half-read transaction's rows are read but no rule has
+    /// been handed them (rules are marked at COMMIT), so stamping then would claim them applied.
+    ///
+    /// Cost: once per `cfg.status_every`, never per event; the loop's own turn pays the one integer
+    /// compare that asks whether this is due.
+    fn publish_figures(&mut self, force: bool) -> Vec<status::Write> {
         let mut rows = Vec::new();
         let mut summary = Map::new();
         let now = Instant::now();
@@ -6871,6 +6902,16 @@ impl Engine {
             shown,
             backpressure,
         ));
+        rows
+    }
+
+    /// The status table write, the one statement [`Engine::publish_figures`] exists to keep apart
+    /// from: it rides the control connection and it moves what the engine claims to have saved, so
+    /// the stream loop never calls it while a source transaction is open.
+    ///
+    /// The rows are the ones `publish_figures` said moved; nothing here recomputes a figure, and
+    /// nothing counts as written until the statement has answered.
+    async fn write_status_rows(&mut self, rows: Vec<status::Write>) -> Result<()> {
         if rows.is_empty() {
             return Ok(());
         }
