@@ -119,6 +119,122 @@ fn an_undue_tick_costs_no_allocation() {
     }
 }
 
+/// The two directions of one rule, over every combination of the facts the wake question reads.
+///
+/// [`next_tick_wake`] says WHEN the loop sleeps to; [`loop_is_owed`] says WHAT the turn does when it
+/// wakes. Get the pair wrong in one direction and the loop spins: it wakes for a cadence the guard
+/// does not know about and goes straight back to sleep — what the loop did for a parked gate inside a
+/// transaction with a long `LAZYWF_STATUS_MS`, which is most of an outage. Get it wrong in the other
+/// direction and something never runs: the figures or the bounded heal attempt wait for the next
+/// event from a source that sends no events at all — the outage this file is about. So both
+/// directions are asserted here, over the 32 states of (in_txn, parked, publish due, heal due, poll
+/// due), with the expected answer written out as the rule rather than recomputed from the function
+/// under test.
+#[test]
+fn every_wake_has_work_and_every_due_cadence_wakes() {
+    let t0 = Instant::now();
+    let due = t0;
+    let later = t0 + Duration::from_secs(30);
+    for &in_txn in &[false, true] {
+        for &parked in &[false, true] {
+            for &pub_due in &[false, true] {
+                for &heal_due in &[false, true] {
+                    for &poll_due in &[false, true] {
+                        let what = format!(
+                            "in_txn={in_txn} parked={parked} publish_due={pub_due} \
+                             heal_due={heal_due} poll_due={poll_due}"
+                        );
+                        let c = LoopCadences {
+                            next_publish: if pub_due { due } else { later },
+                            next_control_try: if heal_due { due } else { later },
+                            next_poll: if poll_due { due } else { later },
+                            config_dirty: None,
+                        };
+                        // The rule, written out: the figures, or the heal the parked half owns, or
+                        // (outside a transaction) the poll. Nothing else wakes a turn.
+                        let owed = pub_due || (parked && heal_due) || (!in_txn && poll_due);
+                        assert_eq!(loop_is_owed(t0, in_txn, parked, &c), owed, "{what}");
+                        let w = next_tick_wake(t0, in_txn, parked, &c);
+                        // A turn owed NOW is never slept past.
+                        if owed {
+                            assert!(w <= t0, "{what}: owed, but the loop sleeps to {w:?}");
+                        }
+                        // And a wake chosen by a cadence always lands on a turn with work: at the
+                        // instant the earliest cadence comes due, that cadence is owed. This is the
+                        // converse, and the one that used to fail.
+                        assert!(
+                            loop_is_owed(w, in_txn, parked, &c),
+                            "{what}: next_tick_wake woke at {w:?} for nothing"
+                        );
+                    }
+                }
+            }
+        }
+    }
+    // The reload the poll found rides the poll's half of the rule: owed outside a transaction, and
+    // the instant the loop wakes for it, whether or not the poll itself is due.
+    let dirty = t0;
+    let c = LoopCadences {
+        next_publish: later,
+        next_control_try: later,
+        next_poll: later,
+        config_dirty: Some(dirty),
+    };
+    assert!(
+        loop_is_owed(t0, false, false, &c),
+        "a config reload the poll found is not work"
+    );
+    assert_eq!(next_tick_wake(t0, false, false, &c), dirty);
+    assert!(
+        !loop_is_owed(t0, true, false, &c),
+        "a reload is a position-speaking statement: it is not owed inside a transaction"
+    );
+    // An open gate is driven by the SQL it can ask, not by the heal retry it does not need.
+    let only_heal = LoopCadences {
+        next_publish: later,
+        next_control_try: due,
+        next_poll: later,
+        config_dirty: None,
+    };
+    assert!(
+        !loop_is_owed(t0, true, false, &only_heal),
+        "an un-parked turn is not woken by a heal attempt it will not make"
+    );
+}
+
+/// The case the loop's own guard missed: the gate parked inside a source transaction, the heal
+/// attempt due, and no tick due for a long `LAZYWF_STATUS_MS` besides. `next_wakeup` woke the loop
+/// for the heal; the guard at `974caf7` read `now >= next_publish` alone and sent it back to sleep,
+/// so the loop spun on its 5 ms floor for the outage instead of reconnecting.
+#[test]
+fn a_parked_heal_attempt_is_work_though_no_tick_is_due() {
+    let t0 = Instant::now();
+    let c = LoopCadences {
+        next_publish: t0 + Duration::from_secs(3600),
+        next_control_try: t0,
+        next_poll: t0 + Duration::from_secs(3600),
+        config_dirty: None,
+    };
+    // The guard this replaces, kept honest: it is what let the wake land on nothing. Asserted at
+    // the very instant `next_tick_wake` says the loop woke, so this is the case the table above must
+    // fail on `974caf7` — a wake taken for the heal attempt that the guard had no work for.
+    let woke_at = next_tick_wake(t0, true, true, &c);
+    let guard_at_974caf7 = woke_at >= c.next_publish;
+    assert_eq!(
+        woke_at, t0,
+        "the loop must wake for the parked heal attempt, not sleep past it"
+    );
+    assert!(
+        !guard_at_974caf7,
+        "974caf7's guard read `next_publish` alone: this is the spin, a wake at {woke_at:?} with \
+         nothing owed, and the table is only worth writing if it fails there"
+    );
+    assert!(
+        loop_is_owed(woke_at, true, true, &c),
+        "the heal attempt the loop woke for is work the guard must be able to see"
+    );
+}
+
 /// The sample value of one unlabelled metric line of [`Metrics::render`], by name.
 fn gauge(body: &str, name: &str) -> Option<f64> {
     body.lines().find_map(|l| {

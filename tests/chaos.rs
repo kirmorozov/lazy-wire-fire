@@ -9940,6 +9940,19 @@ async fn o2_figures_keep_moving_while_the_source_is_down() {
     sp.check();
     assert_all_keys(&mock, 1, 101, "OBS-2 whole-source outage");
     assert_no_undelivered(&lazy);
+    // And the instrument that lied has to tell the truth again: the head proof comes back with the
+    // reconnect, so `stream_lag_ms` returning to 0 is the assertion that says the heal was real
+    // rather than the lag merely aging.
+    wait_for(
+        Duration::from_secs(30),
+        "stream_lag_ms back to 0 after the heal",
+        || async {
+            let s = lazy.status().await;
+            (s["stream_lag_ms"].as_u64() == Some(0) && s["streaming"].as_bool() == Some(true))
+                .then_some(())
+        },
+    )
+    .await;
     let saved_after = db.status("o").await.expect("the rule's status row");
     assert!(
         (saved_after.0.as_str(), saved_after.1) >= (cp2.0.as_str(), cp2.1),
@@ -9955,6 +9968,279 @@ async fn o2_figures_keep_moving_while_the_source_is_down() {
          lazywf_binlog_lag_seconds={lag_secs_max}, peak lazywf_source_silence_seconds={silence_max}, \
          {refused} refused connections at the proxies; the row moved only after the heal ({})",
         saved_after.0,
+    );
+    drop(lazy);
+}
+
+/// OBS-2, the harder shape of the same outage: the source server **accepts and answers nothing**.
+///
+/// `o2_...` above refuses every connect, which the engine feels as an error and answers with its
+/// reconnect ladder. This seed holds all three roles the way S2 holds the dump — accepted, relayed
+/// nowhere in either direction — so there is no error anywhere: the dump connection goes deaf and
+/// dies of silence, and every control statement the loop asks (the heal's connect, `IS_USED_LOCK`,
+/// the config poll, the source clock question) burns its own bound and comes back with a timeout.
+/// That is the shape that turns OBS-2 from "the tick was gated on the wrong thing" into a question
+/// about the loop itself: between two statements that each take 10 s, and across a dump handshake
+/// the loop awaits inline for its whole connect bound, does the instrument still move?
+///
+/// It does, and the seed says by how much rather than pretending it is instant. What a publish is
+/// delayed by is one turn of the loop, whose worst case is the sum of the bounds that turn can wait
+/// on; the seed records the instant every published figure changed and reports the first gap
+/// separately from the later ones — one long gap while the gate parks and the first statements burn
+/// their bounds is a different fact from a loop that never publishes again.
+///
+/// Properties, each with the assertion that says it:
+/// * the fault is real at the wire: all three proxies read `stall` at every probe, the dump proxy
+///   handed the child no server bytes for the hold (S2's proof), the child's log says
+///   `no binlog event or heartbeat`, and the control statements time out on their bounds
+///   (`control connection:`);
+/// * the instruments move: `stream_lag_ms` and `lazywf_binlog_lag_seconds` reach at least a minute
+///   of a source that has not answered for four, the published value changes at least three times
+///   over the hold, the FIRST change comes within one dump connect's bound of arming, and no gap
+///   between changes exceeds one turn of this hold (the inline connect bound plus the statement
+///   bounds after it) — bounded, where `origin/main` freezes at the pre-hold reading;
+/// * the child is alive and its instruments readable throughout: `/status` answers at every probe,
+///   and `/livez` answers 200 on all but the probe that lands on the edge of a hang — the beat
+///   cannot run inside the dump handshake the loop awaits inline, and the seed counts what it
+///   tolerated rather than pretending it saw none;
+/// * nothing is confirmed to a server that is not answering: the rule's status row does not move;
+/// * the heal is real: the 100 orders committed during the hold reach the hook, the saved position
+///   moves past their checkpoint, `stream_lag_ms` returns to 0, and no key took a strike.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn o3_figures_move_on_a_source_that_never_answers() {
+    let root = need_db!();
+    let db = Db::fresh(&root, "chaos_o3").await;
+    chaos_shop(&db).await;
+    let log = FaultLog::new();
+    let mock = Mock::start().await;
+    mock.set_fault_log(log.clone());
+    mock.tag("o3-hook");
+    let host = server_addr(&root);
+    let mainp = FaultProxy::start(&host, "main", Some(log.clone())).await;
+    let binp = FaultProxy::start(&host, "binlog", Some(log.clone())).await;
+    let qp = FaultProxy::start(&host, "query", Some(log.clone())).await;
+    db.target("hook", "http", &mock.url(), None, "{}").await;
+    join_rule(&db, "o", "hook", "orders").await;
+    let (dsn_main, dsn_bin, dsn_q) = (
+        via(&root, mainp.addr(), &db.schema),
+        via(&root, binp.addr(), &db.schema),
+        via(&root, qp.addr(), &db.schema),
+    );
+    let metrics_addr = format!("127.0.0.1:{}", common::fault::free_port());
+    let mut lazy = Lazy::start(
+        "o3_figures_move_on_a_source_that_never_answers",
+        &db,
+        &[
+            ("LAZYWF_DSN", dsn_main.as_str()),
+            ("LAZYWF_BINLOG_DSN", dsn_bin.as_str()),
+            ("LAZYWF_QUERY_DSN", dsn_q.as_str()),
+            ("LAZYWF_METRICS_ADDR", metrics_addr.as_str()),
+        ],
+        Some(log.clone()),
+    );
+    ready_or_skip!(lazy, 60);
+    let sp = Sampler::start(&db, log.clone());
+    sp.add_proxy(&mainp);
+    sp.add_proxy(&binp);
+    sp.add_proxy(&qp);
+    sp.add_log(&lazy.log_path);
+
+    bulk_orders(&db, 1, 1).await;
+    let cp1 = binlog_end(&db).await;
+    db.tick().await;
+    sp.add_phase(
+        "o",
+        "phase 1 (before the hold)",
+        cp1.clone(),
+        keyset(1, 1),
+        &mock,
+    );
+    drain(&sp, &lazy, &db, "o", cp1.clone(), 60).await;
+    wait_for(
+        Duration::from_secs(20),
+        "stream_lag_ms = 0 while the dump is live",
+        || async { (lazy.status().await["stream_lag_ms"].as_u64() == Some(0)).then_some(()) },
+    )
+    .await;
+    let saved_before = db.status("o").await.expect("the rule's status row");
+
+    // The hold: three ports that answer nothing, in either direction. Phase 2 is written inside it.
+    mainp.stall(true);
+    binp.stall(true);
+    qp.stall(true);
+    let armed_at = Instant::now();
+    log.add("the source accepts and answers nothing: all three roles held");
+    bulk_orders(&db, 2, 101).await;
+    let cp2 = binlog_end(&db).await;
+    db.tick().await;
+    // Taken a round trip after arming, as S2 takes its reference: bytes the proxy had already
+    // handed over a moment before the hold became real are still on their way, and the engine's
+    // pipeline does not freeze because the wire did. What is pinned is the proxy's own counter,
+    // which counts only what the child was allowed to see.
+    let dump_delivered_at_arm = binp.delivered_s2c();
+    sp.add_phase(
+        "o",
+        "phase 2 (written during the hold)",
+        cp2.clone(),
+        keyset(2, 101),
+        &mock,
+    );
+
+    // The hold, probed. A publish is noticed the only way an outside probe can: the published
+    // figure is the age of the last thing the reader saw, so it MOVES when somebody publishes and
+    // stands still otherwise. The instants it changed are the publishes.
+    let hold = Duration::from_secs(240);
+    let mut published_at: Vec<Instant> = Vec::new();
+    // The reading the hold has to move away from, read as the hold opens: seeding this at `None`
+    // would make the first probe of the loop look like a publish that never happened.
+    let mut last_seen = Some(lazy.status().await["stream_lag_ms"].as_u64().unwrap_or(0));
+    let mut probes = 0u32;
+    let mut livez_bad = 0u32;
+    let mut lag_ms_max = 0u64;
+    let mut lag_secs_max = 0f64;
+    while armed_at.elapsed() < hold {
+        let s = lazy.status().await;
+        let m = lazy.metrics().await;
+        let lag = s["stream_lag_ms"].as_u64().unwrap_or(0);
+        lag_ms_max = lag_ms_max.max(lag);
+        lag_secs_max =
+            lag_secs_max.max(metric_value(&m, "lazywf_binlog_lag_seconds").unwrap_or(0.0));
+        if last_seen != Some(lag) {
+            published_at.push(Instant::now());
+            last_seen = Some(lag);
+        }
+        if !lazy_wire_fire::health::probe(lazy.health, "/livez").await {
+            livez_bad += 1;
+        }
+        for p in [&mainp, &binp, &qp] {
+            let st = p.stat();
+            assert_eq!(
+                st.mode, "stall",
+                "the hold leaked {probes} s in (proxy {} is serving again)",
+                st.label,
+            );
+        }
+        probes += 1;
+        sleep_ms(1_000).await;
+    }
+    let gaps: Vec<Duration> = published_at
+        .windows(2)
+        .map(|w| w[1].saturating_duration_since(w[0]))
+        .collect();
+    let first_gap = published_at
+        .first()
+        .map(|at| at.saturating_duration_since(armed_at))
+        .unwrap_or(hold);
+    let later_gap = gaps.iter().copied().max().unwrap_or(Duration::ZERO);
+    assert_eq!(
+        binp.delivered_s2c(),
+        dump_delivered_at_arm,
+        "the dump proxy handed the child {} more server bytes while held: the reader was never \
+         deaf, so nothing below measured a source that answers nothing",
+        binp.delivered_s2c() - dump_delivered_at_arm,
+    );
+    let txt = lazy.log_text();
+    assert!(
+        txt.contains("no binlog event or heartbeat"),
+        "the child never called the dump silent, so this was not the hold it claims: the reader \
+         was still being answered"
+    );
+    assert!(
+        txt.contains("control connection:") && txt.contains("binlog connect failed"),
+        "neither the control statements nor the reconnect ladder said anything: the held ports \
+         reached the child as nothing at all"
+    );
+    // `/livez` may miss a probe or two and nothing more. The beat cannot run inside the dump
+    // handshake the loop awaits inline (`BINLOG_CONNECT_TIMEOUT`, 60 s, against the 60 s floor of
+    // `health::STALL`), so the probe taken at the edge of such a hang can read 503. A loop that has
+    // PARKED, as `origin/main` does on the first held statement it asks, misses every probe from the
+    // floor onwards — which is what E1 measures for the control role alone.
+    assert!(
+        livez_bad <= 3,
+        "/livez read 503 on {livez_bad} of {probes} probes: the loop stopped beating for longer \
+         than the bounded waits of one turn (the connect and the statements it awaits inline)",
+    );
+    // The instruments moved, and moved by a bound rather than by luck: one publish per turn of the
+    // loop, and a turn of THIS hold is the sum of the waits it can make inline — the dump
+    // handshake, which the loop awaits for its whole [`BINLOG_CONNECT_TIMEOUT`] (60 s, and the held
+    // port accepts the socket so nothing answers sooner), plus the control statements it asks after
+    // it (the heal's connect, `IS_USED_LOCK`, the config poll, the source clock question) at their
+    // own bounds. Under OBS-2's rule the figures go out at the TOP of every due turn, so the gap
+    // between two publishes is one turn: bounded by that sum, and NOT frozen. The seed prints the
+    // measured gaps for the report; the assertions say the reading is bounded.
+    assert!(
+        published_at.len() >= 3,
+        "the published figure changed {} times in {} s of a source that answers nothing (first \
+         change {first_gap:?} in, gaps {gaps:?}): the instruments stood still",
+        published_at.len(),
+        hold.as_secs(),
+    );
+    assert!(
+        first_gap <= Duration::from_secs(60),
+        "the first publish of the hold landed {first_gap:?} after arming: the loop waited a whole \
+         dump connect's bound before publishing anything, so an operator saw the pre-hold reading \
+         for longer than one turn of the ladder",
+    );
+    assert!(
+        later_gap <= Duration::from_secs(150),
+        "the longest gap between two publishes was {later_gap:?}: that is more than one turn of \
+         this hold (the inline connect bound plus the statement bounds after it), so the loop is \
+         not publishing once per turn — it is parked somewhere with no bound",
+    );
+    let low = Duration::from_secs(60).as_millis() as u64;
+    assert!(
+        lag_ms_max >= low,
+        "/status stream_lag_ms peaked at {lag_ms_max} ms over a {} s hold (expected at least \
+         {low} ms): the frozen reading of a build that publishes nothing is 0",
+        hold.as_secs(),
+    );
+    assert!(
+        lag_secs_max >= low as f64 / 1000.0,
+        "lazywf_binlog_lag_seconds peaked at {lag_secs_max} over the same hold",
+    );
+    let saved_during = db.status("o").await.expect("the rule's status row");
+    assert_eq!(
+        saved_during, saved_before,
+        "the rule's status row moved while the control plane answered nothing: {:?} -> {:?}",
+        saved_before, saved_during,
+    );
+    eprintln!(
+        "OBS-2 stalled source: {probes} probes of a {} s hold, {} publishes, first gap \
+         {first_gap:?}, gaps {gaps:?}, peak stream_lag_ms={lag_ms_max}, peak \
+         lazywf_binlog_lag_seconds={lag_secs_max}, /livez {} of {probes} answered 200",
+        hold.as_secs(),
+        published_at.len(),
+        probes - livez_bad,
+    );
+
+    // The heal: the held ports answer again and everything the hold held back arrives.
+    mainp.heal();
+    binp.heal();
+    qp.heal();
+    log.add("the source answers again");
+    drain(&sp, &lazy, &db, "o", cp2.clone(), 150).await;
+    sp.check();
+    assert_all_keys(&mock, 1, 101, "OBS-2 stalled source");
+    assert_no_undelivered(&lazy);
+    wait_for(
+        Duration::from_secs(30),
+        "stream_lag_ms back to 0 after the heal",
+        || async {
+            let s = lazy.status().await;
+            (s["stream_lag_ms"].as_u64() == Some(0) && s["streaming"].as_bool() == Some(true))
+                .then_some(())
+        },
+    )
+    .await;
+    let saved_after = db.status("o").await.expect("the rule's status row");
+    assert!(
+        (saved_after.0.as_str(), saved_after.1) >= (cp2.0.as_str(), cp2.1),
+        "the rule's saved position after the heal is {}:{}, below the checkpoint {}:{} of the \
+         phase the hold kept back",
+        saved_after.0,
+        saved_after.1,
+        cp2.0,
+        cp2.1,
     );
     drop(lazy);
 }
