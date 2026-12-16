@@ -602,7 +602,7 @@ fn end_stream_round(
 /// [`Engine::tick_inside_txn`] inside one — so the rule they share is ONE rule, and so the unit
 /// test can drive every case of it without a live engine (the [`end_stream_round`] idiom).
 ///
-/// The rule, in the owner's words: **every status tick publishes; only the SQL depends on the
+/// The rule: **every status tick publishes; only the SQL depends on the
 /// control connection.** The figures are computed from memory — the reader's distance from the
 /// source, the source's clock, what each buffer is holding — so they are owed on
 /// `cfg.status_every` in every state the loop can be in: the gate parked, the lock question
