@@ -2616,6 +2616,10 @@ async fn s4_source_cut_during_big_txn() {
         via(&root, binp.addr(), &db.schema),
         via(&root, qp.addr(), &db.schema),
     );
+    // On the lane before the child's dump connection opens: the cut point is half of
+    // `cut_after_bytes`, which is counted at the proxy, and at a proxy a neighbour's commit is
+    // indistinguishable from this seed's own rows (see [`BINLOG_LANE`], FLAKE-33).
+    let _lane = binlog_lane("s4_source_cut_during_big_txn").await;
     let mut lazy = Lazy::start(
         "s4_source_cut_during_big_txn",
         &db,
@@ -7574,21 +7578,79 @@ struct Gtid2Stop {
     fired_at_stop: Vec<String>,
 }
 
-/// One giant publish at a time across the two stop seeds.
+/// One seed at a time on the parts of the shared server's binlog that another seed can spoil.
 ///
-/// The hold in [`gtid2_stop_attempt`] counts the bytes the proxy has delivered past this run's own
-/// baseline and cannot tell whose they are. The two seeds run beside each other — each has its own
-/// schema, which is what lets their witnesses tell the groups apart (see [`maps_bulk_load`]) — and
-/// each publishes a group of hundreds of megabytes at its `COMMIT`. A sibling's COMMIT landing just
-/// before this one puts its bytes ahead of this group in the stream, the hold's mark fills with
-/// them, and the freeze leaves the reader inside the *sibling's* transaction: a miss, and a doubled
-/// group to buy back a second one, which is the flake this seed is here to remove. Nothing else the
-/// suite writes comes near the mark — an ordinary seed commits kilobytes.
+/// A server's binlog carries every schema, and the suite runs `--test-threads=2` against one
+/// server, so a seed's dump connection streams its neighbour's writes as they were its own — to
+/// the link, they are. Two kinds of seed cannot live with that:
 ///
-/// The guard spans the baseline, the release, the hold, the ask and the server's flush: seconds. The
-/// slow halves (building the filler, the event scan after the run is down) stay outside it, so the
-/// two seeds still overlap over most of a run.
-static GIANT_PUBLISH: std::sync::OnceLock<tokio::sync::Mutex<()>> = std::sync::OnceLock::new();
+///  * a seed that **throttles its dump link** buys a byte rate the whole stream has to share. Main's
+///    red chaos run 49854063960 died that way, both attempts: `the_figures_keep_moving_while_one_transaction_is_open`
+///    arms [`SLOW_LINK_BPS`] on its dump role and relayed 4,539,504 B across its 122 s drain while
+///    its own writes were 1.07 MB — the rest was the giant transaction of a stop seed beside it.
+///    The engine was reading *that* group when the drain gave up: no rule row is written inside an
+///    open transaction, so the row stood a few KB below the checkpoint for the whole bound
+///    (FLAKE-33). The same foreign bytes also spoil the claims a throttled seed makes mid-event,
+///    which read `delivered_s2c` as this seed's own event;
+///  * a seed that **puts a lot of bytes into the binlog** is the other half of that collision — and
+///    a seed whose own bound is counted in bytes at its proxy (`cut_after_bytes` at half of its own
+///    group, calibrated by a probe group) counts a neighbour's bytes as part of its group.
+///
+/// On the lane, each with the bytes its run puts on the server's binlog — the server's own position
+/// before and after the statement, MySQL 8.4, the suite as it runs with `--test-threads=2`:
+///
+///  * [`gtid2_stop_attempt`], the shared sequence of `a_stop_inside_a_transaction_saves_the_settled_pair`
+///    and `the_saved_pair_never_attests_past_its_position`: 562,836,427 B and 562,832,452 B at the
+///    giant's `COMMIT`;
+///  * `s4_source_cut_during_big_txn`: 1,319,885 B for its 50 000-row `items` group, plus the
+///    26,402 B calibration probe whose bytes it turns into the cut point;
+///  * the four seeds that arm [`FaultProxy::throttle_s2c`] on their dump role, each ~1.05 MB in the
+///    single 1 MiB-row event it waits on plus the 10-53 KB of small rows that come first:
+///    `a_slow_link_that_keeps_receiving_is_not_a_dead_stream` (1,051,730 B + 39,659 B),
+///    `the_figures_keep_moving_while_one_transaction_is_open` (1,071,443 B + 53,264 B),
+///    `a_lock_takeover_midway_through_an_event_is_fatal_at_once` (1,073,469 B + 10,681 B) and
+///    `a_link_that_stops_receiving_is_dead_within_two_bounds`, whose own fat row is the same size and
+///    whose window for it measured **2,115,665 B** in that run — about a megabyte more than the row
+///    it wrote, because a neighbour's fat row landed inside it. That is the measurement saying what
+///    the lane is for: two of these seeds beside each other is the same flake with the roles
+///    changed, each reading the other's fat row as its own event.
+///
+/// Off it stay the seeds that neither throttle the dump nor write enough to matter on a
+/// 32 KiB/s link, and their measured totals say so: `p2_sigkill_during_reset` 139,140 B (130,823 B
+/// of it its 5 000-row load: ~4 s of that link), `p2b`/`p2c`/`p2d` 28,722/26,404/28,415 B, `c1`
+/// 46,182 B, `t1`/`t3`/`t6`/`t7` 21-24 KB each, `b1_backpressure_pause_outlives_a_dump_cut` 17,001 B
+/// spread over its 25 statements, and every other seed under 20 KB (`s1_source_cut_mid_stream`'s
+/// 19,436 B is the largest). The throttled seeds' bounds carry tens of seconds of slack, so the
+/// seconds one of these can add is noise: a throttled seed's own event is 23x the biggest writer
+/// still off the lane and 60x a typical one.
+/// `the_throttle_mode_paces_the_direction_it_arms` throttles a proxy of its own against a listener
+/// it owns and writes nothing to the server at all, so it is not on the lane either.
+///
+/// A seed holds the lane for as long as its bytes are what the stream has to say, not for its whole
+/// run: a throttled seed from before its child's dump connection opens (bytes written before the
+/// reader starts are never sent to it) to the end of the seed, since its byte counters are read all
+/// the way through; [`gtid2_stop_attempt`] for the baseline, the release, the hold, the ask and the
+/// server's flush — the filler build and the event scan after the run stays outside it, as before.
+/// What the lane buys: a throttled seed's own group is the only thing its link carries, and a
+/// throttle the suite holds for 30 s is never made to carry a gigabyte.
+static BINLOG_LANE: std::sync::OnceLock<tokio::sync::Mutex<&'static str>> =
+    std::sync::OnceLock::new();
+
+/// Takes [`BINLOG_LANE`] for the caller, naming the seed so a wait that costs the suite minutes can
+/// be read off `--nocapture` output and blamed on the holder it queued behind.
+async fn binlog_lane(who: &'static str) -> tokio::sync::MutexGuard<'static, &'static str> {
+    let waited = Instant::now();
+    let mut lane = BINLOG_LANE.get_or_init(Default::default).lock().await;
+    if waited.elapsed() >= Duration::from_secs(1) {
+        eprintln!(
+            "binlog lane: {who} took it after {:?} (the holder before it was {:?})",
+            waited.elapsed(),
+            *lane,
+        );
+    }
+    *lane = who;
+    lane
+}
 
 /// One run of the two stop tests' shared sequence. `Err` says why this attempt did not land the
 /// forced save inside the giant transaction, which [`gtid2_stop_runs`] answers with a fresh attempt.
@@ -7880,10 +7942,11 @@ async fn gtid2_stop_attempt(root: &str, db: Db, megabytes: u64) -> Result<Gtid2S
     // the server has the group written, and the witnesses below still decide, off the row, what the
     // attempt proved — a run the hold left outside the group is still a miss, and still retried
     // bigger.
-    // One giant at a time while this group is what the stream has to say, so the mark below counts
-    // this run's bytes and not a sibling's (see [`GIANT_PUBLISH`]). Held until the server has the
-    // group and the stop is in; dropped there, before the slow scan.
-    let giant_turn = GIANT_PUBLISH.get_or_init(Default::default).lock().await;
+    // One writer at a time while this group is what the stream has to say, so the mark below counts
+    // this run's bytes and not a sibling's, and no throttled seed is left to carry the group at its
+    // own 32 KiB/s (see [`BINLOG_LANE`]). Held until the server has the group and the stop is in;
+    // dropped there, before the slow scan.
+    let giant_turn = binlog_lane("gtid2 stop seeds: the giant's COMMIT").await;
     // Where the binlog stands before the COMMIT: the witness W2 below compares the row's position to
     // it, so it has to be taken while nothing of the giant transaction is in the file yet — which is
     // exactly this moment, since a transaction reaches the binlog at COMMIT.
@@ -8207,7 +8270,7 @@ async fn gtid2_stop_attempt(root: &str, db: Db, megabytes: u64) -> Result<Gtid2S
 /// miss has three shapes left: the reader never came to its mark inside the budget (the run was not
 /// reading at all), the server never gave the word that it had the group (the ask's own net,
 /// `HOLD_WAIT`), or something published between the baseline and this group's first event that was
-/// big enough to swallow the mark — which [`GIANT_PUBLISH`] rules out for the suite's own
+/// big enough to swallow the mark — which [`BINLOG_LANE`] rules out for the suite's own
 /// giants, leaving a foreign session on the server as the only way to reach it. Either way each miss
 /// doubles the group, which doubles the hold's mark with it.
 async fn gtid2_stop_runs(root: &str, name: &str) -> Gtid2Stop {
@@ -8940,7 +9003,9 @@ const FAT_EVENT_BYTES: usize = 1024 * 1024;
 ///   the seed cannot pass by never getting to the arm;
 /// * it never called the connection dead: no `no binlog event or heartbeat` line since the fat write,
 ///   and **no new dump connection** at the proxy (`conns()`), which is the reconnect made visible;
-/// * the key arrives anyway: a slow link costs time, never a key (P5: no `lazywf::undelivered`).
+/// * the key arrives anyway: a slow link costs time, never a key (P5: no `lazywf::undelivered`),
+///   and it arrives on the connection that was already receiving — the throttle is lifted for that
+///   last drain, with the proxy's relay generation and `conns()` pinned across the lift (FLAKE-33).
 ///
 /// Mutation probe, recorded in the PR body: with the silence arm reverted to `last_event + silence`
 /// (origin/main's `src/engine.rs`) this seed fails the third property ~15 s into a ~32 s transfer,
@@ -8967,6 +9032,10 @@ async fn a_slow_link_that_keeps_receiving_is_not_a_dead_stream() {
         via(&root, binp.addr(), &db.schema),
         via(&root, qp.addr(), &db.schema),
     );
+    // On the lane before the child's dump connection opens: the link is about to be throttled to
+    // [`SLOW_LINK_BPS`], and at that rate the whole server's stream has to share one connection's
+    // byte budget (see [`BINLOG_LANE`], FLAKE-33).
+    let _lane = binlog_lane("a_slow_link_that_keeps_receiving_is_not_a_dead_stream").await;
     let mut lazy = Lazy::start(
         "a_slow_link_that_keeps_receiving_is_not_a_dead_stream",
         &db,
@@ -9080,8 +9149,39 @@ async fn a_slow_link_that_keeps_receiving_is_not_a_dead_stream() {
          about a link that was not receiving ({delivered_before} bytes both times)"
     );
 
-    // And the key arrives: the slow link cost time, never a key. The bound is the transfer's own
-    // ~32 s at the armed rate on top of the suite's usual 60 s drain.
+    // And the key arrives: the slow link cost time, never a key.
+    //
+    // The throttle goes up first (FLAKE-33). Everything this seed says ABOUT the slow link — the
+    // silence arm found a receiving socket, no dead-stream line, no new dump connection, bytes
+    // moved — has been proved above, under the fault, on this connection. What the drain below owes
+    // is the suite's own promise: the owed key lands. That bound is a liveness bound, and leaving
+    // the link pacing at [`SLOW_LINK_BPS`] would quietly turn it into a byte-rate bound — which is
+    // exactly how FLAKE-33 killed this pairing on main: 122 s of drain for a seed that had written
+    // 1.07 MB, because the link was carrying a neighbour's transaction too and the engine reads a
+    // transaction to its end before it writes a status row.
+    //
+    // A lift that disturbed the stream it unthrottles would be its own bug, so both witnesses are
+    // pinned at the lift: the proxy's relay generation (a fault that RSTs live relays bumps it) and
+    // the connection count this seed has held since before the fat write.
+    let (conns_at_lift, gen_at_lift) = (binp.conns(), binp.generation());
+    binp.heal();
+    assert_eq!(
+        binp.stat().mode, "live",
+        "the dump link is still throttled, so the drain below measures a link's pace and not whether \
+         the stream finished"
+    );
+    assert_eq!(
+        binp.generation(),
+        gen_at_lift,
+        "heal() bumped the proxy's relay generation: it closed the dump connection this seed has \
+         just proved was alive, so the drain below would measure a re-connected stream"
+    );
+    assert_eq!(
+        binp.conns(),
+        conns_at_lift,
+        "the lift cost a dump connection: {conns_at_lift} when the throttle came off, {} now",
+        binp.conns(),
+    );
     drain(
         &sp,
         &lazy,
@@ -9091,6 +9191,14 @@ async fn a_slow_link_that_keeps_receiving_is_not_a_dead_stream() {
         90 + (FAT_EVENT_BYTES as u64 / SLOW_LINK_BPS),
     )
     .await;
+    // The key landed on the connection that had been receiving all along, not on a fresh one.
+    assert_eq!(
+        binp.conns(),
+        conns,
+        "the engine re-dialled while the lifted link finished the event: {conns} dump connection(s) \
+         before the fault, {} by the end of the drain",
+        binp.conns(),
+    );
     assert_all_keys(&mock, 9001, 9001, "the fat row over a throttled dump link");
     eprintln!(
         "slow link: 1 event of ~{}B at {}B/s was read on one connection, {} dead-stream line(s), \
@@ -9140,6 +9248,10 @@ async fn a_link_that_stops_receiving_is_dead_within_two_bounds() {
         via(&root, binp.addr(), &db.schema),
         via(&root, qp.addr(), &db.schema),
     );
+    // On the lane before the child's dump connection opens: the same throttled link as the seed
+    // above, so the same reason — a neighbour's bytes at [`SLOW_LINK_BPS`] are this seed's missing
+    // key, arriving late (see [`BINLOG_LANE`], FLAKE-33).
+    let _lane = binlog_lane("a_link_that_stops_receiving_is_dead_within_two_bounds").await;
     let mut lazy = Lazy::start(
         "a_link_that_stops_receiving_is_dead_within_two_bounds",
         &db,
@@ -9330,7 +9442,10 @@ fn metric_value(body: &str, name: &str) -> Option<f64> {
 /// * `/metrics` moves with it — `lazywf_binlog_lag_seconds` and `lazywf_source_silence_seconds` are
 ///   the same two in-memory figures an operator's scraper reads;
 /// * and the key arrives anyway: a transaction that takes half a minute to read costs time, never a
-///   key (P5, and the sampler's own P2/P4 run throughout).
+///   key (P5, and the sampler's own P2/P4 run throughout). The throttle comes off for that last
+///   drain — the claims about the slow link were all paid under it — so the bound the key is owed
+///   under is the suite's liveness bound rather than a byte rate, and `FaultProxy::generation` is
+///   pinned across the lift to say the drain measured the same connection (FLAKE-33).
 ///
 /// Mutation probe, recorded in the PR body: with the stream loop's in-transaction tick removed
 /// (`origin/main`, which calls no tick while `in_txn`), this seed times out waiting for `/status`
@@ -9361,6 +9476,11 @@ async fn the_figures_keep_moving_while_one_transaction_is_open() {
     // exactly what it was asked to serve (`Lazy::metrics`).
     let metrics_addr = format!("127.0.0.1:{}", common::fault::free_port());
     let name = "the_figures_keep_moving_while_one_transaction_is_open";
+    // On the lane before the child's dump connection opens: the same throttled link, and the
+    // figures below are read against a byte window measured at the proxy (`delivered_s2c`), where a
+    // neighbour's commit would be counted as part of this seed's own event (see [`BINLOG_LANE`],
+    // FLAKE-33).
+    let _lane = binlog_lane("the_figures_keep_moving_while_one_transaction_is_open").await;
     let mut lazy = Lazy::start(
         name,
         &db,
@@ -9540,6 +9660,29 @@ async fn the_figures_keep_moving_while_one_transaction_is_open() {
         keyset(9001, 9001),
         &mock,
     );
+    // The lift, for the reason the seed above gives in full: the figures above were read under the
+    // fault, mid-transfer, on this connection; what is left is the suite's liveness bound, which a
+    // link still pacing at [`SLOW_LINK_BPS`] would silently rewrite as a byte-rate bound (FLAKE-33).
+    // `heal()` changes only the mode a live relay reads, so the stream has to survive it intact.
+    let (conns_at_lift, gen_at_lift) = (binp.conns(), binp.generation());
+    binp.heal();
+    assert_eq!(
+        binp.stat().mode, "live",
+        "the dump link is still throttled, so the drain below measures a link's pace and not whether \
+         the stream finished"
+    );
+    assert_eq!(
+        binp.generation(),
+        gen_at_lift,
+        "heal() bumped the proxy's relay generation: it closed the dump connection whose figures \
+         were just read, so the drain below would measure a re-connected stream"
+    );
+    assert_eq!(
+        binp.conns(),
+        conns_at_lift,
+        "the lift cost a dump connection: {conns_at_lift} when the throttle came off, {} now",
+        binp.conns(),
+    );
     drain(
         &sp,
         &lazy,
@@ -9549,6 +9692,15 @@ async fn the_figures_keep_moving_while_one_transaction_is_open() {
         90 + (FAT_EVENT_BYTES as u64 / SLOW_LINK_BPS),
     )
     .await;
+    // And the key landed on the connection the episode had, which is the connection OBS-1's tick ran
+    // on: the drain is not allowed to have earned its result with a reconnect.
+    assert_eq!(
+        binp.conns(),
+        conns,
+        "the engine re-dialled while the lifted link finished the event: {conns} dump connection(s) \
+         before the fault, {} by the end of the drain",
+        binp.conns(),
+    );
     assert_all_keys(
         &mock,
         9001,
@@ -9612,6 +9764,10 @@ async fn a_lock_takeover_midway_through_an_event_is_fatal_at_once() {
         via(&root, qp.addr(), &db.schema),
     );
     let name = "a_lock_takeover_midway_through_an_event_is_fatal_at_once";
+    // On the lane before the child's dump connection opens: the same throttled link, and the death
+    // is proved mid-transfer by this proxy's byte counter, which cannot tell whose bytes they were
+    // (see [`BINLOG_LANE`], FLAKE-33).
+    let _lane = binlog_lane("a_lock_takeover_midway_through_an_event_is_fatal_at_once").await;
     let mut lazy = Lazy::start(
         name,
         &db,
