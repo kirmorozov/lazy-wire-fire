@@ -9804,7 +9804,23 @@ async fn o2_figures_keep_moving_while_the_source_is_down() {
         || async { (lazy.status().await["stream_lag_ms"].as_u64() == Some(0)).then_some(()) },
     )
     .await;
-    let saved_before = db.status("o").await.expect("the rule's status row");
+    // The row must already hold the checkpoint of the phase `drain` just confirmed, BEFORE the
+    // fault is armed. `drain` lands when the hook has the keys; the write that confirms the
+    // position they came from rides the loop's next turn, up to one `LAZYWF_STATUS_MS` later, and
+    // taking the reference inside that window — what this did first, on a host at wait scale 3.4
+    // with 59% io stall — failed the "the row did not move during the outage" assertion below on a
+    // write the engine owed before the fault existed. At or past `cp1` with the source idle the
+    // engine owes no row at all (an idle instance writes nothing), so from here on every write is
+    // one OBS-2 says it must not make.
+    wait_for(
+        Duration::from_secs(30),
+        "the rule's row confirms the checkpoint of phase 1",
+        || async {
+            let s = db.status("o").await.expect("the rule's status row");
+            ((s.0.as_str(), s.1) >= (cp1.0.as_str(), cp1.1)).then_some(())
+        },
+    )
+    .await;
 
     // The outage: the source host is gone, which from here is every role's port dead at once.
     // Phase 2 is written while it holds, so its confirmation is genuinely blocked.
@@ -9812,6 +9828,11 @@ async fn o2_figures_keep_moving_while_the_source_is_down() {
     binp.refuse(true);
     qp.refuse(true);
     log.add("the source is down: dump, control and query all refuse");
+    // The reference is read with the fault armed, not before it: in the moment between the settle
+    // above and the proxies refusing, a write owed to the pre-fault world could still land. Armed,
+    // nothing legitimate can — every statement the engine asks now has to reach a server that is
+    // not answering, and a position is confirmed only behind a lock question that ANSWERED.
+    let saved_before = db.status("o").await.expect("the rule's status row");
     bulk_orders(&db, 2, 101).await;
     let cp2 = binlog_end(&db).await;
     db.tick().await;
@@ -10062,12 +10083,27 @@ async fn o3_figures_move_on_a_source_that_never_answers() {
         || async { (lazy.status().await["stream_lag_ms"].as_u64() == Some(0)).then_some(()) },
     )
     .await;
-    let saved_before = db.status("o").await.expect("the rule's status row");
+    // The row must hold phase 1's checkpoint before the hold is armed, for the reason `o2_...`
+    // gives in full: `drain` lands with the hook, the write that confirms the position rides the
+    // loop's next turn, and a reference taken in between fails on a write the engine owed before
+    // the fault existed. At or past `cp1` with the source idle, it owes no row at all.
+    wait_for(
+        Duration::from_secs(30),
+        "the rule's row confirms the checkpoint of phase 1",
+        || async {
+            let s = db.status("o").await.expect("the rule's status row");
+            ((s.0.as_str(), s.1) >= (cp1.0.as_str(), cp1.1)).then_some(())
+        },
+    )
+    .await;
 
     // The hold: three ports that answer nothing, in either direction. Phase 2 is written inside it.
     mainp.stall(true);
     binp.stall(true);
     qp.stall(true);
+    // The reference is read with the hold armed, as in `o2_...`: armed, a position can only be
+    // confirmed behind a lock question that answered, and nothing here answers.
+    let saved_before = db.status("o").await.expect("the rule's status row");
     let armed_at = Instant::now();
     log.add("the source accepts and answers nothing: all three roles held");
     bulk_orders(&db, 2, 101).await;
