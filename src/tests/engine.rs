@@ -1119,6 +1119,7 @@ async fn xa_engine(fence_flavor: Option<lazyview::source::Flavor>) -> Option<XaE
         short_refusals: HashSet::new(),
         tx,
         last_persist: now,
+        next_publish: now,
         star_written: None,
         render_warnings: 0,
         invalid_keys: 0,

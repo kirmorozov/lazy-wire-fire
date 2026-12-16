@@ -216,6 +216,7 @@ pub(super) async fn engine_with_flush_ready(
         short_refusals: HashSet::new(),
         tx,
         last_persist: now,
+        next_publish: now,
         star_written: None,
         render_warnings: 0,
         invalid_keys: 0,

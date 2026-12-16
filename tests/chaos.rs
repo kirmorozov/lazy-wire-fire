@@ -3876,6 +3876,19 @@ async fn lock_holder(db: &Db, lock: &str) -> Option<String> {
     r.flatten()
 }
 
+/// Kills one connection of THIS suite's own engine by its processlist id — the id `IS_USED_LOCK`
+/// names, which is how a seed reaches "the session that holds my lock" without reaching for anyone
+/// else's. Every id this suite kills belongs to a session this test opened or to the child it
+/// spawned, and the seed says which by reading it out of the server first; nothing here kills a
+/// session it did not name, and no seed touches a server-wide setting.
+async fn kill_conn(db: &Db, id: u64) {
+    let mut c = db.conn().await;
+    c.query_drop(format!("KILL {id}"))
+        .await
+        .unwrap_or_else(|e| panic!("KILL {id}: {e}"));
+    quit(c).await;
+}
+
 /// Waits until no session holds the instance lock of the child `Lazy::start` called `name` any
 /// more. A seed that reads the saved rows after a SIGKILL has to wait for this first: the signal
 /// stops the process, not its session, and until the server has closed that connection a status
@@ -9209,4 +9222,210 @@ async fn a_link_that_stops_receiving_is_dead_within_two_bounds() {
         9001,
         "the fat row whose link died mid-transfer",
     );
+}
+/// OBS-1, the other half: the instance-lock question the tick asks inside an open transaction is
+/// what makes a TAKEOVER fatal at once, instead of at the end of whatever event is arriving.
+///
+/// Same fat event over the same slow link, so the reader sits inside one transaction for ~32 s.
+/// Mid-transfer the seed takes the instance lock away from the child: it stalls the CONTROL role
+/// (so the child can neither ask nor reconnect — reconnecting is exactly how a node re-takes a lock
+/// that fell, and an un-stalled seed would lose the race it exists to win), `KILL`s the session the
+/// server names as the holder (`IS_USED_LOCK`, this suite's own child's session), takes the lock on
+/// a session of its own, and un-stalls. The child's next lock question — which `origin/main` does
+/// not ask while `in_txn` — is the one that answers `IS_USED_LOCK(...) = CONNECTION_ID()` with 0,
+/// and the run ends there.
+///
+/// Properties, each with the assertion that says it:
+/// * the premise is proved, not assumed: the proxy had delivered over 128 KiB of the event (the
+///   child is inside the transaction, which begins with events small enough to have arrived), the
+///   holder the server named was the child's own session, and the seed's own `GET_LOCK` answered 1;
+/// * the death is the PRODUCT's fatal path, not the harness's: exit code 1 with no signal, the child
+///   never killed by this process ([`Lazy::wait_fatal`]), and the line names the instance lock of
+///   THIS schema (`lock::name`), so no other test's lock can satisfy it;
+/// * it is mid-transfer that it died — the proxy's byte counter is still short of the whole event by
+///   more than its last 128 KiB at the moment the child is gone. That single number is what
+///   `origin/main` cannot produce: with no tick inside a transaction it notices the stolen lock only
+///   when the round ends, i.e. after the event has been read to the last byte;
+/// * the dump connection was never re-dialled for the wrong reason (`conns()` grew by at most the
+///   one reconnect the heal path owes) and the key was never delivered — the child died with the
+///   transaction unread, which is what "at once" means here. Hence no declared phase: the sampler
+///   checks the invariants of a run that ends well, and this run is meant to die.
+///
+/// Mutation probe, recorded in the PR body: with `tick_inside_txn` removed this seed fails the third
+/// property — the child lives to the end of the transfer (~32 s, the whole event delivered) before
+/// it notices the lock and dies.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_lock_takeover_midway_through_an_event_is_fatal_at_once() {
+    let root = need_db!();
+    let db = Db::fresh(&root, "chaos_lockmid").await;
+    chaos_shop(&db).await;
+    db.exec("CREATE TABLE parcels (id INT PRIMARY KEY, payload MEDIUMBLOB)")
+        .await;
+    let log = FaultLog::new();
+    let mock = Mock::start().await;
+    mock.set_fault_log(log.clone());
+    mock.tag("lockmid-hook");
+    let host = server_addr(&root);
+    let mainp = FaultProxy::start(&host, "main", Some(log.clone())).await;
+    let binp = FaultProxy::start(&host, "binlog", Some(log.clone())).await;
+    let qp = FaultProxy::start(&host, "query", Some(log.clone())).await;
+    db.target("hook", "http", &mock.url(), None, "{}").await;
+    join_rule(&db, "p", "hook", "parcels").await;
+    let (dsn_main, dsn_bin, dsn_q) = (
+        via(&root, mainp.addr(), &db.schema),
+        via(&root, binp.addr(), &db.schema),
+        via(&root, qp.addr(), &db.schema),
+    );
+    let name = "a_lock_takeover_midway_through_an_event_is_fatal_at_once";
+    let mut lazy = Lazy::start(
+        name,
+        &db,
+        &proxy_env(&dsn_main, &dsn_bin, &dsn_q),
+        Some(log.clone()),
+    );
+    ready_or_skip!(lazy, 60);
+    let sp = Sampler::start(&db, log.clone());
+    sp.add_proxy(&mainp);
+    sp.add_proxy(&binp);
+    sp.add_proxy(&qp);
+    sp.add_log(&lazy.log_path);
+
+    // Known-good before the fault: the rule fires, so the takeover below is the only reason a key
+    // could go undelivered.
+    fat_parcels(&db, 1, 5, 512).await;
+    let cp1 = binlog_end(&db).await;
+    db.tick().await;
+    sp.add_phase(
+        "p",
+        "small rows, unthrottled",
+        cp1.clone(),
+        keyset(1, 5),
+        &mock,
+    );
+    drain(&sp, &lazy, &db, "p", cp1.clone(), 60).await;
+
+    let lock = lazy_wire_fire::lock::name(&db.schema, &format!("chaos_{name}"));
+    // The premise, waited for rather than read once: the child takes this lock at start and keeps it
+    // on its control session, so the server names a holder — but between a heal's reconnect and the
+    // take that follows it `IS_USED_LOCK` answers NULL for a moment, and that moment is no reason for
+    // the seed to give up. Nothing but this child's own session can hold a lock named for this
+    // schema and instance, so whoever the server names IS the child.
+    wait_for(
+        Duration::from_secs(30),
+        "the server to name the child's session as the instance lock's holder",
+        || async { lock_holder(&db, &lock).await.map(|_| ()) },
+    )
+    .await;
+
+    // The fault: the link goes slow and the fat row goes in, so the child is inside ONE transaction
+    // for ~32 s; the takeover then happens with the event's rows still on the wire.
+    binp.throttle_s2c(SLOW_LINK_BPS);
+    assert_eq!(
+        binp.stat().mode,
+        "throttle",
+        "the dump role is not throttled"
+    );
+    let delivered_before = binp.delivered_s2c();
+    fat_parcels(&db, 7001, 7001, FAT_EVENT_BYTES).await;
+    let in_txn_at = wait_for(
+        2 * SILENCE_FLOOR,
+        "128 KiB of the fat event to reach the child (one transaction, half read)",
+        || async { (binp.delivered_s2c() - delivered_before >= 128 * 1024).then(Instant::now) },
+    )
+    .await;
+
+    // Take the lock away, with the control role frozen so the child can neither ask a question nor
+    // reconnect and re-take what fell.
+    mainp.stall(true);
+    // Read again UNDER the freeze, and kill what the server names there: the child can ask nothing
+    // and connect nothing now, so its holder cannot move again, and a session that came and went
+    // between the read above and the freeze is named here rather than killed stale there.
+    let holder = wait_for(
+        Duration::from_secs(30),
+        "the frozen child to still hold the instance lock when the takeover comes",
+        || async { lock_holder(&db, &lock).await },
+    )
+    .await;
+    kill_conn(
+        &db,
+        holder.parse().expect("IS_USED_LOCK names a session id"),
+    )
+    .await;
+    wait_for(
+        Duration::from_secs(10),
+        "the instance lock to be released with the child's session",
+        || async { lock_holder(&db, &lock).await.is_none().then_some(()) },
+    )
+    .await;
+    let mut admin = db.conn().await;
+    let got: Option<Option<i64>> = admin
+        .exec_first("SELECT GET_LOCK(?, 5)", (&lock,))
+        .await
+        .unwrap();
+    assert_eq!(
+        got.flatten(),
+        Some(1),
+        "the seed could not take the instance lock it just freed: the premise is broken, so the \
+         death below could not be a takeover"
+    );
+    mainp.stall(false);
+
+    // The death, and it is the product's own: exit code 1, no signal, this harness's teeth sheathed.
+    let code = lazy
+        .wait_fatal(
+            90,
+            "the fatal for an instance lock taken by another instance mid-transfer",
+        )
+        .await;
+    let inflight = binp.delivered_s2c() - delivered_before;
+    // Saturating, because the message below has to survive the case it exists to report: the
+    // whole event delivered, and nothing left to subtract from it.
+    let unread = (FAT_EVENT_BYTES as u64).saturating_sub(inflight);
+    let died_after = in_txn_at.elapsed();
+    mainp.heal();
+    binp.heal();
+    admin
+        .exec_drop("DO RELEASE_LOCK(?)", (&lock,))
+        .await
+        .unwrap();
+    quit(admin).await;
+    sp.stop();
+
+    assert_eq!(code, 1, "the fatal path exits 1 by design (src/main.rs)");
+    let fatal = lazy
+        .log_lines_matching("instance lock")
+        .into_iter()
+        .find(|l| l.contains(&lock))
+        .unwrap_or_else(|| {
+            panic!(
+                "the child died without naming this schema's instance lock `{lock}`; the tail:\n{}",
+                lazy.tail(25).join("\n")
+            )
+        });
+    assert!(
+        fatal.contains("taken by another instance") || fatal.contains("lost the instance lock"),
+        "the line names the lock but not the loss of it (the two wordings `src/lock.rs` has for a \
+         peer in this node's place): {fatal}"
+    );
+    assert!(
+        inflight >= 128 * 1024 && inflight < FAT_EVENT_BYTES as u64 - 128 * 1024,
+        "the child died with {} B of the {} B event still to arrive, {died_after:?} into a ~{} s \
+         transfer: {} — the tick that asks the instance lock inside an open transaction is what \
+         OBS-1 added, and `origin/main` answers nothing until the round ends",
+        unread,
+        FAT_EVENT_BYTES,
+        FAT_EVENT_BYTES as u64 / SLOW_LINK_BPS,
+        if inflight >= FAT_EVENT_BYTES as u64 - 128 * 1024 {
+            "the whole event was read first, so this died at the END of the transaction, not inside it"
+        } else {
+            "the transfer had not even really begun"
+        },
+    );
+    eprintln!(
+        "lock takeover mid-transfer: fatal {died_after:?} into the transfer, {} B of the event \
+         still unread, exit {code}: {}",
+        unread,
+        fatal.chars().take(240).collect::<String>(),
+    );
+    drop(lazy);
 }

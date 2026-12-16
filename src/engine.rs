@@ -1657,6 +1657,13 @@ pub struct Engine {
     lossy_refusals: HashSet<(String, u64)>,
     tx: mpsc::UnboundedSender<Done>,
     last_persist: Instant,
+    /// When the status tick is next due **while one source transaction is open**: the turn calls
+    /// [`Engine::tick_inside_txn`] at this instant, which asks the instance lock question and
+    /// publishes the figures (see the note there). Armed `cfg.status_every` after every attempt, the
+    /// way `next_control_try` is armed after its attempt, and the reason it is a field rather than a
+    /// difference against `last_persist` is that `last_persist` records a *write* this tick does not
+    /// do. Outside a transaction `housekeeping` owns the cadence, as it always has.
+    next_publish: Instant,
     /// What the instance row carried the last time [`Engine::persist`] wrote it (the columns
     /// the next write is compared against — see [`same_star_row`]). `None` until this run has
     /// written it.
@@ -2372,6 +2379,7 @@ pub async fn run(
         lossy_refusals: HashSet::new(),
         tx,
         last_persist: Instant::now(),
+        next_publish: Instant::now(),
         star_written: None,
         render_warnings: 0,
         invalid_keys: 0,
@@ -4006,7 +4014,20 @@ impl Engine {
                 if self.schedule() && !self.in_txn {
                     reader.end_read_batch();
                 }
-                if !self.in_txn {
+                if self.in_txn {
+                    // The status tick does NOT stop because one source transaction is being read.
+                    // Since #328 that read can last minutes — a fat event over a slow link, a
+                    // compressed group, a cross-region hop — and everything the tick owed during it
+                    // is owed here: the instance lock question (a control session that died, or a
+                    // peer that took the lock, must not go unnoticed while flushes keep firing) and
+                    // the figures, which would otherwise stand at their last pre-transaction values
+                    // exactly when a run is most likely to be behind. The turn's cost when the tick is
+                    // not due is the one compare below. `next_wakeup` wakes for `next_publish`, so a
+                    // source that sends nothing still gets the tick.
+                    if Instant::now() >= self.next_publish {
+                        self.tick_inside_txn().await?;
+                    }
+                } else {
                     self.housekeeping().await?;
                     if !self.rewinds.is_empty() {
                         break; // reconnects from the positions of the rules enabled again
@@ -5508,7 +5529,12 @@ impl Engine {
     fn next_wakeup(&self) -> Instant {
         let now = Instant::now();
         let mut t = now + Duration::from_secs(3600);
-        if !self.in_txn {
+        if self.in_txn {
+            // The status tick is owed inside an open transaction too (see
+            // [`Engine::tick_inside_txn`]), so the loop must be woken for it: without this the turn
+            // would not happen until the transaction finished reading, which #328 made unbounded.
+            t = t.min(self.next_publish);
+        } else {
             t = t
                 .min(self.last_persist + self.cfg.status_every)
                 .min(self.next_poll);
@@ -6266,6 +6292,75 @@ impl Engine {
                 self.heal_control().await?;
             }
         }
+        Ok(())
+    }
+
+    /// [`Engine::housekeeping`]'s questions, asked while the stream sits inside ONE source
+    /// transaction: the instance lock, and the figures. `housekeeping` itself cannot be called here
+    /// — the three arms the loop gates on `!in_txn` (the status write with its cursor pairing, the
+    /// config fence and reload, the rewinds) all speak for a position, and while a transaction is
+    /// open the only position the engine can honestly name belongs to the PREVIOUS commit, which may
+    /// not even be the one this transaction will roll back to. What this asks instead is read-only:
+    /// one `SELECT IS_USED_LOCK`, plus memory.
+    ///
+    /// Why it is owed at all: since #328 the loop reads one event to its end however long the link
+    /// takes, so a fat row, a compressed group or a cross-region hop can keep `in_txn` set for
+    /// minutes. The control session answers nothing in that window, so a session the server reaped
+    /// (`wait_timeout` reaps exactly the session this gate keeps idle), an endpoint restart, or a
+    /// standby that took the instance lock, all went unnoticed while flushes kept firing on a lock
+    /// nothing had confirmed. Asking on the same `cfg.status_every` cadence as outside a transaction
+    /// bounds it, and the answered question is also what
+    /// [`lazywf_source_silence_seconds`](crate::metrics) ages from here on: bytes arriving on the
+    /// dump socket are not an ANSWER (the half-open-socket bound rides `Liveness`, not this gauge),
+    /// a control round trip that comes back is.
+    ///
+    /// The outcomes are the ones the node already gives the same question outside a transaction, so
+    /// a takeover is noticed the same way whichever half of the turn it lands in:
+    ///
+    /// * the lock is ours → `note_source_answered`, the stamp above;
+    /// * the answer says another session holds it → the same fatal error `housekeeping` reads out of
+    ///   `persist` today, and the node exits the way it exits outside a transaction;
+    /// * the connection stalled or died → [`Engine::heal_control`], which parks every flush through
+    ///   [`FireGate`] (`control_stalled`, `lock_unconfirmed`) until the lock is confirmed again: the
+    ///   reader reads on, the loop beats, and nothing fires on an unconfirmed lock;
+    /// * the gate is already parked → no question asked (the reason `housekeeping` skips `persist`
+    ///   then: a connection that may be untrusted answers it wrongly), only the same bounded
+    ///   `heal_control` retry on `next_control_try` the parked branch runs outside a transaction.
+    ///
+    /// `next_publish` is armed *after* the attempt, exactly like `next_control_try` above: an attempt
+    /// that burns its whole bound must leave a full `status_every` before the next one, or the loop
+    /// would spend the outage parked in one bounded statement after another and stop streaming.
+    async fn tick_inside_txn(&mut self) -> Result<()> {
+        if self.gate.parked() {
+            if Instant::now() >= self.next_control_try {
+                self.heal_control().await?;
+                self.next_control_try = Instant::now() + CONTROL_RETRY_WAIT;
+            }
+        } else {
+            match ctl(
+                &self.gate.control_stalled,
+                "SELECT IS_USED_LOCK while a source transaction is open",
+                CONTROL_STATEMENT_TIMEOUT,
+                lock::verify(&mut self.control, &self.lock),
+            )
+            .await
+            {
+                Ok(()) => self.env.note_source_answered(),
+                Err(e) => {
+                    // Read the answer the way the persist arm of `housekeeping` reads it: that
+                    // phrase is the lost lock and ends the run; anything else is a connection that
+                    // needs healing, and healing is what parks the flushes meanwhile.
+                    if e.to_string().contains("instance lock") {
+                        return Err(e);
+                    }
+                    if !control_stalled_err(&e) {
+                        warn!("asking the instance lock while a source transaction is open: {e:#}");
+                    }
+                    self.heal_control().await?;
+                }
+            }
+        }
+        self.next_publish = Instant::now() + self.cfg.status_every;
         Ok(())
     }
 
