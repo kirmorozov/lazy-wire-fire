@@ -706,7 +706,12 @@ async fn reset_steps_run_in_order() {
     })
     .await;
     assert!(order.0 < order.1 && order.1 < order.2, "{order:?}");
-    let strays: Vec<String> = serde_json::from_str(&order.3).unwrap();
+    // A set, not a sequence: the two stray ids are one statement's payload for two keys, and
+    // lazywf promises order for one key, never across keys (THE ORDER RULE,
+    // tests/common/mod.rs) — the sorted rendering they come out in is `IdSet`'s own, not a
+    // promise a test may lean on.
+    let mut strays: Vec<String> = serde_json::from_str(&order.3).unwrap();
+    strays.sort();
     assert_eq!(strays, vec!["98".to_string(), "99".to_string()]);
     wait_for(Duration::from_secs(5), "reset done", || async {
         db.status("items")
@@ -7532,8 +7537,9 @@ async fn amqp_stream_queue_restart() {
     proxy.heal();
 
     let inst = Instance::ready(cfg).await;
-    // Wait by content, not count: the restarted instance replays the flush its lane owed at
-    // the cut before key 3, so three messages are no witness that every key has arrived. The
+    // Wait by content, not count: the restarted instance re-sends the flush its lane owed at
+    // the cut, and that retry can arrive beside key 3 rather than ahead of it (THE ORDER RULE,
+    // tests/common/mod.rs), so three messages are no witness that every key has arrived. The
     // bound is the one in `amqp_restart`: only the owed flush may read twice, key 3 exactly
     // once, and every copy content-identical.
     let got = wait_for(
@@ -8536,12 +8542,21 @@ async fn kafka_refusal() {
     // that the log holds exactly those two — and key 2's absence — stays the waited-for shape.
     let recs = wait_for(Duration::from_secs(30), "the two small records", || async {
         let recs = k.records(&topic).await;
-        let keys: Vec<&str> = recs.iter().filter_map(|r| r.key.as_deref()).collect();
+        let mut keys: Vec<&str> = recs.iter().filter_map(|r| r.key.as_deref()).collect();
+        keys.sort();
         (keys == ["1", "3"]).then_some(recs)
     })
     .await;
-    assert_eq!(recs[0].value, json!({"payload": "small"}));
-    assert_eq!(recs[1].value, json!({"payload": "also small"}));
+    // A set, not a sequence: the two neighbours travelled in one batch, and lazywf orders one
+    // key, never across keys (THE ORDER RULE, tests/common/mod.rs) — ["3", "1"] on the log is
+    // as correct as ["1", "3"], so each value is read off its own key's record.
+    let value_of = |key: &str| {
+        recs.iter()
+            .find(|r| r.key.as_deref() == Some(key))
+            .map(|r| r.value.clone())
+    };
+    assert_eq!(value_of("1"), Some(json!({"payload": "small"})));
+    assert_eq!(value_of("3"), Some(json!({"payload": "also small"})));
     inst.stop().await;
     k.drop_topic(&topic).await;
 }
@@ -11675,8 +11690,9 @@ async fn rabbitmq_stream_restart() {
     proxy.heal();
 
     let inst = Instance::ready(cfg).await;
-    // Wait by content, not count: the restarted instance replays the flush its lane owed at
-    // the cut before key 3, so three records are no witness that every key has arrived. The
+    // Wait by content, not count: the restarted instance re-sends the flush its lane owed at
+    // the cut, and that retry can arrive beside key 3 rather than ahead of it (THE ORDER RULE,
+    // tests/common/mod.rs), so three records are no witness that every key has arrived. The
     // bound is the one in `amqp_restart`: only the owed flush may read twice, key 3 exactly
     // once, and every copy content-identical.
     let got = wait_for(
