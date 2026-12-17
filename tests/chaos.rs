@@ -7600,8 +7600,13 @@ struct Gtid2Stop {
 /// before and after the statement, MySQL 8.4, the suite as it runs with `--test-threads=2`:
 ///
 ///  * [`gtid2_stop_attempt`], the shared sequence of `a_stop_inside_a_transaction_saves_the_settled_pair`
-///    and `the_saved_pair_never_attests_past_its_position`: 562,836,427 B and 562,832,452 B at the
-///    giant's `COMMIT`;
+///    and `the_saved_pair_never_attests_past_its_position`: **8.4 MB** at the giant's `COMMIT`, on
+///    both servers and every attempt (the group is 1 024 rows of 8 192 B plus their row overhead,
+///    8,818,432 B of it). That is still more than four minutes of a [`SLOW_LINK_BPS`] link, which is
+///    why these two are on the lane and not merely the seeds that throttle: a neighbour relaying
+///    them across a throttled dump is what made the drain give up at 122 s on main (FLAKE-33). The
+///    dump is paced at [`GIANT_PACE_BPS`] and held at half the group, so the run spends seconds
+///    inside the group, not the minutes the bytes alone would take;
 ///  * `s4_source_cut_during_big_txn`: 1,319,885 B for its 50 000-row `items` group, plus the
 ///    26,402 B calibration probe whose bytes it turns into the cut point;
 ///  * the four seeds that arm [`FaultProxy::throttle_s2c`] on their dump role, each ~1.05 MB in the
@@ -8150,7 +8155,7 @@ async fn gtid2_stop_attempt(root: &str, db: Db, megabytes: u64) -> Result<Gtid2S
             .to_string()
     } else {
         format!(
-            "{:.0} MB published by the server",
+            "{:.1} MB published by the server",
             published as f64 / 1_048_576.0
         )
     };
