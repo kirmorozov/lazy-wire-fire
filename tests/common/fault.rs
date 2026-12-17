@@ -1735,6 +1735,54 @@ impl Lazy {
             .unwrap_or(-1)
     }
 
+    /// `/livez` as an operator reads it — the code AND the body.
+    ///
+    /// `probe` answers whether the endpoint said 200, which is enough for a readiness gate and not
+    /// enough for a seed: the product's promise is not "always 200" but "200 while the main loop
+    /// beats within [`lazy_wire_fire::health::STALL`]", and the body of a 503 is that promise in the
+    /// endpoint's own words (`main loop stalled for Ns`). A seed that holds the loop to the promise
+    /// has to read the sentence, not guess it from the code. `(0, …)` means the endpoint did not
+    /// answer at all, which is never the promise.
+    pub async fn livez(&self) -> (u16, String) {
+        match http_get(self.health, "/livez").await {
+            Ok((code, body)) => (code, body),
+            Err(e) => (0, format!("no answer: {e}")),
+        }
+    }
+
+    /// The child's CPU time so far (utime + stime from `/proc/<pid>/stat`), in seconds; `-1` when
+    /// the process is gone.
+    ///
+    /// The OBS-2 seeds PRINT this over a window rather than assert on it: a loop beating its own
+    /// 5 ms floor makes 200 short turns a second, which is a fraction of a core, so a ratio of CPU
+    /// against the window before the fault neither catches a real spin nor spares a correct build
+    /// on a busy host. Counting turns is what proves a spin
+    /// (`status_tick_tests::a_parked_gate_with_an_overdue_poll_does_not_spin_the_loop`); this
+    /// number only colours the seed's line. `USER_HZ` is taken as 100 (the value on every Linux
+    /// lazywf ships on) — an acceptable shortcut only because the number is not gated.
+    pub fn cpu_seconds(&self) -> f64 {
+        let pid = self.pid();
+        if pid == 0 {
+            return -1.0;
+        }
+        let Ok(text) = std::fs::read_to_string(format!("/proc/{pid}/stat")) else {
+            return -1.0;
+        };
+        // `comm` is the one field that may hold a space or a closing paren, so the fields after it
+        // are counted from the LAST ')' and not the first.
+        let Some((_, tail)) = text.rsplit_once(')') else {
+            return -1.0;
+        };
+        // The field after the split is #3 (`state`), so utime (#14) and stime (#15) are the 12th
+        // and 13th tokens after it.
+        let mut ticks = tail.split_whitespace().skip(11).take(2).map(|t| {
+            t.parse::<u64>()
+                .unwrap_or_else(|_| panic!("unparsable /proc/{pid}/stat field: {t}"))
+        });
+        let (utime, stime) = (ticks.next().unwrap_or(0), ticks.next().unwrap_or(0));
+        (utime + stime) as f64 / 100.0
+    }
+
     /// SIGKILL the child without reaping it: the shape of `hard_stop`, which kills and then waits,
     /// split in two so a harness self-test can watch the harness's own kill arrive and judge it.
     /// Nothing outside `h3_environment_kill_is_not_a_product_failure` has a reason to use this.

@@ -597,6 +597,133 @@ fn end_stream_round(
     *xa_current = None;
 }
 
+/// Which halves of the status tick this turn owes. Decided in one place for the two halves of
+/// the stream loop that run the tick — [`Engine::housekeeping`] outside a source transaction and
+/// [`Engine::tick_inside_txn`] inside one — so the rule they share is ONE rule, and so the unit
+/// test can drive every case of it without a live engine (the [`end_stream_round`] idiom).
+///
+/// The rule: **every status tick publishes; only the SQL depends on the
+/// control connection.** The figures are computed from memory — the reader's distance from the
+/// source, the source's clock, what each buffer is holding — so they are owed on
+/// `cfg.status_every` in every state the loop can be in: the gate parked, the lock question
+/// failed or timed out, the status write failed, and [`Engine::idle`] between two rounds with the
+/// endpoint refusing connections. Before OBS-2 each of those four published nothing: `housekeeping`
+/// returned before [`Engine::persist`] while the gate was parked, and `persist` published only
+/// after [`lock::verify`] had answered, so a source server that took the dump and the control
+/// connection with it — the most common outage — left `lazywf_binlog_lag_seconds`,
+/// `lazywf_source_lag_seconds`, `lazywf_pending_keys` and the `/status` body at whatever they were
+/// before it died. For a source that was idle when it died, that is `0`: the one reading that says
+/// nothing is wrong, on the one instrument an operator looks at during an outage.
+///
+/// The three halves:
+///
+/// * `figures` — the memory-only half: [`Engine::publish_figures`] and the arm of the cadence. No
+///   `in_txn` term and no gate term: the publish has no SQL and no await in it, it keeps its own
+///   guards (the settle stamp moves only outside a transaction, and only for a rule that has
+///   applied everything it was handed), and it touches nothing a write owns — `star_written`,
+///   `written` and `dirty` move in [`Engine::write_status_rows`] alone, so a publish on a parked
+///   gate can never count as a save.
+/// * `lock` — the read-only instance-lock question, `SELECT IS_USED_LOCK`. Due, and only while the
+///   gate is open: on a connection whose lock nothing has confirmed the honest answer is "unknown",
+///   and an unknown asked as a question gets answered wrongly.
+/// * `write` — the `lock` half plus the status table write, so `!in_txn` as well: everything here
+///   SPEAKS FOR A POSITION, and while a transaction is half read the only position the engine can
+///   honestly name belongs to the previous commit (see [`Engine::tick_inside_txn`]).
+#[derive(Debug, Default, PartialEq, Eq)]
+struct StatusTick {
+    figures: bool,
+    lock: bool,
+    write: bool,
+}
+
+/// [`status_tick`]'s decision: due is `now >= next_publish`, the SQL halves are due ones only
+/// where the control connection can answer them, and the write is owed outside a transaction
+/// alone. (The unit test drives the four outage cases through this, including the one the bug was:
+/// `figures` is `true` with `parked` set — `parked` has no term in it at all.)
+fn status_tick(now: Instant, next_publish: Instant, parked: bool, in_txn: bool) -> StatusTick {
+    let due = now >= next_publish;
+    StatusTick {
+        figures: due,
+        lock: due && !parked,
+        write: due && !parked && !in_txn,
+    }
+}
+
+/// The cadences a turn of the stream loop is built on, in one place so that the instant the loop
+/// sleeps to ([`next_tick_wake`]) and the reason it woke ([`loop_is_owed`]) are read off the same
+/// four fields. They are two halves of one question — *when*, and *what for* — and a cadence named
+/// by one and not the other is either a wake that does nothing (a spin: the loop slept to a
+/// cadence and its own guard sent it straight back to sleep) or a cadence nobody wakes for (worse:
+/// the figures or the heal wait for the next event from a source that has stopped sending them).
+/// The table in `status_tick_tests` asserts both directions over these fields, and the turn counter
+/// beside it asserts the pair against what [`Engine::housekeeping`] actually runs.
+///
+/// Which of them are work depends on the same two facts the branches depend on, and the rule is
+/// `housekeeping`'s own: **a parked turn runs the heal attempt and returns** — the poll, the reload
+/// and the write are all below that return. So the poll and the reload are work only where a turn
+/// can reach them at all, `!in_txn && !parked`. The clock refresh is deliberately absent: nothing
+/// wakes for it, so its being overdue can never cause a spin, and every turn that reaches it asks
+/// when its own throttle says it is due.
+#[derive(Debug, Clone, Copy)]
+struct LoopCadences {
+    /// The status tick of either half: the figures, and the SQL the tick can ask.
+    next_publish: Instant,
+    /// The bounded heal attempt the parked branches own (`CONTROL_RETRY_WAIT`).
+    next_control_try: Instant,
+    /// The config poll — one statement, outside a transaction and an open gate only.
+    next_poll: Instant,
+    /// The reload the poll found owed, when it found one.
+    config_dirty: Option<Instant>,
+}
+
+/// The earliest instant the loop must wake for one of the tick's cadences — the tick half of
+/// [`Engine::next_wakeup`], split out so the table and the turn counter can drive it without a live
+/// engine. The gate parks the SQL *and* the cadences that go with it: the heal attempt is owed while
+/// the gate is parked (it is the only statement a parked turn asks), the poll and the reload only
+/// where a turn can reach them, `!in_txn && !parked`.
+///
+/// Waking for an overdue poll while the gate was parked was the third spin of this kind: `next_poll`
+/// moves only when a poll has RUN, so once it fell due behind the parked return it sat in the past
+/// for the whole outage, this answered a moment behind `now` on every turn, the guard agreed there
+/// was work, and the loop beat on its 5 ms floor — twelve thousand turns a minute — until the gate
+/// opened. `origin/main` beats that floor for the same reason.
+fn next_tick_wake(now: Instant, in_txn: bool, parked: bool, c: &LoopCadences) -> Instant {
+    let mut t = now + Duration::from_secs(3600);
+    t = t.min(c.next_publish);
+    if parked {
+        t = t.min(c.next_control_try);
+    }
+    if !in_txn && !parked {
+        t = t.min(c.next_poll);
+        if let Some(d) = c.config_dirty {
+            t = t.min(d);
+        }
+    }
+    t
+}
+
+/// Whether a turn of the loop woken at `now` has anything to do: the guard the read loop calls its
+/// halves behind, and the answer [`next_tick_wake`] wakes to. The terms are `housekeeping`'s
+/// branches in the order it runs them, which is what makes them a rule and not a guess: a turn that
+/// returns from the parked branch has no work in the poll, however overdue the poll is.
+///
+/// * the figures are due → the turn runs in either half of the loop, and publishes whatever the SQL
+///   can ask (this is OBS-2: `parked` has no term here either, because the gate is a fact about the
+///   connection and the figures are memory's);
+/// * the gate is parked and the heal is due → the turn runs to make the bounded reconnect attempt
+///   the parked branches own, on `CONTROL_RETRY_WAIT` rather than on the status cadence — the case
+///   the loop's own guard missed first, and the spin this function exists to close;
+/// * outside a transaction AND with the gate open → the turn owes SQL of its own: the config poll,
+///   and the reload the poll found. (The loop calls [`Engine::housekeeping`] unconditionally outside
+///   a transaction anyway — the flushes, the reload and the rewinds live there — so this term is
+///   what the *instant* is chosen by, not whether the call happens. What it must never do is choose
+///   an instant for work the parked return will not run, which is the spin above.)
+fn loop_is_owed(now: Instant, in_txn: bool, parked: bool, c: &LoopCadences) -> bool {
+    now >= c.next_publish
+        || (parked && now >= c.next_control_try)
+        || (!in_txn && !parked && (now >= c.next_poll || c.config_dirty.is_some_and(|d| now >= d)))
+}
+
 /// Whether a rule has settled: it holds nothing that could still be applied later — no buffered
 /// keys, no lane (a flush or reset run of its own), no prep job, no pending reset run, no sink
 /// or trigger error (the retry timer holds its keys), no freeze, its own backoff is open, and
@@ -1797,13 +1924,17 @@ pub struct Engine {
     /// either way; this only holds the report back.
     lossy_refusals: HashSet<(String, u64)>,
     tx: mpsc::UnboundedSender<Done>,
-    last_persist: Instant,
-    /// When the status tick is next due **while one source transaction is open**: the turn calls
-    /// [`Engine::tick_inside_txn`] at this instant, which asks the instance lock question and
-    /// publishes the figures (see the note there). Armed `cfg.status_every` after every attempt, the
-    /// way `next_control_try` is armed after its attempt, and the reason it is a field rather than a
-    /// difference against `last_persist` is that `last_persist` records a *write* this tick does not
-    /// do. Outside a transaction `housekeeping` owns the cadence, as it always has.
+    /// When the next status tick is due — **in either half of the turn**: the loop calls
+    /// [`Engine::tick_inside_txn`] at this instant while one source transaction is open and
+    /// [`Engine::housekeeping`] at it outside one, and each of them publishes the figures there
+    /// (see [`status_tick`], the one rule both halves read). Armed `cfg.status_every` after the
+    /// *attempt*, the way `next_control_try` is armed after its attempt, so a tick whose
+    /// statements burned their whole bounds still leaves a full `status_every` of streaming before
+    /// the next one. A successful [`Engine::persist`] arms it too: a write is a publish, and a
+    /// better one than the memory-only half can offer. This is the one field for both halves since
+    /// OBS-2: outside a transaction the cadence used to hang off `last_persist`, a *write*'s
+    /// timestamp — and while the gate is parked no write is ever owed, which is how a parked gate
+    /// came to publish nothing at all.
     next_publish: Instant,
     /// What the instance row carried the last time [`Engine::persist`] wrote it (the columns
     /// the next write is compared against — see [`same_star_row`]). `None` until this run has
@@ -2519,7 +2650,6 @@ pub async fn run(
         key_kinds: HashMap::new(),
         lossy_refusals: HashSet::new(),
         tx,
-        last_persist: Instant::now(),
         next_publish: Instant::now(),
         star_written: None,
         render_warnings: 0,
@@ -4163,10 +4293,13 @@ impl Engine {
                     // is owed here: the instance lock question (a control session that died, or a
                     // peer that took the lock, must not go unnoticed while flushes keep firing) and
                     // the figures, which would otherwise stand at their last pre-transaction values
-                    // exactly when a run is most likely to be behind. The turn's cost when the tick is
-                    // not due is the one compare below. `next_wakeup` wakes for `next_publish`, so a
-                    // source that sends nothing still gets the tick.
-                    if Instant::now() >= self.next_publish {
+                    // exactly when a run is most likely to be behind. The turn's cost when nothing
+                    // is owed is the compares in the one guard below, and it is the SAME function
+                    // `next_wakeup` chooses the sleep with ([`loop_is_owed`]): this used to read
+                    // `now >= next_publish` alone, which let the loop wake on the heal attempt's
+                    // cadence with the gate parked and a long `LAZYWF_STATUS_MS` and go straight back
+                    // to sleep having done nothing.
+                    if loop_is_owed(Instant::now(), true, self.gate.parked(), &self.cadences()) {
                         self.tick_inside_txn().await?;
                     }
                 } else {
@@ -5698,22 +5831,37 @@ impl Engine {
 
     // ---- scheduling ---------------------------------------------------------------------
 
+    /// The four cadences a turn of the loop is built on, read once so that [`Engine::next_wakeup`]
+    /// (the instant to sleep to) and the loop's guard (the work to do on waking, [`loop_is_owed`])
+    /// cannot end up naming different fields — the pair the table in `status_tick_tests` holds
+    /// together.
+    fn cadences(&self) -> LoopCadences {
+        LoopCadences {
+            next_publish: self.next_publish,
+            next_control_try: self.next_control_try,
+            next_poll: self.next_poll,
+            config_dirty: self.config_dirty,
+        }
+    }
+
     fn next_wakeup(&self) -> Instant {
         let now = Instant::now();
         let mut t = now + Duration::from_secs(3600);
-        if self.in_txn {
-            // The status tick is owed inside an open transaction too (see
-            // [`Engine::tick_inside_txn`]), so the loop must be woken for it: without this the turn
-            // would not happen until the transaction finished reading, which #328 made unbounded.
-            t = t.min(self.next_publish);
-        } else {
-            t = t
-                .min(self.last_persist + self.cfg.status_every)
-                .min(self.next_poll);
-            if let Some(d) = self.config_dirty {
-                t = t.min(d);
-            }
-        }
+        // The tick's cadences are one function's answer — the figures, the bounded heal attempt
+        // while the gate is parked, and outside a transaction the config poll and the reload it
+        // found — and the loop's own guard asks the same fields with [`loop_is_owed`], so a wake
+        // chosen here always has work when it lands (the table in `status_tick_tests` is both
+        // directions of that). What this used to be outside a transaction was
+        // `last_persist + status_every` — a *write*'s timestamp, so while the gate was parked and no
+        // write was ever owed the instant sat in the past and the loop woke on the 5 ms floor below,
+        // beating through the outage without ever running the tick that would have published the
+        // figures.
+        t = t.min(next_tick_wake(
+            now,
+            self.in_txn,
+            self.gate.parked(),
+            &self.cadences(),
+        ));
         for st in self.rules.values() {
             let blocked = st.backoff.blocked(now).max(
                 self.target_backoff
@@ -6384,6 +6532,17 @@ impl Engine {
 
     async fn housekeeping(&mut self) -> Result<()> {
         let now = Instant::now();
+        // The two halves of the tick, decided once and in one place (see [`status_tick`]), and the
+        // memory half runs HERE — before any question this tick might not get an answer to. That
+        // is the whole of OBS-2: below the parked return used to be the only place the figures were
+        // published outside a transaction, and `persist` published them only after `lock::verify`
+        // answered, so while the source server was down `/status`, `lazywf_binlog_lag_seconds`,
+        // `lazywf_pending_keys` and `lazywf_source_lag_seconds` kept the values of the moment
+        // before it died (`end_stream_round` has them ageing by then — nobody was publishing them).
+        let tick = status_tick(now, self.next_publish, self.gate.parked(), false);
+        if tick.figures {
+            self.publish_tick();
+        }
         // Either the control plane cannot answer (a statement timed out) or a take of the
         // instance lock is still owed: in both cases the tick runs no further statements here —
         // on a connection that may be untrusted, and one whose lock nothing has confirmed, where
@@ -6450,10 +6609,15 @@ impl Engine {
             // The clock question timed out, or the lock is owed: either way `persist` would only
             // ask `lock::verify` a question it must answer wrongly (we do not hold the lock until
             // the take succeeds), and that error is the fatal loss of the lock. Retry on a healed
-            // connection instead.
+            // connection instead. The gate is read again here — and again below — because the tick
+            // itself can close it: `tick` was decided at the top, when the connection still looked
+            // answerable, and the figures it owed have gone out either way.
             return Ok(());
         }
-        if now >= self.last_persist + self.cfg.status_every {
+        if tick.write {
+            // The figures went out at the top of this tick, whatever the two statements below do
+            // with the connection; `persist` recomputes them after the lock answer because the
+            // rows it hands `write_status_rows` are the ones the write is compared against.
             if let Err(e) = self.persist(false).await {
                 if e.to_string().contains("instance lock") {
                     return Err(e);
@@ -6502,13 +6666,17 @@ impl Engine {
     /// `next_publish` is armed *after* the attempt, exactly like `next_control_try` above: an attempt
     /// that burns its whole bound must leave a full `status_every` before the next one, or the loop
     /// would spend the outage parked in one bounded statement after another and stop streaming.
+    /// Both halves come from the same [`status_tick`] the outside-transaction tick reads, so the
+    /// cadence and the "publish whatever the SQL did" rule are one rule, not two that can drift.
     async fn tick_inside_txn(&mut self) -> Result<()> {
+        let now = Instant::now();
+        let tick = status_tick(now, self.next_publish, self.gate.parked(), true);
         if self.gate.parked() {
-            if Instant::now() >= self.next_control_try {
+            if now >= self.next_control_try {
                 self.heal_control().await?;
                 self.next_control_try = Instant::now() + CONTROL_RETRY_WAIT;
             }
-        } else {
+        } else if tick.lock {
             match ctl(
                 &self.gate.control_stalled,
                 "SELECT IS_USED_LOCK while a source transaction is open",
@@ -6534,8 +6702,9 @@ impl Engine {
         }
         // The figures, on this same tick, whether or not the lock question could be asked: memory
         // only, and the whole point is that they keep moving while the reader is busy.
-        self.publish_figures(false);
-        self.next_publish = Instant::now() + self.cfg.status_every;
+        if tick.figures {
+            self.publish_tick();
+        }
         Ok(())
     }
 
@@ -6757,11 +6926,20 @@ impl Engine {
     /// then [`Engine::publish_figures`] (memory only, and the stream loop calls it inside an open
     /// transaction too), then the write, which is owed only outside a transaction — where this
     /// runs, since `housekeeping` is reached on `!in_txn` alone.
+    ///
+    /// The publish here is not a second thought about the one the caller already made at the top of
+    /// its turn: what the write is about to attest to is the state AFTER everything the turn asked,
+    /// and between the two the config reload may have replaced the rules and the clock question and
+    /// the lock question may each have burned a statement bound. The rows and `/status` this writes
+    /// must therefore be computed after the lock answered, or the table would attest to a summary
+    /// of a state that no longer exists. The cost is one extra memory pass per `cfg.status_every`,
+    /// never per loop turn, and the loop's own turn pays nothing for it.
     async fn persist(&mut self, force: bool) -> Result<()> {
-        self.last_persist = Instant::now();
-        // A write is a publish, and a better one than the in-transaction tick can offer: the next
-        // tick of either kind is owed one `status_every` from here, not before.
-        self.next_publish = self.last_persist + self.cfg.status_every;
+        // A write is a publish, and a better one than the memory-only half can offer: the next
+        // tick of either kind is owed one `status_every` from here, not before. (The tick that got
+        // here already published at its top — `housekeeping` owes the figures before it asks
+        // anything — so this second arm only says the write beat the clock.)
+        self.next_publish = Instant::now() + self.cfg.status_every;
         // The label names the SQL, not the lock: housekeeping's persist arm reads the
         // "instance lock" phrase as "we lost the lock" and exits — a stalled statement is
         // not a lost lock, and must go to the heal path instead.
@@ -6779,6 +6957,16 @@ impl Engine {
         self.env.note_source_answered();
         let rows = self.publish_figures(force);
         self.write_status_rows(rows).await
+    }
+
+    /// The memory-only half of a due status tick, and the arm of its cadence: what both halves of
+    /// the stream loop call when [`status_tick`] says the figures are owed, so the rule that they
+    /// move on `cfg.status_every` — once per tick, never per loop turn, and whatever the control
+    /// connection is doing — lives in one function. [`Engine::publish_figures`] is the whole cost:
+    /// no SQL and no await, so no path here can be parked by a source that stopped answering.
+    fn publish_tick(&mut self) {
+        self.publish_figures(false);
+        self.next_publish = Instant::now() + self.cfg.status_every;
     }
 
     /// The status tick's memory-only half: the gauges, `/status`, and the rows whose content moved
@@ -7961,6 +8149,10 @@ mod gtid_set_tests;
 #[cfg(test)]
 #[path = "tests/engine_backpressure_decision_tests.rs"]
 mod backpressure_decision_tests;
+
+#[cfg(test)]
+#[path = "tests/engine_status_tick_tests.rs"]
+mod status_tick_tests;
 
 #[cfg(test)]
 #[path = "tests/engine_bp1_alloc_tests.rs"]
