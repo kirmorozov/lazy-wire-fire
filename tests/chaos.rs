@@ -6286,6 +6286,196 @@ async fn p4_a_stop_during_a_silent_connect_on_a_parked_plane_skips_the_save() {
     sp.stop();
 }
 
+/// Only the CONTROL connection goes deaf; the dump stays live, and a flush to the target is already
+/// in flight when the stop arrives. The distinction from the parked-plane seed is that the flush has
+/// already passed the engine's firing gate — it was dispatched while the control plane was healthy —
+/// so `control_stalled` (which parks firing but not an in-flight action) does not stop it. The stop
+/// must then do three things at once: await the running flush within the grace (its keys reach the
+/// hook, delayed but in time), exit on budget even though the position they belong to can never be
+/// saved (the control plane is deaf), and — because that save was skipped — the next child must send
+/// those same keys again, the at-least-once the docs promise (keys sent since the last save are
+/// re-sent).
+///
+/// Sequence: phase 1 drains healthy (the row holds its checkpoint and the engine resumes past phase 1,
+/// not through it, and holds the lock). The target's answers are then slowed to `1.8 s` — inside the
+/// target row's own `3 s` timeout, so a delayed answer is still a delivery — and phase 2 fires; the
+/// seed waits until the flush has reached the mock but not yet been answered (the window the stop has
+/// to land in), stalls the control role so the save is impossible, and sends SIGTERM.
+///
+/// Properties, each with the assertion that says it:
+/// * the stop gave way to the deaf save, not waited it out twice: exit 0 within `STOP_BUDGET` and
+///   `stopped` logged;
+/// * the running flush was awaited within the grace: every phase-2 key reached the hook even though
+///   the position behind it was never confirmed;
+/// * the save was skipped, not silently made: a `positions stay at the last save` line;
+/// * at-least-once on restart: the second child re-sends those keys (the phase-2 keys are delivered at
+///   least once more than the first child managed) and boots `starting from the saved positions`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn p4_a_stop_delivers_a_running_flush_in_the_grace_and_the_restart_resends_it() {
+    let root = need_db!();
+    let db = Db::fresh(&root, "chaos_p4_flush_grace").await;
+    chaos_shop(&db).await;
+    let log = FaultLog::new();
+    let mock = Mock::start().await;
+    mock.set_fault_log(log.clone());
+    mock.tag("p4-flush-grace");
+    let host = server_addr(&root);
+    let mainp = FaultProxy::start(&host, "main", Some(log.clone())).await;
+    let binp = FaultProxy::start(&host, "binlog", Some(log.clone())).await;
+    let qp = FaultProxy::start(&host, "query", Some(log.clone())).await;
+    db.target("hook", "http", &mock.url(), None, "{}").await;
+    join_rule(&db, "o", "hook", "orders").await;
+    let (dsn_main, dsn_bin, dsn_q) = (
+        via(&root, mainp.addr(), &db.schema),
+        via(&root, binp.addr(), &db.schema),
+        via(&root, qp.addr(), &db.schema),
+    );
+    let mut lazy = Lazy::start(
+        "p4_flush_in_grace",
+        &db,
+        &proxy_env(&dsn_main, &dsn_bin, &dsn_q),
+        Some(log.clone()),
+    );
+    ready_or_skip!(lazy, 60);
+    let sp = Sampler::start(&db, log.clone());
+    sp.add_proxy(&mainp);
+    sp.add_proxy(&binp);
+    sp.add_proxy(&qp);
+    sp.add_log(&lazy.log_path);
+
+    // Phase 1 healthy and drained: the row holds its checkpoint (so the restart resumes PAST phase 1,
+    // replaying only the un-saved phase 2) and the engine holds the instance lock.
+    bulk_orders(&db, 1, 30).await;
+    let cp1 = binlog_end(&db).await;
+    db.tick().await;
+    sp.add_phase("o", "phase 1 (before the fault)", cp1.clone(), keyset(1, 30), &mock);
+    drain(&sp, &lazy, &db, "o", cp1.clone(), 60).await;
+
+    // Slow the target's answers (in time, under the target row's own 3 s timeout) so the phase-2 flush
+    // can be caught in flight. The flush is dispatched NOW, while the control plane is still healthy —
+    // `control_stalled` parks FIRING, so an already-dispatched action is the only kind that can be in
+    // flight against a deaf plane. Snapshot the mock so "in flight" is measured on phase 2 alone.
+    let reqs_before = mock.requests().len();
+    let del_before = mock.delivery_count();
+    mock.delay(1800, 3000);
+    bulk_orders(&db, 31, 60).await;
+    let cp2 = binlog_end(&db).await;
+    db.tick().await;
+    sp.add_phase(
+        "o",
+        "phase 2 (flush in flight when the stop comes)",
+        cp2.clone(),
+        keyset(31, 60),
+        &mock,
+    );
+    wait_for(
+        Duration::from_secs(60),
+        "the phase-2 flush to reach the mock and sit awaiting its delayed answer",
+        || async {
+            (mock.requests().len() > reqs_before && mock.delivery_count() == del_before).then_some(())
+        },
+    )
+    .await;
+
+    // The stop: the control role goes deaf (the save is now impossible), the dump is still live, and
+    // the flush is still waiting on the target's delayed answer.
+    mainp.stall(true);
+    log.add("SIGTERM with a flush in flight and the control plane about to answer nothing");
+    let t_stop = Instant::now();
+    let stop = lazy.term_within(STOP_BUDGET + Duration::from_secs(2)).await;
+    let elapsed = t_stop.elapsed();
+    if stop.is_environment_kill() {
+        eprintln!("P4 flush grace: SKIPPED BY ENVIRONMENT — see tmp/out/chaos/env-aborts.log");
+        sp.stop();
+        return;
+    }
+    assert!(
+        matches!(stop, Stop::Exited(0)),
+        "P4 flush grace: SIGTERM with a flush in flight ended {stop:?}, not a clean exit 0"
+    );
+    assert!(
+        elapsed <= STOP_BUDGET,
+        "P4 flush grace: the stop took {elapsed:?}, over the grace plus one control bound \
+         ({STOP_BUDGET:?}): it waited on the deaf save more than once, or on the connect, rather than \
+         giving way"
+    );
+    // The running flush was awaited within the grace: its keys reached the hook (delayed, but inside
+    // the target's timeout) even though the position they belong to was never confirmed.
+    let got = mock.keys_received();
+    assert!(
+        (31..=60).all(|i| got.contains(&i.to_string())),
+        "P4 flush grace: the in-flight flush was not delivered within the grace — the grace waits for \
+         running actions, and its keys must count as delivered (at-least-once, per the docs)"
+    );
+    let parked = lazy.log_lines_matching("positions stay at the last save");
+    assert!(
+        !parked.is_empty(),
+        "P4 flush grace: the stop did not report skipping the save on the deaf control plane (no \
+         `positions stay at the last save` line): {:?}",
+        lazy.log_path
+    );
+    assert!(
+        lazy.log_lines_matching("\"stopped\"").iter().any(|l| {
+            serde_json::from_str::<serde_json::Value>(l)
+                .ok()
+                .is_some_and(|v| v["fields"]["message"].as_str() == Some("stopped"))
+        }),
+        "P4 flush grace: no `stopped` message after a clean stop: {:?}",
+        lazy.log_path
+    );
+    let resent_before = mock
+        .deliveries()
+        .into_iter()
+        .filter(|(_, k)| k.contains("31"))
+        .count();
+    assert!(
+        resent_before >= 1,
+        "P4 flush grace: the in-flight flush never registered a delivery at all: {:?}",
+        lazy.log_path
+    );
+
+    // Heal every role and boot a second child. The position behind phase 2 was never saved, so this
+    // child re-reads and re-sends those keys: at-least-once, exactly as the docs promise.
+    mainp.heal();
+    binp.heal();
+    qp.heal();
+    mock.heal();
+    let mut lazy2 = Lazy::start(
+        "p4_flush_in_grace",
+        &db,
+        &proxy_env(&dsn_main, &dsn_bin, &dsn_q),
+        Some(log.clone()),
+    );
+    ready_or_skip!(lazy2, 60);
+    sp.add_log(&lazy2.log_path);
+    drain(&sp, &lazy2, &db, "o", cp2.clone(), 75).await;
+    sp.check();
+    let resent_after = mock
+        .deliveries()
+        .into_iter()
+        .filter(|(_, k)| k.contains("31"))
+        .count();
+    assert!(
+        resent_after >= resent_before + 1,
+        "P4 flush grace: the restarted child did not re-send the flush whose position was not saved \
+         ({resent_before} deliveries of the phase-2 keys before the restart, {resent_after} after) — \
+         keys sent since the last save must be sent again (the docs' at-least-once)"
+    );
+    let starts = lazy2.log_lines_matching("starting from the saved positions");
+    assert!(
+        !starts.is_empty(),
+        "P4 flush grace: the restarted child logged no saved-position start: {:?}",
+        lazy2.log_path
+    );
+    eprintln!(
+        "P4 flush grace: exit 0 in {elapsed:?} with a flush in flight (awaited in the grace, keys \
+         delivered) and the save skipped on the deaf plane; the restart re-sent the {} un-saved keys",
+        60 - 31 + 1
+    );
+    lazy2.kill();
+    sp.stop();
+}
+
 /// A stop must not throw away a save the server was about to make.
 ///
 /// `stop_aware` races the loop's control-plane turn against a stop, but a stop that arrives while a
