@@ -417,6 +417,19 @@ impl FaultProxy {
         self.core.conns.load(Ordering::Relaxed)
     }
 
+    /// The relay generation, the witness that a fault left the established connections alone.
+    ///
+    /// The faults that RST live relays bump it (`cut_all`, `flap`, `refuse(true)`, a `flap_refuse`
+    /// down-flip), and a relay task born before the bump hard-closes itself at the top of its loop.
+    /// The faults that only change what a live relay does with the bytes it has already read — the
+    /// throttles, the stall, [`FaultProxy::heal`] — never touch it. A seed that lifts a throttled
+    /// dump and then bounds how long the stream takes to finish needs that distinction: a lift that
+    /// dropped the connection would turn "the stream finished" into "the stream re-dialled and
+    /// finished", which is a different claim (and the one #669 forbids).
+    pub fn generation(&self) -> u64 {
+        self.core.gen.load(Ordering::Relaxed)
+    }
+
     /// The instants this proxy accepted a connection, in order, starting one connection *before*
     /// `from` (so the first gap of a caller's `windows(2)` walk is the distance from the last
     /// pre-fault connection to the first faulted one). `from` is a `conns()` snapshot taken before
