@@ -5957,6 +5957,279 @@ async fn p3_graceful_sigterm() {
     sp.stop();
 }
 
+// ---------------------------------------------------------------- P4: the stop budget under a
+// ---------------------------------------------------------------- source that cannot answer (the
+// ---------------------------------------------------------------- connect and the control plane)
+
+/// The stop budget a well-behaved child fits inside when the fault is armed: the harness's
+/// `LAZYWF_STOP_GRACE_MS` (3 s) plus one `CONTROL_STATEMENT_TIMEOUT` (10 s) plus a second of host
+/// slack. A stop that runs past this did not give way to something it should have — a connect, or a
+/// control statement behind the grace — and is bounded out below rather than allowed to stand.
+const STOP_BUDGET: Duration = Duration::from_secs(3 + 10 + 2);
+
+/// A source that accepts the dump socket and answers nothing, and a stop asked while the loop is
+/// waiting on that connect.
+///
+/// Before the connect was driven by the loop's own body, it was a single inline `await` under
+/// `tokio::time::timeout(BINLOG_CONNECT_TIMEOUT, ..)`: with a proxy that accepts the TCP connection
+/// and never completes the handshake, that one `await` burned the whole 60 s while `shutdown`, the
+/// flush-completion channel and the wake ticks went unwatched. A SIGTERM that landed in the window
+/// was not seen until the connect timed out — the stop took the connect's bound plus the tail. Now
+/// the connect is waited on through the same body as the idle gap, so the loop drains the flushes,
+/// fires the ticks and honours the stop the whole time it is open.
+///
+/// The child is healthy and streaming first (so `/readyz` answered, which needs a connected dump),
+/// one phase drains to give it positions and a lock in hand, then the DUMP role is held: the reader
+/// goes silent, the round ends, and the reconnect dials a connect the proxy accepts and freezes —
+/// the gate below waits for that accept (`conns` grows), which is the moment the child is inside the
+/// connect. The control role stays live, so this seed isolates the connect give-way alone: on a
+/// healthy plane the stop still makes its final save and releases its lock, and it does so without
+/// waiting for the connect.
+///
+/// Properties, each with the assertion that says it:
+/// * the fault is real: the child's own log said the dump went silent (`no binlog event or
+///   heartbeat`) before the reconnect was dialled, and the held dump role is counted `stall`;
+/// * the stop gives way to the connect: SIGTERM while the child is inside the frozen connect ends the
+///   run in `STOP_BUDGET` — a clean exit 0, `stopped` logged — not after the connect's own 60 s.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn p4_a_stop_during_a_silent_connect_gives_way_at_once() {
+    let root = need_db!();
+    let db = Db::fresh(&root, "chaos_p4_silent_connect").await;
+    chaos_shop(&db).await;
+    let log = FaultLog::new();
+    let mock = Mock::start().await;
+    mock.set_fault_log(log.clone());
+    mock.tag("p4-silent-connect");
+    let host = server_addr(&root);
+    let mainp = FaultProxy::start(&host, "main", Some(log.clone())).await;
+    let binp = FaultProxy::start(&host, "binlog", Some(log.clone())).await;
+    let qp = FaultProxy::start(&host, "query", Some(log.clone())).await;
+    db.target("hook", "http", &mock.url(), None, "{}").await;
+    join_rule(&db, "o", "hook", "orders").await;
+    let (dsn_main, dsn_bin, dsn_q) = (
+        via(&root, mainp.addr(), &db.schema),
+        via(&root, binp.addr(), &db.schema),
+        via(&root, qp.addr(), &db.schema),
+    );
+    let mut lazy = Lazy::start(
+        "p4_a_stop_during_a_silent_connect_gives_way_at_once",
+        &db,
+        &proxy_env(&dsn_main, &dsn_bin, &dsn_q),
+        Some(log.clone()),
+    );
+    ready_or_skip!(lazy, 60);
+    let sp = Sampler::start(&db, log.clone());
+    sp.add_proxy(&mainp);
+    sp.add_proxy(&binp);
+    sp.add_proxy(&qp);
+    sp.add_log(&lazy.log_path);
+
+    // Healthy first: the position and the lock the stop below still has to be able to write.
+    bulk_orders(&db, 1, 50).await;
+    let cp1 = binlog_end(&db).await;
+    db.tick().await;
+    sp.add_phase(
+        "o",
+        "phase 1 (before the hold)",
+        cp1.clone(),
+        keyset(1, 50),
+        &mock,
+    );
+    drain(&sp, &lazy, &db, "o", cp1.clone(), 60).await;
+
+    // Hold the dump role and wait for the reader to go silent and the reconnect to dial a connect the
+    // proxy accepts and freezes. `conns` growing is the child being *inside* the connect: that is the
+    // window the stop has to give way in. The control role is untouched, so the stop's own save and
+    // lock release are answerable and this seed measures only the connect give-way.
+    let conns_before = binp.stat().conns;
+    binp.stall(true);
+    log.add("the dump role accepts and answers nothing: the reader will go silent and reconnect");
+    binp.wait(
+        |st| st.conns > conns_before,
+        "the reader to fall silent and the reconnect to dial a frozen connect",
+    )
+    .await;
+    let txt = lazy.log_text();
+    assert!(
+        txt.contains("no binlog event or heartbeat"),
+        "the child never called the dump silent before the reconnect, so it was not inside a \
+         connect when the stop was asked (the reader was still being answered): {:?}",
+        lazy.log_path
+    );
+
+    log.add("SIGTERM sent while the child is inside the frozen connect");
+    let t_stop = Instant::now();
+    let stop = lazy.term_within(STOP_BUDGET + Duration::from_secs(2)).await;
+    let elapsed = t_stop.elapsed();
+    if stop.is_environment_kill() {
+        eprintln!("P4 silent connect: SKIPPED BY ENVIRONMENT — see tmp/out/chaos/env-aborts.log");
+        return;
+    }
+    assert!(
+        matches!(stop, Stop::Exited(0)),
+        "P4 silent connect: SIGTERM while the connect was frozen ended {stop:?}, not a clean exit 0"
+    );
+    assert!(
+        elapsed <= STOP_BUDGET,
+        "P4 silent connect: the stop took {elapsed:?}, over the grace plus one control bound \
+         ({STOP_BUDGET:?}): the loop waited on the connect (or on a statement behind the grace) \
+         instead of giving way to the stop"
+    );
+    assert!(
+        lazy.log_lines_matching("\"stopped\"").iter().any(|l| {
+            serde_json::from_str::<serde_json::Value>(l)
+                .ok()
+                .is_some_and(|v| v["fields"]["message"].as_str() == Some("stopped"))
+        }),
+        "P4 silent connect: no `stopped` message after a clean stop: {:?}",
+        lazy.log_path
+    );
+    sp.check();
+    assert_all_keys(&mock, 1, 50, "P4 silent connect");
+    eprintln!(
+        "P4 silent connect: exit 0 in {elapsed:?} while the dump connect was frozen (the connect's \
+         own bound is 60 s), against a stop budget of {STOP_BUDGET:?}"
+    );
+    sp.stop();
+}
+
+/// A stop must not throw away a save the server was about to make.
+///
+/// `stop_aware` races the loop's control-plane turn against a stop, but a stop that arrives while a
+/// statement is in flight must not drop a statement the server would have answered in milliseconds —
+/// that would mark the connection stalled and skip the final save even though the control plane is
+/// perfectly healthy, stranding every position confirmed since the last save. So the rule is: when a
+/// stop comes, let the statement in flight run for one more `CONTROL_STATEMENT_TIMEOUT` from the
+/// stop; a healthy answer (a fraction of that) lands the save, a silent one costs the one bound and
+/// nothing more is asked.
+///
+/// The control role is made merely slow (`latency` adds ~3 s to each answer, well inside the
+/// statement's own 10 s bound, so the server is slow and healthy, never deaf). A phase's keys reach
+/// the hook over HTTP (which does not pass the control proxy) fast, while the write that confirms
+/// their position — `IS_USED_LOCK` then the status row, both on the slow control connection — lags
+/// behind. The stop is asked the moment the keys have landed at the hook but the row has not yet
+/// moved past their checkpoint: the confirmation is on the wire (or queued right behind it) when
+/// SIGTERM goes out. A healthy server then finishes it and the final save is on the row.
+///
+/// Properties, each with the assertion that says it:
+/// * the premise: the row is still short of the phase's checkpoint when the stop is asked (so the
+///   save below is the save that moves it, not one that happened before);
+/// * the save is not dropped by the stop: after a clean exit 0, the rule's row is at or past the
+///   checkpoint of the delivered phase, and the child did NOT take the parked path (no `positions
+///   stay at the last save` line) — a healthy connection saves exactly as it would without the stop.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn p4_a_healthy_slow_statement_is_not_dropped_by_a_stop() {
+    let root = need_db!();
+    let db = Db::fresh(&root, "chaos_p4_slow_stmt").await;
+    chaos_shop(&db).await;
+    let log = FaultLog::new();
+    let mock = Mock::start().await;
+    mock.set_fault_log(log.clone());
+    mock.tag("p4-slow-stmt");
+    let host = server_addr(&root);
+    let mainp = FaultProxy::start(&host, "main", Some(log.clone())).await;
+    let binp = FaultProxy::start(&host, "binlog", Some(log.clone())).await;
+    let qp = FaultProxy::start(&host, "query", Some(log.clone())).await;
+    db.target("hook", "http", &mock.url(), None, "{}").await;
+    join_rule(&db, "o", "hook", "orders").await;
+    let (dsn_main, dsn_bin, dsn_q) = (
+        via(&root, mainp.addr(), &db.schema),
+        via(&root, binp.addr(), &db.schema),
+        via(&root, qp.addr(), &db.schema),
+    );
+    let mut lazy = Lazy::start(
+        "p4_a_healthy_slow_statement_is_not_dropped_by_a_stop",
+        &db,
+        &proxy_env(&dsn_main, &dsn_bin, &dsn_q),
+        Some(log.clone()),
+    );
+    ready_or_skip!(lazy, 60);
+    let sp = Sampler::start(&db, log.clone());
+    sp.add_proxy(&mainp);
+    sp.add_proxy(&binp);
+    sp.add_proxy(&qp);
+    sp.add_log(&lazy.log_path);
+
+    bulk_orders(&db, 1, 50).await;
+    let cp1 = binlog_end(&db).await;
+    db.tick().await;
+    sp.add_phase("o", "phase 1", cp1.clone(), keyset(1, 50), &mock);
+    drain(&sp, &lazy, &db, "o", cp1.clone(), 60).await;
+
+    // The control role gets merely slow; the target's hook does not pass through it, so the flush still
+    // lands at the mock fast while the confirmation write that follows it crawls.
+    mainp.latency(3_000);
+    log.add("the control role answers each statement ~3 s late: slow but healthy");
+    bulk_orders(&db, 51, 150).await;
+    let cp2 = binlog_end(&db).await;
+    db.tick().await;
+    sp.add_phase(
+        "o",
+        "phase 2 (delivered while the control plane is slow)",
+        cp2.clone(),
+        keyset(51, 150),
+        &mock,
+    );
+    // Ask the stop once the keys have reached the hook but the row has not yet caught up: the
+    // confirmation is owed to a slow-but-live server right then.
+    wait_for(
+        Duration::from_secs(60),
+        "phase 2's keys at the hook while the row still lags its checkpoint",
+        || async {
+            let got = mock.keys_received();
+            let landed = (51..=150).all(|i| got.contains(&i.to_string()));
+            let row = db.status("o").await.map(|(f, p, _, _)| (f, p));
+            (landed && row.is_some_and(|r| r < cp2.clone())).then_some(())
+        },
+    )
+    .await;
+
+    log.add("SIGTERM sent while the confirmation write is on the slow control connection");
+    let t_stop = Instant::now();
+    let stop = lazy.term_within(STOP_BUDGET + Duration::from_secs(2)).await;
+    let elapsed = t_stop.elapsed();
+    if stop.is_environment_kill() {
+        eprintln!("P4 slow stmt: SKIPPED BY ENVIRONMENT — see tmp/out/chaos/env-aborts.log");
+        return;
+    }
+    assert!(
+        matches!(stop, Stop::Exited(0)),
+        "P4 slow stmt: SIGTERM with a slow-but-live control plane ended {stop:?}, not a clean exit 0"
+    );
+    assert!(
+        elapsed <= STOP_BUDGET,
+        "P4 slow stmt: the stop took {elapsed:?}, over the grace plus one control bound \
+         ({STOP_BUDGET:?})"
+    );
+    // The healthy save was made, not skipped: the row is at or past phase 2's checkpoint, and the
+    // child never took the parked path.
+    let parked = lazy.log_lines_matching("positions stay at the last save");
+    assert!(
+        parked.is_empty(),
+        "P4 slow stmt: the stop took the parked path (`{}`) although the control plane only answered \
+         late — a merely-slow save was dropped and the positions were left behind: {:?}",
+        parked[0],
+        lazy.log_path
+    );
+    let (pf, pp, _, _) = db
+        .status("o")
+        .await
+        .expect("the rule's status row after the stop");
+    assert!(
+        (pf.as_str(), pp) >= (cp2.0.as_str(), cp2.1),
+        "P4 slow stmt: after a clean stop the rule's row is {pf}:{pp}, short of the delivered \
+         phase's checkpoint {cp2:?}: the final save the healthy server was about to make was \
+         dropped by the stop"
+    );
+    sp.check();
+    assert_all_keys(&mock, 1, 150, "P4 slow stmt");
+    eprintln!(
+        "P4 slow stmt: exit 0 in {elapsed:?} and the row saved to {pf}:{pp} past {cp2:?} despite a \
+         ~3 s slow control plane"
+    );
+    sp.stop();
+}
+
 // -------------------------------------------------------------------------- C1 combined
 
 /// The drain bound after the combined outage heals — measured, not guessed (design §3).
