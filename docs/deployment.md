@@ -91,8 +91,11 @@ starts streaming. `/readyz` turns 200 at that point.
   large event still arriving, a read with no bound of its own — so a takeover is noticed within one
   `LAZYWF_STATUS_MS` plus the statement's 10 s bound wherever the run happens to stand, on the same
   `lost the instance lock \`<lock>\`` line (while the heal path holds the gate parked no question is
-  asked, and that path's own take is what names the peer). Two processes never deliver under one
-  instance name: the one that lost its place stops
+  asked, and that path's own take is what names the peer). And the same question is asked while the node
+  is **not** streaming: a peer that takes the lock during a gap in the connection ends the run in that
+  gap, on that same line, as soon as a lock question on a healed connection answers — rather than the
+  node warning and carrying on without a lock. Two processes never deliver under one instance name: the
+  one that lost its place stops
   ([the control connection](reference.md#the-control-connection)).
 
 ## The source server
@@ -273,7 +276,7 @@ waiting on (`LAZYWF_STATUS_MS` is 5 s by default):
 | the fault | how often `/status` and `/metrics` move | `lazywf_source_silence_seconds` | is anything sent? |
 |---|---|---|---|
 | the source **refuses** connections (the host is gone) | every `LAZYWF_STATUS_MS` | climbs, without a pause | nothing: flushes are held back with their keys in memory (`lazywf_pending_keys` grows) and no position is confirmed |
-| the source **accepts** connections and **answers nothing** | once per turn of the main loop: the turn waits out the dump connect's **60 s** bound and the control statements' **10 s** bounds behind it, so about **70 s** apart | climbs, without a pause | the same |
+| the source **accepts** connections and **answers nothing** | once per turn of the main loop, and a turn is now the one control statement it waits on: about **10 s** apart, that statement's bound rather than a length the outage has of its own. The dump connect holds no turn any more — the loop beats, publishes and honours a stop while it waits | climbs, without a pause | the same |
 | only the **control connection hangs**, the dump keeps talking | on the `LAZYWF_STATUS_MS` cadence; the first publish waits out the turn already running when the gate parked (about **10 s**), later gaps reach about **14 s** | stays low — the live dump keeps answering, and a binlog item is an answer | nothing until the lock is confirmed again; the reader reads on, so the held backlog keeps growing |
 
 In the first two shapes `lazywf_source_silence_seconds` is the signal to alert on: it is computed
@@ -341,14 +344,22 @@ second walk ([Reset steps](reference.md#reset-steps)).
 **The stop grace.** SIGTERM (or Ctrl-C) logs `shutdown requested`, stops claiming to be ready, lets
 the running flushes and reset batches finish up to `LAZYWF_STOP_GRACE_MS` (10 s by default), writes
 the positions, releases the instance lock under the same 10 s bound as every other control
-statement, logs `stopped` and exits 0. Two things follow:
+statement, logs `stopped` and exits 0. A source that answers nothing costs the run the grace plus
+**one** control-statement bound, and nothing more: a stop asked while the loop is waiting on the dump
+connect, or on a statement of its own, is honoured, and a control plane that cannot answer is asked
+neither the final save nor the release — one WARN says `stopping with the control plane parked: …`
+and the positions stay where the last successful save left them. Three things follow:
 
 * give a supervisor **more** than the grace: the drain of running actions is bounded by it and the
   position write and the lock release come *after* it, so a run whose actions used the whole grace can
   still be writing its positions when a SIGKILL lands `LAZYWF_STOP_GRACE_MS` after the SIGTERM — and
   the next start replays that much more (at-least-once, so nothing is lost — but it is sent twice);
-* a stopped node never holds the lock open past its own socket: if the release does not answer, the
-  lock dies with the session anyway.
+* a send already on its way when the stop comes is awaited **inside** the grace, and a source that
+  answers still makes its save behind it. Where that save was the statement nobody could answer, the
+  keys that went out since the last save are sent again by the next start: the same at-least-once a
+  restart always is (above), so a stop through an outage costs a repeat, never a key;
+* a stopped node never holds the lock open past its own socket: if the release does not answer — or
+  is not asked, because the plane was parked — the lock dies with the session anyway.
 
 An engine that cannot be told to stop does not run at all: a SIGTERM handler that cannot be
 registered is a startup failure — `configuration error: registering the SIGTERM handler: <reason>`

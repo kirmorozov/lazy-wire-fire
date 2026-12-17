@@ -303,8 +303,9 @@ reads as a URL the next config reload delivers that target's pending keys with n
 loaded, stops an idle instance writing its status rows, adds one setting for how long the server may
 hold a blocked dump write, stops treating a binlog dump that keeps receiving bytes as a dead one, and
 keeps the status tick — the instance-lock question and the figures — running when the source stops
-answering: inside an open source transaction, and while the control connection is down. What each
-one changes, what you meet if you do nothing, and the way out:
+answering: inside an open source transaction, and while the control connection is down. A stop now
+gives way to a connect or a statement that cannot answer. What each one changes, what you meet if you
+do nothing, and the way out:
 
 * **the bytes of a `binary`-family column are one hex text, in a document as in its key.** A
   `BINARY`, `VARBINARY` or `BLOB` column now renders as the UPPERCASE hex text of its bytes — what
@@ -396,6 +397,18 @@ one changes, what you meet if you do nothing, and the way out:
   statement's 10 s bound — on the same `lost the instance lock \`<lock>\`` line it has always used
   ([deployment → Timeouts](docs/deployment.md#timeouts-and-what-a-half-open-session-costs),
   [deployment → What to alert on](docs/deployment.md#what-to-alert-on)).
+* **a stop gives way to a connect or a statement that cannot answer.** Nothing to do on upgrade. A
+  SIGTERM that landed while the run was waiting on the binlog connect — a source that accepts the socket
+  and completes no handshake — was noticed only when that connect gave up, after its 60 s. Against a
+  source that answers nothing, a stop now costs the grace plus **one** control statement's bound at most,
+  and neither the final save nor the lock release is asked: one WARN says
+  `stopping with the control plane parked: …` and the positions stand where the last save left them.
+  `LAZYWF_STOP_GRACE_MS` (10 s by default) still bounds the drain of running sends, and a send already on
+  its way is awaited inside it; where the save behind it was the statement nobody could answer, the keys
+  that went out since that save are sent again by the next start — the at-least-once a restart always is,
+  so a stop through an outage costs a repeat, never a key. A healthy stop is what it was: it drains,
+  saves, releases and exits 0
+  ([deployment → Upgrades and restarts](docs/deployment.md#upgrades-and-restarts)).
 
 ## Undelivered keys
 
