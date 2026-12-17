@@ -302,6 +302,15 @@ where
 /// `true`: `work` ran to completion (a stop may have arrived during it, but the work answered inside
 /// the one bound). `false`: a stop was asked and `work` did not answer in time, so the caller must
 /// stop (`break` the reconnect loop). A `work` error (the lost instance lock) is propagated with `?`.
+///
+/// Callers must read the stop from the flag, not from `changed()`. The stop arm in phase 1 calls
+/// `shutdown.changed()`, which marks the value seen; when `work` then answers in time this returns
+/// `Ok(true)` having consumed the only notification a `watch` channel will send for that stop. A child
+/// process hides what that costs: `main`'s watcher drops its `Sender` after sending, so a later
+/// `changed()` resolves at once and the loop wakes anyway. An in-process engine that keeps its
+/// `Sender` alive does not — so every loop that calls this must look at `*shutdown.borrow()` at the
+/// top of its turn (the stream loop's `break 'reconnect` guards), which is what ends the run after
+/// this returns `Ok(true)` past a stop.
 async fn stop_aware<F>(
     gate: &FireGate,
     shutdown: &mut watch::Receiver<bool>,
