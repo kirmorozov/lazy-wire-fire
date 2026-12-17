@@ -12065,7 +12065,21 @@ async fn rabbitmq_stream_expect_refuses_only_the_record_it_names() {
     db.trigger("rms_expect", "orders", Some("{{new.id}}"), None)
         .await;
     let inst = Instance::ready(config(&db, &[])).await;
-    let start = binlog_end(&db).await;
+    // The bound for the position check is the engine's OWN start, read back from the row it
+    // wrote (the second pattern the `binlog_end` doc names). A `binlog_end` snapshot taken
+    // HERE would race the tests running in parallel on this server: they append to the same
+    // binlog, so the bound can name a position past where the engine booted, while the row —
+    // republished only on the status tick — still carries the boot position (FLAKE-34, the
+    // one red at PR #332's f8bfd15: the assert ran 20 ms after the first refuse).
+    let base = wait_for(
+        Duration::from_secs(30),
+        "the engine's start row for rms_expect",
+        || async {
+            let (f, p, _, _) = db.status("rms_expect").await?;
+            Some((f, p))
+        },
+    )
+    .await;
 
     db.exec("INSERT INTO orders VALUES (1, 'A-1', 3), (2, 'B-2', 1), (3, 'C-3', 7)")
         .await;
@@ -12105,12 +12119,6 @@ async fn rabbitmq_stream_expect_refuses_only_the_record_it_names() {
         dropped.is_empty(),
         "the refused record was given up: {dropped:?}"
     );
-    let (f, p, _, _) = db.status("rms_expect").await.expect("a status row");
-    assert!(
-        (f.clone(), p) >= start,
-        "the position did not move on: {f}:{p}"
-    );
-
     // Four publishes for three records: the record the answer refused went out again, and the two
     // it vouched for went exactly once each.
     read.at_least(4).await;
@@ -12124,6 +12132,39 @@ async fn rabbitmq_stream_expect_refuses_only_the_record_it_names() {
     assert_eq!(
         r.value,
         json!({"key": "3", "op": "upsert", "doc": {"sku": "C-3", "qty": 7}})
+    );
+    // The refusal did not freeze the lane, and this is where that is settled — but read
+    // the division of labour: the FREEZE detector is above (the four publishes and the
+    // exact documents — a frozen lane never re-sends the refused record), while this poll
+    // is the reader's LIVENESS guard. It waits for the engine's own row to move past the
+    // position it booted at: binlog coordinates only move forward, so the row cannot fall
+    // back once seen past `base`; what a timeout here names is a stalled reader — a rule
+    // whose stream has stopped, with `settled` frozen too. (On a server where the suite
+    // runs in parallel, `settled` advances on transactions FOREIGN to this rule, so a
+    // passing poll alone does not prove the refused record confirmed — the record proofs
+    // above do. The row is POLLED, not read once, because it is republished on the status
+    // tick: the tick that carries the move lands after the refuse line the wait above
+    // stops at, and a single read there sees the old position (FLAKE-34's red: 20 ms after
+    // the first refuse, under llvm-cov, where the 500 ms retry had not run yet).) A fixed
+    // `binlog_end` bound sampled after the INSERT cannot be the target instead: the read
+    // position moves on transactions FOREIGN to the engine (engine.rs, `txn_foreign` — its
+    // own status and fence writes "move no position"), so on a quiet server a status-row
+    // commit of the engine's own slipping between the INSERT and the sample parks the
+    // bound in a status-only tail the row is never asked to reach. The elapsed is printed:
+    // what the poll waits for is the tick that republishes the row after the confirm.
+    let moved_at = std::time::Instant::now();
+    wait_for(
+        Duration::from_secs(60),
+        "the position to move on once the refused record confirmed",
+        || async {
+            let (f, p, _, _) = db.status("rms_expect").await?;
+            ((f.as_str(), p) > (base.0.as_str(), base.1)).then_some((f, p))
+        },
+    )
+    .await;
+    eprintln!(
+        "the row moved on {} ms after the deliveries were proven",
+        moved_at.elapsed().as_millis()
     );
     inst.stop().await;
 }
