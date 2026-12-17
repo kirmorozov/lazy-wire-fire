@@ -706,7 +706,12 @@ async fn reset_steps_run_in_order() {
     })
     .await;
     assert!(order.0 < order.1 && order.1 < order.2, "{order:?}");
-    let strays: Vec<String> = serde_json::from_str(&order.3).unwrap();
+    // A set, not a sequence: the two stray ids are one statement's payload for two keys, and
+    // lazywf promises order for one key, never across keys (THE ORDER RULE,
+    // tests/common/mod.rs) — the sorted rendering they come out in is `IdSet`'s own, not a
+    // promise a test may lean on.
+    let mut strays: Vec<String> = serde_json::from_str(&order.3).unwrap();
+    strays.sort();
     assert_eq!(strays, vec!["98".to_string(), "99".to_string()]);
     wait_for(Duration::from_secs(5), "reset done", || async {
         db.status("items")
@@ -1319,6 +1324,58 @@ fn change(f: &std::collections::BTreeMap<String, String>) -> (String, String, Va
     )
 }
 
+/// The tail a redis fault cycle must leave: the change its lane owed at the cut and the change
+/// written during the cut, each exactly once and nothing else — **in either order**, per THE
+/// ORDER RULE (tests/common/mod.rs). The order inside a batch is the rule buffer's, and the
+/// buffer holds both keys while the failed flush is owed, so the retry can go out beside the
+/// later change rather than ahead of it; main's ci saw the batched tail come out with the later
+/// change first on the MariaDB 11.4 leg at `8389e00`. The bound is not loosened by that: `owed`
+/// and `later` are the exact entries their flushes carried, so a second copy of anything, a
+/// stray entry or a wrong document still fails here.
+fn assert_owed_pair(
+    tail: &[(String, String, Value)],
+    owed: &(String, String, Value),
+    later: &(String, String, Value),
+) {
+    let mut shape: Vec<(&str, &str)> = tail
+        .iter()
+        .map(|(k, op, _)| (k.as_str(), op.as_str()))
+        .collect();
+    shape.sort();
+    assert_eq!(
+        shape,
+        [
+            (owed.0.as_str(), owed.1.as_str()),
+            (later.0.as_str(), later.1.as_str())
+        ],
+        "the tail past the settled entries is the owed change and the change written during the \
+         cut, each exactly once and nothing else — in either order, per THE ORDER RULE \
+         (tests/common/mod.rs): {tail:?}"
+    );
+    assert!(
+        tail.contains(owed) && tail.contains(later),
+        "both tail entries are exactly what their flush carried: {tail:?}"
+    );
+}
+
+/// The other half of that bound, executed rather than argued: the tail is accepted in BOTH
+/// orders. The forward one is what every local run on this branch printed (MySQL 8.4 and five
+/// on MariaDB 10.11); the reversed one is what main's ci printed on the MariaDB 11.4 leg at
+/// `8389e00`. Nothing a test controls picks between them — the order inside a batch belongs to
+/// the rule's buffer and the target's rendering of it — so both go through the same assertion
+/// here, and [`redis_stream_target`] brings the pair through it both shapes of the lane.
+#[test]
+fn owed_pair_accepts_either_order() {
+    let owed = ("2".to_string(), "delete".to_string(), json!({}));
+    let later = (
+        "3".to_string(),
+        "upsert".to_string(),
+        json!({"sku": "C-3", "qty": 7}),
+    );
+    assert_owed_pair(&[owed.clone(), later.clone()], &owed, &later);
+    assert_owed_pair(&[later.clone(), owed.clone()], &owed, &later);
+}
+
 /// The redis kind as a stream producer: one `XADD` per changed key (its key, op and JSON
 /// document) to `orders:changes` on db 6. A dropped connection is retried, and the entry arrives.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1409,15 +1466,26 @@ async fn redis_stream_target() {
     // flush whose reply died is owed, and its retry re-appends the entry once Redis answers
     // (the FLAKE-28 shape: 6 entries, not 5). Nothing may land while Redis is cut off: a
     // re-send needs a connection, every new one is refused, and the key-3 change — inserted
-    // after the cut — has not been sent and cannot be. The whole tail past the settled four
-    // is therefore the owed delete exactly once and then the key-3 change exactly once, in
-    // that order (one lane carries one flush at a time, so the retry of the owed flush is
-    // sent before the key-3 flush begins): any second copy of anything, stray entry or wrong
-    // content fails here.
+    // after the cut — has not been sent and cannot be. The tail past the settled four is
+    // therefore the owed delete exactly once and the key-3 change exactly once, IN EITHER
+    // ORDER: the failed flush left its key pending in the rule's buffer, the later change
+    // joins it there, and the two may leave as ONE batch whose order inside it is the
+    // buffer's, not the test's (THE ORDER RULE, tests/common/mod.rs).
+    //
+    // So the fault is arranged twice, because the lane may answer it in two shapes and a test
+    // that accepts one of them has to have seen both. Cycle A heals as soon as the cut is
+    // witnessed: the owed retry is then free to leave on its own, ahead of the key-3 flush.
+    // Cycle B first waits until the engine's own `/status` proves BOTH keys stand in the
+    // rule's buffer, so they leave together and their order within the batch is the buffer's —
+    // a legal order this run cannot choose and does not assert (see [`assert_owed_pair`], which
+    // is where that is spelled out). Each cycle prints the tail it got; either sequence of the
+    // two entries passes, and the six entries, their contents and the silence while cut are
+    // exactly the bounds the test has always made.
     proxy.cut();
     db.exec("INSERT INTO orders VALUES (3, 'C-3', 7)").await;
+    let refused = proxy.refused();
     wait_for(Duration::from_secs(30), "a refused connection", || async {
-        (proxy.refused() >= 1).then_some(())
+        (proxy.refused() > refused).then_some(())
     })
     .await;
     let c3 = || {
@@ -1446,13 +1514,94 @@ async fn redis_stream_target() {
     )
     .await;
     let tail: Vec<_> = s.iter().skip(4).map(|(_, f)| change(f)).collect();
-    eprintln!("forced owed tail: {tail:?}");
+    eprintln!("cycle A (healed at the cut) owed tail: {tail:?}");
+    assert_owed_pair(&tail, &del2, &c3());
+    inst.quiet().await;
+
+    // Cycle B, the same fault with the batch forced: the row to be deleted is written and
+    // settled first (one entry of its own), so the only thing the next cut can leave owed is
+    // its delete; the change made during that cut is then buffered beside it, and `/status` —
+    // not the stream, which says nothing about what the engine still owes — is the witness
+    // that both keys stand in the rule's buffer before the heal. Held that way, the owed retry
+    // cannot go out in front on its own: the two leave in one flush.
+    db.exec("INSERT INTO orders VALUES (4, 'D-4', 2)").await;
+    let s = entries_at_least(&direct, 7).await;
     assert_eq!(
-        tail,
-        vec![del2, c3()],
-        "after the heal the lane re-sends the flush it owed at the cut — the key-2 delete, \
-         once — and then the key-3 change, once: {tail:?}"
+        s.len(),
+        7,
+        "key 4 is exactly one entry past cycle A's six: {:?}",
+        s.iter().map(|(_, f)| change(f)).collect::<Vec<_>>()
     );
+    assert_eq!(
+        change(&s[6].1),
+        ("4".into(), "upsert".into(), json!({"sku": "D-4", "qty": 2}))
+    );
+    inst.quiet().await;
+
+    proxy.hold_s2c();
+    db.exec("DELETE FROM orders WHERE id = 4").await;
+    let s = entries_at_least(&direct, 8).await;
+    assert_eq!(s.len(), 8);
+    assert_eq!(
+        (change(&s[7].1).0, change(&s[7].1).1),
+        ("4".into(), "delete".into())
+    );
+    let del4 = change(&s[7].1);
+
+    proxy.cut();
+    db.exec("INSERT INTO orders VALUES (5, 'E-5', 8)").await;
+    let refused = proxy.refused();
+    wait_for(Duration::from_secs(30), "a refused connection", || async {
+        (proxy.refused() > refused).then_some(())
+    })
+    .await;
+    let c5 = || {
+        (
+            "5".to_string(),
+            "upsert".to_string(),
+            json!({"sku": "E-5", "qty": 8}),
+        )
+    };
+    let while_cut = entries_at_least(&direct, 0).await;
+    assert_eq!(
+        while_cut.len(),
+        8,
+        "nothing may land past the eight settled entries while Redis is cut off (a re-send \
+         needs a connection, and new ones are refused): {:?}",
+        while_cut.iter().map(|(_, f)| change(f)).collect::<Vec<_>>()
+    );
+    // The engine's own count of the keys it still has to send, sampled until it shows the pair.
+    // It is an instantaneous figure — a flush in flight is not counted as pending — so the
+    // sample is kept, not demanded on the first tick: while the cut holds, every retry fails
+    // and the pair stands in the buffer between them.
+    let buffered = std::sync::atomic::AtomicU64::new(0);
+    wait_for(
+        Duration::from_secs(30),
+        "the owed delete and the key-5 change buffered together",
+        || async {
+            let now = inst.health.status()["rules"]
+                .get("changes")
+                .and_then(|r| r.get("pending_keys"))
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            buffered.fetch_max(now, std::sync::atomic::Ordering::SeqCst);
+            (buffered.load(std::sync::atomic::Ordering::SeqCst) >= 2).then_some(())
+        },
+    )
+    .await;
+    proxy.heal();
+    let s = wait_for(
+        Duration::from_secs(30),
+        "the owed delete re-appended and the key-5 entry",
+        || async {
+            let s = entries_at_least(&direct, 0).await;
+            (s.len() >= 10).then_some(s)
+        },
+    )
+    .await;
+    let tail: Vec<_> = s.iter().skip(8).map(|(_, f)| change(f)).collect();
+    eprintln!("cycle B (both keys buffered at the heal) owed tail: {tail:?}");
+    assert_owed_pair(&tail, &del4, &c5());
     inst.stop().await;
 }
 
@@ -7532,8 +7681,9 @@ async fn amqp_stream_queue_restart() {
     proxy.heal();
 
     let inst = Instance::ready(cfg).await;
-    // Wait by content, not count: the restarted instance replays the flush its lane owed at
-    // the cut before key 3, so three messages are no witness that every key has arrived. The
+    // Wait by content, not count: the restarted instance re-sends the flush its lane owed at
+    // the cut, and that retry can arrive beside key 3 rather than ahead of it (THE ORDER RULE,
+    // tests/common/mod.rs), so three messages are no witness that every key has arrived. The
     // bound is the one in `amqp_restart`: only the owed flush may read twice, key 3 exactly
     // once, and every copy content-identical.
     let got = wait_for(
@@ -8536,12 +8686,21 @@ async fn kafka_refusal() {
     // that the log holds exactly those two — and key 2's absence — stays the waited-for shape.
     let recs = wait_for(Duration::from_secs(30), "the two small records", || async {
         let recs = k.records(&topic).await;
-        let keys: Vec<&str> = recs.iter().filter_map(|r| r.key.as_deref()).collect();
+        let mut keys: Vec<&str> = recs.iter().filter_map(|r| r.key.as_deref()).collect();
+        keys.sort();
         (keys == ["1", "3"]).then_some(recs)
     })
     .await;
-    assert_eq!(recs[0].value, json!({"payload": "small"}));
-    assert_eq!(recs[1].value, json!({"payload": "also small"}));
+    // A set, not a sequence: the two neighbours travelled in one batch, and lazywf orders one
+    // key, never across keys (THE ORDER RULE, tests/common/mod.rs) — ["3", "1"] on the log is
+    // as correct as ["1", "3"], so each value is read off its own key's record.
+    let value_of = |key: &str| {
+        recs.iter()
+            .find(|r| r.key.as_deref() == Some(key))
+            .map(|r| r.value.clone())
+    };
+    assert_eq!(value_of("1"), Some(json!({"payload": "small"})));
+    assert_eq!(value_of("3"), Some(json!({"payload": "also small"})));
     inst.stop().await;
     k.drop_topic(&topic).await;
 }
@@ -11675,8 +11834,9 @@ async fn rabbitmq_stream_restart() {
     proxy.heal();
 
     let inst = Instance::ready(cfg).await;
-    // Wait by content, not count: the restarted instance replays the flush its lane owed at
-    // the cut before key 3, so three records are no witness that every key has arrived. The
+    // Wait by content, not count: the restarted instance re-sends the flush its lane owed at
+    // the cut, and that retry can arrive beside key 3 rather than ahead of it (THE ORDER RULE,
+    // tests/common/mod.rs), so three records are no witness that every key has arrived. The
     // bound is the one in `amqp_restart`: only the owed flush may read twice, key 3 exactly
     // once, and every copy content-identical.
     let got = wait_for(

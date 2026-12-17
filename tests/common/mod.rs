@@ -1581,6 +1581,15 @@ pub async fn wait_reset_walk_over(inst: &Instance, rule: &str) {
 // e2e cases that stayed both read these, so they live here rather than in one suite. A test that
 // needs one of them takes it from `common::*`; `#![allow(dead_code)]` above means a suite that does
 // not need it says nothing about it.
+// THE ORDER RULE (owner's ruling, 2026-12-17), stated once for every test in this repo:
+// lazywf promises order for the SAME key only — deliveries of one key keep their commit order —
+// and never among different keys. A flush carries the rule's whole pending buffer as one batch,
+// and a flush that fails leaves its keys pending (README, "failure"), so a change that arrived
+// later joins the next batch: two keys may travel together in any order, or apart in any order.
+// Tests therefore compare several keys as a set (sort / count / contains), and assert a sequence
+// only for one key, or where the test itself forces it — by waiting for each delivery before
+// making the next change. Anywhere a test could have asserted an order across keys and does not,
+// this rule is the reason; sites that dropped one point here.
 // ---------------------------------------------------------------------------------------------
 pub async fn shop(db: &Db) {
     db.exec("CREATE TABLE customers (id INT PRIMARY KEY, name VARCHAR(50))")
