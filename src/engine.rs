@@ -157,6 +157,16 @@ fn may_fire(control_stalled: bool, lock_unconfirmed: bool) -> bool {
     !control_stalled && !lock_unconfirmed
 }
 
+/// What [`Engine::drive_while`] returned from waiting on an outside action while the engine keeps
+/// working: see that method. `Done` carries the action's output; `Shutdown` means a stop was asked
+/// (the action future was dropped); `Expired` means the wait's own bound passed with the action
+/// still pending (the connect's 60 s, or the idle gap's `d`).
+enum Drive<T> {
+    Done(T),
+    Shutdown,
+    Expired,
+}
+
 /// The two facts that hold a flush back, in the shared form the spawned jobs read: `control_stalled`
 /// (a control statement timed out — see [`ControlStalled`]) and `lock_unconfirmed` (the heal path
 /// replaced the lock's owner without yet taking it back). `Engine` owns the one `Arc` and writes it
@@ -267,6 +277,76 @@ where
         Err(_) => {
             ctl_note(stalled, what);
             Err(ControlStalled(what).into())
+        }
+    }
+}
+
+/// Run one turn of the stream loop's control-plane work (`housekeeping`, the tick inside a
+/// transaction, a `heal_control`, `begin_rewind`) without letting a stop wait for a connection that
+/// answers nothing. Those work futures each await a statement on the control connection; the loop
+/// checked `shutdown` only at the top of its turn, so a SIGTERM that landed while one of them was in
+/// flight waited out the statement's whole bound before the loop noticed the stop.
+///
+/// A stop does not throw away a statement that was only slow. When one comes while `work` is in
+/// flight, `work` is given one more `CONTROL_STATEMENT_TIMEOUT` — counted from the stop, not from
+/// when the statement was issued — to finish: a healthy server answers in milliseconds and the turn
+/// (and, at the end of the run, the final save behind it) goes ahead exactly as it would have with
+/// no stop, so the positions land on the row; only a server that stays silent past that one bound is
+/// abandoned, and nothing further is asked of it. If the plane is already parked when the stop comes,
+/// nothing it is asked can answer and `work` is dropped at once. A dropped statement's answer is
+/// still on the socket at the next use, so the connection is no longer trusted — the very consequence
+/// a timeout records: `ctl_note` marks a `ctl` timeout `control_stalled`, and a statement dropped by
+/// a stop is marked the same way here, so the stop path skips the final save and the `RELEASE_LOCK`
+/// it could never answer (see [`Engine::stream`]'s tail).
+///
+/// `true`: `work` ran to completion (a stop may have arrived during it, but the work answered inside
+/// the one bound). `false`: a stop was asked and `work` did not answer in time, so the caller must
+/// stop (`break` the reconnect loop). A `work` error (the lost instance lock) is propagated with `?`.
+///
+/// Callers must read the stop from the flag, not from `changed()`. The stop arm in phase 1 calls
+/// `shutdown.changed()`, which marks the value seen; when `work` then answers in time this returns
+/// `Ok(true)` having consumed the only notification a `watch` channel will send for that stop. A child
+/// process hides what that costs: `main`'s watcher drops its `Sender` after sending, so a later
+/// `changed()` resolves at once and the loop wakes anyway. An in-process engine that keeps its
+/// `Sender` alive does not — so every loop that calls this must look at `*shutdown.borrow()` at the
+/// top of its turn (the stream loop's `break 'reconnect` guards), which is what ends the run after
+/// this returns `Ok(true)` past a stop.
+async fn stop_aware<F>(
+    gate: &FireGate,
+    shutdown: &mut watch::Receiver<bool>,
+    work: F,
+) -> Result<bool>
+where
+    F: std::future::Future<Output = Result<()>>,
+{
+    let mut work = std::pin::pin!(work);
+    // Phase 1: let `work` finish on its own, but notice a stop the moment it is asked. The stop arm
+    // only reports the stop; `work` is finished (or abandoned) below, outside the `select!`, so the
+    // same partially-polled future can be re-armed against the post-stop bound.
+    tokio::select! {
+        biased;
+        r = &mut work => {
+            r?;
+            return Ok(true);
+        }
+        // Only `true` is ever sent (main's watcher sends it once). The `borrow()` guard mirrors the
+        // stream loop's own shutdown arm.
+        _ = shutdown.changed() => if !*shutdown.borrow() { return Ok(true) },
+    }
+    // Phase 2: a stop is asked with `work` still on the wire. A plane already parked answers nothing,
+    // so drop at once; otherwise give the statement one bound from the stop to finish before
+    // abandoning it. Bounding from the stop (not the issue) is what makes a merely-slow-but-healthy
+    // connection still make its save, while a silent one costs exactly one bound and no more.
+    if gate.parked() {
+        gate.control_stalled.store(true, Ordering::Relaxed);
+        return Ok(false);
+    }
+    match tokio::time::timeout(CONTROL_STATEMENT_TIMEOUT, &mut work).await {
+        Ok(Ok(())) => Ok(true),
+        Ok(Err(e)) => Err(e),
+        Err(_) => {
+            gate.control_stalled.store(true, Ordering::Relaxed);
+            Ok(false)
         }
     }
 }
@@ -2285,7 +2365,26 @@ async fn connect_wait(
 ) -> Result<Option<Conn>> {
     let mut wait = Duration::from_millis(500);
     loop {
-        match tokio::time::timeout(Duration::from_secs(30), Conn::new(opts.clone())).await {
+        // A stop asked while the very first handshake is still open is honoured at once, not at the
+        // end of the attempt's own bound: the connect is raced against the stop the same way the
+        // wait between attempts already is, so a source that accepts the socket and answers nothing
+        // cannot hold the process at the door for the whole timeout after a SIGTERM.
+        if *shutdown.borrow() {
+            return Ok(None);
+        }
+        let attempt = tokio::select! {
+            biased;
+            _ = shutdown.changed() => {
+                // The loop only ever sends `true`, so a resolution that is not the stop should not
+                // happen; re-checking keeps dialing rather than quitting on a spurious wake.
+                if *shutdown.borrow() {
+                    return Ok(None);
+                }
+                continue;
+            }
+            r = tokio::time::timeout(Duration::from_secs(30), Conn::new(opts.clone())) => r,
+        };
+        match attempt {
             Ok(Ok(c)) => return Ok(Some(c)),
             Ok(Err(e)) => {
                 let e = anyhow::Error::new(e);
@@ -3967,31 +4066,65 @@ impl Engine {
         let mut live = Liveness::new();
         self.health.set_phase("streaming");
         'reconnect: loop {
+            if *shutdown.borrow() {
+                break 'reconnect;
+            }
             self.health.beat();
             if !self.rewinds.is_empty() {
-                self.begin_rewind().await?;
+                // `begin_rewind` asks its two SHOW statements before it mutates anything
+                // (`binlog_files` is read-only), so giving way to a stop mid-way is safe — nothing
+                // is half-rewound, and we are exiting. A stop ends the run.
+                let gate = Arc::clone(&self.gate);
+                if !stop_aware(&gate, shutdown, self.begin_rewind()).await? {
+                    break 'reconnect;
+                }
                 pos = self.boundary.clone();
             }
-            let connected = tokio::time::timeout(
-                BINLOG_CONNECT_TIMEOUT,
-                // The GTID start rides only the first request of a resume on another server:
-                // `stream_gtid` carries the consumed set until the stream has reported a real
-                // position (see [`Engine::end_txn`]), and an empty file name with it, so the
-                // server picks the point. After that — and on every ordinary start — this is the
-                // file/pos dump it always was.
-                BinlogReader::connect_session(
-                    self.binlog_opts.clone(),
-                    self.cfg.server_id,
-                    self.flavor,
-                    &pos,
-                    self.stream_gtid.as_deref(),
-                    self.cfg.heartbeat,
-                    None,
-                    &session,
-                ),
-            )
-            .await
-            .unwrap_or_else(|_| Err(anyhow!("timed out after {BINLOG_CONNECT_TIMEOUT:?}")));
+            // The connect is waited on through the same body as the idle wait
+            // ([`Engine::drive_while`]), so while the source is handshaking the loop still drains
+            // the flush-completion results, fires the wake ticks and honours a stop — none of which
+            // it saw before, when the connect was a single inline `await` under `timeout`. The 60 s
+            // bound is kept, as the wait's `until`; `connect_session` is the awaited action. Its
+            // inputs are moved out of `self` first so the future does not borrow the engine (the
+            // body drives `self` between the polls).
+            let binlog_opts = self.binlog_opts.clone();
+            let server_id = self.cfg.server_id;
+            let flavor = self.flavor;
+            let heartbeat = self.cfg.heartbeat;
+            let connect_pos = pos.clone();
+            let connect_gtid = self.stream_gtid.clone();
+            let connected = match self
+                .drive_while(
+                    &mut rx,
+                    shutdown,
+                    Instant::now() + BINLOG_CONNECT_TIMEOUT,
+                    // The GTID start rides only the first request of a resume on another server:
+                    // `stream_gtid` carries the consumed set until the stream has reported a real
+                    // position (see [`Engine::end_txn`]), and an empty file name with it, so the
+                    // server picks the point. After that — and on every ordinary start — this is the
+                    // file/pos dump it always was.
+                    BinlogReader::connect_session(
+                        binlog_opts,
+                        server_id,
+                        flavor,
+                        &connect_pos,
+                        connect_gtid.as_deref(),
+                        heartbeat,
+                        None,
+                        &session,
+                    ),
+                )
+                .await?
+            {
+                Drive::Done(r) => r,
+                Drive::Expired => Err(anyhow!("timed out after {BINLOG_CONNECT_TIMEOUT:?}")),
+                // A stop during the connect: the pending connect future is dropped as we leave. It
+                // is a socket THIS process opened to the source; the process is exiting, so the
+                // socket closes and the server sees the dump connection go — no session lingers for
+                // a connect that never finished authenticating, and a dump thread for our `server_id`
+                // (had one started) ends when its socket closes. Nothing is left on the server.
+                Drive::Shutdown => break 'reconnect,
+            };
             let mut reader = match connected {
                 Ok(r) => {
                     // The server accepted the position, so a replay is under way.
@@ -4059,6 +4192,9 @@ impl Engine {
             let mut hit_1236 = false;
             let mut hit_undecodable = false;
             loop {
+                if *shutdown.borrow() {
+                    break 'reconnect;
+                }
                 self.health.beat();
                 let wake = self.next_wakeup();
                 let mut quiet = false;
@@ -4183,7 +4319,15 @@ impl Engine {
                                     Err(e) => match on_fail(e, &mut *self) {
                                         OnFail::GiveUp(e) => return Err(e),
                                         OnFail::Reread => {
-                                            self.heal_control().await?;
+                                            // The heal is a control-plane turn; a stop asked
+                                            // during it must not wait the statement's bound. A stop
+                                            // ends the run, not just the round (`break 'reconnect`).
+                                            let gate = Arc::clone(&self.gate);
+                                            if !stop_aware(&gate, shutdown, self.heal_control())
+                                                .await?
+                                            {
+                                                break 'reconnect;
+                                            }
                                             break;
                                         }
                                     },
@@ -4195,7 +4339,14 @@ impl Engine {
                                         match on_fail(e, &mut *self) {
                                             OnFail::GiveUp(e) => return Err(e),
                                             OnFail::Reread => {
-                                                self.heal_control().await?;
+                                                // As above — a stop asked during the heal
+                                                // ends the run, not just the round.
+                                                let gate = Arc::clone(&self.gate);
+                                                if !stop_aware(&gate, shutdown, self.heal_control())
+                                                    .await?
+                                                {
+                                                    break 'reconnect;
+                                                }
                                                 break;
                                             }
                                         }
@@ -4300,10 +4451,20 @@ impl Engine {
                     // cadence with the gate parked and a long `LAZYWF_STATUS_MS` and go straight back
                     // to sleep having done nothing.
                     if loop_is_owed(Instant::now(), true, self.gate.parked(), &self.cadences()) {
-                        self.tick_inside_txn().await?;
+                        // The tick asks `IS_USED_LOCK` on the control connection; a stop
+                        // asked during it must not wait the statement's bound. A stop ends the run.
+                        let gate = Arc::clone(&self.gate);
+                        if !stop_aware(&gate, shutdown, self.tick_inside_txn()).await? {
+                            break 'reconnect;
+                        }
                     }
                 } else {
-                    self.housekeeping().await?;
+                    // The whole tick is control-plane work (heal, config reload, the lock
+                    // question, the persist); give way to a stop rather than hold it its statements.
+                    let gate = Arc::clone(&self.gate);
+                    if !stop_aware(&gate, shutdown, self.housekeeping()).await? {
+                        break 'reconnect;
+                    }
                     if !self.rewinds.is_empty() {
                         break; // reconnects from the positions of the rules enabled again
                     }
@@ -4344,50 +4505,128 @@ impl Engine {
                 _ => break,
             }
         }
-        if let Err(e) = self.persist(true).await {
-            warn!("saving positions at shutdown: {e:#}");
+        // The final save and the lock release are control-connection statements. On a
+        // control plane that is parked (a statement timed out, or the lock is owed) or known-stalled
+        // they cannot answer, and asking them would make the stop wait out two more statement bounds
+        // for answers it can never get. So a parked control plane asks NEITHER: the positions stay
+        // where the last successful save left them — nothing is lost by a kill, a position is
+        // confirmed only after its actions delivered, and keys sent since the last save are sent
+        // again — and the instance lock is the server's session state, gone with the socket when the
+        // process exits. One line says where the positions stand.
+        if self.gate.parked() {
+            warn!(
+                "stopping with the control plane parked: the final save and DO RELEASE_LOCK are \
+                 not asked (a connection that answers nothing answers neither); the positions stay \
+                 at the last save"
+            );
+        } else {
+            if let Err(e) = self.persist(true).await {
+                warn!("saving positions at shutdown: {e:#}");
+            }
+            // A save whose lock question timed out has marked the connection stalled; the release
+            // behind it could not answer either, so ask it only while the plane still looks
+            // answerable. This is what bounds the stop to the grace plus ONE control statement:
+            // `persist` returns on its first error, so at most the save's lock question burns a
+            // bound here, and once it stalls we stop asking. A healthy connection answers both in
+            // milliseconds and the final save runs exactly as before (settled pair included).
+            if self.gate.parked() {
+                warn!(
+                    "stopping after the final save did not answer: DO RELEASE_LOCK is not asked; \
+                     the positions stay at the last save and the instance lock goes with the socket \
+                     as the process exits"
+                );
+            } else {
+                // Bounded like every other control statement: a held connection must not hold the
+                // stop grace open — the lock is the server's own session state and dies with the
+                // socket when the process exits anyway.
+                let _ = ctl(
+                    &self.gate.control_stalled,
+                    "DO RELEASE_LOCK",
+                    CONTROL_STATEMENT_TIMEOUT,
+                    async {
+                        lock::release(&mut self.control, &self.lock).await;
+                        Ok(())
+                    },
+                )
+                .await;
+            }
         }
-        // Bounded like every other control statement: a held connection must not hold the
-        // stop grace open — the lock is the server's own session state and dies with the
-        // socket when the process exits anyway.
-        let _ = ctl(
-            &self.gate.control_stalled,
-            "DO RELEASE_LOCK",
-            CONTROL_STATEMENT_TIMEOUT,
-            async {
-                lock::release(&mut self.control, &self.lock).await;
-                Ok(())
-            },
-        )
-        .await;
         info!("stopped");
         Ok(())
     }
 
     /// Waits `d` while still handling job results, flushes and housekeeping (the binlog is not
-    /// connected meanwhile). `true`: shutdown requested.
+    /// connected meanwhile). `true`: shutdown requested. It is one use of [`Engine::drive_while`]
+    /// with no action to wait on (`primary` never resolves), so it keeps the loop's turn — the
+    /// flush-completion drain, the wake ticks, the stop — in that one shared body.
     async fn idle(
         &mut self,
         d: Duration,
         rx: &mut mpsc::UnboundedReceiver<Done>,
         shutdown: &mut watch::Receiver<bool>,
     ) -> Result<bool> {
-        let until = Instant::now() + d;
+        match self
+            .drive_while(
+                rx,
+                shutdown,
+                Instant::now() + d,
+                std::future::pending::<()>(),
+            )
+            .await?
+        {
+            Drive::Shutdown => Ok(true),
+            _ => Ok(false),
+        }
+    }
+
+    /// Wait for one outside action (`primary`) to resolve, while the engine keeps working until
+    /// `until`: it drains the flush-completion results (`rx`), fires the wake ticks (the `schedule`
+    /// plus `housekeeping` turn), and honours a stop — the same turn the stream loop runs when it is
+    /// connected, so a wait is never a place the loop stops beating. [`Engine::stream`]'s two
+    /// "wait for something outside the engine" points were one loop copy each and only the idle wait
+    /// kept the loop beating; with a source that accepts the socket and answers nothing, the connect
+    /// burned its whole `BINLOG_CONNECT_TIMEOUT` inline while `shutdown`, `rx` and the ticks went
+    /// unwatched. They are one body now: the connect is waited on the same way the idle gap was.
+    ///
+    /// The loop re-reads `shutdown` with `borrow()` at its top as well as arming `changed()` in the
+    /// `select!`: a `stop_aware` turn that gave a healthy statement one bound may have consumed the
+    /// `changed()` signal already, and a stop asked by then is still seen on the next turn.
+    async fn drive_while<F, T>(
+        &mut self,
+        rx: &mut mpsc::UnboundedReceiver<Done>,
+        shutdown: &mut watch::Receiver<bool>,
+        until: Instant,
+        primary: F,
+    ) -> Result<Drive<T>>
+    where
+        F: std::future::Future<Output = T>,
+    {
+        let mut primary = std::pin::pin!(primary);
         loop {
+            if *shutdown.borrow() {
+                return Ok(Drive::Shutdown);
+            }
             self.health.beat();
             let wake = self.next_wakeup().min(until);
             tokio::select! {
                 biased;
-                _ = shutdown.changed() => if *shutdown.borrow() { return Ok(true) },
+                _ = shutdown.changed() => if *shutdown.borrow() { return Ok(Drive::Shutdown) },
+                r = &mut primary => return Ok(Drive::Done(r)),
                 Some(done) = rx.recv() => self.on_done(done),
                 _ = tokio::time::sleep_until(wake.into()) => {}
             }
-            self.schedule();
-            if let Err(e) = self.housekeeping().await {
-                warn!("{e:#}");
-            }
+            // The wait's own bound met (the connect's 60 s; the idle gap's `d`): stop before asking
+            // anything more, so the bound is exact and a stop that landed during the sleep is caught
+            // here on the next turn no later than the connect's own timeout left it.
             if Instant::now() >= until {
-                return Ok(false);
+                return Ok(Drive::Expired);
+            }
+            self.schedule();
+            // A turn of housekeeping is a control-plane turn: give way if a stop is asked during it
+            // (see [`stop_aware`]) rather than making the stop wait out the statements it asks.
+            let gate = Arc::clone(&self.gate);
+            if !stop_aware(&gate, shutdown, self.housekeeping()).await? {
+                return Ok(Drive::Shutdown);
             }
         }
     }

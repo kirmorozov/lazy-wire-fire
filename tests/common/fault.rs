@@ -2013,6 +2013,15 @@ impl Lazy {
     /// this way, so the guard they test keeps its teeth; only a death by a signal this process
     /// never sent leaves the seed as [`Stop::EnvironmentKilled`], and a seed that gets it returns.
     pub async fn term(&self) -> Stop {
+        self.term_within(Duration::from_secs(15)).await
+    }
+
+    /// [`Lazy::term`] with the wait's own bound. A seed whose subject is HOW LONG a stop takes
+    /// passes the budget it is proving (grace plus one control statement), so a stop that is
+    /// merely slow — a correct path that waits a bound it should have given way on — fails the
+    /// seed instead of passing inside the generic 15 s cap. `term` keeps the 15 s default every
+    /// other seed already relies on.
+    pub async fn term_within(&self, bound: Duration) -> Stop {
         let pid = self
             .child
             .lock()
@@ -2021,7 +2030,7 @@ impl Lazy {
             .expect("child running")
             .id();
         let sent = send_term(pid);
-        let deadline = Instant::now() + Duration::from_secs(15);
+        let deadline = Instant::now() + bound;
         let st = loop {
             let st = self
                 .child
