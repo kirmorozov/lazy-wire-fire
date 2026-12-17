@@ -6348,7 +6348,13 @@ async fn p4_a_stop_delivers_a_running_flush_in_the_grace_and_the_restart_resends
     bulk_orders(&db, 1, 30).await;
     let cp1 = binlog_end(&db).await;
     db.tick().await;
-    sp.add_phase("o", "phase 1 (before the fault)", cp1.clone(), keyset(1, 30), &mock);
+    sp.add_phase(
+        "o",
+        "phase 1 (before the fault)",
+        cp1.clone(),
+        keyset(1, 30),
+        &mock,
+    );
     drain(&sp, &lazy, &db, "o", cp1.clone(), 60).await;
 
     // Slow the target's answers (in time, under the target row's own 3 s timeout) so the phase-2 flush
@@ -6372,7 +6378,8 @@ async fn p4_a_stop_delivers_a_running_flush_in_the_grace_and_the_restart_resends
         Duration::from_secs(60),
         "the phase-2 flush to reach the mock and sit awaiting its delayed answer",
         || async {
-            (mock.requests().len() > reqs_before && mock.delivery_count() == del_before).then_some(())
+            (mock.requests().len() > reqs_before && mock.delivery_count() == del_before)
+                .then_some(())
         },
     )
     .await;
@@ -6456,7 +6463,7 @@ async fn p4_a_stop_delivers_a_running_flush_in_the_grace_and_the_restart_resends
         .filter(|(_, k)| k.contains("31"))
         .count();
     assert!(
-        resent_after >= resent_before + 1,
+        resent_after > resent_before,
         "P4 flush grace: the restarted child did not re-send the flush whose position was not saved \
          ({resent_before} deliveries of the phase-2 keys before the restart, {resent_after} after) — \
          keys sent since the last save must be sent again (the docs' at-least-once)"
@@ -8507,7 +8514,10 @@ struct Gtid2Stop {
 /// of it its 5 000-row load: ~4 s of that link), `p2b`/`p2c`/`p2d` 28,722/26,404/28,415 B, `c1`
 /// 46,182 B, `t1`/`t3`/`t6`/`t7` 21-24 KB each, `b1_backpressure_pause_outlives_a_dump_cut` 17,001 B
 /// spread over its 25 statements, and every other seed under 20 KB (`s1_source_cut_mid_stream`'s
-/// 19,436 B is the largest). The throttled seeds' bounds carry tens of seconds of slack, so the
+/// 19,436 B is the largest). The three OBS-2 stream seeds — `o2_...`, `o3_...` and `q3_...` — stay off
+/// the lane for the same reason: their phase-2 group is ~100 orders (a few KB), they throttle nothing,
+/// and that is noise on a 32 KiB/s link, so nothing a neighbour is measuring can mistake a few KB of
+/// small rows for the fat event it is waiting on. The throttled seeds' bounds carry tens of seconds of slack, so the
 /// seconds one of these can add is noise: a throttled seed's own event is 23x the biggest writer
 /// still off the lane and 60x a typical one.
 /// `the_throttle_mode_paces_the_direction_it_arms` throttles a proxy of its own against a listener
@@ -11096,17 +11106,21 @@ const OUTAGE: Duration = Duration::from_secs(30);
 /// answers nothing: the bound of ONE turn of the parked loop, summed from the engine's own bounds.
 ///
 /// OBS-2 puts the figures at the TOP of a due turn, so the distance between two publishes is one
-/// turn — and a turn of this shape waits inline on the dump handshake for its whole
-/// `BINLOG_CONNECT_TIMEOUT` (60 s; the held port accepts the socket, so nothing answers it sooner),
-/// then asks the control statements that follow it in `housekeeping`: the heal's connect and the
-/// lock question at `CONTROL_STATEMENT_TIMEOUT` (10 s), the source clock question at
-/// `CLOCK_PROBE_TIMEOUT` (5 s) — plus the status cadence the turn waits for and the slack of a host
-/// running other people's containers. Measured, this is what it costs: the first publish after the
-/// gate parked landed 70.18 s after the park on MariaDB 10.11 and 69.2 s on MySQL 8.4, which is the
-/// connect's 60 s with the statements' bounds on top of it. Nothing here is frozen; the reading is
-/// late by exactly the sum an honest turn has to be, and that sum — not one status cadence, which
-/// is what the refused-port shape costs — is what this bound says.
-const PARKED_TURN_BOUND: Duration = Duration::from_secs(60 + 10 + 5 + 5 + 20);
+/// turn. The stop give-way took the dump handshake off the loop's critical path: the connect is now
+/// waited on inside `drive_while`, which wakes on the status cadence and beats while it waits, so a
+/// turn no longer burns `BINLOG_CONNECT_TIMEOUT` inline waiting on a source that accepts and answers
+/// nothing. What one turn still owes is the control statement `housekeeping` asks of the frozen
+/// plane — one `CONTROL_STATEMENT_TIMEOUT` (10 s) for a statement that gets no answer, and the
+/// `CONTROL_RETRY_WAIT` (5 s) a refused turn can add — plus the status cadence the turn waits for and
+/// the slack of a host running other people's containers. Measured on this branch, the first publish
+/// after the gate parked landed 10.05 s after the park and the longest gap between two publishes was
+/// 10.06 s on MySQL 8.4: five ~1 s status ticks, then one turn at the statement bound, over 108
+/// publishes with no gap over the bound. Before the give-way the connect burned inline and those same
+/// gaps measured 70.18 s on MariaDB and 69.2 s on MySQL — so this bound is the give-way's own
+/// regression test: a loop that still blocks on the connect blows it. The value keeps the single
+/// statement bound twice over (two statements may hand off inside one turn), plus the retry wait and
+/// the host's slack.
+const PARKED_TURN_BOUND: Duration = Duration::from_secs(10 + 10 + 5 + 5);
 
 /// The rule's status row once it has stopped moving: three consecutive seconds of the same value,
 /// or the bound with a panic that says what that means.
@@ -11446,8 +11460,9 @@ async fn o2_figures_keep_moving_while_the_source_is_down() {
 /// dies of silence, and every control statement the loop asks (the heal's connect, `IS_USED_LOCK`,
 /// the config poll, the source clock question) burns its own bound and comes back with a timeout.
 /// That is the shape that turns OBS-2 from "the tick was gated on the wrong thing" into a question
-/// about the loop itself: between two statements that each take 10 s, and across a dump handshake
-/// the loop awaits inline for its whole connect bound, does the instrument still move?
+/// about the loop itself: between two statements that each take 10 s, and across a dump handshake the
+/// loop now waits on in `drive_while` (which beats while it waits) rather than inline, does the
+/// instrument still move?
 ///
 /// It does, and the seed says by how much rather than pretending it is instant. What a publish is
 /// delayed by is one turn of the loop, whose worst case is the sum of the bounds that turn can wait
@@ -11462,10 +11477,11 @@ async fn o2_figures_keep_moving_while_the_source_is_down() {
 ///   `no binlog event or heartbeat`, and the control statements time out on their bounds
 ///   (`control connection:`);
 /// * the instruments move: `stream_lag_ms` and `lazywf_binlog_lag_seconds` reach at least a minute
-///   of a source that has not answered for four, the published value changes at least three times
+///   of a source that has not answered for the hold, the published value changes at least three times
 ///   over the hold, and both the first change AFTER the gate parked and every later gap fit
-///   [`PARKED_TURN_BOUND`] — one turn of this hold, the inline connect bound plus the statement
-///   bounds after it, measured at 70.18 s on MariaDB and 69.2 s on MySQL 8.4 — bounded, where
+///   [`PARKED_TURN_BOUND`] — one turn of this hold, bounded by the control statement it waits on now
+///   that the connect no longer blocks the loop (measured 10.05 s after the park, longest gap 10.06 s
+///   on MySQL 8.4; the pre-give-way loop that blocked on the connect measured ~70 s) — bounded, where
 ///   `origin/main` freezes at the pre-hold reading;
 /// * the child is alive and its instruments readable throughout: `/status` answers at every probe,
 ///   and `/livez` answers 200 on all but the probe that lands on the edge of a hang — the beat
@@ -11591,7 +11607,7 @@ async fn o3_figures_move_on_a_source_that_never_answers() {
     // The hold, probed. A publish is noticed the only way an outside probe can: the published
     // figure is the age of the last thing the reader saw, so it MOVES when somebody publishes and
     // stands still otherwise. The instants it changed are the publishes.
-    let hold = Duration::from_secs(300);
+    let hold = Duration::from_secs(150);
     let mut published_at: Vec<Instant> = Vec::new();
     // The reading the hold has to move away from, read as the hold opens: seeding this at `None`
     // would make the first probe of the loop look like a publish that never happened.
@@ -11674,13 +11690,13 @@ async fn o3_figures_move_on_a_source_that_never_answers() {
          awaits inline) and looks like a parked loop with nothing to wake for",
     );
     // The instruments moved, and moved by a bound rather than by luck: one publish per turn of the
-    // loop, and a turn of THIS hold is the sum of the waits it can make inline — the dump
-    // handshake, which the loop awaits for its whole [`BINLOG_CONNECT_TIMEOUT`] (60 s, and the held
-    // port accepts the socket so nothing answers sooner), plus the control statements it asks after
-    // it (the heal's connect, `IS_USED_LOCK`, the config poll, the source clock question) at their
-    // own bounds. Under OBS-2's rule the figures go out at the TOP of every due turn, so the gap
-    // between two publishes is one turn: bounded by that sum, and NOT frozen. The seed prints the
-    // measured gaps for the report; the assertions say the reading is bounded.
+    // loop. Since the stop give-way the dump handshake no longer blocks a turn — the connect is waited
+    // on in `drive_while`, which wakes and beats on the status cadence — so a turn of THIS hold is
+    // bounded by the control statement `housekeeping` asks of the frozen plane (its
+    // `CONTROL_STATEMENT_TIMEOUT`) plus the status cadence the turn waits for. Under OBS-2's rule the
+    // figures go out at the TOP of every due turn, so the gap between two publishes is one turn:
+    // bounded by that statement bound, and NOT frozen. The seed prints the measured gaps for the
+    // report; the assertions say the reading is bounded.
     assert!(
         published_at.len() >= 3,
         "the published figure changed {} times in {} s of a source that answers nothing (first \
@@ -11701,10 +11717,10 @@ async fn o3_figures_move_on_a_source_that_never_answers() {
          turn of this hold (the inline connect bound plus the statement bounds after it), so the \
          loop is not publishing once per turn — it is parked somewhere with no bound",
     );
-    // A minute of age, out of a hold of five: the frozen reading of a build that publishes nothing
-    // is the `0` an idle source leaves behind (`origin/main` peaks here at 0, which is the red this
-    // seed was written to show), and one turn of this hold can burn the whole connect bound before
-    // the next publish, so the age an outside probe can see is measured from the last publish.
+    // A minute of age, out of a hold of two and a half: the frozen reading of a build that publishes
+    // nothing is the `0` an idle source leaves behind (`origin/main` peaks here at 0, which is the red
+    // this seed was written to show), and a turn of this hold is bounded by the control statement it
+    // waits on, so the age an outside probe can see is measured from the last publish.
     let low = Duration::from_secs(60).as_millis() as u64;
     assert!(
         lag_ms_max >= low,
@@ -12011,14 +12027,19 @@ async fn q3_figures_move_while_the_control_role_hangs() {
         published_at.len(),
         stall.as_secs(),
     );
+    // One turn of the parked loop here is the control statement `housekeeping` asks of the hung role
+    // plus the heal's own connect to that role — two `CONTROL_STATEMENT_TIMEOUT`s, the retry wait, and
+    // the status cadence. Measured on this branch the longest gap was 14.04 s and the first publish
+    // after the park came 10.03 s in; the bound keeps that twice over. (The stall itself stays at 90 s
+    // so the `published_at.len() >= 6` floor below holds with margin at this publish cadence.)
     assert!(
-        first_after_park <= Duration::from_secs(45),
+        first_after_park <= Duration::from_secs(30),
         "the first publish after the gate parked came {first_after_park:?} after the park: a parked \
          turn owes the figures at its top, so one status cadence plus one turn's statement bounds is \
          the most an operator should wait (gaps {gaps:?})",
     );
     assert!(
-        later_gap <= Duration::from_secs(45),
+        later_gap <= Duration::from_secs(30),
         "the longest gap between two publishes was {later_gap:?} (gaps {gaps:?}): more than one \
          status cadence plus the statement bounds of a turn, so the loop is parked somewhere with no \
          bound rather than publishing once per turn",
