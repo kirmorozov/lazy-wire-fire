@@ -125,6 +125,7 @@ Example: `LAZYWF_DSN=mysql://lazywf:secret@host.docker.internal:3306/app`.
 | dedupe and debounce | keys are collected per rule in memory and fired once per key when nothing was marked for `debounce_ms`. Keys that are an integer or a prefix and an integer (`42`, `item_42`) keep their prefix's integers in a hash set by default (about 19 bytes per key at a million dense ids); with `--features roaring` they are 64-bit roaring bitmaps (a million consecutive ids under 300 KB, but sparse ids cost more) — [Development](#development) |
 | bounded delay | no key waits more than `max_delay_ms` after its first change, even while it keeps changing |
 | latest state wins | selects run at flush time. A key marked again while its action is in flight fires again afterwards. Each rule has one lane (one flush or reset batch at a time), so the last read is the last sent |
+| order per key | a key's later state is never sent before its earlier one, and a repeat carries the current state (the rule's one lane is what keeps it). Between different keys there is no order — in one flush or across flushes, after a retry or a restart as little as in normal running; two rules on one target are independent of each other |
 | at least once | a rule's position in `lazy_wire_fire_status` only passes changes whose actions met `expect` on every endpoint. After a restart the stream resumes from the lowest position; rules ahead skip what they confirmed |
 | failure | retry with backoff (0.5 s doubling, up to `LAZYWF_MAX_BACKOFF_MS`), the keys stay pending. Other rules and targets keep going |
 | lost continuity | first start, a purged binlog, another server whose GTID state does not cover what the instance consumed (a replica promoted into the old source's place, or a restore from its backup, keeps the positions instead — [Resuming on another server](docs/reference.md#resuming-on-another-server)), a new rule (a rule enabled again replays what it missed while the binlog still has it), a watched table replaced without row events (`TRUNCATE`, `RENAME` onto it, `DROP`; an online schema change's swap keeps continuity): the rule's `reset_steps` run once in the background while streaming continues. Rules without them are reported in `reset_state` |
@@ -300,8 +301,10 @@ reads as a URL the next config reload delivers that target's pending keys with n
 
 0.5.0 gives a `binary`-family column one spelling, moves one refusal earlier, to where the rule is
 loaded, stops an idle instance writing its status rows, adds one setting for how long the server may
-hold a blocked dump write, and stops treating a binlog dump that keeps receiving bytes as a dead one.
-What each one changes, what you meet if you do nothing, and the way out:
+hold a blocked dump write, stops treating a binlog dump that keeps receiving bytes as a dead one, and
+keeps the status tick — the instance-lock question and the figures — running when the source stops
+answering: inside an open source transaction, and while the control connection is down. What each
+one changes, what you meet if you do nothing, and the way out:
 
 * **the bytes of a `binary`-family column are one hex text, in a document as in its key.** A
   `BINARY`, `VARBINARY` or `BLOB` column now renders as the UPPERCASE hex text of its bytes — what
@@ -375,6 +378,24 @@ What each one changes, what you meet if you do nothing, and the way out:
   connection that really died is still found, within one bound of going quiet if it was idle and within
   two bounds of its last byte if it died mid-event
   ([deployment → Timeouts](docs/deployment.md#timeouts-and-what-a-half-open-session-costs)).
+* **the status figures and the instance-lock question keep running when the source cannot answer.**
+  The tick used to stop for the whole of reading one source transaction — a large event on a slow
+  link can hold it open for minutes — and it stopped outright through an outage while the heal path
+  held the fire gate parked after losing the control connection: no lock question, no fresh
+  `/status` or gauges. It now runs on its own `LAZYWF_STATUS_MS` cadence in both states: it asks
+  `IS_USED_LOCK` on the control connection wherever it stands and republishes the gauges and
+  `/status` from memory. A publish is never a write — it confirms nothing — and the status write of
+  that tick, the config fence and reload and the source's clock question still wait for the
+  transaction to end, because they speak for a position. Nothing to do on upgrade. Two things look
+  different from outside. The lag on `/status` and `/metrics` (`lazywf_binlog_lag_seconds`,
+  `stream_lag_ms`) now rises through an outage of a source that had been **idle**, where it stood at
+  `0`: the caught-up claim used to survive the round that read it, so an alert there can fire where
+  it stayed silent. The status table is not one of these surfaces — a row moves only when its
+  content changes, so its `lag_ms` is the value at its last write. And an instance that loses its
+  lock while a long transaction is open exits sooner — within one `LAZYWF_STATUS_MS` plus that
+  statement's 10 s bound — on the same `lost the instance lock \`<lock>\`` line it has always used
+  ([deployment → Timeouts](docs/deployment.md#timeouts-and-what-a-half-open-session-costs),
+  [deployment → What to alert on](docs/deployment.md#what-to-alert-on)).
 
 ## Undelivered keys
 

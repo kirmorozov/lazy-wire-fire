@@ -86,7 +86,12 @@ starts streaming. `/readyz` turns 200 at that point.
   server names another holder —
   `the instance lock \`<lock>\` was taken by another instance while the control connection was
   down` — and a status write that finds the lock in someone else's hands is fatal too (`lost the
-  instance lock \`<lock>\``, then `fatal: …` and exit 1). Two processes never deliver under one
+  instance lock \`<lock>\``, then `fatal: …` and exit 1). And the status tick waits for no transaction:
+  the loop asks that same question every `LAZYWF_STATUS_MS` **while a source transaction is open** — a
+  large event still arriving, a read with no bound of its own — so a takeover is noticed within one
+  `LAZYWF_STATUS_MS` plus the statement's 10 s bound wherever the run happens to stand, on the same
+  `lost the instance lock \`<lock>\`` line (while the heal path holds the gate parked no question is
+  asked, and that path's own take is what names the peer). Two processes never deliver under one
   instance name: the one that lost its place stops
   ([the control connection](reference.md#the-control-connection)).
 
@@ -227,15 +232,22 @@ default), the engine first asks the socket whether it received anything in that 
 
 What the bound counts is bytes, not completed events. So a connection that dies **while** bytes were
 arriving is noticed within two bounds of its last byte (the bound that saw them re-arms once), and
-one that goes quiet while idle within one. `lazywf_source_silence_seconds` says little about such an
-event on its own, and it **can climb** for the whole of it: while the bytes arrive the event's
-transaction is open (the GTID event or the table map before the rows opened it), and the status tick
-that asks the source a question — which is what puts the age back to `0` — runs only between
-transactions, so it waits for this one to end. `lazywf_binlog_lag_seconds` keeps the value that last
-tick published and shows the real distance once the transaction ends. What tells a slow event from a
-source that stopped answering is the INFO line above: it comes once per bound for as long as bytes
-keep arriving. A quiet table is not a dead stream either: the server sends heartbeats every
-`LAZYWF_HEARTBEAT_MS`, and they count.
+one that goes quiet while idle within one. The status tick doesn't wait for the event to finish. While its
+bytes arrive the event's transaction is open (the GTID event or the table map before the rows opened
+it), and the status tick runs inside it: every `LAZYWF_STATUS_MS` the loop asks the instance lock's
+question — one `SELECT IS_USED_LOCK` on the control connection, under the same **10 s** bound — and
+republishes the figures from memory. The answered question is what puts
+`lazywf_source_silence_seconds` back to `0`, so one large event over a slow link keeps this gauge low
+for as long as the control connection answers; bytes on the dump socket are no answer, only a round
+trip that comes back is, and a value standing above the alert level is a real fault. The lag figures
+on `/status` and `/metrics` move on that same tick, aging with the event instead of waiting for it:
+the reader's distance is the age of the newest event it has read or of the last heartbeat, whichever
+is newer, on the **source's** clock, and the event that opened a half-read transaction carries the
+time it was logged — so a group that takes minutes to arrive reads as the time since the source
+logged it (`lazywf_binlog_lag_seconds`, `/status` `stream_lag_ms`,
+[What to alert on](#what-to-alert-on)). What tells a slow event from a source that stopped answering
+is the INFO line above: it comes once per bound for as long as bytes keep arriving. A quiet table is
+not a dead stream either: the server sends heartbeats every `LAZYWF_HEARTBEAT_MS`, and they count.
 
 What that watchdog watches is what comes **in**; what the server does with a dump it cannot write
 **out** is the server's own decision. When the client stops taking bytes, the server's write blocks,
@@ -254,6 +266,24 @@ that connection alone — no global, no other connection. It moves no timer of t
 bound above is `LAZYWF_HEARTBEAT_MS`'s alone — and it changes only what the server agrees to wait on
 a write this instance will not take.
 
+What an operator sees during an outage of the source comes down to three shapes. The figures are
+published from memory and ask no SQL, so their cadence depends only on what the main loop is
+waiting on (`LAZYWF_STATUS_MS` is 5 s by default):
+
+| the fault | how often `/status` and `/metrics` move | `lazywf_source_silence_seconds` | is anything sent? |
+|---|---|---|---|
+| the source **refuses** connections (the host is gone) | every `LAZYWF_STATUS_MS` | climbs, without a pause | nothing: flushes are held back with their keys in memory (`lazywf_pending_keys` grows) and no position is confirmed |
+| the source **accepts** connections and **answers nothing** | once per turn of the main loop: the turn waits out the dump connect's **60 s** bound and the control statements' **10 s** bounds behind it, so about **70 s** apart | climbs, without a pause | the same |
+| only the **control connection hangs**, the dump keeps talking | on the `LAZYWF_STATUS_MS` cadence; the first publish waits out the turn already running when the gate parked (about **10 s**), later gaps reach about **14 s** | stays low — the live dump keeps answering, and a binlog item is an answer | nothing until the lock is confirmed again; the reader reads on, so the held backlog keeps growing |
+
+In the first two shapes `lazywf_source_silence_seconds` is the signal to alert on: it is computed
+**when read**, from the stamp of the last answered round trip, so it climbs straight through the
+gaps in the published figures. In all three shapes nothing is confirmed either: a
+`lazy_wire_fire_status` row moves only when its content changes, between transactions, on a control
+connection that answers the lock question — so during an outage its `lag_ms` is the value at the
+last write. When the source answers again, the held keys fire and the rows catch up on the next
+writes.
+
 ## What to alert on
 
 Everything below exists today, on `/metrics` (with `LAZYWF_METRICS_ADDR` set; the same
@@ -264,10 +294,10 @@ listeners speak plain HTTP with no TLS: expose them internally.
 | signal | where | alert when |
 |---|---|---|
 | `lazywf_source_lag_seconds{rule}` | `/metrics`; `/status` `source_lag_seconds` | above your delivery SLO for longer than you accept. This is the per-rule number to alert on: it is measured on the **source's** clock, and it ages when a slow target holds the rule back even while the stream is current. It is `0` only when the stream is proven at the source's head, so **non-zero alone is not a fault** — do not alert on the number simply being above zero |
-| `lazywf_binlog_lag_seconds`, `/status` `stream_lag_ms`, status table `lag_ms` | `/metrics`, `/status`, `lazy_wire_fire_status` | the reader's own distance behind the server, and (for `lag_ms`) the age of the oldest change not yet confirmed — both on this host's clock. Watch them next to the per-rule lag to tell a stream that is behind from a rule that is; thresholds are yours. `source_lag_seconds` is never written to the status table |
+| `lazywf_binlog_lag_seconds`, `/status` `stream_lag_ms`, status table `lag_ms` | `/metrics`, `/status`, `lazy_wire_fire_status` | the reader's own distance behind the server — the age of the newest event it has read or of the last heartbeat, whichever is newer, on the **source's** clock, and `0` while the dump is proven caught up — and (for `lag_ms`) the age of the oldest change not yet confirmed, on this host's clock and never below the reader's own distance; the instance row's `lag_ms` is the reader's figure in ms. `/status` and `/metrics` carry the live figures, republished every `LAZYWF_STATUS_MS` whatever the control connection is doing; a status-table row moves only when its content — position, reset line or error — changes, between transactions on an answering control connection, so its `lag_ms` is the value at the last write. Watch them next to the per-rule lag to tell a stream that is behind from a rule that is; thresholds are yours. An alert on the live figures now fires through an outage of an **idle** source: the caught-up claim used to survive the round that read it, so the figure kept the `0` of the last live moment for the whole outage, and what an idle source proves is the last heartbeat it sent, which ages from the moment it stops. `source_lag_seconds` is never written to the status table |
 | `lazywf_pending_keys{rule}` | `/metrics`; `/status` `pending_keys` | it climbs and never drains, for longer than your SLO: keys are held in memory until a flush's actions met `expect`, so a line that only grows is a rule that is not delivering (a target refusing, a lane held, backoff). They are memory only: a restart replays them |
 | `lazywf_backpressure_paused`, `/status` `backpressure` | `/metrics`, `/status` | it stands at `1` while `lazywf_binlog_lag_seconds` grows: the reader has **chosen** to stop pulling, because the keys buffered across the rules passed `LAZYWF_PENDING_BUDGET`, and it resumes on its own once they fall to 90 % of the budget. That is a run applying its own backlog, not a source fault, so what warrants a page is a pause that outlasts your SLO or keeps coming back — and the rule to look at is the one `lazywf_pending_keys{rule}` shows filling. `budget_keys: null` means the budget is off (this instance never pauses by choice), which is not the same answer as `paused: false`. The two surfaces are sampled at different instants — the gauge flips at the pause and the resume themselves, `/status`'s object is the snapshot of the last status publish (`LAZYWF_STATUS_MS`) — so they can disagree for up to that interval, and a `buffered_keys` that reads low (even `0`) during a pause is the flushes draining, not the pause ending. A pause **longer than the dump connection's `net_write_timeout`** ends the server's dump thread, so the run pays for a pause it chose with a reconnect and a re-read from the boundary — what shows up there is a stream restart, never a value in this gauge — and `LAZYWF_NET_WRITE_TIMEOUT_MS` above the longest pause you expect is what keeps the stream ([timeouts and what a half-open session costs](#timeouts-and-what-a-half-open-session-costs), [the reader's pause](reference.md#the-readers-pause)) |
-| `lazywf_source_silence_seconds`, `/status` `source_silence_seconds` | `/metrics`, `/status` | it **stands** above about **60 s** for longer than you accept: that is twelve heartbeat periods at the default `LAZYWF_HEARTBEAT_MS` of 5 s, where a stream that is merely frozen is noticed by the reader itself in `max(3 × LAZYWF_HEARTBEAT_MS, 15 s)`, so a number past a minute means the source stopped **answering**, not that it stopped sending. One large event arriving over a slow link is the benign way to get there: the event's transaction is open while its bytes come, and the status tick that answers this gauge waits for the transaction to end, so the age can climb for as long as the event takes; what tells the two apart is the INFO line that keeps coming once per bound — `no complete binlog event for …, but the binlog socket is still receiving` ([timeouts and what a half-open session costs](#timeouts-and-what-a-half-open-session-costs)). This is the age of the last **answered** round trip to the source, and anything the source answers puts it back to `0` — a control statement, the instance-lock ping, a fence step, a key query, a document select, a binlog item off the dump (a **heartbeat** counts: it arrives as an item, so an idle but healthy source keeps the number low), or an answered liveness probe of the query account. It is the signal for the fault the others cannot show, because a peer that accepts connections and serves nothing keeps its saved position (`lazywf_binlog_lag_seconds` stays flat), makes the retries look like the outage's length (`lazywf_flush_total{outcome="retry"}` grows at the retry cadence) and leaves `/livez` green; which of the three roles — dump, control, query — went deaf is what the two `never got a connection` / `went silent` WARN lines and the probe's debug lines say ([timeouts and what a half-open session costs](#timeouts-and-what-a-half-open-session-costs)). It is also the one source signal that stays meaningful while the reader is **paused by choice**: a `LAZYWF_PENDING_BUDGET` pause stops the dump arm, so the age then runs on the status tick's `IS_USED_LOCK` question (due every `LAZYWF_STATUS_MS`) and stands low while the control plane answers — which is how you tell a run working off its own backlog (near `0`) from a source that has gone quiet, something the `backpressure` row above cannot say on its own. Nothing about **targets** ages it: a target refusing keys leaves it at `0` |
+| `lazywf_source_silence_seconds`, `/status` `source_silence_seconds` | `/metrics`, `/status` | it **stands** above about **60 s** for longer than you accept: that is twelve heartbeat periods at the default `LAZYWF_HEARTBEAT_MS` of 5 s, where a stream that is merely frozen is noticed by the reader itself in `max(3 × LAZYWF_HEARTBEAT_MS, 15 s)`, so a number past a minute means the source stopped **answering**, not that it stopped sending. There is no benign way to get there: the tick asks `IS_USED_LOCK` between transactions **and inside an open one**, so while one large event is still arriving over a slow link an answer keeps this age down, and a value that stands means that no connection to the source is answering. This is the age of the last **answered** round trip to the source, and anything the source answers puts it back to `0` — a control statement, the instance-lock ping, a fence step, a key query, a document select, a binlog item off the dump (a **heartbeat** counts: it arrives as an item, so an idle but healthy source keeps the number low), or an answered liveness probe of the query account. It is the signal for the fault the others cannot show, because a peer that accepts connections and serves nothing keeps its saved position (`lazywf_binlog_lag_seconds` ages from the last heartbeat the dump delivered, which says the reader is behind without saying why), makes the retries look like the outage's length (`lazywf_flush_total{outcome="retry"}` grows at the retry cadence) and leaves `/livez` green; which of the three roles — dump, control, query — went deaf is what the two `never got a connection` / `went silent` WARN lines and the probe's debug lines say ([timeouts and what a half-open session costs](#timeouts-and-what-a-half-open-session-costs)). It is also the one source signal that stays meaningful while the reader is **paused by choice**: a `LAZYWF_PENDING_BUDGET` pause stops the dump arm, so the age then runs on the status tick's `IS_USED_LOCK` question (due every `LAZYWF_STATUS_MS`, inside an open transaction as well as outside one) and stands low while the control plane answers — which is how you tell a run working off its own backlog (near `0`) from a source that has gone quiet, something the `backpressure` row above cannot say on its own. Nothing about **targets** ages it: a target refusing keys leaves it at `0` |
 | `lazywf_dropped_keys_total{rule,target}` | `/metrics` | **any increase**: a key is dropped only after the fifth genuine refusal of its target, so this is data the target never got. The key, the refusal and the strike count are in the WARN `undelivered key dropped` on the event target `lazywf::undelivered`, and the reason is the rule's `last_error` ([Undelivered keys](../README.md#undelivered-keys)) |
 | `lazywf_flush_total{outcome="refused"}` | `/metrics` | rising while `lazywf_dropped_keys_total` stays flat: a whole flush is being refused, which is a template or a target at fault rather than one bad key |
 | `lazywf_binlog_undecodable_total`, `/status` `undecodable` | `/metrics`, `/status` | non-zero **and** `/status` `position` not moving **and** `stream_error` set: the reader is standing on bytes this build cannot decode and waits for a build, not for the source. And when the number stands back at `0` after every restart, next to that ERROR line, what you are alerting on is the crash loop itself |
