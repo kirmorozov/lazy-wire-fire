@@ -2030,7 +2030,8 @@ impl Lazy {
             .expect("child running")
             .id();
         let sent = send_term(pid);
-        let deadline = Instant::now() + bound;
+        let t_term = Instant::now();
+        let deadline = t_term + bound;
         let st = loop {
             let st = self
                 .child
@@ -2049,10 +2050,36 @@ impl Lazy {
         match st {
             Some(st) => self.judge_stop(st, sent, "SIGTERM"),
             None => match &sent {
-                Ok(route) => panic!(
-                    "the child {} did not exit after SIGTERM ({route})",
-                    self.name
-                ),
+                // The signal went out and the patience ran out. What the exit status cannot say is
+                // what the child was still doing, and its own log is the only witness: it lives in
+                // `tmp/out/chaos/`, which the chaos job uploads as an artifact that is gone (14 days)
+                // by the time a flake is usually read. So the last lines and the wait so far come out
+                // WITH the panic. A stop that hung after its own `stopped` line is then classifiable
+                // from the run log alone, which is what run 50103881507 lacked: its `did not exit
+                // after SIGTERM` named nothing, and the story had to be reconstructed from an
+                // artifact.
+                Ok(route) => {
+                    // `tail` reads the child's own log and is silent about a file it cannot read
+                    // (`unwrap_or_default`), and a witness that prints nothing looks like a child
+                    // that logged nothing. Say which of the two it is.
+                    let last = self.tail(20);
+                    let witness = if last.is_empty() {
+                        format!(
+                            "(no lines: {} unreadable or empty)",
+                            self.log_path.display()
+                        )
+                    } else {
+                        last.join("\n")
+                    };
+                    panic!(
+                        "the child {} did not exit after SIGTERM ({route}; {:?} since the signal, \
+                         the wait allowed {bound:?}); its last lines, oldest first ({}):\n{}",
+                        self.name,
+                        t_term.elapsed(),
+                        self.log_path.display(),
+                        witness
+                    )
+                }
                 Err(routes) => self.environment_abort(
                     "SIGTERM",
                     None,
