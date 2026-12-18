@@ -14586,6 +14586,12 @@ fn warn_lines_in(db: &Db, needles: &[&str]) -> Vec<String> {
 /// How a killed connection answers a statement on these servers. A test that proves an arm noticed
 /// a dead connection ANDs one of these wordings into the WARN it waits for: "a WARN of this shape
 /// appeared" is then "this statement died on a dead connection", not "the engine logged something".
+/// The wordings before the last are the server and the socket answering while the driver still had
+/// a stream to read from; the last is what `mysql_async` answers when it has already lost the stream
+/// (`DriverError::ConnectionClosed`) — the same fault one layer down, in different words. Measured
+/// 2026-12-18 over 150 kills of a control connection: of the 115 status-write WARNs, 100 said
+/// "connection closed" and **15 said only this one**, so a needle that names the io wording alone
+/// misses a genuine notice about once in seven (FLAKE-37).
 const DEAD_CONNECTION: &[&str] = &[
     "connection closed",
     "Connection refused",
@@ -14593,6 +14599,7 @@ const DEAD_CONNECTION: &[&str] = &[
     "Connection reset by peer",
     "Lost connection",
     "gone away",
+    "Connection to the server is closed.",
 ];
 
 /// Every WARN claim above reads the capture, so a capture that quietly holds the wrong levels makes
@@ -15026,18 +15033,41 @@ async fn keys_sql_failure_holds_and_empty_resolution_confirms() {
 }
 
 /// The engine's own control connection is killed — the connection holding the instance lock, and
-/// only this engine's own connection. The persist fails (the WARN says which arm noticed and names
-/// the killed connection), the lock goes with the killed session (asserted in the database:
-/// `IS_USED_LOCK` is NULL while the engine is not looking), `heal_control` reconnects and
-/// `lock::reacquire` takes the lock again (asserted in the database: the holder's id changes from
-/// the killed one), the engine stays alive, and a key written after the kill reaches the target:
-/// the reconnected connection is usable, not merely open.
+/// only this engine's own connection. The engine notices the death on a control statement it owes
+/// anyway (the WARN says which arm and what the killed connection answered), the lock goes with the
+/// killed session (the wait below refuses to count a re-take it has not first seen the lock OFF that
+/// session), `heal_control` reconnects and `lock::reacquire` takes the lock again (asserted in the
+/// database: the holder's id changes from the killed one), the engine stays alive, and a key
+/// written after the kill reaches the target: the reconnected connection is usable, not merely
+/// open.
 ///
-/// The status write is the only thing that touches `control` here, and it is slowed to 5 s: the
-/// kill then lands while the connection is idle, so the server has finished releasing the killed
-/// session's lock before the engine notices, and the assertions below have a window to look at the
-/// lock in between. A kill that lands mid-statement leaves the engine racing a session that is
-/// still dying, which is a different and not deterministic story.
+/// Which arm notices is NOT this test's to choose, and demanding one of them is what made this
+/// seed red (FLAKE-37). The status write is the arm a quiet engine meets the kill on, but since
+/// #330 the stream loop asks the same `SELECT IS_USED_LOCK`, on the same `LAZYWF_STATUS_MS`
+/// cadence, while the reader sits inside a source transaction (`Engine::tick_inside_txn`), and a
+/// fat row or a compressed group can hold that state for minutes by the engine's own note there.
+/// Whether the reader is in a transaction at the due tick is decided by the binlog this whole
+/// binary shares, not by this test. When that arm answers first the persist never fails at all —
+/// the heal has replaced the connection before the write is due — and a wait for the persist's
+/// line times out at any scale on an engine that healed in milliseconds (the three red legs saw
+/// exactly that: the in-transaction WARN naming a closed connection, `the instance lock is taken
+/// again: deliveries resume`, and no persist line ever). A third form needs no line at all: a
+/// control statement that TIMES OUT parks the gate, and a parked turn asks no question, only
+/// retrying `heal_control` (INFO) on the bounded cadence.
+///
+/// So the wait below takes the first of the honest notices — any arm's WARN naming a connection
+/// that is closed (`writing lazy_wire_fire_status`, `asking the instance lock ...`, `reloading the
+/// configuration: ...; retrying`), or the server reporting the lock held again by a live session
+/// that is not the killed one — and keeps the claim each can carry: "a statement this engine owed
+/// found this connection dead, and this is what it answered". What a log line in this binary cannot
+/// carry, because the ring is shared with every engine in it and no such line names a rule, schema
+/// or account, is proven in the database instead: the session gone, the lock off the killed session
+/// and then on a new live connection, the key delivered, the engine beating and shutting down clean.
+///
+/// The 5 s cadence is the window the kill lands in, slow so that the server has finished releasing
+/// the killed session's lock before the engine notices and the assertions below have a window to
+/// look at the lock in between. A kill that lands mid-statement leaves the engine racing a session
+/// that is still dying, which is a different and not deterministic story.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn killed_control_connection_is_healed_and_flushing_continues() {
     let root = need_db!();
@@ -15050,8 +15080,9 @@ async fn killed_control_connection_is_healed_and_flushing_continues() {
         .await;
     db.trigger("hrul", "orders", Some("{{new.id}}"), None).await;
     let lock = instance_lock(&db);
-    // The config poll never fires here, so the WARN that proves which arm noticed is the status
-    // write's, and the 5 s cadence is the window the kill lands in.
+    // The config poll's timer stands at 120 s, so what meets the kill is one of the two
+    // instance-lock arms below (the reload arm is listed in the wait only because a poll that has
+    // gone due answers on it with the same WARN); the 5 s cadence is the window the kill lands in.
     let inst = Instance::ready(config(
         &db,
         &[
@@ -15070,14 +15101,47 @@ async fn killed_control_connection_is_healed_and_flushing_continues() {
     let before = lock_holder(&db, &lock)
         .await
         .expect("the engine holds its lock");
-    // The WARN ring is shared with every other test in this binary and this line carries no rule,
-    // schema or account of its own, so the assertion is a delta over the baseline of each wording
-    // taken here, and the rest of the attribution is done in the database below (the session that
-    // is gone, the lock's new holder, the key that gets delivered).
-    // Where the server is in its binlog now: the row the engine persists must still be BEHIND this
-    // when the failure WARN appears (see the assertion after it).
+    // The ways the engine can notice THIS kill: a line from whichever arm's statement met the dead
+    // session, or the heal itself as the server sees it. The WARN ring is process-wide and none of
+    // these lines carries a rule, schema or account of its own, so each is read as a delta over its
+    // own baseline taken here, and what a line cannot attribute is settled in the database below.
+    //
+    //   * the status write, asked outside a source transaction (`housekeeping`'s persist arm);
+    //   * the same `SELECT IS_USED_LOCK`, asked by the stream loop while the reader sits INSIDE one
+    //     (`tick_inside_txn`, the arm #330 added);
+    //   * the config reload — the poll's timer stands at 120 s here, so this arm should not be the
+    //     one to answer, and it is listed because an engine whose poll has gone due answers on it
+    //     with exactly the same WARN as any other dead connection (measured over 150 kills of a
+    //     control connection: 21 answered ONLY on this arm, and healed in ~0.5 s instead of the
+    //     ~4.5 s a status tick costs; 114 answered on the persist arm, 15 of those with the driver's
+    //     wording the old needle rejected);
+    //   * the instance lock held again by a live session that is not the killed one.
+    //
+    // The last is in the list because a control statement that TIMES OUT instead of erroring parks
+    // the gate, and a parked turn asks no question at all: it only retries `heal_control` on the
+    // bounded cadence, which logs at INFO (the timeout itself got the one line `ctl_note` allows an
+    // episode), and because the re-take can beat the line — in one of those 150 kills the poll saw
+    // the new holder before any of the four texts had appeared (the persist line landed moments
+    // later). The fully silent heal, a parked turn with no statement to fail, is the code's other
+    // path; it did not occur in 150 local kills. Either way, a wait that demands one particular line
+    // times out on an engine that healed in milliseconds. Which form comes first is the shared
+    // binlog's and the server's business, not the test's — that is what made this seed red
+    // (FLAKE-37: 2026-12-17, three legs, each with the in-transaction WARN and no persist line).
+    const PERSIST_ARM: &[&str] = &["writing lazy_wire_fire_status"];
+    const IN_TXN_ARM: &[&str] = &["asking the instance lock while a source transaction is open"];
+    const RELOAD_ARM: &[&str] = &["reloading the configuration"];
+    // Where the server is in its binlog now: while nobody has re-taken the lock, the row the engine
+    // persists must still be BEHIND this (see the freeze check after the wait).
     let boundary = binlog_end(&db).await;
-    let base = warn_baselines(&["writing lazy_wire_fire_status"], DEAD_CONNECTION);
+    let base_persist = warn_baselines(PERSIST_ARM, DEAD_CONNECTION);
+    let base_in_txn = warn_baselines(IN_TXN_ARM, DEAD_CONNECTION);
+    let base_reload = warn_baselines(RELOAD_ARM, DEAD_CONNECTION);
+    // Who held the lock at the instant the notice appeared (`None`: nobody did, which is the state
+    // between the kill and the re-take), and whether the wait ever saw the lock off the killed
+    // session: the re-take only counts as a notice after that, so a holder read that raced the kill
+    // cannot be mistaken for a heal.
+    let held_at_notice = std::cell::Cell::new(None::<u64>);
+    let saw_off_the_killed_session = std::cell::Cell::new(false);
 
     kill_conn(&db, before).await;
     // The killed session really is gone from the server, so the lock cannot have stayed with it.
@@ -15087,29 +15151,74 @@ async fn killed_control_connection_is_healed_and_flushing_continues() {
         || async { (!conn_alive(&db, before).await).then_some(()) },
     )
     .await;
-    // The engine notices on a write it has to make anyway, and the line says which arm it noticed
-    // on and what the killed connection answered.
+    // The engine notices on a statement it owes anyway and says so, or shows it by taking the lock
+    // again on a fresh session. The 40 s is the idle-box budget for the slowest of those paths: at
+    // most one `status_every` to the tick that owes a control statement (5 s), that statement's
+    // whole bound (10 s), and the cadence a parked turn retries the heal on (5 s) — so half the
+    // budget stays for the box, and the bound is the engine's own arithmetic, not a padded one.
     let noticed = wait_for(
         Duration::from_secs(40),
-        "the persist noticed the kill, naming the dead connection",
-        || async { warn_grew(&["writing lazy_wire_fire_status"], DEAD_CONNECTION, &base) },
+        "the engine to notice the kill in one of its honest forms: a control statement of its own \
+         naming the dead connection, or the instance lock held again on a live session",
+        || async {
+            let held = lock_holder(&db, &lock).await;
+            let off = held.is_none_or(|id| id == before);
+            if let Some(line) = warn_grew(PERSIST_ARM, DEAD_CONNECTION, &base_persist) {
+                held_at_notice.set(held);
+                return Some(format!("the status write failed: {line}"));
+            }
+            if let Some(line) = warn_grew(IN_TXN_ARM, DEAD_CONNECTION, &base_in_txn) {
+                held_at_notice.set(held);
+                return Some(format!(
+                    "the lock question inside a transaction failed: {line}"
+                ));
+            }
+            if let Some(line) = warn_grew(RELOAD_ARM, DEAD_CONNECTION, &base_reload) {
+                held_at_notice.set(held);
+                return Some(format!("the config reload failed: {line}"));
+            }
+            if off {
+                // Still nobody new: the lock is off the killed session (or the server has not
+                // finished reaping it), which is what makes the next branch a heal and not a race.
+                saw_off_the_killed_session.set(true);
+            } else if saw_off_the_killed_session.get() {
+                held_at_notice.set(held);
+                return Some(format!(
+                    "the instance lock is on session {} again, and no arm said a word",
+                    held.unwrap_or_default()
+                ));
+            }
+            None
+        },
     )
     .await;
-    // And the write of that run really did not land: the row the engine reports is still the one
-    // from before the kill, because `persist` asks for the lock before it writes anything, so the
-    // dead connection loses the whole write and not one statement of it. A WARN borrowed from
-    // another test could not keep this row where it is.
-    let (row_file, row_pos) = db
-        .status("hrul")
-        .await
-        .map(|(f, p, _, _)| (f, p))
-        .unwrap_or_default();
-    assert!(
-        (row_file.as_str(), row_pos) < (boundary.0.as_str(), boundary.1),
-        "the status row already shows {row_file}:{row_pos}, at or past the position the kill \
-         happened at ({boundary:?}): the write of that run did not fail, so this WARN is not its \
-         failure: {noticed}"
-    );
+    // The freeze detector, and the guard against the one false pass this wait could otherwise take:
+    // a WARN borrowed from a sibling test running in parallel. It runs when the sample that caught
+    // the notice still found the lock on nobody or on the killed session — the state of an engine
+    // that has NOT healed — and in that state no persist can have succeeded since the kill, because
+    // `persist` asks for the lock before it writes a byte. A row at or past `boundary` there can only
+    // mean the line was not this engine's notice of this kill. (Measured 2026-12-18: on a healthy
+    // run the engine re-took the lock a millisecond after it logged, so the poll normally catches the
+    // two together and this branch is skipped; it is the broken engine that walks into it, which is
+    // what it is for.)
+    //
+    // What it does not prove, and does not claim to: WHICH arm spoke (the in-transaction arm has no
+    // row to fail), or that the engine healed. Those are the two waits below, in the database — this
+    // is a freeze detector, not the liveness guard.
+    if !held_at_notice.get().is_some_and(|id| id != before) {
+        let (row_file, row_pos) = db
+            .status("hrul")
+            .await
+            .map(|(f, p, _, _)| (f, p))
+            .unwrap_or_default();
+        assert!(
+            (row_file.as_str(), row_pos) < (boundary.0.as_str(), boundary.1),
+            "the status row already shows {row_file}:{row_pos}, at or past the position the kill \
+             happened at ({boundary:?}), while the lock was held by {held_at_notice:?} and not by a \
+             new session: no control statement of this engine failed between the kill and the \
+             notice, so the notice is not this kill's: {noticed}"
+        );
+    }
     // A live connection other than the killed one holds the lock now: `GET_LOCK` could only grant
     // it because the killed session took its lock to the grave, and `lock::reacquire` is what asked
     // for it — in the database, not just in a log line.
@@ -15124,7 +15233,7 @@ async fn killed_control_connection_is_healed_and_flushing_continues() {
     )
     .await;
     // And the engine is still alive on that new connection: what the arm is accused of is giving
-    // up, and `lost the instance lock` (src/lock.rs:77) is a `bail!` returned to `run()`, never a
+    // up, and `lost the instance lock` (`lock::verify`) is a `bail!` returned to `run()`, never a
     // WARN, so "no such WARN" would prove nothing. The proof is that it keeps beating here and
     // shuts down clean at the end.
     assert!(

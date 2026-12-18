@@ -1609,14 +1609,26 @@ pub fn fired(reqs: &[Req], path: &str) -> Vec<String> {
 }
 
 /// The captured WARN-and-above lines that contain every needle. The raw form, for the texts that
-/// carry nothing of the test's own — in the arms this section reads there are exactly three, and
-/// they are these (`src`, as of `8415d23`):
+/// carry nothing of the test's own — in the arms this section reads there are exactly four, and
+/// they are these (named by the function that logs them, because the line numbers drift and the
+/// functions do not):
 ///
 /// ```text
-/// warn!("writing lazy_wire_fire_status: {e:#}")                    src/engine.rs:3241
-/// warn!("reloading the configuration: {e:#}; retrying")            src/engine.rs:3230
-/// warn!("standby: control connection lost ({e}); reconnecting")   src/lock.rs:44
+/// warn!("writing lazy_wire_fire_status: {e:#}")                    Engine::housekeeping, its persist arm
+/// warn!("reloading the configuration: {e:#}; retrying")            Engine::housekeeping, its reload arm
+/// warn!("asking the instance lock while a source transaction is open: {e:#}")
+///                                                                  Engine::tick_inside_txn
+/// warn!("standby: control connection lost ({e}); reconnecting")   lock::acquire, its standby loop
 /// ```
+///
+/// The first and the third are the two faces of one question — `SELECT IS_USED_LOCK` on the control
+/// connection, once outside an open source transaction and once inside it — so a test that kills a
+/// control connection cannot know which of the two its engine will answer with: that is the
+/// binlog's business, not the test's (FLAKE-37). And a turn whose gate is PARKED asks nothing at
+/// all: it only retries `heal_control`, which reports at INFO. A wait that names one line is
+/// therefore a wait for one of several honest notices, and can time out on an engine that healed in
+/// milliseconds; the notice to wait for is the one in the database (the lock's new live holder),
+/// with the lines as corroboration of what the statement answered (FLAKE-37, again).
 ///
 /// No needle can attribute those, so a test that reads one does it in two moves: `warn_baselines` /
 /// `warn_grew` make the line carry a reason (a wording of [`DEAD_CONNECTION`], or an error text of
