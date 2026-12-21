@@ -1548,6 +1548,17 @@ fn a_failing_catalog_lookup_names_the_table_once_per_error_kind() {
 
 // ---- INCIDENT group-end tests ---------------------------------------------------------
 
+/// The GTID for the engine's flavor: MySQL uses UUID:seq, MariaDB uses domain-server-seq.
+fn gtid_for(flavor: lazyview::source::Flavor, n: u64) -> String {
+    match flavor {
+        lazyview::source::Flavor::MySql | lazyview::source::Flavor::Percona => {
+            format!("aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa:{n}")
+        }
+        lazyview::source::Flavor::MariaDb => format!("1-1-{n}"),
+        _ => format!("aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa:{n}"),
+    }
+}
+
 /// (a) GTID, rows, INCIDENT, then quiet: the INCIDENT ends the group the way a commit does.
 /// `in_txn` is false, the boundary moves to the INCIDENT's position, the GTID joins the
 /// consumed set, and the marks read before the INCIDENT are applied at the INCIDENT itself.
@@ -1556,11 +1567,11 @@ async fn an_incident_ends_the_group_like_a_commit() {
     let Some(mut x) = xa_engine(None).await else {
         return;
     };
-    let gtid = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa:1";
+    let gtid = gtid_for(x.e.flavor, 1);
     let incident_pos = x.pos(200);
     let start = x.e.boundary.clone();
 
-    x.drive(Item::Gtid { gtid: gtid.into() }).await;
+    x.drive(Item::Gtid { gtid: gtid.clone() }).await;
     assert!(x.e.in_txn, "the GTID opened a transaction");
     x.stage_rows(&XA_KEYS);
     x.drive(Item::Incident {
@@ -1575,12 +1586,15 @@ async fn an_incident_ends_the_group_like_a_commit() {
     );
     assert_eq!(
         x.e.last_gtid.as_deref(),
-        Some(gtid),
+        Some(gtid.as_str()),
         "the INCIDENT's GTID was published as last_gtid"
     );
-    let sid = gtid.split(':').next().unwrap();
+    let sid = match x.e.flavor {
+        lazyview::source::Flavor::MariaDb => "1-1".to_string(),
+        _ => gtid.split(':').next().unwrap().to_string(),
+    };
     assert!(
-        x.e.consumed.set.contains_key(sid),
+        x.e.consumed.set.contains_key(&sid),
         "the INCIDENT's GTID joined the consumed set"
     );
     assert_eq!(
@@ -1605,17 +1619,21 @@ async fn an_incident_does_not_leak_marks_into_the_next_group() {
     let Some(mut x) = xa_engine(None).await else {
         return;
     };
-    let (g1, g2) = (
-        "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb:1",
-        "cccccccc-cccc-4ccc-8ccc-cccccccccccc:2",
-    );
+    let flavor = x.e.flavor;
+    let (g1, g2) = match flavor {
+        lazyview::source::Flavor::MariaDb => ("1-1-1".to_string(), "1-1-2".to_string()),
+        _ => (
+            "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb:1".to_string(),
+            "cccccccc-cccc-4ccc-8ccc-cccccccccccc:2".to_string(),
+        ),
+    };
     let (incident_pos, commit_pos) = (x.pos(200), x.pos(400));
     let keys_a = ["order-a1", "order-a2"];
     let keys_b = ["order-b1", "order-b2"];
     let start = x.e.boundary.clone();
 
     // First group: GTID + rows (keys A) + INCIDENT.
-    x.drive(Item::Gtid { gtid: g1.into() }).await;
+    x.drive(Item::Gtid { gtid: g1.clone() }).await;
     x.stage_rows(&keys_a);
     x.drive(Item::Incident {
         pos: incident_pos.clone(),
@@ -1634,7 +1652,7 @@ async fn an_incident_does_not_leak_marks_into_the_next_group() {
     );
 
     // Second group: GTID + rows (keys B) + COMMIT.
-    x.drive(Item::Gtid { gtid: g2.into() }).await;
+    x.drive(Item::Gtid { gtid: g2.clone() }).await;
     assert!(x.e.in_txn, "the second GTID opened a new transaction");
     x.stage_rows(&keys_b);
     x.drive(Item::Commit {
@@ -1644,17 +1662,22 @@ async fn an_incident_does_not_leak_marks_into_the_next_group() {
 
     assert_eq!(
         x.e.last_gtid.as_deref(),
-        Some(g2),
+        Some(g2.as_str()),
         "the second group's GTID is the last one"
     );
-    let sid1 = g1.split(':').next().unwrap();
-    let sid2 = g2.split(':').next().unwrap();
+    let (sid1, sid2) = match flavor {
+        lazyview::source::Flavor::MariaDb => ("1-1".to_string(), "1-1".to_string()),
+        _ => (
+            g1.split(':').next().unwrap().to_string(),
+            g2.split(':').next().unwrap().to_string(),
+        ),
+    };
     assert!(
-        x.e.consumed.set.contains_key(sid1),
+        x.e.consumed.set.contains_key(&sid1),
         "the first group's GTID joined the consumed set at the INCIDENT"
     );
     assert!(
-        x.e.consumed.set.contains_key(sid2),
+        x.e.consumed.set.contains_key(&sid2),
         "the second group's GTID joined the consumed set at the COMMIT"
     );
     assert_eq!(
@@ -1676,10 +1699,11 @@ async fn an_incident_counts_the_counter() {
     };
     // The engine built by xa_engine has `metrics: None`, so the counter is on the engine
     // itself, not on a Metrics registry. We read the engine's counter field.
-    let gtid = "dddddddd-dddd-4ddd-8ddd-dddddddddddd:1";
+    let flavor = x.e.flavor;
+    let gtid = gtid_for(flavor, 1);
     let incident_pos = x.pos(200);
 
-    x.drive(Item::Gtid { gtid: gtid.into() }).await;
+    x.drive(Item::Gtid { gtid }).await;
     x.drive(Item::Incident {
         pos: incident_pos.clone(),
     })
@@ -1691,9 +1715,9 @@ async fn an_incident_counts_the_counter() {
     );
 
     // A second INCIDENT counts again.
-    let gtid2 = "eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee:2";
+    let gtid2 = gtid_for(flavor, 2);
     let incident_pos2 = x.pos(300);
-    x.drive(Item::Gtid { gtid: gtid2.into() }).await;
+    x.drive(Item::Gtid { gtid: gtid2 }).await;
     x.drive(Item::Incident {
         pos: incident_pos2.clone(),
     })
