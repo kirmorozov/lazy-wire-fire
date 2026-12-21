@@ -32,7 +32,7 @@ pub struct Config {
     /// `LAZYWF_NET_WRITE_TIMEOUT_MS` (unset by default): how long the server waits on a **blocked
     /// write to the binlog dump connection** before it ends the dump thread. The server takes the
     /// timeout from the *session* of the connection the dump was requested on, so an instance whose
-    /// backpressure pause (BP-1) can outlast the server's global (both families default to 60 s)
+    /// backpressure pause (#282) can outlast the server's global (both families default to 60 s)
     /// sets this above the worst pause and keeps the stream instead of losing the dump thread and
     /// reconnecting. It rides to the server as a connect-time session setting of the replication
     /// connection ([`lazyview::binlog::SessionVar`], issued by
@@ -49,13 +49,14 @@ pub struct Config {
     pub status_every: Duration,
     pub max_backoff: Duration,
     pub stop_grace: Duration,
-    /// `LAZYWF_PENDING_BUDGET` (BP-1): the largest number of keys this instance may hold in its
+    /// `LAZYWF_PENDING_BUDGET` (#282): the largest number of keys this instance may hold in its
     /// rule buffers at once — the sum of the per-rule `pending_keys` that `/status` and
     /// `lazywf_pending_keys` expose. Over it, the reader pauses at the next transaction
     /// boundary (flushes keep draining, the stream keeps its savepoints) and resumes once the
     /// count falls to 90 % of the budget; `0` disables backpressure entirely. Default
-    /// 1 000 000 keys — a few hundred MB of heap at the text-key worst case (the measurement
-    /// the default was chosen from is `buffered_keys_cost` in the engine tests).
+    /// 1 000 000 keys — about 68 MB of heap at the worst case, 18.9 bytes per integer key and
+    /// 67.5 bytes per text key (the measurement in #282; `buffered_keys_cost` in the engine
+    /// tests).
     pub pending_budget: u64,
     /// `LAZYWF_ALLOWED_HOSTS`: the endpoint hosts a target may connect to. `from_lookup`
     /// always sets it: unset becomes the deny-all list (0.3.0), `*` the allow-all one.
@@ -238,7 +239,7 @@ impl Config {
             metrics_addr,
             heartbeat: ms("LAZYWF_HEARTBEAT_MS", 5_000)?,
             // Unset (or 0) is no statement at all on the replication connection; a set value is
-            // carried as a session setting of the dump connection (BP-2, see the field's doc).
+            // carried as a session setting of the dump connection (#325, see the field's doc).
             net_write_timeout: match num("LAZYWF_NET_WRITE_TIMEOUT_MS", 0)? {
                 0 => None,
                 ms => Some(Duration::from_millis(ms.max(1_000))),
