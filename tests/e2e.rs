@@ -15258,6 +15258,176 @@ async fn killed_control_connection_is_healed_and_flushing_continues() {
     inst.stop().await;
 }
 
+/// The in-transaction control arm answers a killed control connection on demand (FLAKE-39).
+///
+/// A SQL transaction that is still open writes no row events until COMMIT, so the seed does not
+/// try to hold one open. It writes one committed transaction instead: a small row whose key is a
+/// control character, which makes this rule WARN while the reader is inside the transaction, and
+/// then a 1 MiB row. Only this engine's binlog connection goes through the test's own
+/// `FaultProxy`, throttled to 64 KiB/s. The transaction therefore has separate row events between
+/// its GTID and XID, and the reader remains inside it across status ticks without any database
+/// load beyond that one transaction.
+///
+/// The child runs separately from the in-process engines, so its log cannot borrow another
+/// test's WARN. The seed waits for the small row's own warning before it kills the lock-holding
+/// session. It then requires the in-transaction arm's WARN in this child's log, the instance lock
+/// on a new live session, and delivery of the transaction's ordinary key after the proxy is healed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn killed_control_connection_inside_a_source_transaction_is_healed() {
+    let root = need_db!();
+    let db = Db::fresh(&root, "healintxn").await;
+    shop(&db).await;
+    db.exec("CREATE TABLE items (id INT PRIMARY KEY, code VARCHAR(20) NOT NULL, payload LONGBLOB)")
+        .await;
+    let mock = Mock::start().await;
+    mock.respond(|_| (200, "{}".into()));
+    db.target("hook", "http", &mock.url(), None, "{}").await;
+    db.exec("INSERT INTO lazy_wire_fire_rule (name, target, template, debounce_ms) VALUES ('itxn', 'hook', 'POST /itxn HTTP/1.1\n\n{{join keys \",\"}}', 50)")
+        .await;
+    db.exec("INSERT INTO lazy_wire_fire_trigger (rule, source_table, `key`) VALUES ('itxn', 'items', '{{new.code}}')")
+        .await;
+
+    let binp = common::fault::FaultProxy::start(&server_host(&root), "flake39-binlog", None).await;
+    let instance = "flake39";
+    let lock = format!("lazywf:{}:{}", db.schema, instance);
+    let mut inst = common::fault::Lazy::start(
+        "flake39_intxn",
+        &db,
+        &[
+            ("LAZYWF_BINLOG_DSN", &via(&root, binp.addr(), &db.schema)),
+            ("LAZYWF_INSTANCE", instance),
+            ("LAZYWF_CONFIG_POLL_MS", "120000"),
+            ("LAZYWF_STATUS_MS", "500"),
+            ("LAZYWF_HEARTBEAT_MS", "1000"),
+        ],
+        None,
+    );
+    assert!(
+        inst.ready(60).await,
+        "the forced-arm engine did not become ready"
+    );
+    let before = wait_for(
+        Duration::from_secs(30),
+        "the forced-arm engine to hold its lock",
+        || async { lock_holder(&db, &lock).await },
+    )
+    .await;
+
+    // The first row's WARN proves entry into the transaction; the large row keeps the reader inside
+    // it while the control session is killed. Arm the proxy only now, after startup and the lock
+    // check, so its byte rate belongs to this transaction's binlog group.
+    binp.throttle_s2c(64 * 1024);
+
+    // One committed transaction, on one session. The first row is the entry witness: its key is
+    // invalid, so this rule warns as the row is read, before the transaction's XID. The second
+    // statement is one large, high-entropy row event; separate statements keep separate row events
+    // between the GTID and the XID on both server families. Build the payload here because both
+    // servers cap RANDOM_BYTES at 1024 bytes; hashing counter values gives incompressible bytes
+    // without adding a dependency or another database writer.
+    let payload = {
+        use std::hash::{BuildHasher, Hasher};
+
+        let state = std::collections::hash_map::RandomState::new();
+        let mut bytes = Vec::with_capacity(1024 * 1024);
+        for counter in 0u64..(1024 * 1024 / 8) {
+            let mut hasher = state.build_hasher();
+            hasher.write_u64(counter);
+            bytes.extend_from_slice(&hasher.finish().to_le_bytes());
+        }
+        bytes
+    };
+    let mut writer = db.conn().await;
+    writer.query_drop("START TRANSACTION").await.unwrap();
+    writer
+        .query_drop(
+            "INSERT INTO items (id, code, payload) VALUES (1, CONCAT('bad', CHAR(1)), NULL)",
+        )
+        .await
+        .unwrap();
+    writer
+        .exec_drop(
+            "INSERT INTO items (id, code, payload) VALUES (2, 'ordinary', ?)",
+            (payload,),
+        )
+        .await
+        .unwrap();
+    writer.query_drop("COMMIT").await.unwrap();
+    quit(writer).await;
+
+    // The small row's WARN is this seed's entry witness: it is emitted while the reader is inside
+    // this transaction, before its XID. Do not add a byte-count assertion here; the proxy counter
+    // also includes startup and neighbour traffic, and cannot attribute the large row.
+    wait_for(
+        Duration::from_secs(30),
+        "the forced transaction's first row to be read inside it",
+        || async {
+            inst.log_lines_matching("holds control characters and is ignored")
+                .into_iter()
+                .find(|line| line.contains("\"rule\":\"itxn\""))
+        },
+    )
+    .await;
+
+    // Kill only the session that holds this engine's instance lock. The next due tick must ask
+    // `SELECT IS_USED_LOCK` from `tick_inside_txn`, not from the persist arm outside a transaction.
+    kill_conn(&db, before).await;
+    wait_for(
+        Duration::from_secs(10),
+        "the forced arm's killed session gone",
+        || async { (!conn_alive(&db, before).await).then_some(()) },
+    )
+    .await;
+    let notice = wait_for(
+        Duration::from_secs(40),
+        "the in-transaction control arm to answer the killed session",
+        || async {
+            inst.log_lines_matching("asking the instance lock while a source transaction is open")
+                .into_iter()
+                .find(|line| DEAD_CONNECTION.iter().any(|wording| line.contains(wording)))
+        },
+    )
+    .await;
+    eprintln!("FLAKE39 forced arm: {notice}");
+
+    // The heal is proved in the database, not by the presence of the WARN alone.
+    wait_for(
+        Duration::from_secs(40),
+        "the instance lock on a new live connection after the forced arm",
+        || async {
+            lock_holder_live(&db, &lock)
+                .await
+                .and_then(|id| (id != before).then_some(()))
+        },
+    )
+    .await;
+
+    // Let the paced group finish. The ordinary key in that same transaction must then reach the
+    // target, proving both that the reader stayed in the transaction and that the healed control
+    // connection can resume delivery. The 1 MiB row is paced at 64 KiB/s; the deadline is derived
+    // from that measured rate, not from a fixed sleep.
+    binp.heal();
+    let transfer = Duration::from_secs(30).max(Duration::from_secs(1024 * 1024 / (64 * 1024) + 15));
+    wait_for(
+        transfer * 2,
+        "the ordinary key committed inside the forced transaction",
+        || async {
+            (fired(&mock.requests(), "/itxn").contains(&"ordinary".to_string())).then_some(())
+        },
+    )
+    .await;
+    assert!(
+        !inst
+            .log_lines_matching("the instance lock is taken again: deliveries resume")
+            .is_empty(),
+        "the forced arm healed without the engine's lock-recovery line"
+    );
+    let stopped = inst.term().await;
+    assert!(
+        !stopped.is_environment_kill(),
+        "the environment took the forced-arm child before its heal could be stopped cleanly"
+    );
+}
+
 /// The instance lock was taken while the control connection was down: `heal_control`'s
 /// `lock::reacquire` refuses and the engine dies with exactly that error (the fatal is proven
 /// by the message, the reload-failure WARN proves what made it notice, and the timing is
