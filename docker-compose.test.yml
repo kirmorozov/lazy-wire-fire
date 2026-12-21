@@ -31,7 +31,7 @@
 # unhealthy" and the run dies before its first test — and every one of these services initializes its
 # datadir on each `up`, because the data lives in the container's writable layer (no named volume).
 # Measured on this project's host, one service at a time with its own container removed first
-# (`tmp/out/lwf-worker-flakes/flake14-cold-up.sh`: the file's own interval and command, `retries`
+# (`flake14-cold-up.sh`: the file's own interval and command, `retries`
 # raised out of the way so a too-small budget cannot truncate the measurement), and on the runners
 # (ci.yml starts a job's servers in one step and waits in a later one, so its own
 # `up -d --wait --wait-timeout 300` saw 167-248 s from the first compose call to every service
@@ -39,12 +39,12 @@
 #
 #   MySQL 8.4 35 s   MySQL 9.7 24 s   MySQL 26.10 25 s   MySQL 8.0 (no-order line) 57 s
 #   Percona 8.4 72 s   Percona 9.7 75 s
-#   MariaDB 10.6-13.2 16-26 s, and ~190 s once on a host busy with a suite (lwf-worker-pins-restore,
+#   MariaDB 10.6-13.2 16-26 s, and ~190 s once on a host busy with a suite (pins-restore worker,
 #     flake-server-up-mariadb131-first.log)
 #   PostgreSQL 8-10 s alone, 25-70 s on that busy host (same report, finding 1)
 #   Redis 4 s   Redpanda 7 s   RabbitMQ 9 s   Elasticsearch 7 31 s, 8 46 s
 #   moto 5 s   (five cold starts on a host busy with a suite, load ~7, 15 GiB free: 4.9-5.4 s,
-#     `tmp/out/lwf-worker-flake17/flake17-cold-moto.sh` — the healthcheck command and interval,
+#     `flake17-cold-moto.sh` — the healthcheck command and interval,
 #     retries out of the way, as with the lines above)
 #
 # The rule is budget >= 2 x the worst measured, which is what the database lines (2 s x 200 = 400 s,
@@ -77,7 +77,7 @@ services:
     ports: ["127.0.0.1:34184:3306"]
     healthcheck: { test: ["CMD", "mysqladmin", "ping", "-h127.0.0.1", "-uroot", "-proot", "--silent"], interval: 2s, retries: 200 }
 
-  # MySQL 8.4 the tests are allowed to destroy (backlog C-9): the purged-binlog reset paths need a
+  # MySQL 8.4 the tests are allowed to destroy (#319): the purged-binlog reset paths need a
   # real `PURGE BINARY LOGS`, and on the `mysql84` above that statement would take the binlog every
   # other worker's suite is reading from. Same image, same server options, its own port and its own
   # named volume, so nothing it loses is anything else's. Not started by `make servers`:
@@ -248,7 +248,7 @@ services:
   # topics, subscriptions and read-back queues; moto answers as the account 123456789012. Port
   # 34569: the queue emulators take 34560-34567 and Redpanda's RPC 34568, and
   # `make test-e2e-queues` runs them all.
-  # Health check (FLAKE-17, the #276 follow-up): before it had none, `up -d --wait` returned when
+  # Health check (#281, the #276 follow-up): before it had none, `up -d --wait` returned when
   # the container merely RAN — moto imports all of botocore before its server listens — and the
   # first eventbridge/sns test died in `Moto::new` (tests/e2e.rs) at its fixed in-test budget while
   # moto came up late (2026-12-05: answered after 30 s on a loaded box, and the `sns` test seconds
