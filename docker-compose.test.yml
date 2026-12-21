@@ -187,7 +187,7 @@ services:
   # queue emulators hold; 34572 is 5552 of the stream plugin for the `rabbitmq-stream`
   # tests (`LAZYWF_TEST_RABBITMQ_STREAM`), also outside that block.
   rabbitmq:
-    image: rabbitmq:4.3.7@sha256:6c988780c85e08b7f12395973b89bda8fb3fe2f656498a74b1479a37f9903e48
+    image: rabbitmq:4.3.8@sha256:335b9d0e1a570d821234c325633af8c58859c991f4d3196c2cbd913f260a52cc
     network_mode: bridge
     profiles: ["amqp"]
     command: sh -c "rabbitmq-plugins enable --offline rabbitmq_stream && exec rabbitmq-server"
@@ -213,7 +213,7 @@ services:
   # pinned by digest; ~1.1 GB). Not started by `make servers`:
   # `scripts/compose-suite.sh --profile pubsub up -d --wait pubsub-emulator`. REST and gRPC on 8085.
   pubsub-emulator:
-    image: gcr.io/google.com/cloudsdktool/google-cloud-cli@sha256:27e1cb38455475a7d55b3351ccd6c07aa798cdd673ed7ee0975108b6c72f2aa9
+    image: gcr.io/google.com/cloudsdktool/google-cloud-cli@sha256:cbf24b0c0020dc5cf5583bd2acc1cfebcd8166d3899efab017e08332c707c69a
     network_mode: bridge
     profiles: ["pubsub"]
     command: ["gcloud", "beta", "emulators", "pubsub", "start", "--host-port=0.0.0.0:8085", "--project=lwf-test"]
@@ -227,7 +227,7 @@ services:
   # shared host must not keep. Kafka on 34564, the admin API on 34567, the RPC on 34568: 34565
   # and 34566 are Mailpit's (the `smtp` service), and `make test-e2e-queues` runs both.
   kafka:
-    image: redpandadata/redpanda:v26.1.21@sha256:5e6cb499a81db038c810eaad24ed5bd9c979b6627b68b19084f0256cfb4a692e
+    image: redpandadata/redpanda:v26.1.22@sha256:6f51eab4a3db2c6e58d18c7a633758f0fede43ecc8db2e67db11fa379a5b08e8
     profiles: ["kafka"]
     network_mode: host
     entrypoint: ["/bin/sh", "-c"]
@@ -264,7 +264,7 @@ services:
     healthcheck: { test: ["CMD", "curl", "-sf", "--max-time", "2", "http://127.0.0.1:5000/"], interval: 2s, retries: 60 }
 
   opensearch:
-    image: opensearchproject/opensearch:2.19.8
+    image: opensearchproject/opensearch:2.19.9
     network_mode: bridge
     profiles: ["search"]
     environment:
