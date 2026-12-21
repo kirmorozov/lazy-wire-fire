@@ -4915,6 +4915,9 @@ impl Engine {
             // own: end the group the way a commit ends it, through the same code path
             // (`end_group`, which calls `end_txn` and `apply`), not a copy of it.
             Item::Incident { pos } => {
+                // An INCIDENT is never lazywf's own status or fence write: even a GTID-only group
+                // is foreign, so `end_txn` must advance `settled` past the lost changes.
+                self.txn_foreign = true;
                 self.binlog_incidents += 1;
                 if let Some(m) = &self.metrics {
                     m.binlog_incident();

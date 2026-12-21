@@ -1616,6 +1616,39 @@ async fn an_incident_ends_the_group_like_a_commit() {
     assert!(x.e.txn_marks.is_empty(), "no marks were left behind");
 }
 
+/// (a2) GTID then INCIDENT with no rows: the group is foreign even without a TABLE_MAP, so the
+/// settled position moves to the INCIDENT as well as the boundary. This is the e2e gap found by
+/// `purged_binlog_incident_ends_the_group_and_moves_the_rule_past_it`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_incident_without_rows_settles_the_position() {
+    let Some(mut x) = xa_engine(None).await else {
+        return;
+    };
+    let incident_pos = x.pos(200);
+    let settled_before = x.e.settled.clone();
+
+    x.drive(Item::Gtid {
+        gtid: gtid_for(x.e.flavor, 1),
+    })
+    .await;
+    assert!(!x.e.txn_foreign, "the GTID alone is not foreign");
+    x.drive(Item::Incident {
+        pos: incident_pos.clone(),
+    })
+    .await;
+
+    assert!(!x.e.in_txn, "the INCIDENT ended the transaction");
+    assert_eq!(
+        x.e.boundary, incident_pos,
+        "the boundary moved to the INCIDENT's position"
+    );
+    assert_eq!(
+        x.e.settled, incident_pos,
+        "a GTID-only INCIDENT is foreign and settles the position"
+    );
+    assert_ne!(x.e.settled, settled_before, "the position actually moved");
+}
+
 /// (b) GTID, rows (keys A), INCIDENT, GTID, rows (keys B), COMMIT: both GTIDs are consumed,
 /// and the marks do not leak between groups. After the INCIDENT, exactly keys A are pending
 /// and pinned at the first group's start. After the COMMIT, keys B are pending (applied at
