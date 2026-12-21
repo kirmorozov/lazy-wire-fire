@@ -19,7 +19,7 @@
 //! `graceful_sigterm` is the cheap shutdown control (exit 0 within the
 //! stop grace, running actions finished, position saved for the next child), C1
 //! `target_down_while_source_flaps` is the combined outage that proves "outage ≠ data loss"
-//! end to end, and E1 `control_stall_keeps_the_stream` holds the CONTROL role (backlog E-1:
+//! end to end, and E1 `control_stall_keeps_the_stream` holds the CONTROL role (#228:
 //! every control-connection statement carries the per-statement bound, so a held connection
 //! costs a once-logged transient heal and never the loop). `h1`, `h2` and `h4`
 //! are harness self-tests, and they are the reason three of the sampler's checks can be trusted:
@@ -32,7 +32,7 @@
 //! child: `h5` holds the tool's status table behind a second session's metadata lock so that a
 //! child's startup control statement sits past the shipped per-statement bound, and requires the
 //! start helper to restart that child twice, as the supervisor would (#228), and to fail the seed
-//! on a third stall. `h6` is the harness self-test for a rule about the seeds themselves: FLAKE-29
+//! on a third stall. `h6` is the harness self-test for a rule about the seeds themselves: #314
 //! was `p1_sigkill_mid_flush` failing a run in which the product was right, because a status save
 //! landed between the seed's read of the saved rows and its SIGKILL, and #314 made the seed compare
 //! the boot against the pair the killed engine persisted LAST. That fix was proven by ordering only,
@@ -962,7 +962,7 @@ async fn t4_target_cut_mid_answer() {
 /// resets were all absorbed therefore has no reason to ever write the text the seed waited for, and
 /// the retry is the correct product behaviour. Measured on MySQL 8.4.13 with t5 alone in the
 /// process, 3/10 solo runs on main and 4/10 on this file died on that wait with the storm, the
-/// refusals and every key healthy (`tmp/out/lwf-worker-flake18/t5-compare.out`). The row is still
+/// refusals and every key healthy (`a local comparison output file`). The row is still
 /// reported, on the fault log and on stdout, because an operator reads it. What the row carries as a
 /// claim is the delivery: every key lands and nothing is given up on (`assert_all_keys`,
 /// `assert_no_undelivered`).
@@ -1095,7 +1095,7 @@ async fn t5_target_flapping() {
         // `/status` position and the instance row agreed with each other to the byte and stood
         // 1 231 to 1 235 bytes short of the checkpoint for the whole 120 s, with every key
         // delivered, no lane open, nothing pending and nothing pinned
-        // (`tmp/out/lwf-worker-flake18/repeat-t5-dbg6.log`, and the same gap in
+        // (`a local debug log`, and the same gap in
         // `repeat-t5-tail6.log` and `repeat-t5-x3.log`): the size of the engine's own status write
         // in that window, which is why the gap was near-constant across runs.
         //
@@ -1670,7 +1670,7 @@ async fn t7_target_hung() {
 /// a sleep) the child takes a SIGKILL. The second child logs `starting from the saved
 /// positions` at exactly the pair the killed engine persisted LAST — read off the status table
 /// AFTER the kill, once the dead child's instance lock is gone, because the saved pair is still
-/// moving up to the signal (FLAKE-29) — and delivers every key: the keys of the unconfirmed
+/// moving up to the signal (#314) — and delivers every key: the keys of the unconfirmed
 /// flush were re-read and re-sent (their earlier frozen answer never counted as a delivery),
 /// the position stayed below the in-flight checkpoint all along, and no key was struck.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1747,7 +1747,7 @@ async fn p1_sigkill_mid_flush() {
     // legitimately started at the older of the two (evidence/proof-mar2.log).
     //
     // What is read here is the LOWER BOUND on the boot's resume point, not the expectation
-    // (FLAKE-29, MariaDB 10.11, 2026-12-09, in lwf-worker-flake26's `make test-chaos-all`): the
+    // (#314, MariaDB 10.11, 2026-12-09, in a worker's `make test-chaos-all`): the
     // boot has to match what the killed engine persisted LAST, and while the child is alive that
     // is still moving. The instance row is not written by the flush — `Engine::persist` writes it
     // with the position the READER reported, on the status tick (src/engine.rs, the
@@ -2618,7 +2618,7 @@ async fn s4_source_cut_during_big_txn() {
     );
     // On the lane before the child's dump connection opens: the cut point is half of
     // `cut_after_bytes`, which is counted at the proxy, and at a proxy a neighbour's commit is
-    // indistinguishable from this seed's own rows (see [`BINLOG_LANE`], FLAKE-33).
+    // indistinguishable from this seed's own rows (see [`BINLOG_LANE`], #333).
     let _lane = binlog_lane("s4_source_cut_during_big_txn").await;
     let mut lazy = Lazy::start(
         "s4_source_cut_during_big_txn",
@@ -4029,7 +4029,7 @@ async fn h3_environment_kill_is_not_a_product_failure() {
     // verdicts come from wait statuses the seed built itself (`ExitStatusExt::from_raw`) rather
     // than from a real signal: the first attempt at this seed injected a genuine `kill -SEGV` at a
     // genuine child and watched it keep streaming for the full 15 s of the watch
-    // (tmp/out/lwf-worker-chaos-pr3/h3-run2.log), so a fault that does not land leaves the seed
+    // (a local run log), so a fault that does not land leaves the seed
     // with no verdict to make its point with — whatever the reason it did not land, which this
     // seed does not claim to know. The finding is about the classifier, and the classifier is a
     // function of the wait status, so the wait status is what is asserted, on (b)'s child and
@@ -4104,7 +4104,7 @@ fn boot_restarts(log: &FaultLog) -> usize {
 /// supervisor restarts)" — and on an IO-stalled box that fatal is the *box* talking, not the
 /// engine: it is how `c1_target_down_while_source_flaps` died on the shared host (`fatal: control
 /// statement \`CREATE TABLE if-needed\` did not answer within 10s`, exit 1, before ready) and how
-/// three of the query-account e2e seeds died for lwf-worker-rustls. The start helpers answer it
+/// three of the query-account e2e seeds died for a rustls worker. The start helpers answer it
 /// the way the supervisor does: restart the child, twice, naming the attempt, the statement and
 /// the host's own pressure (`fault::BOOT_CONTROL_RESTARTS`).
 ///
@@ -4131,7 +4131,7 @@ async fn h5_a_boot_the_box_took_is_restarted_and_a_third_stall_fails() {
     // for a lock is not one it drops when its client goes away (see `kill_queued_sessions`), and the
     // lock it took before it queued is the instance `GET_LOCK` — this seed's first boot then stands
     // by for a child that does not exist instead of meeting the fault (measured: a corpse from the
-    // run before still queued at 171 s, `tmp/out/lwf-worker-t5-p2/proc-diag-mysql84.log`).
+    // run before still queued at 171 s, `a local diagnostic log`).
     common::fault::kill_schema_sessions(&db.dsn).await;
 
     // One clean boot first: the tool's tables have to exist for the fault to be a stall on a real
@@ -4278,7 +4278,7 @@ fn boot_pair(instance: &(String, u64), rule: &(String, u64)) -> (String, u64) {
 }
 
 /// h6, the harness self-test for the comparison #314 put into `p1_sigkill_mid_flush`, and the
-/// reason that comparison can be trusted. FLAKE-29 (MariaDB 10.11, 2026-12-09) was P1 failing a run
+/// reason that comparison can be trusted. #314 (MariaDB 10.11, 2026-12-09) was P1 failing a run
 /// in which the product was right: the seed read the saved rows, SIGKILLed the child, and in the
 /// milliseconds between those two acts the engine's status tick persisted a NEWER pair, so the boot
 /// owed a pair the seed had never read. #314 stopped comparing against that snapshot and compares
@@ -4299,7 +4299,7 @@ fn boot_pair(instance: &(String, u64), rule: &(String, u64)) -> (String, u64) {
 ///    the same witness P1 uses);
 /// 3. the same resume line is NOT the stale pre-kill snapshot, so the pre-#314 shape — that snapshot
 ///    compared as an equality — reports a failure on a run where the product did the right thing,
-///    which is exactly what FLAKE-29 was. Two comparisons over one resume line, one true and one
+///    which is exactly what #314 was. Two comparisons over one resume line, one true and one
 ///    false, is what keeps the surviving comparison from being an equality against anything.
 ///
 /// The mid-flush state is P1's own: the mock accepts the phase-2 flush and never answers it, so the
@@ -4339,7 +4339,7 @@ async fn h6_a_save_between_the_snapshot_and_the_kill_is_the_pair_the_boot_owes()
     assert_all_keys(&mock, 1, 100, "H6");
     sp.check();
 
-    // ---- (1) the pre-kill snapshot: what the seed FLAKE-29 failed read -----------------------
+    // ---- (1) the pre-kill snapshot: what the seed #314 failed read -----------------------
     let (inst0, rule0) = saved_rows(&db, "h").await;
     let (sf, spos) = boot_pair(&inst0, &rule0);
     log.add(format!(
@@ -4350,7 +4350,7 @@ async fn h6_a_save_between_the_snapshot_and_the_kill_is_the_pair_the_boot_owes()
     // with every key delivered. The instance row is recorded beside the snapshot but not required to
     // agree with it — P1's own note is the record of an instance row that sat below a rule row the
     // engine had confirmed, and a seed that demanded the two move in lockstep would be a second
-    // FLAKE-29 waiting to happen.
+    // #314 waiting to happen.
     assert!(
         (rule0.0.as_str(), rule0.1) >= (cp1.0.as_str(), cp1.1),
         "phase 1 was not confirmed before the snapshot: the rule row reads {}:{}, below the \
@@ -4504,7 +4504,7 @@ async fn h6_a_save_between_the_snapshot_and_the_kill_is_the_pair_the_boot_owes()
         .unwrap_or_else(|| panic!("the resume line names no position: {line}"));
     // The shape before #314: the resume compared for equality against the pair read BEFORE the
     // kill. It has to be false on this run, and the run has to be one where the product was right
-    // — that is the false failure FLAKE-29 was, replayed on purpose. If it were true, the forced
+    // — that is the false failure #314 was, replayed on purpose. If it were true, the forced
     // save never became the pair the boot owes and the seed would have nothing to say about the
     // difference between the two shapes.
     assert_ne!(
@@ -6849,7 +6849,7 @@ async fn p4_a_healthy_stop_at_the_default_grace_still_saves() {
 // -------------------------------------------------------------------------- C1 combined
 
 /// The drain bound after the combined outage heals — measured, not guessed (design §3).
-/// Three runs on MySQL 8.4 (`tmp/out/lwf-worker-chaos-pr4/evidence/run-c1_target_down_while_source_flaps.rep{1,2,3}.log`)
+/// Three runs on MySQL 8.4 (`three local run logs`)
 /// drained in 1.068 s, 1.082 s and 1.099 s; the bound is the measured figure with the
 /// headroom a loaded box needs, and the seed prints the elapsed drain so a regression in
 /// it stays visible. A heal that never lets the rules catch up is a hang this catches.
@@ -7098,7 +7098,7 @@ async fn c1_target_down_while_source_flaps() {
 
 // --------------------------------------------------------------------------- E1 control
 
-/// E1 (design §2, backlog E-1): the control role held — the `LAZYWF_DSN` proxy answers
+/// E1 (design §2, #228): the control role held — the `LAZYWF_DSN` proxy answers
 /// nothing on any connection, new or already relayed — while the binlog and query roles stay
 /// live. The engine runs every control-connection statement inline on the stream loop's own
 /// task (the config reload, the status write behind `lock::verify`, the source-clock
@@ -8089,7 +8089,7 @@ async fn q2_query_role_stall_of_a_running_statement_ends_the_flush() {
 
 // --------------------------------------------------------------------------- B1 backpressure
 
-/// B1 (BP-1): the engine pauses its own reader on the pending-key budget, and while it is
+/// B1 (#282): the engine pauses its own reader on the pending-key budget, and while it is
 /// paused the dump connection dies — the exact observable event of the server dropping a
 /// dump thread that stopped pulling (`net_write_timeout`, whose 60 s default no test on the
 /// shared servers may wait out, let alone reconfigure: no `SET GLOBAL` here, and the cut
@@ -8113,7 +8113,7 @@ async fn q2_query_role_stall_of_a_running_statement_ends_the_flush() {
 ///
 /// What makes the premise — 24 commits landing while one flush is in flight — a fact at any
 /// load rather than a race against a fixed 2.5 s window is [`measured_write_cost`], the same
-/// FLAKE-22 idiom this seed's in-process twin uses: the flush window and the target's own
+/// #294 idiom this seed's in-process twin uses: the flush window and the target's own
 /// timeout are derived from the cost of a commit measured with this child already running.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn b1_backpressure_pause_outlives_a_dump_cut() {
@@ -8155,7 +8155,7 @@ async fn b1_backpressure_pause_outlives_a_dump_cut() {
     // buffer — which is what the budget is measured on. The delay is inside the target's
     // own timeout, so every answer is a delivery. Both of those numbers used to be idle-box
     // constants (`delay(2500, 3000)`), and that is what made this seed's premise a coin flip
-    // on a loaded box (the FLAKE-22 class, and the chaos twin of what #294 fixed in the e2e
+    // on a loaded box (the #294 class, and the chaos twin of what #294 fixed in the e2e
     // pause test): one lane drains the whole buffer at each `begin`, so when the 24 commits
     // arrive more slowly than a fixed 2.5 s window answers — a 10-row commit costs hundreds
     // of ms to seconds under an IO stall — the count never crosses the budget at a boundary,
@@ -8186,7 +8186,7 @@ async fn b1_backpressure_pause_outlives_a_dump_cut() {
     // flush: the resume wait 90 s + `delay`, the reconnect wait 60 s + `delay`, the drain 120 s +
     // `delay`. A slow disk drove the derived `delay_ms` to tens of seconds and a couple of such
     // held flushes overran the suite's fixed budgets while the engine did nothing wrong
-    // (FLAKE-32); carrying the one delay is what retires the class. `drain` in particular takes
+    // (#331); carrying the one delay is what retires the class. `drain` in particular takes
     // a hard budget (it does not scale with the host the way `wait_for` does), so the delay has
     // to be added there by hand. On an idle host `delay_ms` is the 2500 ms floor, so each wait is
     // its constant + 3 s — the numbers the seed has always effectively had.
@@ -8262,7 +8262,7 @@ async fn b1_backpressure_pause_outlives_a_dump_cut() {
     // lands on the engine's own dump connection and every claim below holds — this race
     // weakens no assertion, it only widens what "while paused" can mean.)
     let conns = binp.conns();
-    log.add("dump cut during the BP-1 pause");
+    log.add("dump cut during the #282 pause");
     binp.cut_all();
 
     // The drain does not need the reader: the in-flight flush answers, the next `begin`
@@ -8342,7 +8342,7 @@ async fn b1_backpressure_pause_outlives_a_dump_cut() {
     // still be held from the disarm at the resume above (the mock answers it at most `delay_ms`
     // after it arrived). `drain` takes a hard budget — it does not scale with the host the way
     // `wait_for` does — so that one delay has to be carried here by hand; a slow disk where the
-    // held flushes ran past the fixed 120 s is the FLAKE-32 this retires.
+    // held flushes ran past the fixed 120 s is the #331 this retires.
     drain(&sp, &lazy, &db, "o", cp.clone(), 120 + slow_flush_secs).await;
     sp.check();
 
@@ -8479,7 +8479,7 @@ struct Gtid2Stop {
 ///    its own writes were 1.07 MB — the rest was the giant transaction of a stop seed beside it.
 ///    The engine was reading *that* group when the drain gave up: no rule row is written inside an
 ///    open transaction, so the row stood a few KB below the checkpoint for the whole bound
-///    (FLAKE-33). The same foreign bytes also spoil the claims a throttled seed makes mid-event,
+///    (#333). The same foreign bytes also spoil the claims a throttled seed makes mid-event,
 ///    which read `delivered_s2c` as this seed's own event;
 ///  * a seed that **puts a lot of bytes into the binlog** is the other half of that collision — and
 ///    a seed whose own bound is counted in bytes at its proxy (`cut_after_bytes` at half of its own
@@ -8493,7 +8493,7 @@ struct Gtid2Stop {
 ///    both servers and every attempt (the group is 1 024 rows of 8 192 B plus their row overhead,
 ///    8,818,432 B of it). That is still more than four minutes of a [`SLOW_LINK_BPS`] link, which is
 ///    why these two are on the lane and not merely the seeds that throttle: a neighbour relaying
-///    them across a throttled dump is what made the drain give up at 122 s on main (FLAKE-33). The
+///    them across a throttled dump is what made the drain give up at 122 s on main (#333). The
 ///    dump is paced at [`GIANT_PACE_BPS`] and held at half the group, so the run spends seconds
 ///    inside the group, not the minutes the bytes alone would take;
 ///  * `s4_source_cut_during_big_txn`: 1,319,885 B for its 50 000-row `items` group, plus the
@@ -8514,7 +8514,7 @@ struct Gtid2Stop {
 /// of it its 5 000-row load: ~4 s of that link), `p2b`/`p2c`/`p2d` 28,722/26,404/28,415 B, `c1`
 /// 46,182 B, `t1`/`t3`/`t6`/`t7` 21-24 KB each, `b1_backpressure_pause_outlives_a_dump_cut` 17,001 B
 /// spread over its 25 statements, and every other seed under 20 KB (`s1_source_cut_mid_stream`'s
-/// 19,436 B is the largest). The three OBS-2 stream seeds — `o2_...`, `o3_...` and `q3_...` — stay off
+/// 19,436 B is the largest). The three #332 stream seeds — `o2_...`, `o3_...` and `q3_...` — stay off
 /// the lane for the same reason: their phase-2 group is ~100 orders (a few KB), they throttle nothing,
 /// and that is noise on a 32 KiB/s link, so nothing a neighbour is measuring can mistake a few KB of
 /// small rows for the fat event it is waiting on. The throttled seeds' bounds carry tens of seconds of slack, so the
@@ -9991,7 +9991,7 @@ const FAT_EVENT_BYTES: usize = 1024 * 1024;
 ///   and **no new dump connection** at the proxy (`conns()`), which is the reconnect made visible;
 /// * the key arrives anyway: a slow link costs time, never a key (P5: no `lazywf::undelivered`),
 ///   and it arrives on the connection that was already receiving — the throttle is lifted for that
-///   last drain, with the proxy's relay generation and `conns()` pinned across the lift (FLAKE-33).
+///   last drain, with the proxy's relay generation and `conns()` pinned across the lift (#333).
 ///
 /// Mutation probe, recorded in the PR body: with the silence arm reverted to `last_event + silence`
 /// (origin/main's `src/engine.rs`) this seed fails the third property ~15 s into a ~32 s transfer,
@@ -10020,7 +10020,7 @@ async fn a_slow_link_that_keeps_receiving_is_not_a_dead_stream() {
     );
     // On the lane before the child's dump connection opens: the link is about to be throttled to
     // [`SLOW_LINK_BPS`], and at that rate the whole server's stream has to share one connection's
-    // byte budget (see [`BINLOG_LANE`], FLAKE-33).
+    // byte budget (see [`BINLOG_LANE`], #333).
     let _lane = binlog_lane("a_slow_link_that_keeps_receiving_is_not_a_dead_stream").await;
     let mut lazy = Lazy::start(
         "a_slow_link_that_keeps_receiving_is_not_a_dead_stream",
@@ -10137,12 +10137,12 @@ async fn a_slow_link_that_keeps_receiving_is_not_a_dead_stream() {
 
     // And the key arrives: the slow link cost time, never a key.
     //
-    // The throttle goes up first (FLAKE-33). Everything this seed says ABOUT the slow link — the
+    // The throttle goes up first (#333). Everything this seed says ABOUT the slow link — the
     // silence arm found a receiving socket, no dead-stream line, no new dump connection, bytes
     // moved — has been proved above, under the fault, on this connection. What the drain below owes
     // is the suite's own promise: the owed key lands. That bound is a liveness bound, and leaving
     // the link pacing at [`SLOW_LINK_BPS`] would quietly turn it into a byte-rate bound — which is
-    // exactly how FLAKE-33 killed this pairing on main: 122 s of drain for a seed that had written
+    // exactly how #333 killed this pairing on main: 122 s of drain for a seed that had written
     // 1.07 MB, because the link was carrying a neighbour's transaction too and the engine reads a
     // transaction to its end before it writes a status row.
     //
@@ -10236,7 +10236,7 @@ async fn a_link_that_stops_receiving_is_dead_within_two_bounds() {
     );
     // On the lane before the child's dump connection opens: the same throttled link as the seed
     // above, so the same reason — a neighbour's bytes at [`SLOW_LINK_BPS`] are this seed's missing
-    // key, arriving late (see [`BINLOG_LANE`], FLAKE-33).
+    // key, arriving late (see [`BINLOG_LANE`], #333).
     let _lane = binlog_lane("a_link_that_stops_receiving_is_dead_within_two_bounds").await;
     let mut lazy = Lazy::start(
         "a_link_that_stops_receiving_is_dead_within_two_bounds",
@@ -10384,7 +10384,7 @@ async fn a_link_that_stops_receiving_is_dead_within_two_bounds() {
     );
 }
 
-// -------------------------------------------------------------------- OBS-1: the figures and
+// -------------------------------------------------------------------- #330: the figures and
 // -------------------------------------------------------------------- the lock check INSIDE one open
 // -------------------------------------------------------------------- transaction (#328 made it ordinary)
 
@@ -10402,11 +10402,11 @@ fn metric_value(body: &str, name: &str) -> Option<f64> {
     })
 }
 
-/// OBS-1: the lock check and the two lag figures keep going while ONE source transaction is open.
+/// #330: the lock check and the two lag figures keep going while ONE source transaction is open.
 ///
 /// The state #328 made ordinary: one row whose single `WRITE_ROWS` event is larger than the link
 /// carries inside a silence bound ([`SLOW_LINK_BPS`], [`FAT_EVENT_BYTES`], [`fat_parcels`]), so the
-/// reader sits inside one transaction for ~32 s. Before OBS-1 the stream loop answered nothing
+/// reader sits inside one transaction for ~32 s. Before #330 the stream loop answered nothing
 /// while `in_txn` — no instance-lock question, no status tick — so every figure stood at the value
 /// of the round that OPENED the transaction. For a source that was idle before the fat write, that
 /// round had proved the head: `/status` and `/metrics` published `stream_lag_ms = 0` and
@@ -10422,7 +10422,7 @@ fn metric_value(body: &str, name: &str) -> Option<f64> {
 ///   three demands [`a_slow_link_that_keeps_receiving_is_not_a_dead_stream`] makes of itself);
 /// * `/status` moves: `stream_lag_ms` is the age of the fat event itself (bounded below by 4 s of
 ///   transfer and above by the time since the write), and `source_silence_seconds` stands where an
-///   ANSWERED control question puts it. That is the other half of OBS-1: inside a transaction the
+///   ANSWERED control question puts it. That is the other half of #330: inside a transaction the
 ///   tick's lock check is the ONLY thing that stamps the silence gauge, because bytes arriving on
 ///   the dump socket deliberately do not (a half-open socket must not look alive);
 /// * `/metrics` moves with it — `lazywf_binlog_lag_seconds` and `lazywf_source_silence_seconds` are
@@ -10431,7 +10431,7 @@ fn metric_value(body: &str, name: &str) -> Option<f64> {
 ///   key (P5, and the sampler's own P2/P4 run throughout). The throttle comes off for that last
 ///   drain — the claims about the slow link were all paid under it — so the bound the key is owed
 ///   under is the suite's liveness bound rather than a byte rate, and `FaultProxy::generation` is
-///   pinned across the lift to say the drain measured the same connection (FLAKE-33).
+///   pinned across the lift to say the drain measured the same connection (#333).
 ///
 /// Mutation probe, recorded in the PR body: with the stream loop's in-transaction tick removed
 /// (`origin/main`, which calls no tick while `in_txn`), this seed times out waiting for `/status`
@@ -10465,7 +10465,7 @@ async fn the_figures_keep_moving_while_one_transaction_is_open() {
     // On the lane before the child's dump connection opens: the same throttled link, and the
     // figures below are read against a byte window measured at the proxy (`delivered_s2c`), where a
     // neighbour's commit would be counted as part of this seed's own event (see [`BINLOG_LANE`],
-    // FLAKE-33).
+    // #333).
     let _lane = binlog_lane("the_figures_keep_moving_while_one_transaction_is_open").await;
     let mut lazy = Lazy::start(
         name,
@@ -10552,7 +10552,7 @@ async fn the_figures_keep_moving_while_one_transaction_is_open() {
     )
     .await;
 
-    // OBS-1's own claim: the published figures move while that same transaction is still open.
+    // #330's own claim: the published figures move while that same transaction is still open.
     let st = wait_for(
         Duration::from_secs(30),
         "`/status` to publish a stream lag while one transaction is open",
@@ -10609,11 +10609,11 @@ async fn the_figures_keep_moving_while_one_transaction_is_open() {
     assert!(
         m_silence <= SILENCE_FLOOR.as_secs() as f64 + 3.0,
         "`lazywf_source_silence_seconds` reads {m_silence} while the instance-lock question is \
-         being answered on the control connection: that is the gauge OBS-1 exists for"
+         being answered on the control connection: that is the gauge #330 exists for"
     );
 
     // The stream survived the whole episode on the connection it had: #669's properties, restated
-    // here because OBS-1's tick runs on the same loop that must not decide the socket is dead.
+    // here because #330's tick runs on the same loop that must not decide the socket is dead.
     assert_eq!(
         binp.conns(),
         conns,
@@ -10625,7 +10625,7 @@ async fn the_figures_keep_moving_while_one_transaction_is_open() {
         lazy.log_lines_matching("no binlog event or heartbeat")
             .len(),
         warned_before,
-        "a dead-stream line appeared while a slow event was arriving: OBS-1's tick made the loop \
+        "a dead-stream line appeared while a slow event was arriving: #330's tick made the loop \
          give up on a live connection"
     );
     eprintln!(
@@ -10648,7 +10648,7 @@ async fn the_figures_keep_moving_while_one_transaction_is_open() {
     );
     // The lift, for the reason the seed above gives in full: the figures above were read under the
     // fault, mid-transfer, on this connection; what is left is the suite's liveness bound, which a
-    // link still pacing at [`SLOW_LINK_BPS`] would silently rewrite as a byte-rate bound (FLAKE-33).
+    // link still pacing at [`SLOW_LINK_BPS`] would silently rewrite as a byte-rate bound (#333).
     // `heal()` changes only the mode a live relay reads, so the stream has to survive it intact.
     let (conns_at_lift, gen_at_lift) = (binp.conns(), binp.generation());
     binp.heal();
@@ -10678,7 +10678,7 @@ async fn the_figures_keep_moving_while_one_transaction_is_open() {
         90 + (FAT_EVENT_BYTES as u64 / SLOW_LINK_BPS),
     )
     .await;
-    // And the key landed on the connection the episode had, which is the connection OBS-1's tick ran
+    // And the key landed on the connection the episode had, which is the connection #330's tick ran
     // on: the drain is not allowed to have earned its result with a reconnect.
     assert_eq!(
         binp.conns(),
@@ -10696,7 +10696,7 @@ async fn the_figures_keep_moving_while_one_transaction_is_open() {
     sp.stop();
 }
 
-/// OBS-1, the other half: the instance-lock question the tick asks inside an open transaction is
+/// #330, the other half: the instance-lock question the tick asks inside an open transaction is
 /// what makes a TAKEOVER fatal at once, instead of at the end of whatever event is arriving.
 ///
 /// Same fat event over the same slow link, so the reader sits inside one transaction for ~32 s.
@@ -10752,7 +10752,7 @@ async fn a_lock_takeover_midway_through_an_event_is_fatal_at_once() {
     let name = "a_lock_takeover_midway_through_an_event_is_fatal_at_once";
     // On the lane before the child's dump connection opens: the same throttled link, and the death
     // is proved mid-transfer by this proxy's byte counter, which cannot tell whose bytes they were
-    // (see [`BINLOG_LANE`], FLAKE-33).
+    // (see [`BINLOG_LANE`], #333).
     let _lane = binlog_lane("a_lock_takeover_midway_through_an_event_is_fatal_at_once").await;
     let mut lazy = Lazy::start(
         name,
@@ -10888,7 +10888,7 @@ async fn a_lock_takeover_midway_through_an_event_is_fatal_at_once() {
         inflight >= 128 * 1024 && inflight < FAT_EVENT_BYTES as u64 - 128 * 1024,
         "the child died with {} B of the {} B event still to arrive, {died_after:?} into a ~{} s \
          transfer: {} — the tick that asks the instance lock inside an open transaction is what \
-         OBS-1 added, and `origin/main` answers nothing until the round ends",
+         #330 added, and `origin/main` answers nothing until the round ends",
         unread,
         FAT_EVENT_BYTES,
         FAT_EVENT_BYTES as u64 / SLOW_LINK_BPS,
@@ -11093,7 +11093,7 @@ async fn p4_a_stolen_instance_lock_while_the_dump_is_down_is_fatal() {
     drop(lazy);
 }
 
-// -------------------------------------------------------------------- OBS-2: the instruments
+// -------------------------------------------------------------------- #332: the instruments
 // -------------------------------------------------------------------- during a whole-source outage (the
 // -------------------------------------------------------------------- commonest outage there is)
 
@@ -11105,7 +11105,7 @@ const OUTAGE: Duration = Duration::from_secs(30);
 /// How long an operator waits for the next status figure when the loop has parked and the source
 /// answers nothing: the bound of ONE turn of the parked loop, summed from the engine's own bounds.
 ///
-/// OBS-2 puts the figures at the TOP of a due turn, so the distance between two publishes is one
+/// #332 puts the figures at the TOP of a due turn, so the distance between two publishes is one
 /// turn. The stop give-way took the dump handshake off the loop's critical path: the connect is now
 /// waited on inside `drive_while`, which wakes on the status cadence and beats while it waits, so a
 /// turn no longer burns `BINLOG_CONNECT_TIMEOUT` inline waiting on a source that accepts and answers
@@ -11125,7 +11125,7 @@ const PARKED_TURN_BOUND: Duration = Duration::from_secs(10 + 10 + 5 + 5);
 /// The rule's status row once it has stopped moving: three consecutive seconds of the same value,
 /// or the bound with a panic that says what that means.
 ///
-/// Both OBS-2 seeds compare the row across a control outage, and "the moment the fault was armed"
+/// Both #332 seeds compare the row across a control outage, and "the moment the fault was armed"
 /// is NOT a moment nothing legitimate can still change: a turn of the loop can already hold a
 /// verified lock and be on its way to the write, and on a shared instance the neighbour schemas'
 /// commits keep this rule's position advancing until the control plane is gone for good (the first
@@ -11156,9 +11156,9 @@ async fn status_at_rest(
     last
 }
 
-/// OBS-2: every status figure keeps moving while the SOURCE SERVER ITSELF is down.
+/// #332: every status figure keeps moving while the SOURCE SERVER ITSELF is down.
 ///
-/// #330 made the lag figure honest and OBS-1 made the loop publish it inside an open transaction;
+/// #330 made the lag figure honest and #330 made the loop publish it inside an open transaction;
 /// this is the case neither of them could reach, because the fault takes everything at once — the
 /// seed refuses the dump, the control and the query ports together, which is what a source host
 /// going away looks like from here. It is the commonest outage there is, and the one the loop
@@ -11175,7 +11175,7 @@ async fn status_at_rest(
 ///
 /// Properties, each with the assertion that says it:
 /// * the fault is real and not a mis-read: the child's own log says both `binlog connect failed`
-///   and `control connection:` — the two connections OBS-2 is about, both refused — the proxies
+///   and `control connection:` — the two connections #332 is about, both refused — the proxies
 ///   count the child's refused connections, and every probe of the hold reads the three roles
 ///   still armed `refuse`;
 /// * the instruments move with the length of the outage: `stream_lag_ms` and
@@ -11255,7 +11255,7 @@ async fn o2_figures_keep_moving_while_the_source_is_down() {
     // with 59% io stall — failed the "the row did not move during the outage" assertion below on a
     // write the engine owed before the fault existed. At or past `cp1` with the source idle the
     // engine owes no row at all (an idle instance writes nothing), so from here on every write is
-    // one OBS-2 says it must not make.
+    // one #332 says it must not make.
     wait_for(
         Duration::from_secs(30),
         "the rule's row confirms the checkpoint of phase 1",
@@ -11279,7 +11279,7 @@ async fn o2_figures_keep_moving_while_the_source_is_down() {
     // schemas' commits keep this rule's position moving until the control plane is down for good.
     // The gate is NOT parked in this shape — a refused connect leaves the session that owns the
     // instance lock alone (see [`Engine::heal_control`]) — so what makes a write impossible here is
-    // the rule OBS-2 shares with it: `persist` speaks for a position only behind a `SELECT
+    // the rule #332 shares with it: `persist` speaks for a position only behind a `SELECT
     // IS_USED_LOCK` that ANSWERED, and in this outage nothing answers.
     wait_for(
         Duration::from_secs(60),
@@ -11303,7 +11303,7 @@ async fn o2_figures_keep_moving_while_the_source_is_down() {
         &mock,
     );
 
-    // The fault reached the child as an outage on both of the connections OBS-2 is about: the
+    // The fault reached the child as an outage on both of the connections #332 is about: the
     // reader's dump connect is refused, and the control plane answers nothing so the heal path
     // says so. The engine's silence watchdog is NOT one of this seed's proofs, and its absence is
     // worth stating: that detector lives in the round loop's `select!`, and a refused connect never
@@ -11398,7 +11398,7 @@ async fn o2_figures_keep_moving_while_the_source_is_down() {
         silence_max >= SILENCE_FLOOR.as_secs() as f64,
         "lazywf_source_silence_seconds peaked at {silence_max} during a {OUTAGE:?} hold: the \
          gauge ages at read time from the last answered round trip, so this is not the figure \
-         OBS-2 froze — it is the proof the hold was an outage"
+         #332 froze — it is the proof the hold was an outage"
     );
 
     // A publish is not a write: while the source was down the instance confirmed nothing, because
@@ -11418,7 +11418,7 @@ async fn o2_figures_keep_moving_while_the_source_is_down() {
     log.add("the source is back");
     drain(&sp, &lazy, &db, "o", cp2.clone(), 75).await;
     sp.check();
-    assert_all_keys(&mock, 1, 101, "OBS-2 whole-source outage");
+    assert_all_keys(&mock, 1, 101, "#332 whole-source outage");
     assert_no_undelivered(&lazy);
     // And the instrument that lied has to tell the truth again: the head proof comes back with the
     // reconnect, so `stream_lag_ms` returning to 0 is the assertion that says the heal was real
@@ -11444,7 +11444,7 @@ async fn o2_figures_keep_moving_while_the_source_is_down() {
         cp2.1,
     );
     eprintln!(
-        "OBS-2: {probes} probes of a {OUTAGE:?} outage — peak stream_lag_ms={lag_ms_max}, peak \
+        "#332: {probes} probes of a {OUTAGE:?} outage — peak stream_lag_ms={lag_ms_max}, peak \
          lazywf_binlog_lag_seconds={lag_secs_max}, peak lazywf_source_silence_seconds={silence_max}, \
          {refused} refused connections at the proxies; the row moved only after the heal ({})",
         saved_after.0,
@@ -11452,14 +11452,14 @@ async fn o2_figures_keep_moving_while_the_source_is_down() {
     drop(lazy);
 }
 
-/// OBS-2, the harder shape of the same outage: the source server **accepts and answers nothing**.
+/// #332, the harder shape of the same outage: the source server **accepts and answers nothing**.
 ///
 /// `o2_...` above refuses every connect, which the engine feels as an error and answers with its
 /// reconnect ladder. This seed holds all three roles the way S2 holds the dump — accepted, relayed
 /// nowhere in either direction — so there is no error anywhere: the dump connection goes deaf and
 /// dies of silence, and every control statement the loop asks (the heal's connect, `IS_USED_LOCK`,
 /// the config poll, the source clock question) burns its own bound and comes back with a timeout.
-/// That is the shape that turns OBS-2 from "the tick was gated on the wrong thing" into a question
+/// That is the shape that turns #332 from "the tick was gated on the wrong thing" into a question
 /// about the loop itself: between two statements that each take 10 s, and across a dump handshake the
 /// loop now waits on in `drive_while` (which beats while it waits) rather than inline, does the
 /// instrument still move?
@@ -11693,7 +11693,7 @@ async fn o3_figures_move_on_a_source_that_never_answers() {
     // loop. Since the stop give-way the dump handshake no longer blocks a turn — the connect is waited
     // on in `drive_while`, which wakes and beats on the status cadence — so a turn of THIS hold is
     // bounded by the control statement `housekeeping` asks of the frozen plane (its
-    // `CONTROL_STATEMENT_TIMEOUT`) plus the status cadence the turn waits for. Under OBS-2's rule the
+    // `CONTROL_STATEMENT_TIMEOUT`) plus the status cadence the turn waits for. Under #332's rule the
     // figures go out at the TOP of every due turn, so the gap between two publishes is one turn:
     // bounded by that statement bound, and NOT frozen. The seed prints the measured gaps for the
     // report; the assertions say the reading is bounded.
@@ -11739,7 +11739,7 @@ async fn o3_figures_move_on_a_source_that_never_answers() {
         saved_before, saved_during,
     );
     eprintln!(
-        "OBS-2 stalled source: {probes} probes of a {} s hold, {} publishes, first gap \
+        "#332 stalled source: {probes} probes of a {} s hold, {} publishes, first gap \
          {first_gap:?}, first after the park {first_after_park:?}, longest gap {later_gap:?} \
          against a turn bound of {PARKED_TURN_BOUND:?}, gaps {gaps:?}, peak \
          stream_lag_ms={lag_ms_max}, peak \
@@ -11756,7 +11756,7 @@ async fn o3_figures_move_on_a_source_that_never_answers() {
     log.add("the source answers again");
     drain(&sp, &lazy, &db, "o", cp2.clone(), 150).await;
     sp.check();
-    assert_all_keys(&mock, 1, 101, "OBS-2 stalled source");
+    assert_all_keys(&mock, 1, 101, "#332 stalled source");
     assert_no_undelivered(&lazy);
     wait_for(
         Duration::from_secs(30),
@@ -11781,7 +11781,7 @@ async fn o3_figures_move_on_a_source_that_never_answers() {
     drop(lazy);
 }
 
-/// OBS-2, the shape the third spin lived in: the control role hangs and the dump keeps talking.
+/// #332, the shape the third spin lived in: the control role hangs and the dump keeps talking.
 ///
 /// `o2_...` and `o3_...` take the source host away, the commonest outage there is. This is the
 /// outage the loop's wake question was most wrong about, and the only one where the parked branch
@@ -11820,7 +11820,7 @@ async fn o3_figures_move_on_a_source_that_never_answers() {
 ///   the two apart;
 /// * nothing was confirmed or fired on a control plane that cannot answer: the rule's status row did
 ///   not move (its reference taken at rest, as `o2_...` explains) and the hook saw no request at all
-///   between arming and the heal — OBS-2 publishes the backlog, it does not clear it;
+///   between arming and the heal — #332 publishes the backlog, it does not clear it;
 /// * the heal is real: the phase written during the stall reaches the hook, the saved position moves
 ///   past its checkpoint, `stream_lag_ms` returns to 0 and no key took a strike.
 ///
@@ -12071,12 +12071,12 @@ async fn q3_figures_move_while_the_control_role_hangs() {
     assert!(
         fired_during.is_empty(),
         "the hook was called {} times during the stall ({:?}): a parked gate holds the flushes \
-         back, and OBS-2 publishes the backlog rather than delivering it",
+         back, and #332 publishes the backlog rather than delivering it",
         fired_during.len(),
         fired_during,
     );
     eprintln!(
-        "OBS-2 hung control role: {probes} probes of a {} s stall, {} publishes, first publish after \
+        "#332 hung control role: {probes} probes of a {} s stall, {} publishes, first publish after \
          the park {first_after_park:?}, gaps {gaps:?}, peak stream_lag_ms={lag_ms_max}, peak \
          lazywf_binlog_lag_seconds={lag_secs_max}, peak pending_keys={pending_max}, /livez {}/{} \
          answered 200 ({} answered the beat's own stall sentence), the dump delivered {} bytes to \
@@ -12095,7 +12095,7 @@ async fn q3_figures_move_while_the_control_role_hangs() {
     log.add("the control and query roles answer again");
     drain(&sp, &lazy, &db, "o", cp2.clone(), 150).await;
     sp.check();
-    assert_all_keys(&mock, 1, 101, "OBS-2 hung control role");
+    assert_all_keys(&mock, 1, 101, "#332 hung control role");
     assert_no_undelivered(&lazy);
     wait_for(
         Duration::from_secs(30),
