@@ -1765,3 +1765,195 @@ async fn an_incident_counts_the_counter() {
         "the second INCIDENT incremented the counter again"
     );
 }
+
+// ---- Round-end mid-transaction forgetfulness (lazyview #928) ---------------
+
+/// (a) GTID g1, rows, the round ends mid-transaction, then an INCIDENT with no GTID of its
+/// own: g1 must NOT join the consumed set. The INCIDENT ends an empty group.
+///
+/// On main, `end_stream_round` clears `in_txn`, the table map, `txn_marks` and `xa_current`
+/// but NOT `txn_gtid`. The INCIDENT's `end_group` -> `end_txn` moves the stale `txn_gtid`
+/// into `last_gtid` and commits it to the consumed set, so g1 joins the set at the INCIDENT's
+/// boundary instead of at its own commit. The test fails on main.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_round_end_mid_transaction_forgets_the_pending_gtid() {
+    let Some(mut x) = xa_engine(None).await else {
+        return;
+    };
+    let gtid = gtid_for(x.e.flavor, 1);
+    let incident_pos = x.pos(200);
+
+    x.drive(Item::Gtid { gtid: gtid.clone() }).await;
+    assert!(x.e.in_txn, "the GTID opened a transaction");
+    x.stage_rows(&XA_KEYS);
+
+    // The round ends mid-transaction: the engine calls end_stream_round at the tail of
+    // the stream loop (src/engine.rs, the `end_stream_round` idiom).
+    super::end_stream_round(
+        &mut x.e.clock,
+        &mut x.e.caught_up,
+        &mut x.e.in_txn,
+        &mut x.e.table_ids,
+        &mut x.e.txn_marks,
+        &mut x.e.xa_current,
+        &mut x.e.txn_gtid,
+        &mut x.e.in_xa_txn,
+        &mut x.e.txn_foreign,
+    );
+
+    // The pending GTID must be forgotten with the round.
+    assert!(
+        x.e.txn_gtid.is_none(),
+        "the round end forgot the pending GTID (lazyview #928): txn_gtid was {:?}",
+        x.e.txn_gtid
+    );
+
+    // An INCIDENT with no GTID of its own arrives in the next round.
+    x.drive(Item::Incident {
+        pos: incident_pos.clone(),
+    })
+    .await;
+
+    // g1 must NOT be in the consumed set: the INCIDENT ended an empty group.
+    let sid = match x.e.flavor {
+        lazyview::source::Flavor::MariaDb => "1-1".to_string(),
+        _ => gtid.split(':').next().unwrap().to_string(),
+    };
+    let seq = 1u64;
+    let in_set =
+        x.e.consumed
+            .set
+            .get(&sid)
+            .map(|ivs| ivs.iter().any(|&(lo, hi)| lo <= seq && seq <= hi))
+            .unwrap_or(false);
+    assert!(
+        !in_set,
+        "g1 must NOT be in the consumed set after a round end + INCIDENT: sid={sid}, set={:?}",
+        x.e.consumed.set
+    );
+}
+
+/// (b) GTID g1, rows, the round ends, an INCIDENT with no GTID, then g1's transaction read
+/// again from its GTID to its COMMIT: after the INCIDENT g1 is NOT in the consumed set (the
+/// INCIDENT ended an empty group), and after the COMMIT g1 IS in the set at its own commit,
+/// and its keys fire.
+///
+/// On main, the INCIDENT commits the stale g1 into the consumed set (see test a), so the
+/// first assertion below fails on main.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_round_end_then_reread_consumes_the_gtid_at_its_own_commit() {
+    let Some(mut x) = xa_engine(None).await else {
+        return;
+    };
+    let gtid = gtid_for(x.e.flavor, 1);
+    let (incident_pos, commit_pos) = (x.pos(200), x.pos(400));
+    let keys = ["order-r1", "order-r2"];
+    let sid = match x.e.flavor {
+        lazyview::source::Flavor::MariaDb => "1-1".to_string(),
+        _ => gtid.split(':').next().unwrap().to_string(),
+    };
+    let seq = 1u64;
+    let in_set = |x: &XaEngine| {
+        x.e.consumed
+            .set
+            .get(&sid)
+            .map(|ivs| ivs.iter().any(|&(lo, hi)| lo <= seq && seq <= hi))
+            .unwrap_or(false)
+    };
+
+    // Round 1: GTID g1 + rows, then the round ends mid-transaction.
+    x.drive(Item::Gtid { gtid: gtid.clone() }).await;
+    x.stage_rows(&keys);
+    super::end_stream_round(
+        &mut x.e.clock,
+        &mut x.e.caught_up,
+        &mut x.e.in_txn,
+        &mut x.e.table_ids,
+        &mut x.e.txn_marks,
+        &mut x.e.xa_current,
+        &mut x.e.txn_gtid,
+        &mut x.e.in_xa_txn,
+        &mut x.e.txn_foreign,
+    );
+
+    // Round 2: an INCIDENT with no GTID of its own.
+    x.drive(Item::Incident {
+        pos: incident_pos.clone(),
+    })
+    .await;
+
+    // After the INCIDENT, g1 must NOT be in the consumed set. On main the INCIDENT's
+    // end_group -> end_txn moved the stale txn_gtid into the set; the fix forgets it
+    // at the round end, so the INCIDENT ends an empty group.
+    assert!(
+        !in_set(&x),
+        "after the INCIDENT, g1 must NOT be in the consumed set: sid={sid}, set={:?}",
+        x.e.consumed.set
+    );
+
+    // Now g1's transaction is read again from its GTID to its COMMIT.
+    x.drive(Item::Gtid { gtid: gtid.clone() }).await;
+    assert!(x.e.in_txn, "the second GTID opened the transaction again");
+    x.stage_rows(&keys);
+    x.drive(Item::Commit {
+        pos: commit_pos.clone(),
+    })
+    .await;
+
+    // At its own commit, g1 joins the consumed set.
+    assert!(
+        in_set(&x),
+        "after the COMMIT, g1 must be in the consumed set: sid={sid}, set={:?}",
+        x.e.consumed.set
+    );
+
+    // The keys fire at the COMMIT (applied by end_group -> apply).
+    assert_eq!(
+        x.buffer().pending_keys(),
+        2,
+        "the keys fired at the transaction's own commit"
+    );
+}
+
+/// (c) `in_xa_txn` and `txn_foreign` are false after a round ends mid-transaction.
+///
+/// On main, `end_stream_round` does not touch `in_xa_txn` or `txn_foreign`: both survive
+/// the round and leak into the next one. The test fails on main.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_round_end_mid_transaction_clears_the_xa_and_foreign_flags() {
+    let Some(mut x) = xa_engine(None).await else {
+        return;
+    };
+
+    // Simulate a half-read XA transaction with foreign (non-status) rows.
+    x.e.in_xa_txn = true;
+    x.e.txn_foreign = true;
+    x.e.in_txn = true;
+    x.e.txn_gtid = Some(gtid_for(x.e.flavor, 1));
+
+    super::end_stream_round(
+        &mut x.e.clock,
+        &mut x.e.caught_up,
+        &mut x.e.in_txn,
+        &mut x.e.table_ids,
+        &mut x.e.txn_marks,
+        &mut x.e.xa_current,
+        &mut x.e.txn_gtid,
+        &mut x.e.in_xa_txn,
+        &mut x.e.txn_foreign,
+    );
+
+    assert!(
+        !x.e.in_xa_txn,
+        "the round end cleared in_xa_txn (lazyview #928): it was true"
+    );
+    assert!(
+        !x.e.txn_foreign,
+        "the round end cleared txn_foreign (lazyview #928): it was true"
+    );
+    assert!(
+        x.e.txn_gtid.is_none(),
+        "the round end cleared txn_gtid (lazyview #928): it was {:?}",
+        x.e.txn_gtid
+    );
+}
