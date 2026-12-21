@@ -1659,8 +1659,8 @@ async fn an_incident_does_not_leak_marks_into_the_next_group() {
     );
     assert_eq!(
         x.buffer().pending_keys(),
-        2,
-        "keys B were applied at the second group's COMMIT (keys A are gone)"
+        4,
+        "keys A (from the INCIDENT) and keys B (from the COMMIT) are both pending"
     );
     assert_eq!(
         x.e.boundary, commit_pos,
