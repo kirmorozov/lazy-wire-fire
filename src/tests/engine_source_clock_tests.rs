@@ -631,6 +631,9 @@ fn between_rounds_the_caught_up_claim_goes_and_the_figure_ages_from_the_heartbea
             gtid: None,
         },
     ));
+    let mut txn_gtid = Some("aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa:1".to_string());
+    let mut in_xa_txn = true;
+    let mut txn_foreign = true;
     assert_eq!(
         stream_lag_source_ms(caught_up, (now - five_h) as u32, &clock),
         0,
@@ -643,12 +646,19 @@ fn between_rounds_the_caught_up_claim_goes_and_the_figure_ages_from_the_heartbea
         &mut table_ids,
         &mut txn_marks,
         &mut xa_current,
+        &mut txn_gtid,
+        &mut in_xa_txn,
+        &mut txn_foreign,
     );
     assert!(!caught_up, "the caught-up claim survived the round");
     assert!(!clock.reading && !clock.at_head);
     assert!(
         !in_txn && table_ids.is_empty() && txn_marks.is_empty() && xa_current.is_none(),
         "what belongs to one transaction has to go with the round that read it"
+    );
+    assert!(
+        txn_gtid.is_none() && !in_xa_txn && !txn_foreign,
+        "the pending GTID, the XA flag and the foreign flag go with the round (lazyview #928)"
     );
     assert_eq!(
         clock.empty_ts, now - 2,

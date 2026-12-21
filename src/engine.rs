@@ -657,6 +657,9 @@ fn stream_lag_source_ms(caught_up: bool, last_event_ts: u32, clock: &SourceClock
 ///
 /// Then everything that belongs to ONE transaction, because the next round reads it again from its
 /// start: `in_txn`, the table map, the marks collected for it, and an XA body half read.
+/// The pending GTID, the XA flag and the foreign flag go with it too (lazyview #928): a round
+/// that ends before the commit forgets them, so no boundary of the next round — an INCIDENT
+/// among them — can merge a transaction that was never read to its commit.
 fn end_stream_round(
     clock: &mut SourceClock,
     caught_up: &mut bool,
@@ -664,6 +667,9 @@ fn end_stream_round(
     table_ids: &mut HashMap<u64, Route>,
     txn_marks: &mut HashMap<String, Marks>,
     xa_current: &mut Option<(String, XaTxn)>,
+    txn_gtid: &mut Option<String>,
+    in_xa_txn: &mut bool,
+    txn_foreign: &mut bool,
 ) {
     // The reader stands between rounds: not reading, and no head proof survives a reconnect — a
     // source that keeps writing while nothing is read is a growing lag, not a caught-up reader.
@@ -675,6 +681,13 @@ fn end_stream_round(
     table_ids.clear();
     txn_marks.clear();
     *xa_current = None;
+    // Its GTID is read again with it, and no commit of this round proved it: kept, it would
+    // join the consumed set at the next boundary of any kind (lazyview #928: an INCIDENT has
+    // no GTID of its own, so its boundary merged the stuck transaction's number and the next
+    // dump, anchored on that set, started past a transaction that was never read).
+    *txn_gtid = None;
+    *in_xa_txn = false;
+    *txn_foreign = false;
 }
 
 /// Which halves of the status tick this turn owes. Decided in one place for the two halves of
@@ -4482,6 +4495,9 @@ impl Engine {
                 &mut self.table_ids,
                 &mut self.txn_marks,
                 &mut self.xa_current,
+                &mut self.txn_gtid,
+                &mut self.in_xa_txn,
+                &mut self.txn_foreign,
             );
             let _ = reader.close().await;
             pos = self.boundary.clone();
