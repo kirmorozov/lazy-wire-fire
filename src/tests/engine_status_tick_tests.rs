@@ -1,4 +1,4 @@
-//! OBS-2: the figures keep moving while the control connection is down.
+//! #332: the figures keep moving while the control connection is down.
 //!
 //! The instance's instruments — `/status`, `lazywf_binlog_lag_seconds`, `lazywf_pending_keys`,
 //! `lazywf_source_lag_seconds` — are computed from memory by [`Engine::publish_figures`]. Outside
@@ -58,7 +58,7 @@ fn every_due_tick_publishes_and_only_the_open_gate_asks_sql() {
     );
     // The gate parked — a control statement timed out, or the whole source server is gone and the
     // heal path owns the connection: the figures are owed EXACTLY as much as before, and no
-    // statement at all. This is the case OBS-2 broke.
+    // statement at all. This is the case #332 broke.
     assert_eq!(
         owed(true, false),
         StatusTick {
@@ -92,7 +92,7 @@ fn every_due_tick_publishes_and_only_the_open_gate_asks_sql() {
     );
 }
 
-/// The loop's turn is a hot path, and OBS-2 put a new decision on it. A tick that is not due owes
+/// The loop's turn is a hot path, and #332 put a new decision on it. A tick that is not due owes
 /// one integer compare against `next_publish` and NOTHING else: no document built and thrown away,
 /// in either half of the loop and whatever the fire gate says. This is the pin that keeps "no
 /// publish per loop turn" from being a promise in a comment.
