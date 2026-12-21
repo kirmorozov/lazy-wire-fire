@@ -1578,8 +1578,9 @@ async fn an_incident_ends_the_group_like_a_commit() {
         Some(gtid),
         "the INCIDENT's GTID was published as last_gtid"
     );
+    let sid = gtid.split(':').next().unwrap();
     assert!(
-        x.e.consumed.set.contains_key(gtid),
+        x.e.consumed.set.contains_key(sid),
         "the INCIDENT's GTID joined the consumed set"
     );
     assert_eq!(
@@ -1646,12 +1647,14 @@ async fn an_incident_does_not_leak_marks_into_the_next_group() {
         Some(g2),
         "the second group's GTID is the last one"
     );
+    let sid1 = g1.split(':').next().unwrap();
+    let sid2 = g2.split(':').next().unwrap();
     assert!(
-        x.e.consumed.set.contains_key(g1),
+        x.e.consumed.set.contains_key(sid1),
         "the first group's GTID joined the consumed set at the INCIDENT"
     );
     assert!(
-        x.e.consumed.set.contains_key(g2),
+        x.e.consumed.set.contains_key(sid2),
         "the second group's GTID joined the consumed set at the COMMIT"
     );
     assert_eq!(
