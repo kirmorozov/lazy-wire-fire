@@ -1597,6 +1597,12 @@ async fn an_incident_ends_the_group_like_a_commit() {
         x.e.consumed.set.contains_key(&sid),
         "the INCIDENT's GTID joined the consumed set"
     );
+    // Assert the exact interval contains sequence 1.
+    let iv = x.e.consumed.set.get(&sid).expect("key present");
+    assert!(
+        iv.iter().any(|&(lo, hi)| lo <= 1 && 1 <= hi),
+        "interval contains sequence 1: {iv:?}"
+    );
     assert_eq!(
         x.buffer().pending_keys(),
         2,
@@ -1621,7 +1627,8 @@ async fn an_incident_does_not_leak_marks_into_the_next_group() {
     };
     let flavor = x.e.flavor;
     let (g1, g2) = match flavor {
-        lazyview::source::Flavor::MariaDb => ("1-1-1".to_string(), "1-1-2".to_string()),
+        // MariaDB: different server ids so each group has its own consumed-set key.
+        lazyview::source::Flavor::MariaDb => ("1-1-1".to_string(), "1-2-1".to_string()),
         _ => (
             "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb:1".to_string(),
             "cccccccc-cccc-4ccc-8ccc-cccccccccccc:2".to_string(),
@@ -1666,7 +1673,8 @@ async fn an_incident_does_not_leak_marks_into_the_next_group() {
         "the second group's GTID is the last one"
     );
     let (sid1, sid2) = match flavor {
-        lazyview::source::Flavor::MariaDb => ("1-1".to_string(), "1-1".to_string()),
+        // MariaDB: key is "domain-server" (first two components).
+        lazyview::source::Flavor::MariaDb => ("1-1".to_string(), "1-2".to_string()),
         _ => (
             g1.split(':').next().unwrap().to_string(),
             g2.split(':').next().unwrap().to_string(),
@@ -1680,6 +1688,35 @@ async fn an_incident_does_not_leak_marks_into_the_next_group() {
         x.e.consumed.set.contains_key(&sid2),
         "the second group's GTID joined the consumed set at the COMMIT"
     );
+    // Assert the exact interval contents, not just key presence.
+    match flavor {
+        lazyview::source::Flavor::MariaDb => {
+            // Key "1-1" should have interval containing 1; key "1-2" should have interval containing 1.
+            let iv1 = x.e.consumed.set.get(&sid1).expect("key 1-1 present");
+            assert!(
+                iv1.iter().any(|&(lo, hi)| lo <= 1 && 1 <= hi),
+                "key 1-1 interval contains sequence 1: {iv1:?}"
+            );
+            let iv2 = x.e.consumed.set.get(&sid2).expect("key 1-2 present");
+            assert!(
+                iv2.iter().any(|&(lo, hi)| lo <= 1 && 1 <= hi),
+                "key 1-2 interval contains sequence 1: {iv2:?}"
+            );
+        }
+        _ => {
+            // MySQL: each UUID's interval should contain its own sequence number.
+            let iv1 = x.e.consumed.set.get(&sid1).expect("key for g1 present");
+            assert!(
+                iv1.iter().any(|&(lo, hi)| lo <= 1 && 1 <= hi),
+                "g1's interval contains sequence 1: {iv1:?}"
+            );
+            let iv2 = x.e.consumed.set.get(&sid2).expect("key for g2 present");
+            assert!(
+                iv2.iter().any(|&(lo, hi)| lo <= 2 && 2 <= hi),
+                "g2's interval contains sequence 2: {iv2:?}"
+            );
+        }
+    }
     assert_eq!(
         x.buffer().pending_keys(),
         4,
