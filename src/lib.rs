@@ -35,6 +35,11 @@ pub mod template;
 pub mod time;
 pub mod tls;
 
+/// Scoped log capture for unit tests, shared by the library and binary test crates.
+#[cfg(test)]
+#[path = "tests/log_capture.rs"]
+mod log_capture;
+
 /// The test-only counting allocator (live bytes and per-thread allocation counts).
 #[cfg(test)]
 #[path = "tests/alloc_measure.rs"]

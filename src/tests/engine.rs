@@ -1,4 +1,5 @@
 use super::*;
+use crate::log_capture;
 
 /// A `MakeWriter` into a shared buffer, for reading back what a subscriber wrote.
 #[derive(Clone, Default)]
@@ -31,7 +32,7 @@ fn undelivered_event_carries_its_fields() {
         .with_writer(out.clone())
         .with_max_level(tracing::Level::WARN)
         .finish();
-    tracing::subscriber::with_default(sub, || {
+    log_capture::with_default(sub, || {
         log_undelivered("orders_sync", "search", "42", "400 bad document", STRIKES);
     });
     let text = String::from_utf8(out.0.lock().unwrap().clone()).unwrap();
@@ -469,7 +470,7 @@ fn the_statement_dml_line_carries_no_statement() {
         file: "binlog.000007".into(),
         pos: 4211,
     };
-    tracing::subscriber::with_default(sub, || warn_statement_dml(&d, &at, 3));
+    log_capture::with_default(sub, || warn_statement_dml(&d, &at, 3));
     let text = String::from_utf8(out.0.lock().unwrap().clone()).unwrap();
     let lines: Vec<&str> = text.lines().collect();
     assert_eq!(lines.len(), 1, "one line per reported table: {text}");
@@ -1456,7 +1457,7 @@ fn a_failing_catalog_lookup_names_the_table_once_per_error_kind() {
             .with_writer(out.clone())
             .with_max_level(tracing::Level::WARN)
             .finish();
-        tracing::subscriber::with_default(sub, f);
+        log_capture::with_default(sub, f);
         let text = String::from_utf8(out.0.lock().unwrap().clone())
             .unwrap()
             .lines()

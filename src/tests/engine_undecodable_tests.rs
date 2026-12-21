@@ -9,6 +9,7 @@
 //! with an unread item is read again rather than read past.
 
 use super::*;
+use crate::log_capture;
 use lazyview::source::Undecodable;
 
 /// A `MakeWriter` into a shared buffer, for reading back what a subscriber wrote (the same device
@@ -41,7 +42,7 @@ fn logged<T>(f: impl FnOnce() -> T) -> (T, Vec<Value>) {
         .with_writer(out.clone())
         .with_max_level(tracing::Level::WARN)
         .finish();
-    let got = tracing::subscriber::with_default(sub, f);
+    let got = log_capture::with_default(sub, f);
     let text = String::from_utf8(out.0.lock().unwrap().clone()).unwrap();
     (
         got,
