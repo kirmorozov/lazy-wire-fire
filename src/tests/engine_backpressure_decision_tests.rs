@@ -1,4 +1,4 @@
-//! BP-1 backpressure, the decision half: the pause/resume state machine
+//! #282 backpressure, the decision half: the pause/resume state machine
 //! ([`Backpressure::decide`]) driven without a live engine (the `stmt_dml_gate` idiom) —
 //! boundary-only pausing, the hysteresis marks, and the disabled budget — plus the parsing
 //! of `LAZYWF_PENDING_BUDGET`, the one setting the whole feature has. The e2e and chaos
