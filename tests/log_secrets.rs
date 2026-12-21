@@ -174,7 +174,7 @@ fn leaks<S: AsRef<str>>(out: &str, secrets: &[(&str, S)]) -> Vec<String> {
 fn dump(out: &str) {
     let p = std::env::current_dir()
         .unwrap()
-        .join("tmp/out/lwf-worker-secrets-logs/captured.log");
+        .join("tmp/out/log-secrets/captured.log");
     std::fs::create_dir_all(p.parent().unwrap()).ok();
     std::fs::write(p, out).ok();
 }
