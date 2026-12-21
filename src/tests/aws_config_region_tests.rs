@@ -36,7 +36,7 @@ fn warned(text: &str, profile: &str) -> String {
 }
 
 #[test]
-fn flake38_probe_forces_first_registration_without_the_capture() {
+fn a_first_registration_on_another_thread_does_not_hide_the_capture() {
     use std::sync::{Arc, Barrier};
 
     let text = "[default]\nregion = us-east-1\n\n[profile default]\nregion = us-east-2\n";
