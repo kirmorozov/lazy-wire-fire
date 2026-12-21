@@ -570,7 +570,7 @@ async fn query_account_that_cannot_connect_stops_the_start() {
     );
     // Not `engine::run` awaited directly: this seed's verdict belongs to the query account, and on a
     // box with IO pressure the boot was taken by a stalled control statement instead — the host's
-    // answer read as the seed's failure (`tmp/out/lwf-worker-t5-p2/e2e-mysql84-f24.log`, FLAKE-24).
+    // answer read as the seed's failure (#304).
     // `run_until_start_fails` asks the supervisor's question again in that case and only that case.
     let shown = common::run_until_start_fails(cfg).await;
     assert!(shown.contains("LAZYWF_QUERY_"), "{shown}");
@@ -1448,7 +1448,7 @@ async fn redis_stream_target() {
     );
     inst.quiet().await;
 
-    // The arrangement that makes the owed flush deterministic (FLAKE-30): with every answer
+    // The arrangement that makes the owed flush deterministic (#327): with every answer
     // swallowed from here on, the key-2 delete is really delivered to Redis — the direct
     // XRANGE sees it — and really never confirmed to the engine. The cut below therefore
     // always finds that flush owed: the race #312 bounded by luck happens on every run.
@@ -1464,7 +1464,7 @@ async fn redis_stream_target() {
 
     // Redis drops every connection and refuses new ones, and lazywf is at-least-once: the
     // flush whose reply died is owed, and its retry re-appends the entry once Redis answers
-    // (the FLAKE-28 shape: 6 entries, not 5). Nothing may land while Redis is cut off: a
+    // (the #312 shape: 6 entries, not 5). Nothing may land while Redis is cut off: a
     // re-send needs a connection, every new one is refused, and the key-3 change — inserted
     // after the cut — has not been sent and cannot be. The tail past the settled four is
     // therefore the owed delete exactly once and the key-3 change exactly once, IN EITHER
@@ -3185,7 +3185,7 @@ async fn virtual_generated_column_between_real_columns() {
     // with a stream lag that is 0 whenever the reader has caught up. A rule that has flushed and
     // caught up reports 0 and keeps reporting it while nothing writes, so the wait had no
     // condition to reach — the MariaDB 10.6 leg under load ran out its allowance there
-    // (FLAKE-21) while the row beside it was already saying everything the assert reads.
+    // (#286) while the row beside it was already saying everything the assert reads.
     inst.quiet().await;
     let written = binlog_end(&db).await;
     db.tick().await;
@@ -7367,7 +7367,7 @@ async fn amqp_restart() {
     }
     proxy.heal();
 
-    // At-least-once (FLAKE-30): `Flaky::cut` aborts the relay, and the flush whose confirm
+    // At-least-once (#327): `Flaky::cut` aborts the relay, and the flush whose confirm
     // died in that abort is owed — the lane re-sends it when the broker answers again. Key 3
     // cannot be that flush (its change came after the cut), so the only repeat allowed is the
     // owed flush and key 3 arrives exactly once; see [`assert_owed_tail`]. Every copy must be
@@ -12069,7 +12069,7 @@ async fn rabbitmq_stream_expect_refuses_only_the_record_it_names() {
     // wrote (the second pattern the `binlog_end` doc names). A `binlog_end` snapshot taken
     // HERE would race the tests running in parallel on this server: they append to the same
     // binlog, so the bound can name a position past where the engine booted, while the row —
-    // republished only on the status tick — still carries the boot position (FLAKE-34, the
+    // republished only on the status tick — still carries the boot position (#337, the
     // one red at PR #332's f8bfd15: the assert ran 20 ms after the first refuse).
     let base = wait_for(
         Duration::from_secs(30),
@@ -12144,7 +12144,7 @@ async fn rabbitmq_stream_expect_refuses_only_the_record_it_names() {
     // passing poll alone does not prove the refused record confirmed — the record proofs
     // above do. The row is POLLED, not read once, because it is republished on the status
     // tick: the tick that carries the move lands after the refuse line the wait above
-    // stops at, and a single read there sees the old position (FLAKE-34's red: 20 ms after
+    // stops at, and a single read there sees the old position (#337's red: 20 ms after
     // the first refuse, under llvm-cov, where the 500 ms retry had not run yet).) A fixed
     // `binlog_end` bound sampled after the INSERT cannot be the target instead: the read
     // position moves on transactions FOREIGN to the engine (engine.rs, `txn_foreign` — its
@@ -13128,7 +13128,7 @@ const MOTO_UP_BUDGET_SECS: u64 = 120;
 
 /// The compose healthcheck is what makes the suites wait on moto the way they wait on the
 /// databases: `make test-e2e-queues` and `coverage-e2e` run `up -d --wait`, which now returns
-/// only when moto ANSWERS (before FLAKE-17 it had none, `up --wait` returned when the container
+/// only when moto ANSWERS (before #281 it had none, `up --wait` returned when the container
 /// merely ran, and the first test that called moto died in `Moto::new` at its fixed budget).
 /// This test pins the two budgets — the healthcheck's and `MOTO_UP_BUDGET_SECS`, the in-test
 /// fallback — so neither can drift into a re-break or a silent skip of the proof.
@@ -13217,7 +13217,7 @@ impl Moto {
     /// service of docker-compose.test.yml) is the real gate: the suites `up -d --wait` on it, so
     /// by the time a test runs, moto already answers. This loop is the fallback for a server
     /// started without `--wait`, and its budget is the healthcheck's — the fixed 30 s it carried
-    /// before FLAKE-17 was #276's flake: moto imported all of botocore late on a loaded box, and
+    /// before #281 was #276's flake: moto imported all of botocore late on a loaded box, and
     /// the first test that called it died here while the `sns` one seconds later passed.
     async fn new(root: &str) -> Moto {
         let moto = Moto {
@@ -14591,7 +14591,7 @@ fn warn_lines_in(db: &Db, needles: &[&str]) -> Vec<String> {
 /// (`DriverError::ConnectionClosed`) — the same fault one layer down, in different words. Measured
 /// 2026-12-18 over 150 kills of a control connection: of the 115 status-write WARNs, 100 said
 /// "connection closed" and **15 said only this one**, so a needle that names the io wording alone
-/// misses a genuine notice about once in seven (FLAKE-37).
+/// misses a genuine notice about once in seven (#342).
 const DEAD_CONNECTION: &[&str] = &[
     "connection closed",
     "Connection refused",
@@ -14715,7 +14715,7 @@ fn start_direct(cfg: lazy_wire_fire::config::Config) -> Direct {
     let restarts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let counted = restarts.clone();
     let task = tokio::spawn(async move {
-        // FLAKE-24, and the reason the loop is here rather than in `ready`: this is the third way a
+        // #304, and the reason the loop is here rather than in `ready`: this is the third way a
         // test starts the engine, and a boot the box took would otherwise be reported by `ready` as
         // the engine dying, with the box's IO as the seed's verdict. `boot_again` is the one decision
         // all three paths make, and its "before ready" guard is what keeps this from swallowing a
@@ -15042,7 +15042,7 @@ async fn keys_sql_failure_holds_and_empty_resolution_confirms() {
 /// open.
 ///
 /// Which arm notices is NOT this test's to choose, and demanding one of them is what made this
-/// seed red (FLAKE-37). The status write is the arm a quiet engine meets the kill on, but since
+/// seed red (#342). The status write is the arm a quiet engine meets the kill on, but since
 /// #330 the stream loop asks the same `SELECT IS_USED_LOCK`, on the same `LAZYWF_STATUS_MS`
 /// cadence, while the reader sits inside a source transaction (`Engine::tick_inside_txn`), and a
 /// fat row or a compressed group can hold that state for minutes by the engine's own note there.
@@ -15126,7 +15126,7 @@ async fn killed_control_connection_is_healed_and_flushing_continues() {
     // path; it did not occur in 150 local kills. Either way, a wait that demands one particular line
     // times out on an engine that healed in milliseconds. Which form comes first is the shared
     // binlog's and the server's business, not the test's — that is what made this seed red
-    // (FLAKE-37: 2026-12-17, three legs, each with the in-transaction WARN and no persist line).
+    // (#342: 2026-12-17, three legs, each with the in-transaction WARN and no persist line).
     const PERSIST_ARM: &[&str] = &["writing lazy_wire_fire_status"];
     const IN_TXN_ARM: &[&str] = &["asking the instance lock while a source transaction is open"];
     const RELOAD_ARM: &[&str] = &["reloading the configuration"];
@@ -15957,7 +15957,7 @@ async fn a_broken_rule_freezes_where_it_stands_and_heals_by_its_reset() {
     // `/status` reporting `done:` with the rule's lane free and nothing buffered — which is also
     // the instant at which no third `/zpurge` can still be on its way. The row's `done:` beside a
     // fixed 500 ms is what this used to be: the state the persist happened to write, plus a moment
-    // the runner chooses (the FLAKE-21 shape, and the reason the count below is the assert rather
+    // the runner chooses (the #286 shape, and the reason the count below is the assert rather
     // than the wait).
     wait_reset_walk_over(&inst, "zrul").await;
     inst.quiet().await;
@@ -15997,7 +15997,7 @@ async fn a_broken_rule_freezes_where_it_stands_and_heals_by_its_reset() {
 /// `update_rule` read the trigger slot against the stored rule's `error` as well, so with both
 /// sides `None` — a rule whose own row is healthy — neither fired and the rule froze in silence,
 /// in the log and in the only table the tool writes. That is also why
-/// `a_broken_rule_freezes_where_it_stands_and_heals_by_its_reset` flaked (FLAKE-16): its three
+/// `a_broken_rule_freezes_where_it_stands_and_heals_by_its_reset` flaked (#277): its three
 /// causes go in one transaction, and when the commit landed between the two reads of
 /// `model::load` the engine read exactly this state — a healthy rule row with both trigger causes
 /// — and said nothing. It is deterministic here, because the broken trigger rows are the only
@@ -16312,7 +16312,7 @@ async fn a_reset_requested_while_a_step_is_in_flight_runs_the_steps_once_more() 
     // started before it, and that send is still outstanding. What has to be waited for is the row
     // catching up with the run it reports: `reset_state` reaches the table on the status cadence,
     // so the fixed 2 s sleep this used to sleep was asking a lagging witness for an answer
-    // (FLAKE-21, the MariaDB 10.6 leg under load). The walk is parked on the frozen send, so the
+    // (#286, the MariaDB 10.6 leg under load). The walk is parked on the frozen send, so the
     // state waited for is the state it stays in. That the request itself was read is proven at
     // the end of the test, where its queued walk runs: this rule's position is pinned by the very
     // run that stands frozen, so it cannot serve as the witness here.
@@ -16496,7 +16496,7 @@ async fn a_reset_requested_while_a_prep_step_is_in_flight_finishes() {
     // Held: the listing in flight is the run's own, so the request starts nothing of its own — no
     // second listing goes out while the first is still out. What is waited for is the row catching
     // up with the run it reports (its `reset_state` is written on the status cadence, so the fixed
-    // 2 s sleep this used to sleep raced the persist; FLAKE-21, the MariaDB 10.6 leg under load).
+    // 2 s sleep this used to sleep raced the persist; #286, the MariaDB 10.6 leg under load).
     // The run stands on the frozen listing, so the state waited for is the state it stays in, and
     // that the request was read at all is proven below, where its own walk runs.
     let mid = wait_rule_reset_text(&db, "wedgyp", "running: step 1/2").await;
@@ -16615,7 +16615,7 @@ async fn writing_the_same_stamp_again_asks_for_nothing() {
     // value nobody changed asks for nothing. The window is the engine having read past the write
     // (a transaction of the tick's own stands behind it, so the stream really has gone through it)
     // and the rule being quiet — not the fixed 2 s this used to sleep, which let the engine's
-    // config poll decide where the check fell on a loaded box (FLAKE-21, the MariaDB 10.6 leg).
+    // config poll decide where the check fell on a loaded box (#286, the MariaDB 10.6 leg).
     let before = answered(&ans, "/shp/cache");
     db.exec(&format!(
         "UPDATE lazy_wire_fire_rule SET reset_requested = '{stamp}' WHERE name = 'shp'"
@@ -16709,7 +16709,7 @@ async fn an_edit_of_another_column_of_the_rule_row_asks_for_nothing() {
     // edit made while a step of the walk is still outstanding is answered by `update_rule`'s
     // "a run of a different def cannot continue" arm, which starts the walk over and sends the
     // step a third time. That is the third `/eco/cache` this assert used to catch, 2 s after the
-    // edit, on the loaded MariaDB 10.6 leg (FLAKE-21): the sleep was neither the premise nor the
+    // edit, on the loaded MariaDB 10.6 leg (#286): the sleep was neither the premise nor the
     // window, and the engine's 1 s config poll decided the outcome inside it.
     //
     // So the window is a condition now: snapshot the count, make the edit, and wait for the
@@ -19177,7 +19177,7 @@ async fn a_reset_a_restart_interrupted_finishes_itself() {
 //
 // So these tests have a server of their own: the compose service `mysql84purge` (profile `purge`,
 // its own port 127.0.0.1:34140, its own named volume, the same image and server options as
-// `mysql84`; backlog C-9, the owner's approval of a throwaway container for them). `make
+// `mysql84`; #319, the owner's approval of a throwaway container for them). `make
 // test-e2e-purge` brings it up, runs them, and removes it. None of them reads the suite's
 // `LAZYWF_TEST_DSN`: their DSN is this server's alone, so the region cannot reach a shared server
 // even by accident, and each of them skips with a message naming the target when the container is
@@ -19552,7 +19552,7 @@ async fn purged_binlog_incident_ends_the_group_and_moves_the_rule_past_it() {
     quit(admin).await;
 }
 
-/// A purged binlog file found at boot, end to end (backlog C-9, path (a)): the stored position's
+/// A purged binlog file found at boot, end to end (#319, path (a)): the stored position's
 /// file is purged while the process is down, and the restart does what the documentation says
 /// ([docs/deployment.md](../docs/deployment.md): "a restart that finds its position purged runs
 /// every rule's reset steps"). The rule's steps re-read its table (`for_each: snapshot`), which is
@@ -19695,7 +19695,7 @@ async fn purged_binlog_at_boot_reruns_the_reset_steps_and_delivers_every_key() {
     inst.stop().await;
 }
 
-/// The same boot, read as the operator reads it (backlog C-9, path (b)): the pair the continuity
+/// The same boot, read as the operator reads it (#319, path (b)): the pair the continuity
 /// region uses — one rule with `reset_steps`, one without — against a binlog file the server really
 /// purged. The documented pair of answers is what has to be visible: the rule with steps runs them
 /// (`[docs/deployment.md](../docs/deployment.md)`; its `reset_state` walks to `done:` and `/status`
@@ -19834,7 +19834,7 @@ async fn purged_binlog_at_boot_says_which_rule_ran_its_steps_and_which_is_not_co
     inst.stop().await;
 }
 
-/// The reader-open arm, with the process running (backlog C-9, path (c)): the stream is kept away
+/// The reader-open arm, with the process running (#319, path (c)): the stream is kept away
 /// from the server while the binlog it will ask for again is purged, so the *next connect* names a
 /// file the server has removed. That is the answer lazyview's `source::is_missing_binlog` exists for
 /// (`MissingBinlog`, the 1236 wordings for a purged or missing file), and what it drives here is
@@ -20351,7 +20351,7 @@ async fn a_failed_catalog_lookup_names_the_table_once_per_error_kind() {
 // That is a statement about what a test on a shared server may do, not about the code — nothing here
 // says those arms are unreachable in production, and they are listed as a gap rather than tested.
 //
-// The gap closed on 2026-12-11 (backlog C-9, the owner's approval of a throwaway container), and the
+// The gap closed on 2026-12-11 (#319, the owner's approval of a throwaway container), and the
 // sentence above stands as what it always meant: on *these* servers, the shared `mysql84` and
 // `mariadb1011`, no test purges anything. What reaches the arms is the region above, "purged binlog,
 // on a server to destroy": `purged_binlog_under_a_reconnecting_reader_rebases_the_stream_and_resets`
@@ -22563,7 +22563,7 @@ async fn a_health_port_held_by_another_process_stops_the_child_before_the_binlog
 /// [`common::fault::CONTROL_BOUND`] a failed start ON PURPOSE — a control connection that hangs
 /// after connecting must leave a failed start, because that is the fault the supervisor answers by
 /// restarting — and on an IO-stalled box that fatal is the box talking: three of the query-account
-/// seeds died on it here for lwf-worker-rustls, with `run()` handing back the
+/// seeds died on it here for #304, with `run()` handing back the
 /// `CREATE TABLE if-needed` stall as the reason the engine never got ready. So this start helper
 /// restarts the engine task up to [`common::fault::BOOT_CONTROL_RESTARTS`] times and then reports
 /// the engine's own answer, as it always did.
@@ -22592,7 +22592,7 @@ async fn a_boot_the_box_took_is_restarted_and_a_third_stall_fails_in_process() {
     // No corpse of an earlier run of this seed may be connected: the server keeps a session it is
     // queueing for a lock even after its client is gone, and the lock it took first is the instance
     // `GET_LOCK` — the next engine then waits for a lock whose owner does not exist instead of
-    // meeting the fault (measured: 171 s, `tmp/out/lwf-worker-t5-p2/proc-diag-mysql84.log`).
+    // meeting the fault (measured: 171 s).
     common::fault::kill_schema_sessions(&db.dsn).await;
     let cfg = || config(&db, &[("LAZYWF_INSTANCE", INSTANCE)]);
     // One clean start first, so the fault below is a stall on a real startup statement and not on
@@ -23427,9 +23427,9 @@ async fn a_malformed_otel_config_warns_and_the_run_goes_on_without_telemetry() {
     collector.stop();
 }
 
-// --------------------------------------------------------------------------- BP-1
+// --------------------------------------------------------------------------- #282
 
-/// BP-1 (backpressure): over `LAZYWF_PENDING_BUDGET` buffered keys the reader pauses at the
+/// #282 (backpressure): over `LAZYWF_PENDING_BUDGET` buffered keys the reader pauses at the
 /// next transaction boundary and the engine waits for its flushes to drain — the one state
 /// where the reader stands still by choice while everything else keeps running. This test
 /// pins the four things an operator would otherwise have to trust from a log line:
@@ -23523,7 +23523,7 @@ async fn reader_pauses_over_the_pending_budget_and_resumes_when_the_flushes_drai
 
     // The target is slow — late but in time: every flush spends seconds in flight, which is
     // what lets the buffer stand full while one lane carries it. Both halves of that were
-    // idle-box numbers (FLAKE-22). `delay(2500, 3000)` fixed the flush window at 2.5 s under a
+    // idle-box numbers (#294). `delay(2500, 3000)` fixed the flush window at 2.5 s under a
     // 3000 ms client timeout with 500 ms of margin, while the burst that has to out-fill the
     // window costs whatever the host charges for a commit: under an IO stall (the two recorded
     // failures ran in one; the scale that should have covered it did not see IO pressure — see
@@ -23808,7 +23808,7 @@ async fn reader_pauses_over_the_pending_budget_and_resumes_when_the_flushes_drai
 }
 
 // ---------------------------------------------------------------------------------------------
-// BP-2 (lazyview #567 on this side): the paused consumer and its session `net_write_timeout`.
+// #325 (lazyview #567 on this side): the paused consumer and its session `net_write_timeout`.
 
 /// Seconds of session `net_write_timeout` for the reader the server has to end, and for the one it
 /// must leave alone. Far apart on purpose (the numbers lazyview's own case #764 pinned): the low
@@ -24204,7 +24204,7 @@ async fn stalled_reader_dies_at_its_session_timeout_while_its_twin_survives() {
     }
 }
 
-/// #567's lazywf half, at the engine: the BP-1 pause (the reader stops polling while the flushes
+/// #567's lazywf half, at the engine: the #282 pause (the reader stops polling while the flushes
 /// drain) may outlast the server's own `net_write_timeout`, and with it the server would end the
 /// dump thread in the middle of the pause and the engine would pay for a pause it chose with a
 /// reconnect. With `LAZYWF_NET_WRITE_TIMEOUT_MS` above the worst pause the same session setting
@@ -24316,7 +24316,7 @@ async fn backpressure_pause_outlasts_the_server_timeout_when_the_session_value_i
     );
 
     // (2) One small transaction, its flush slow (armed to answer only at `delay_ms`), and the
-    // burst that carries the buffer past the budget while that flush sits: the pause is BP-1's
+    // burst that carries the buffer past the budget while that flush sits: the pause is #282's
     // own, exactly as `reader_pauses_over_the_pending_budget...` builds it.
     mock.delay(delay_ms, delay_ms + 30_000);
     db.exec("INSERT INTO orders VALUES (1, 1, 'new', 1.00),(2, 1, 'new', 1.00),(3, 1, 'new', 1.00),(4, 1, 'new', 1.00),(5, 1, 'new', 1.00)")
