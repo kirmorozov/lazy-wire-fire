@@ -1,4 +1,4 @@
-//! `LAZYWF_NET_WRITE_TIMEOUT_MS` (BP-2): the parse and the one session setting it buys.
+//! `LAZYWF_NET_WRITE_TIMEOUT_MS` (#325): the parse and the one session setting it buys.
 //!
 //! The value rides to the server as a connect-time session variable of the binlog connection
 //! (lazyview's `BinlogReader::connect_session`, lazyview #567), so two things are pinned here:
@@ -29,7 +29,7 @@ fn session(cfg: &Config) -> Vec<lazyview::binlog::SessionVar> {
 #[test]
 fn net_write_timeout_setting() {
     // Unset and `0` say the same thing — the server's own default — and neither sends a
-    // statement: the connect stays exactly what it was before BP-2 existed.
+    // statement: the connect stays exactly what it was before #325 existed.
     let c = cfg_with(&[]);
     assert_eq!(c.net_write_timeout, None, "unset is unset");
     assert!(
