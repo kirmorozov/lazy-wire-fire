@@ -19195,6 +19195,192 @@ fn rendered_keys(reqs: &[Req], path: &str) -> Vec<String> {
         .collect()
 }
 
+/// A binlog event's starting and ending positions, from `SHOW BINLOG EVENTS`.
+async fn purge_binlog_event(
+    c: &mut mysql_async::Conn,
+    file: &str,
+    from: u64,
+    kind: &str,
+) -> Option<(u64, u64, String)> {
+    let rows: Vec<mysql_async::Row> = c
+        .query(format!(
+            "SHOW BINLOG EVENTS IN '{}' FROM {}",
+            file.replace('\'', "''"),
+            from
+        ))
+        .await
+        .unwrap_or_else(|e| panic!("SHOW BINLOG EVENTS in {file} from {from}: {e}"));
+    rows.into_iter().find_map(|row| {
+        let event = row.get::<String, _>(2)?;
+        if event != kind {
+            return None;
+        }
+        Some((
+            row.get::<u64, _>(1)?,
+            row.get::<u64, _>(4)?,
+            row.get::<String, _>(5).unwrap_or_default(),
+        ))
+    })
+}
+
+/// A real server INCIDENT is a group end: the rule must save past it on a quiet source, and a
+/// later ordinary transaction must still fire. The MyISAM statement is deliberately unwatched;
+/// its partial application is the server's loss, not a row-count assertion for this test.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn purged_binlog_incident_ends_the_group_and_moves_the_rule_past_it() {
+    let root = need_purge_server!();
+    if !purge_server_up(&root).await {
+        return;
+    }
+    let _turn = purge_turn().await;
+    let db = Db::fresh(&root, "purgeincident").await;
+    shop(&db).await;
+    db.exec("CREATE TABLE archived_orders (id INT PRIMARY KEY, note VARCHAR(1000)) ENGINE=MyISAM")
+        .await;
+    let mock = Mock::start().await;
+    db.target("hook", "http", &mock.url(), None, "{}").await;
+    db.exec("INSERT INTO lazy_wire_fire_rule (name, target, template, debounce_ms) VALUES ('incident', 'hook', 'POST /incident HTTP/1.1\n\n{{join keys \",\"}}', 50)")
+        .await;
+    db.trigger("incident", "orders", Some("{{new.id}}"), None)
+        .await;
+    let inst = Instance::ready(config(&db, &[])).await;
+
+    // The transaction before the incident must have fired before the experiment starts.
+    db.exec("INSERT INTO orders VALUES (1, 1, 'new', 1)").await;
+    wait_for(
+        Duration::from_secs(20),
+        "the key before the INCIDENT",
+        || async { (fired(&mock.requests(), "/incident") == ["1"]).then_some(()) },
+    )
+    .await;
+    inst.quiet().await;
+    let before = binlog_end(&db).await;
+    let warn_base = warn_baselines(
+        &["INCIDENT event in the binlog"],
+        &["possibly lost changes"],
+    );
+
+    // A fresh connection sizes its statement cache when it first writes. The statement is
+    // expected to fail with the server's cache error; the MyISAM rows may be partially applied.
+    let mut c = db.conn().await;
+    let values = (100..140)
+        .map(|id| format!("({id}, REPEAT('x', 900))"))
+        .collect::<Vec<_>>()
+        .join(",");
+    let result = c
+        .query_drop(format!("INSERT INTO archived_orders VALUES {values}"))
+        .await;
+    quit(c).await;
+    let error = match result {
+        Ok(()) => panic!("the oversized MyISAM statement was not refused"),
+        Err(e) => e.to_string(),
+    };
+    assert!(
+        error.contains("max_binlog_stmt_cache_size"),
+        "the statement did not outgrow its binlog cache: {error}"
+    );
+    let after = binlog_end(&db).await;
+
+    // Find the event itself, not a position guessed from the statement. The fresh schema starts
+    // at the current binlog position, so incidents from earlier runs are outside this window.
+    let mut admin = purge_admin(&root).await;
+    let files = purge_binlog_files(&mut admin).await;
+    let mut incident = None;
+    for file in files {
+        if file < before.0 || file > after.0 {
+            continue;
+        }
+        let from = if file == before.0 { before.1 } else { 4 };
+        if let Some((start, end, info)) =
+            purge_binlog_event(&mut admin, &file, from, "Incident").await
+        {
+            incident = Some((file, start, end, info));
+            break;
+        }
+    }
+    quit(admin).await;
+    let (file, _start, end, info) =
+        incident.expect("the server did not write an INCIDENT event after the oversized statement");
+    assert!(
+        info.contains("LOST_EVENTS"),
+        "the event is not the server's LOST_EVENTS incident: {info}"
+    );
+    let next = wait_for(
+        Duration::from_secs(10),
+        "the rotate immediately after the INCIDENT",
+        || async {
+            let events = binlog_events(&db, &file, end).await;
+            (events.first().map(|e| e.1.as_str()) == Some("Rotate")).then_some(events)
+        },
+    )
+    .await;
+    assert!(
+        next[0].2.contains("binlog."),
+        "the event after the INCIDENT is not a binlog rotate: {:?}",
+        next[0]
+    );
+
+    let warn = wait_for(
+        Duration::from_secs(30),
+        "the INCIDENT WARN with the event's end position",
+        || async {
+            warn_grew(
+                &["INCIDENT event in the binlog"],
+                &["possibly lost changes"],
+                &warn_base,
+            )
+        },
+    )
+    .await;
+    assert!(
+        warn.contains(&format!("at={file}:{end}")),
+        "the WARN does not name {file}:{end}: {warn}"
+    );
+    wait_for(
+        Duration::from_secs(10),
+        "binlog_incidents = 1 on /status",
+        || async {
+            let status = inst.health.status();
+            (status["binlog_incidents"].as_u64() == Some(1)).then_some(status)
+        },
+    )
+    .await;
+
+    // On a quiet source the rule's saved position must be past the event, not left behind its
+    // GTID. This is the assertion the engine without the INCIDENT group-end fix cannot satisfy.
+    inst.quiet().await;
+    wait_for(
+        Duration::from_secs(15),
+        "the rule's saved position past the INCIDENT",
+        || async {
+            let status = db.status("incident").await?;
+            ((status.0.as_str(), status.1) >= (file.as_str(), end)).then_some(status)
+        },
+    )
+    .await;
+
+    // A later ordinary transaction on the watched table still fires and advances the position.
+    db.exec("INSERT INTO orders VALUES (2, 1, 'new', 2)").await;
+    wait_for(
+        Duration::from_secs(20),
+        "the key after the INCIDENT",
+        || async {
+            let keys = fired(&mock.requests(), "/incident");
+            (keys.contains(&"1".to_string()) && keys.contains(&"2".to_string())).then_some(keys)
+        },
+    )
+    .await;
+    inst.quiet().await;
+    inst.stop().await;
+
+    let mut admin = purge_admin(&root).await;
+    admin
+        .query_drop(format!("DROP DATABASE `{}`", db.schema))
+        .await
+        .expect("drop the INCIDENT test schema");
+    quit(admin).await;
+}
+
 /// A purged binlog file found at boot, end to end (backlog C-9, path (a)): the stored position's
 /// file is purged while the process is down, and the restart does what the documentation says
 /// ([docs/deployment.md](../docs/deployment.md): "a restart that finds its position purged runs

@@ -82,6 +82,8 @@ services:
   # other worker's suite is reading from. Same image, same server options, its own port and its own
   # named volume, so nothing it loses is anything else's. Not started by `make servers`:
   # `make test-e2e-purge`, or `scripts/compose-suite.sh --profile purge up -d --wait mysql84purge`.
+  # The two statement-cache limits let the INCIDENT e2e test overflow a MyISAM statement cache;
+  # the purge tests use InnoDB tables, whose transaction cache is governed separately.
   # The data lives in a named volume of this service alone (not in the container's writable layer,
   # where a `docker rm` of the container would orphan it): the binlog a test purged has to stay
   # purged across the engine's own restarts, which is the whole test, and `make servers-down`
@@ -92,7 +94,8 @@ services:
     network_mode: bridge
     profiles: ["purge"]
     command: ["--server-id=1", "--gtid-mode=ON", "--enforce-gtid-consistency=ON", "--log-bin=binlog",
-              "--max-connections=500", "--innodb-buffer-pool-size=128M", "--performance-schema=OFF"]
+              "--max-connections=500", "--innodb-buffer-pool-size=128M", "--performance-schema=OFF",
+              "--max-binlog-stmt-cache-size=4096", "--binlog-stmt-cache-size=4096"]
     environment: { MYSQL_ROOT_PASSWORD: root }
     volumes: ["mysql84purge_data:/var/lib/mysql"]
     ports: ["127.0.0.1:34140:3306"]
