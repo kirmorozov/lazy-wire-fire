@@ -15258,7 +15258,7 @@ async fn killed_control_connection_is_healed_and_flushing_continues() {
     inst.stop().await;
 }
 
-/// The in-transaction control arm answers a killed control connection on demand (FLAKE-39).
+/// The in-transaction control arm answers a killed control connection on demand.
 ///
 /// A SQL transaction that is still open writes no row events until COMMIT, so the seed does not
 /// try to hold one open. It writes one committed transaction instead: a small row whose key is a
@@ -15287,11 +15287,11 @@ async fn killed_control_connection_inside_a_source_transaction_is_healed() {
     db.exec("INSERT INTO lazy_wire_fire_trigger (rule, source_table, `key`) VALUES ('itxn', 'items', '{{new.code}}')")
         .await;
 
-    let binp = common::fault::FaultProxy::start(&server_host(&root), "flake39-binlog", None).await;
-    let instance = "flake39";
+    let binp = common::fault::FaultProxy::start(&server_host(&root), "intxn-binlog", None).await;
+    let instance = "intxn";
     let lock = format!("lazywf:{}:{}", db.schema, instance);
     let mut inst = common::fault::Lazy::start(
-        "flake39_intxn",
+        "intxn_control",
         &db,
         &[
             ("LAZYWF_BINLOG_DSN", &via(&root, binp.addr(), &db.schema)),
@@ -15387,7 +15387,7 @@ async fn killed_control_connection_inside_a_source_transaction_is_healed() {
         },
     )
     .await;
-    eprintln!("FLAKE39 forced arm: {notice}");
+    eprintln!("in-transaction control arm: {notice}");
 
     // The heal is proved in the database, not by the presence of the WARN alone.
     wait_for(
