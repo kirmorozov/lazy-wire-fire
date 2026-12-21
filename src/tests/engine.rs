@@ -1098,6 +1098,7 @@ async fn xa_engine(fence_flavor: Option<lazyview::source::Flavor>) -> Option<XaE
         shadows: HashMap::new(),
         stmt_dml_last: HashMap::new(),
         stmt_dml_ignored: 0,
+        binlog_incidents: 0,
         stmt_dml_capped: false,
         config_dirty: None,
         config_fp: 0,
@@ -1542,5 +1543,224 @@ fn a_failing_catalog_lookup_names_the_table_once_per_error_kind() {
     assert_eq!(
         named, MAX_CATALOG_WARN_KINDS,
         "at most the cap are named for one table, however many distinct kinds arrive"
+    );
+}
+
+// ---- INCIDENT group-end tests ---------------------------------------------------------
+
+/// The GTID for the engine's flavor: MySQL uses UUID:seq, MariaDB uses domain-server-seq.
+fn gtid_for(flavor: lazyview::source::Flavor, n: u64) -> String {
+    match flavor {
+        lazyview::source::Flavor::MySql | lazyview::source::Flavor::Percona => {
+            format!("aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa:{n}")
+        }
+        lazyview::source::Flavor::MariaDb => format!("1-1-{n}"),
+        _ => format!("aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa:{n}"),
+    }
+}
+
+/// (a) GTID, rows, INCIDENT, then quiet: the INCIDENT ends the group the way a commit does.
+/// `in_txn` is false, the boundary moves to the INCIDENT's position, the GTID joins the
+/// consumed set, and the marks read before the INCIDENT are applied at the INCIDENT itself.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_incident_ends_the_group_like_a_commit() {
+    let Some(mut x) = xa_engine(None).await else {
+        return;
+    };
+    let gtid = gtid_for(x.e.flavor, 1);
+    let incident_pos = x.pos(200);
+    let start = x.e.boundary.clone();
+
+    x.drive(Item::Gtid { gtid: gtid.clone() }).await;
+    assert!(x.e.in_txn, "the GTID opened a transaction");
+    x.stage_rows(&XA_KEYS);
+    x.drive(Item::Incident {
+        pos: incident_pos.clone(),
+    })
+    .await;
+
+    assert!(!x.e.in_txn, "the INCIDENT ended the transaction");
+    assert_eq!(
+        x.e.boundary, incident_pos,
+        "the boundary moved to the INCIDENT's position"
+    );
+    assert_eq!(
+        x.e.last_gtid.as_deref(),
+        Some(gtid.as_str()),
+        "the INCIDENT's GTID was published as last_gtid"
+    );
+    let sid = match x.e.flavor {
+        lazyview::source::Flavor::MariaDb => "1-1".to_string(),
+        _ => gtid.split(':').next().unwrap().to_string(),
+    };
+    assert!(
+        x.e.consumed.set.contains_key(&sid),
+        "the INCIDENT's GTID joined the consumed set"
+    );
+    // Assert the exact interval contains sequence 1.
+    let iv = x.e.consumed.set.get(&sid).expect("key present");
+    assert!(
+        iv.iter().any(|&(lo, hi)| lo <= 1 && 1 <= hi),
+        "interval contains sequence 1: {iv:?}"
+    );
+    assert_eq!(
+        x.buffer().pending_keys(),
+        2,
+        "the marks read before the INCIDENT were applied at the INCIDENT"
+    );
+    assert_eq!(
+        x.buffer().core.pinned(),
+        Some(&start),
+        "pinned at the transaction's start, as an ordinary commit pins"
+    );
+    assert!(x.e.txn_marks.is_empty(), "no marks were left behind");
+}
+
+/// (b) GTID, rows (keys A), INCIDENT, GTID, rows (keys B), COMMIT: both GTIDs are consumed,
+/// and the marks do not leak between groups. After the INCIDENT, exactly keys A are pending
+/// and pinned at the first group's start. After the COMMIT, keys B are pending (applied at
+/// the second group's own commit) and keys A are gone (they were applied at the INCIDENT).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_incident_does_not_leak_marks_into_the_next_group() {
+    let Some(mut x) = xa_engine(None).await else {
+        return;
+    };
+    let flavor = x.e.flavor;
+    let (g1, g2) = match flavor {
+        // MariaDB: different server ids so each group has its own consumed-set key.
+        lazyview::source::Flavor::MariaDb => ("1-1-1".to_string(), "1-2-1".to_string()),
+        _ => (
+            "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb:1".to_string(),
+            "cccccccc-cccc-4ccc-8ccc-cccccccccccc:2".to_string(),
+        ),
+    };
+    let (incident_pos, commit_pos) = (x.pos(200), x.pos(400));
+    let keys_a = ["order-a1", "order-a2"];
+    let keys_b = ["order-b1", "order-b2"];
+    let start = x.e.boundary.clone();
+
+    // First group: GTID + rows (keys A) + INCIDENT.
+    x.drive(Item::Gtid { gtid: g1.clone() }).await;
+    x.stage_rows(&keys_a);
+    x.drive(Item::Incident {
+        pos: incident_pos.clone(),
+    })
+    .await;
+    assert!(!x.e.in_txn, "the INCIDENT ended the first group");
+    assert_eq!(
+        x.buffer().pending_keys(),
+        2,
+        "keys A were applied at the INCIDENT"
+    );
+    assert_eq!(
+        x.buffer().core.pinned(),
+        Some(&start),
+        "keys A are pinned at the first group's start"
+    );
+
+    // Second group: GTID + rows (keys B) + COMMIT.
+    x.drive(Item::Gtid { gtid: g2.clone() }).await;
+    assert!(x.e.in_txn, "the second GTID opened a new transaction");
+    x.stage_rows(&keys_b);
+    x.drive(Item::Commit {
+        pos: commit_pos.clone(),
+    })
+    .await;
+
+    assert_eq!(
+        x.e.last_gtid.as_deref(),
+        Some(g2.as_str()),
+        "the second group's GTID is the last one"
+    );
+    let (sid1, sid2) = match flavor {
+        // MariaDB: key is "domain-server" (first two components).
+        lazyview::source::Flavor::MariaDb => ("1-1".to_string(), "1-2".to_string()),
+        _ => (
+            g1.split(':').next().unwrap().to_string(),
+            g2.split(':').next().unwrap().to_string(),
+        ),
+    };
+    assert!(
+        x.e.consumed.set.contains_key(&sid1),
+        "the first group's GTID joined the consumed set at the INCIDENT"
+    );
+    assert!(
+        x.e.consumed.set.contains_key(&sid2),
+        "the second group's GTID joined the consumed set at the COMMIT"
+    );
+    // Assert the exact interval contents, not just key presence.
+    match flavor {
+        lazyview::source::Flavor::MariaDb => {
+            // Key "1-1" should have interval containing 1; key "1-2" should have interval containing 1.
+            let iv1 = x.e.consumed.set.get(&sid1).expect("key 1-1 present");
+            assert!(
+                iv1.iter().any(|&(lo, hi)| lo <= 1 && 1 <= hi),
+                "key 1-1 interval contains sequence 1: {iv1:?}"
+            );
+            let iv2 = x.e.consumed.set.get(&sid2).expect("key 1-2 present");
+            assert!(
+                iv2.iter().any(|&(lo, hi)| lo <= 1 && 1 <= hi),
+                "key 1-2 interval contains sequence 1: {iv2:?}"
+            );
+        }
+        _ => {
+            // MySQL: each UUID's interval should contain its own sequence number.
+            let iv1 = x.e.consumed.set.get(&sid1).expect("key for g1 present");
+            assert!(
+                iv1.iter().any(|&(lo, hi)| lo <= 1 && 1 <= hi),
+                "g1's interval contains sequence 1: {iv1:?}"
+            );
+            let iv2 = x.e.consumed.set.get(&sid2).expect("key for g2 present");
+            assert!(
+                iv2.iter().any(|&(lo, hi)| lo <= 2 && 2 <= hi),
+                "g2's interval contains sequence 2: {iv2:?}"
+            );
+        }
+    }
+    assert_eq!(
+        x.buffer().pending_keys(),
+        4,
+        "keys A (from the INCIDENT) and keys B (from the COMMIT) are both pending"
+    );
+    assert_eq!(
+        x.e.boundary, commit_pos,
+        "the boundary is the COMMIT's position"
+    );
+}
+
+/// (c) The counter counts: each INCIDENT increments `lazywf_binlog_incidents_total`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_incident_counts_the_counter() {
+    let Some(mut x) = xa_engine(None).await else {
+        return;
+    };
+    // The engine built by xa_engine has `metrics: None`, so the counter is on the engine
+    // itself, not on a Metrics registry. We read the engine's counter field.
+    let flavor = x.e.flavor;
+    let gtid = gtid_for(flavor, 1);
+    let incident_pos = x.pos(200);
+
+    x.drive(Item::Gtid { gtid }).await;
+    x.drive(Item::Incident {
+        pos: incident_pos.clone(),
+    })
+    .await;
+
+    assert_eq!(
+        x.e.binlog_incidents, 1,
+        "the INCIDENT incremented the engine's counter"
+    );
+
+    // A second INCIDENT counts again.
+    let gtid2 = gtid_for(flavor, 2);
+    let incident_pos2 = x.pos(300);
+    x.drive(Item::Gtid { gtid: gtid2 }).await;
+    x.drive(Item::Incident {
+        pos: incident_pos2.clone(),
+    })
+    .await;
+    assert_eq!(
+        x.e.binlog_incidents, 2,
+        "the second INCIDENT incremented the counter again"
     );
 }
