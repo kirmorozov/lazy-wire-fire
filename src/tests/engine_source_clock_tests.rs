@@ -447,10 +447,10 @@ fn nothing_read_and_no_heartbeat_ages() {
     );
 }
 
-// ---- the figures while one source transaction is open (OBS-1) ----
+// ---- the figures while one source transaction is open (#330) ----
 //
-// The state OBS-1 is about: the reader sits inside ONE source transaction, which since #328 can last
-// minutes — a fat row or a compressed group over a slow link. Until OBS-1 the stream loop answered
+// The state #330 is about: the reader sits inside ONE source transaction, which since #328 can last
+// minutes — a fat row or a compressed group over a slow link. Until #330 the stream loop answered
 // nothing during it: no instance lock question, no status tick. Every figure therefore stood at the
 // value of the round that had OPENED the transaction, which is the last moment the reader was at its
 // head — so an hour of fat events read over a slow link published `lag_ms = 0`, and a source that
@@ -458,7 +458,7 @@ fn nothing_read_and_no_heartbeat_ages() {
 //
 // Four stamps on the source's clock decide the two figures, and the tests name all four every time:
 // `fed_ts` and `gap_ts`, the newest and the oldest WATCHED row read (the rules' feed);
-// `last_event_ts`, the newest event of ANY table the reader has read — and since OBS-1 the events
+// `last_event_ts`, the newest event of ANY table the reader has read — and since #330 the events
 // that OPEN a transaction carry it too, so the group still arriving says when it was written;
 // `empty_ts`, the last heartbeat, the last moment the SERVER said this dump was empty; and
 // `head_ts`, the connect's own instant, which every connect seeds and which NO figure reads (its
@@ -529,7 +529,7 @@ fn the_stream_lag_rule() {
     let lag = stream_lag_source_ms(false, (now - 4 * 3600) as u32, &fat);
     assert!(
         (4 * 3600 - 2..=4 * 3600 + 2).contains(&(lag / 1000)),
-        "clause 3: a transaction logged four hours ago in hand read {lag} ms instead of four hours.          A figure that leaned on `head_ts` — the connect instant — reads ~0 here, which is the false          calm OBS-1 was reported as",
+        "clause 3: a transaction logged four hours ago in hand read {lag} ms instead of four hours.          A figure that leaned on `head_ts` — the connect instant — reads ~0 here, which is the false          calm #330 was reported as",
     );
 }
 
@@ -599,7 +599,7 @@ fn an_hour_of_backlog_on_a_two_second_old_connection_keeps_reading_an_hour() {
 /// round, and the figure ages from the last heartbeat: about two seconds, and growing with the
 /// outage.
 ///
-/// Red on `origin/main`, which is where OBS-1 was found: `caught_up` was set by the heartbeats and by
+/// Red on `origin/main`, which is where #330 was found: `caught_up` was set by the heartbeats and by
 /// the quiet arm and cleared by NOTHING, so an instance between two rounds published
 /// `lag_ms = 0` and `lazywf_binlog_lag_seconds = 0` for the whole outage while
 /// `lazywf_source_silence_seconds` climbed and `/livez` went red.
@@ -708,7 +708,7 @@ fn an_outage_that_opened_mid_backlog_reads_the_backlogs_age() {
 ///
 /// Red on `origin/main`, whose outside-transaction arm set the HOST's clock against a stamp of the
 /// SOURCE's: the same engine read 70 minutes when the host ran ahead (a page for a backlog that is
-/// ten minutes old) and a saturating 0 when the source ran ahead (the false calm of OBS-1's report).
+/// ten minutes old) and a saturating 0 when the source ran ahead (the false calm of #330's report).
 /// Inside a transaction main read 0 for both — one gauge, two answers an hour apart.
 #[test]
 fn an_hour_of_host_skew_moves_neither_figure() {

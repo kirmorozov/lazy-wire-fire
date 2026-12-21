@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# The locked entry point for `docker compose` on the test project (FLAKE-17, the #276 follow-up).
+# The locked entry point for `docker compose` on the test project (#281, the #276 follow-up).
 # The project `lazywf-test` of docker-compose.test.yml has fixed container names and fixed host
 # ports, so any `up`/`rm`/`down` against it is a host-wide act: an unlocked one recreates the
 # containers a running suite is talking to (seen 2026-12-05 mid-suite on the MySQL 8.4 line). The

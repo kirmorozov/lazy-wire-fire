@@ -1,4 +1,4 @@
-//! BP-1 backpressure, the allocation half: what one buffered key really costs, measured on
+//! #282 backpressure, the allocation half: what one buffered key really costs, measured on
 //! the engine's own hot-path types with the test binary's counting allocator
 //! ([`crate::alloc_measure`]). The `LAZYWF_PENDING_BUDGET` default (1 000 000 keys) is
 //! proposed from these numbers, so they belong in the PR body; the ceilings below are the
