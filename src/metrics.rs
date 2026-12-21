@@ -298,6 +298,10 @@ pub struct Metrics {
     /// per event; the WARN line is rate limited by the engine's `note_statement_dml` to one per
     /// table per interval. No labels: the table belongs to the log line, not to the surface.
     statement_events_ignored: AtomicU64,
+    /// `lazywf_binlog_incidents_total`: INCIDENT events in the binlog — the source reported it
+    /// could not log the rows of a statement. Counted per event. No labels: the position belongs
+    /// to the log line, not to the surface.
+    binlog_incidents: AtomicU64,
     /// `lazywf_binlog_undecodable_total`: events the reader could not decode with this build
     /// (review A-02) — the stream is stuck at the position one of them sits at until a build that
     /// decodes it ships. Counted at both stream sites: the mapping failure the engine backs off
@@ -382,6 +386,13 @@ impl Metrics {
             .fetch_add(1, Ordering::Relaxed);
     }
 
+    /// Counts one INCIDENT event in the binlog (`lazywf_binlog_incidents_total`): the source
+    /// reported it could not log the rows of a statement. One `fetch_add`, no lookup and no
+    /// lock, on an event that is itself rare.
+    pub fn binlog_incident(&self) {
+        self.binlog_incidents.fetch_add(1, Ordering::Relaxed);
+    }
+
     /// Counts one event the reader could not decode with this build
     /// (`lazywf_binlog_undecodable_total`). One `fetch_add`, no lookup and no lock, on an event the
     /// stream either backs off from or dies on — never the hot path.
@@ -420,6 +431,7 @@ impl Metrics {
             &mut out,
             self.statement_events_ignored.load(Ordering::Relaxed),
         );
+        binlog_incidents(&mut out, self.binlog_incidents.load(Ordering::Relaxed));
         undecodable(&mut out, self.undecodable.load(Ordering::Relaxed));
         backpressure(&mut out, self.backpressure_paused.load(Ordering::Relaxed));
         if let Some(s) = self.source.get() {
@@ -492,6 +504,16 @@ fn statement_events_ignored(out: &mut String, n: u64) {
     out.push_str("# HELP lazywf_statement_events_ignored_total DML that arrived as a statement-format QUERY event (a session switched its own binlog_format away from ROW): its rows are not in the binlog, so the rules on its table missed those changes until they are rebuilt.\n");
     out.push_str("# TYPE lazywf_statement_events_ignored_total counter\n");
     out.push_str("lazywf_statement_events_ignored_total ");
+    out.push_str(&n.to_string());
+    out.push('\n');
+}
+
+/// The instance-wide count of INCIDENT events in the binlog. Not a per-rule or per-table label:
+/// the position and the GTID are on the WARN line, and the label sets are frozen.
+fn binlog_incidents(out: &mut String, n: u64) {
+    out.push_str("# HELP lazywf_binlog_incidents_total INCIDENT events in the binlog: the source reported it could not log the rows of a statement.\n");
+    out.push_str("# TYPE lazywf_binlog_incidents_total counter\n");
+    out.push_str("lazywf_binlog_incidents_total ");
     out.push_str(&n.to_string());
     out.push('\n');
 }
@@ -808,6 +830,9 @@ mod tests {
             "# HELP lazywf_statement_events_ignored_total DML that arrived as a statement-format QUERY event (a session switched its own binlog_format away from ROW): its rows are not in the binlog, so the rules on its table missed those changes until they are rebuilt.",
             "# TYPE lazywf_statement_events_ignored_total counter",
             "lazywf_statement_events_ignored_total 0",
+            "# HELP lazywf_binlog_incidents_total INCIDENT events in the binlog: the source reported it could not log the rows of a statement.",
+            "# TYPE lazywf_binlog_incidents_total counter",
+            "lazywf_binlog_incidents_total 0",
             "# HELP lazywf_binlog_undecodable_total Binlog events this build could not decode: the reader keeps coming back to the position one of them sits at until a build that decodes it ships.",
             "# TYPE lazywf_binlog_undecodable_total counter",
             "lazywf_binlog_undecodable_total 0",
@@ -889,6 +914,22 @@ mod tests {
         assert!(m
             .render()
             .contains("lazywf_statement_events_ignored_total 5"));
+        assert_eq!(m.entry_count(), (0, 0), "no labels, so no registry entry");
+    }
+
+    /// An INCIDENT event is counted per event. It is instance-wide, so it opens no labelled
+    /// entry.
+    #[test]
+    fn binlog_incidents_counts_every_incident() {
+        let m = Metrics::default();
+        assert!(
+            m.render().contains("lazywf_binlog_incidents_total 0"),
+            "a counter a scrape has never seen still shows"
+        );
+        for _ in 0..3 {
+            m.binlog_incident();
+        }
+        assert!(m.render().contains("lazywf_binlog_incidents_total 3"));
         assert_eq!(m.entry_count(), (0, 0), "no labels, so no registry entry");
     }
 

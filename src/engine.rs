@@ -1962,6 +1962,9 @@ pub struct Engine {
     /// Statement-format DML events seen since the start (`lazywf_statement_events_ignored_total`,
     /// and `/status`): the map above stops taking tables once it is full, this number does not.
     stmt_dml_ignored: u64,
+    /// INCIDENT events seen since the start (`lazywf_binlog_incidents_total`, and `/status`):
+    /// the source reported it could not log the rows of a statement. Counted per event.
+    binlog_incidents: u64,
     /// The one WARN [`Engine::note_statement_dml`] says when [`MAX_STMT_DML_TABLES`] is reached:
     /// a table set that no longer fits says so, instead of looking like a quiet source.
     stmt_dml_capped: bool,
@@ -2729,6 +2732,7 @@ pub async fn run(
         shadows: HashMap::new(),
         stmt_dml_last: HashMap::new(),
         stmt_dml_ignored: 0,
+        binlog_incidents: 0,
         stmt_dml_capped: false,
         config_dirty: None,
         config_fp: 0,
@@ -4898,11 +4902,39 @@ impl Engine {
                 self.end_txn(pos.clone());
                 self.on_statement(&schema, &query, &pos);
             }
+            // An INCIDENT event says the source changed data it could not log. It is written
+            // right after a GTID event with no COMMIT following it, so it is a group end of its
+            // own: end the group the way a commit ends it, through the same code path
+            // (`end_txn` and `apply`), not a copy of it.
+            //
             // lazyview's reader surfaces an INCIDENT event as its own item and logs nothing
-            // itself; warn here, at the one place that saw it before, and change no state —
-            // the reader used to fold INCIDENT into `Other` after this very warning.
+            // itself; warn here, at the one place that saw it before, and end the group.
             Item::Incident { pos } => {
-                warn!(at = %pos, "INCIDENT event in the binlog: the source reports possibly lost changes");
+                self.binlog_incidents += 1;
+                if let Some(m) = &self.metrics {
+                    m.binlog_incident();
+                }
+                let marks = std::mem::take(&mut self.txn_marks);
+                let gtid = self.txn_gtid.clone();
+                let start = self.end_txn(pos.clone());
+                // A one-phase XA ends like a normal transaction: its number moved into the
+                // `XaTxn` at XA START, so it joins the consumed set here (the `Item::Commit`
+                // arm's handling of a one-phase XA is the model).
+                if let Some((_, xa)) = self.xa_current.take() {
+                    self.consumed.resolve_body(xa.gtid);
+                }
+                self.apply(marks, &pos, &start);
+                match gtid {
+                    Some(g) => warn!(
+                        at = %pos,
+                        gtid = %g,
+                        "INCIDENT event in the binlog: the source reports possibly lost changes"
+                    ),
+                    None => warn!(
+                        at = %pos,
+                        "INCIDENT event in the binlog: the source reports possibly lost changes"
+                    ),
+                }
             }
             Item::Heartbeat => {
                 // The head proof (the ported clock): the payload's position is where the
@@ -7498,6 +7530,7 @@ impl Engine {
             self.stream_lag_ms(),
             self.stream_error.as_deref(),
             self.stmt_dml_ignored,
+            self.binlog_incidents,
             self.undecodable.seen,
             summary,
             self.binlog_filtered.iter().cloned().collect(),
@@ -8124,6 +8157,7 @@ fn status_json(
     stream_lag_ms: u64,
     stream_error: Option<&str>,
     statement_events_ignored: u64,
+    binlog_incidents: u64,
     undecodable: u64,
     rules: Map<String, Value>,
     binlog_filtered: Vec<String>,
@@ -8141,6 +8175,7 @@ fn status_json(
         "stream_lag_ms": stream_lag_ms,
         "stream_error": stream_error,
         "statement_events_ignored": statement_events_ignored,
+        "binlog_incidents": binlog_incidents,
         "undecodable": undecodable,
         // The reader's backpressure (BP-1): what an an operator reads when the reader stands at
         // one position and nothing moves by choice — paused, since when (`paused_ms`), what is

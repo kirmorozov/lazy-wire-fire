@@ -1098,6 +1098,7 @@ async fn xa_engine(fence_flavor: Option<lazyview::source::Flavor>) -> Option<XaE
         shadows: HashMap::new(),
         stmt_dml_last: HashMap::new(),
         stmt_dml_ignored: 0,
+        binlog_incidents: 0,
         stmt_dml_capped: false,
         config_dirty: None,
         config_fp: 0,
@@ -1542,5 +1543,145 @@ fn a_failing_catalog_lookup_names_the_table_once_per_error_kind() {
     assert_eq!(
         named, MAX_CATALOG_WARN_KINDS,
         "at most the cap are named for one table, however many distinct kinds arrive"
+    );
+}
+
+// ---- INCIDENT group-end tests ---------------------------------------------------------
+
+/// (a) GTID, rows, INCIDENT, then quiet: the INCIDENT ends the group the way a commit does.
+/// `in_txn` is false, the boundary moves to the INCIDENT's position, the GTID joins the
+/// consumed set, and the marks read before the INCIDENT are applied at the INCIDENT itself.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_incident_ends_the_group_like_a_commit() {
+    let Some(mut x) = xa_engine(None).await else {
+        return;
+    };
+    let gtid = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa:1";
+    let incident_pos = x.pos(200);
+    let start = x.e.boundary.clone();
+
+    x.drive(Item::Gtid { gtid: gtid.into() }).await;
+    assert!(x.e.in_txn, "the GTID opened a transaction");
+    x.stage_rows(&XA_KEYS);
+    x.drive(Item::Incident {
+        pos: incident_pos.clone(),
+    })
+    .await;
+
+    assert!(!x.e.in_txn, "the INCIDENT ended the transaction");
+    assert_eq!(
+        x.e.boundary, incident_pos,
+        "the boundary moved to the INCIDENT's position"
+    );
+    assert_eq!(
+        x.e.last_gtid.as_deref(),
+        Some(gtid),
+        "the INCIDENT's GTID was published as last_gtid"
+    );
+    assert!(
+        x.e.consumed.set.contains_key(gtid),
+        "the INCIDENT's GTID joined the consumed set"
+    );
+    assert_eq!(
+        x.buffer().pending_keys(),
+        2,
+        "the marks read before the INCIDENT were applied at the INCIDENT"
+    );
+    assert_eq!(
+        x.buffer().core.pinned(),
+        Some(&start),
+        "pinned at the transaction's start, as an ordinary commit pins"
+    );
+    assert!(x.e.txn_marks.is_empty(), "no marks were left behind");
+}
+
+/// (b) GTID, INCIDENT, GTID, rows, COMMIT: both GTIDs are consumed, the second group's marks
+/// are applied at its own commit only. The first group's marks were already applied at the
+/// INCIDENT and must not leak into the second group.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_incident_does_not_leak_marks_into_the_next_group() {
+    let Some(mut x) = xa_engine(None).await else {
+        return;
+    };
+    let (g1, g2) = (
+        "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb:1",
+        "cccccccc-cccc-4ccc-8ccc-cccccccccccc:2",
+    );
+    let (incident_pos, commit_pos) = (x.pos(200), x.pos(400));
+
+    // First group: GTID + INCIDENT (no rows — the source lost them).
+    x.drive(Item::Gtid { gtid: g1.into() }).await;
+    x.drive(Item::Incident {
+        pos: incident_pos.clone(),
+    })
+    .await;
+    assert!(!x.e.in_txn, "the INCIDENT ended the first group");
+
+    // Second group: GTID + rows + COMMIT.
+    x.drive(Item::Gtid { gtid: g2.into() }).await;
+    assert!(x.e.in_txn, "the second GTID opened a new transaction");
+    x.stage_rows(&XA_KEYS);
+    x.drive(Item::Commit {
+        pos: commit_pos.clone(),
+    })
+    .await;
+
+    assert_eq!(
+        x.e.last_gtid.as_deref(),
+        Some(g2),
+        "the second group's GTID is the last one"
+    );
+    assert!(
+        x.e.consumed.set.contains_key(g1),
+        "the first group's GTID joined the consumed set at the INCIDENT"
+    );
+    assert!(
+        x.e.consumed.set.contains_key(g2),
+        "the second group's GTID joined the consumed set at the COMMIT"
+    );
+    assert_eq!(
+        x.buffer().pending_keys(),
+        2,
+        "the second group's marks were applied at its own COMMIT"
+    );
+    assert_eq!(
+        x.e.boundary, commit_pos,
+        "the boundary is the COMMIT's position"
+    );
+}
+
+/// (c) The counter counts: each INCIDENT increments `lazywf_binlog_incidents_total`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_incident_counts_the_counter() {
+    let Some(mut x) = xa_engine(None).await else {
+        return;
+    };
+    // The engine built by xa_engine has `metrics: None`, so the counter is on the engine
+    // itself, not on a Metrics registry. We read the engine's counter field.
+    let gtid = "dddddddd-dddd-4ddd-8ddd-dddddddddddd:1";
+    let incident_pos = x.pos(200);
+
+    x.drive(Item::Gtid { gtid: gtid.into() }).await;
+    x.drive(Item::Incident {
+        pos: incident_pos.clone(),
+    })
+    .await;
+
+    assert_eq!(
+        x.e.binlog_incidents, 1,
+        "the INCIDENT incremented the engine's counter"
+    );
+
+    // A second INCIDENT counts again.
+    let gtid2 = "eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee:2";
+    let incident_pos2 = x.pos(300);
+    x.drive(Item::Gtid { gtid: gtid2.into() }).await;
+    x.drive(Item::Incident {
+        pos: incident_pos2.clone(),
+    })
+    .await;
+    assert_eq!(
+        x.e.binlog_incidents, 2,
+        "the second INCIDENT incremented the counter again"
     );
 }

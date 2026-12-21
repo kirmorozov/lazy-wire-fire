@@ -195,6 +195,7 @@ pub(super) async fn engine_with_flush_ready(
         shadows: HashMap::new(),
         stmt_dml_last: HashMap::new(),
         stmt_dml_ignored: 0,
+        binlog_incidents: 0,
         stmt_dml_capped: false,
         config_dirty: None,
         config_fp: 0,
