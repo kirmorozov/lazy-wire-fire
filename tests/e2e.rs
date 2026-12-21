@@ -15139,7 +15139,8 @@ async fn killed_control_connection_is_healed_and_flushing_continues() {
     // Who held the lock at the instant the notice appeared (`None`: nobody did, which is the state
     // between the kill and the re-take), and whether the wait ever saw the lock off the killed
     // session: the re-take only counts as a notice after that, so a holder read that raced the kill
-    // cannot be mistaken for a heal.
+    // cannot be mistaken for a heal. This wait polls every 50 ms and the fastest measured heal is
+    // about 0.5 s, so a heal cannot complete inside one poll interval.
     let held_at_notice = std::cell::Cell::new(None::<u64>);
     let saw_off_the_killed_session = std::cell::Cell::new(false);
 
