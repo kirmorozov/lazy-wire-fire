@@ -297,15 +297,9 @@ reads as a URL the next config reload delivers that target's pending keys with n
   is the one the message names: write the whole row in its images, or move the generated column after
   the columns the trigger reads ([reference → Triggers](docs/reference.md#triggers)).
 
-## Upgrading to 0.5.0
+## Upgrading to 0.4.1
 
-0.5.0 gives a `binary`-family column one spelling, moves one refusal earlier, to where the rule is
-loaded, stops an idle instance writing its status rows, adds one setting for how long the server may
-hold a blocked dump write, stops treating a binlog dump that keeps receiving bytes as a dead one, and
-keeps the status tick — the instance-lock question and the figures — running when the source stops
-answering: inside an open source transaction, and while the control connection is down. A stop now
-gives way to a connect or a statement that cannot answer. What each one changes, what you meet if you
-do nothing, and the way out:
+0.4.1 carried these two changes; they remain relevant when upgrading from 0.4.0.
 
 * **the bytes of a `binary`-family column are one hex text, in a document as in its key.** A
   `BINARY`, `VARBINARY` or `BLOB` column now renders as the UPPERCASE hex text of its bytes — what
@@ -337,6 +331,19 @@ do nothing, and the way out:
   (named by their hex text) or text alone. A rule whose triggers all key one way is unaffected, and
   so is one trigger that mixes the kinds inside its own key: that stays a per-trigger refusal, the
   rule going on with what its other triggers mark.
+
+## Upgrading to 0.5.0
+
+0.5.0 gives a `binary`-family column one spelling, moves one refusal earlier, to where the rule is
+loaded, stops an idle instance writing its status rows, adds one setting for how long the server may
+hold a blocked dump write, stops treating a binlog dump that keeps receiving bytes as a dead one,
+bounds a query-role statement that stops answering, ends the transaction group at a binlog INCIDENT
+event like a commit, and keeps the status tick running when the source stops answering: the figures
+are republished from memory inside an open source transaction and while the control connection is
+down, while the instance-lock question still needs the control connection and so runs inside an open
+source transaction only. A stop now gives way to a connect or a statement that cannot answer. What
+each one changes, what you meet if you do nothing, and the way out:
+
 * **an idle instance writes no status rows, so `lazy_wire_fire_status`.`updated_at` is the
   time of the row's last change, not a heartbeat.** The engine used to rewrite every row
   at least every 30 s whatever had changed; that rewrite is gone. A row goes to the table
@@ -379,16 +386,19 @@ do nothing, and the way out:
   connection that really died is still found, within one bound of going quiet if it was idle and within
   two bounds of its last byte if it died mid-event
   ([deployment → Timeouts](docs/deployment.md#timeouts-and-what-a-half-open-session-costs)).
-* **the status figures and the instance-lock question keep running when the source cannot answer.**
-  The tick used to stop for the whole of reading one source transaction — a large event on a slow
-  link can hold it open for minutes — and it stopped outright through an outage while the heal path
-  held the fire gate parked after losing the control connection: no lock question, no fresh
-  `/status` or gauges. It now runs on its own `LAZYWF_STATUS_MS` cadence in both states: it asks
-  `IS_USED_LOCK` on the control connection wherever it stands and republishes the gauges and
-  `/status` from memory. A publish is never a write — it confirms nothing — and the status write of
-  that tick, the config fence and reload and the source's clock question still wait for the
-  transaction to end, because they speak for a position. Nothing to do on upgrade. Two things look
-  different from outside. The lag on `/status` and `/metrics` (`lazywf_binlog_lag_seconds`,
+* **the status figures keep running when the source cannot answer; the instance-lock question
+  needs the control connection.** The tick used to stop for the whole of reading one source
+  transaction — a large event on a slow link can hold it open for minutes — and it stopped outright
+  through an outage while the heal path held the fire gate parked after losing the control
+  connection: no lock question, no fresh `/status` or gauges. It now runs on its own
+  `LAZYWF_STATUS_MS` cadence in both states, and the two jobs of the tick separate cleanly. The
+  **figures** — `/status` and the gauges — are republished from memory inside an open source
+  transaction and while the control connection is down; a publish is never a write, it confirms
+  nothing. The **instance-lock question** (`IS_USED_LOCK`) still needs the control connection, so it
+  runs inside an open source transaction only: through a control outage it is not asked, and the
+  status write of the tick, the config fence and reload and the source's clock question wait for the
+  transaction to end with it, because they speak for a position. Nothing to do on upgrade. Two things
+  look different from outside. The lag on `/status` and `/metrics` (`lazywf_binlog_lag_seconds`,
   `stream_lag_ms`) now rises through an outage of a source that had been **idle**, where it stood at
   `0`: the caught-up claim used to survive the round that read it, so an alert there can fire where
   it stayed silent. The status table is not one of these surfaces — a row moves only when its
@@ -397,17 +407,65 @@ do nothing, and the way out:
   statement's 10 s bound — on the same `lost the instance lock \`<lock>\`` line it has always used
   ([deployment → Timeouts](docs/deployment.md#timeouts-and-what-a-half-open-session-costs),
   [deployment → What to alert on](docs/deployment.md#what-to-alert-on)).
+* **a query-role statement that stops answering is bounded, probed, and retried.** Two faults are
+  now named, both ending the flush as a retry — keys back in the buffer, the rule's position
+  unmoved, no strike counted. A pool **checkout** that never gets a connection within **10 s** (the
+  same bound the control statements carry) is one: the endpoint accepts sessions and answers none,
+  and the driver's pool queue has no timer of its own. A statement of the query account that goes
+  **quiet while it runs** is the other: after **10 s** with no answer the engine asks the same role,
+  on a **fresh session of its own account** (`LAZYWF_QUERY_*` when set), one `SELECT 1` with **10 s**
+  to answer. Any answer, an error included, leaves the statement running — a legitimately slow
+  `keys_sql` is not a stall — and the asking starts again a period later; silence through the whole
+  of the second bound ends the flush as the same retry. Neither number is a setting. The WARN is one
+  line per episode and names which fault it is — `never got a connection within 10s` or `went
+  silent` — so the gap between these lines, not the retries the flush already counts, is what you
+  read. Nothing to do on upgrade: the retry preserves the keys and the position, so a stall costs a
+  delay, not a loss
+  ([deployment → Timeouts](docs/deployment.md#timeouts-and-what-a-half-open-session-costs)).
+* **the source-silence signals say when the source stopped answering, not just when it stopped
+  sending.** `/status` carries `source_silence_seconds` and `/metrics` the gauge
+  `lazywf_source_silence_seconds`: the seconds since the source last **answered** a round trip — a
+  control statement, the instance-lock ping, a fence step, a key query, a document select, a binlog
+  item the dump delivered, or a liveness probe the query account answered — measured when `/status`
+  is read, to one decimal. It is `0` while the source answers and rises while it is silent, which is
+  the one surface that shows a peer that accepts connections and serves nothing while every other
+  surface still looks healthy. The series is **absent** until the engine attaches the source — a
+  process with no engine attached says nothing rather than a reassuring `0` — and a **target** that
+  stopped answering ages nothing here. Alert on it standing above about 60 s for longer than you
+  accept
+  ([reference → Prometheus metrics](docs/reference.md#prometheus-metrics),
+  [deployment → What to alert on](docs/deployment.md#what-to-alert-on)).
+* **an INCIDENT event in the binlog ends the transaction group like a commit.** The source writes an
+  INCIDENT when it changed data it could not log — a non-transactional statement that outgrew its
+  statement cache, lost events. The engine ends the group the way a commit ends it: the boundary
+  advances to the INCIDENT's position, its GTID joins the consumed set, the keys read before it are
+  applied at the INCIDENT. One WARN names the position
+  and, when there is one, the GTID: `INCIDENT event in the binlog: the source reports possibly lost
+  changes`. Two signals count these events since startup: `/status` `binlog_incidents` and the
+  counter `lazywf_binlog_incidents_total` (instance-wide, no labels). **lazywf does not reset rules
+  or re-send targets because of an INCIDENT** — the keys of the changes the source could not log are
+  unknown, and there is no automatic reset. What the operator does: read the source's error log, use
+  the WARN and the two signals, and if a target must be made whole, request a reset of the affected
+  rule by changing `reset_requested`
+  ([reference → Status](docs/reference.md#status),
+  [deployment → What to alert on](docs/deployment.md#what-to-alert-on)).
 * **a stop gives way to a connect or a statement that cannot answer.** Nothing to do on upgrade. A
   SIGTERM that landed while the run was waiting on the binlog connect — a source that accepts the socket
-  and completes no handshake — was noticed only when that connect gave up, after its 60 s. Against a
-  source that answers nothing, a stop now costs the grace plus **one** control statement's bound at most,
-  and neither the final save nor the lock release is asked: one WARN says
+  and completes no handshake — was noticed only when that connect gave up, after its 60 s. What the
+  stop costs depends on how the control plane is answering when SIGTERM lands. A **slow but answering**
+  one still finishes its statement and saves inside the grace: the stop drains, saves, releases and
+  exits 0, as a healthy stop always did. A **parked or silent** one — a source that accepts the socket
+  and answers nothing — costs the grace plus **one** control statement's bound at most, and neither
+  the final save nor the lock release is asked: one WARN says
   `stopping with the control plane parked: …` and the positions stand where the last save left them.
   `LAZYWF_STOP_GRACE_MS` (10 s by default) still bounds the drain of running sends, and a send already on
   its way is awaited inside it; where the save behind it was the statement nobody could answer, the keys
   that went out since that save are sent again by the next start — the at-least-once a restart always is,
-  so a stop through an outage costs a repeat, never a key. A healthy stop is what it was: it drains,
-  saves, releases and exits 0
+  so a stop through an outage costs a repeat, never a key. One more change rides on this bullet: an
+  `idle()` housekeeping error — for example a lost instance lock discovered while the run sat idle
+  between binlog rounds — is no longer logged and ignored; it now ends the process with **exit 1**,
+  where before it was only a WARN. That includes the lost-instance-lock case, so a lock lost during
+  an idle gap is a fatal exit, not a log line.
   ([deployment → Upgrades and restarts](docs/deployment.md#upgrades-and-restarts)).
 
 ## Undelivered keys
