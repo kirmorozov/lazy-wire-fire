@@ -7,7 +7,7 @@
 set -euo pipefail
 
 image=${1:?usage: docker-e2e.sh IMAGE}
-# FLAKE-17 (the #276 follow-up): this script brings mysql84 and redis of the project `lazywf-test`
+# #281 (the #276 follow-up): this script brings mysql84 and redis of the project `lazywf-test`
 # up (fixed container names, fixed host ports), so it owns the host-wide suite lock for its whole
 # body. `make docker-e2e` already takes it (SUITE_GUARD); a direct call used to run unlocked and
 # could recreate containers a running suite is talking to (seen 2026-12-05 mid-suite). Re-exec

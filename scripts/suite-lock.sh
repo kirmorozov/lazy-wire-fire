@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Run a command while holding lazywf's host-wide suite lock (FLAKE-17, the #276 follow-up: the
+# Run a command while holding lazywf's host-wide suite lock (#281, the #276 follow-up: the
 # compose project `lazywf-test` has fixed container names and fixed host ports, so whoever brings
 # its services up or removes them owns a host-wide resource — an unlocked `compose up` recreates
 # the containers a running suite is talking to, seen 2026-12-05 mid-suite on the MySQL 8.4 line).

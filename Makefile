@@ -64,7 +64,7 @@ test-otel:
 # count an inline `#[cfg(test)]` body as production lines, and scripts/test-coverage-summary.sh is
 # what proves that subtraction happens — with the same shipped script, the same exact-numbers-not
 # "it went down" style, and the pre-fix row asserted too so it cannot pass vacuously.
-# The security summary's self-test runs here too (lwf-super, 2026-12-06): its fixtures, yanked
+# The security summary's self-test runs here too (2026-12-06): its fixtures, yanked
 # crates included, then fail on every PR's lint job, not only in the daily security workflow.
 lint:
 	$(CARGO) fmt --check
@@ -323,7 +323,7 @@ test-e2e-pgsrc:
 	$(COMPOSE) --profile pgsrc up -d --wait pgsrc; \
 	LAZYWF_TEST_PG=1 LAZYWF_TEST_PG_DSN="$(E2E_PG_DSN)" $(CARGO) test --test e2e pg_ -- --test-threads=$(E2E_THREADS)
 
-# The purged-binlog reset paths (backlog C-9) against the `mysql84purge` compose service: a MySQL 8.4
+# The purged-binlog reset paths (#319) against the `mysql84purge` compose service: a MySQL 8.4
 # of the tests' own, because these tests run real `PURGE BINARY LOGS` statements and no shared server
 # may lose a file another session's engine is reading. Opt-in like the queue kinds and `pgsrc`: the
 # tests gate on LAZYWF_TEST_PURGE (absent: they skip and say why), they carry their own DSN (they
