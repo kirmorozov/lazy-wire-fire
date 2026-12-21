@@ -310,7 +310,7 @@ pub struct Metrics {
     /// No labels: the position and the decoder's words belong to the log line.
     undecodable: AtomicU64,
     /// `lazywf_backpressure_paused`: 1 while the reader is paused on the pending-key budget
-    /// (BP-1) — flushes keep draining, only the pull on the reader stands still. Written at
+    /// (#282) — flushes keep draining, only the pull on the reader stands still. Written at
     /// the pause transitions, no labels, one relaxed store each side.
     backpressure_paused: AtomicU64,
     /// `lazywf_source_silence_seconds`: filled once, by [`Metrics::attach_source`] from
@@ -400,7 +400,7 @@ impl Metrics {
         self.undecodable.fetch_add(1, Ordering::Relaxed);
     }
 
-    /// Publishes the reader's backpressure state (BP-1): the two stream-loop transitions
+    /// Publishes the reader's backpressure state (#282): the two stream-loop transitions
     /// (`reader paused` / `reader resumed`) write it, the scrape reads it. One relaxed store,
     /// never the hot path.
     pub fn set_backpressure_paused(&self, paused: bool) {
@@ -529,7 +529,7 @@ fn undecodable(out: &mut String, n: u64) {
     out.push('\n');
 }
 
-/// The reader's backpressure state (BP-1): 1 while the reader is paused on the pending-key
+/// The reader's backpressure state (#282): 1 while the reader is paused on the pending-key
 /// budget (the flushes keep draining; only the pull on the reader stands still). The when and
 /// the numbers belong to `/status` and to the pause's WARN line; the label sets are frozen.
 fn backpressure(out: &mut String, paused: u64) {

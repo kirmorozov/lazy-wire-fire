@@ -66,7 +66,7 @@ mod test_dsn;
 #[path = "tests/rows_decode_alloc_tests.rs"]
 mod rows_decode_alloc_tests;
 
-/// `LAZYWF_NET_WRITE_TIMEOUT_MS` (BP-2): the parse and the one session setting it buys.
+/// `LAZYWF_NET_WRITE_TIMEOUT_MS` (#325): the parse and the one session setting it buys.
 #[cfg(test)]
 #[path = "tests/config_net_write_timeout_tests.rs"]
 mod config_net_write_timeout_tests;
