@@ -1,5 +1,5 @@
 //! The `undecodable` arm of the stream loop (backlog V-0 (c), designed in
-//! `tmp/out/lwf-worker-resync-followups/report.md` §(c)): an event the reader cannot decode is not
+//! #220 §(c): an event the reader cannot decode is not
 //! a network fault. lazyview classifies it (`source::Undecodable`, `source::is_undecodable` — the
 //! classification is its own test, `src/binlog/tests.rs` 1018-1130); what these
 //! tests hold the *engine* to is what it then does: back off instead of reconnecting every 200 ms,

@@ -1191,7 +1191,7 @@ pub(crate) fn psi_io() -> String {
 ///
 /// #228 made a startup statement that does not answer within the bound a failed start ON PURPOSE
 /// — "a control connection that hangs after connecting must leave a failed start (the supervisor
-/// restarts)". This is the harness being that supervisor (FLAKE-24): the boot that timed out on a
+/// restarts)". This is the harness being that supervisor (#304): the boot that timed out on a
 /// stalled box is retried, and any other boot failure is still the test's own failure.
 pub(crate) fn control_stalled_statement(text: &str) -> Option<String> {
     const MARK: &str = "control statement `";
@@ -1256,8 +1256,7 @@ async fn kill_sessions(dsn: &str, queued_only: bool) -> Vec<u64> {
     };
     // `COMMAND` is what the server calls the state of a session: a statement the engine sent as a
     // prepared statement shows as `Execute`, not `Query`, and a boot stalled on a lock was observed
-    // sitting there as `Execute` + `Waiting for table metadata lock` (`tmp/out/lwf-worker-t5-p2/
-    // proc-diag-mysql84.log`), so matching only `Query` would sweep nothing while a corpse held the
+    // sitting there as `Execute` + `Waiting for table metadata lock`, so matching only `Query` would sweep nothing while a corpse held the
     // instance lock. `Sleep` stays out of the queued sweep: that is the shape of the session holding
     // the `LOCK TABLES` the fault is made of.
     let stuck = "COMMAND IN ('Query', 'Execute') AND TIME >= 1 \
@@ -1535,7 +1534,7 @@ impl Lazy {
                     self.spawn();
                     continue;
                 }
-                // The boot the box took (FLAKE-24). #228 made a startup control statement that
+                // The boot the box took (#304). #228 made a startup control statement that
                 // does not answer within `CONTROL_STATEMENT_TIMEOUT` a failed start ON PURPOSE:
                 // a control connection that hangs after connecting is the fault the supervisor
                 // exists to answer by restarting the child. On an IO-stalled box a boot-time DDL
@@ -1753,7 +1752,7 @@ impl Lazy {
     /// The child's CPU time so far (utime + stime from `/proc/<pid>/stat`), in seconds; `-1` when
     /// the process is gone.
     ///
-    /// The OBS-2 seeds PRINT this over a window rather than assert on it: a loop beating its own
+    /// The #332 seeds PRINT this over a window rather than assert on it: a loop beating its own
     /// 5 ms floor makes 200 short turns a second, which is a fraction of a core, so a ratio of CPU
     /// against the window before the fault neither catches a real spin nor spares a correct build
     /// on a busy host. Counting turns is what proves a spin

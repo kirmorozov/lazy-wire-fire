@@ -429,7 +429,7 @@ impl tracing::field::Visit for Collect<'_> {
     }
 }
 
-/// FLAKE-24's one answer to a boot the box took, for the start paths whose engine is a task of this
+/// #304's one answer to a boot the box took, for the start paths whose engine is a task of this
 /// process: [`Instance::ready_inner`], [`run_until_start_fails`], and the hand-driven `Direct` of
 /// `tests/e2e.rs`. `true` means *that answer was the host talking, not the engine's own fault — ask
 /// it again*, and the asking is already on the record (the `WARN` a seed counts) and the server
@@ -486,13 +486,13 @@ pub(crate) async fn boot_again(
 }
 
 /// The engine's own answer, as text, for a seed whose subject is the *start failing*: a bad account,
-/// a setting the engine refuses, a table that is not there. With FLAKE-24's answer to a boot the box
+/// a setting the engine refuses, a table that is not there. With #304's answer to a boot the box
 /// took, because a seed that awaits `engine::run` itself never passes through [`Instance::ready`] and
 /// the policy would otherwise stop at the helper.
 ///
 /// This is what `query_account_that_cannot_connect_stops_the_start` needs: on a box with IO pressure
 /// it failed on `control statement \`CREATE TABLE if-needed\` did not answer within 10s` where it
-/// wanted the account's own refusal (`tmp/out/lwf-worker-t5-p2/e2e-mysql84-f24.log`) — the box's
+/// wanted the account's own refusal — the box's
 /// answer, reported as the seed's verdict. Asking again is what the supervisor does; any other
 /// answer, and a third such one, comes back exactly as the engine gave it.
 pub(crate) async fn run_until_start_fails(cfg: Config) -> String {
@@ -591,7 +591,7 @@ impl Instance {
                 }
                 tokio::time::sleep(Duration::from_millis(20)).await;
             };
-            // The boot the box took (FLAKE-24), the in-process twin of `fault::Lazy::ready`'s
+            // The boot the box took (#304), the in-process twin of `fault::Lazy::ready`'s
             // restart. #228 made a startup control statement that does not answer within
             // `CONTROL_STATEMENT_TIMEOUT` a failed start ON PURPOSE, because a hung control
             // connection is the fault the supervisor answers by restarting the child; here the
@@ -1342,7 +1342,7 @@ pub fn db_rtt() -> Option<Duration> {
 /// run queue or in the query path: on 2026-12-06 a heavy IO stall read loadavg 11 on 16 cores
 /// (0.69 per core) with a round trip under 5 ms — scale 1.0, idle-box budgets — while
 /// `/proc/pressure/io` `some avg10` stood at 37 and `full` at 30, and two timing tests failed
-/// for the box, not the product (FLAKE-22). `some avg10` is the share of the last 10 s during
+/// for the box, not the product (#294). `some avg10` is the share of the last 10 s during
 /// which some task was stalled on IO: a quiet box reads 0 there and the term is exactly 1.0,
 /// and it grows linearly — 25 % stalled asks for 2, a fully stalled box for 5 — bounded by the
 /// same clamp as the rest. No PSI file (a kernel without it, or a container that hides it): no
@@ -1405,7 +1405,7 @@ pub fn wait_scale() -> f64 {
         // The stall share the load average and the round trip can both hide (see the doc above):
         // `some avg10` of PSI's io line, `avg10=<p>` on the line that starts with `some`. The
         // file exists and is readable on every kernel with PSI; anything else reads as no
-        // opinion (1.0), which is exactly the behaviour of the probe before FLAKE-22.
+        // opinion (1.0), which is exactly the behaviour of the probe before #294.
         let psi_avg10 = std::fs::read_to_string("/proc/pressure/io")
             .ok()
             .and_then(|s| {
@@ -1480,7 +1480,7 @@ pub async fn sleep_ms(ms: u64) {
 /// The widest wall-clock cost of one transaction of `rows` rows among `txns` commits into
 /// `table`, measured now, by this harness's own connection.
 ///
-/// The idiom FLAKE-22 left, in one place instead of one copy per test. A timing bound a test
+/// The idiom #294 left, in one place instead of one copy per test. A timing bound a test
 /// sets against the cost of a write — the flush window a burst has to out-fill (B1 and its e2e
 /// twin), the debounce window a changing key has to outrun (`bounded_delay_while_keys_keep_changing`)
 /// — is an idle-box number the moment the box is IO-stalled: `delay(2500, 3000)` on a box where
@@ -1624,11 +1624,11 @@ pub fn fired(reqs: &[Req], path: &str) -> Vec<String> {
 /// The first and the third are the two faces of one question — `SELECT IS_USED_LOCK` on the control
 /// connection, once outside an open source transaction and once inside it — so a test that kills a
 /// control connection cannot know which of the two its engine will answer with: that is the
-/// binlog's business, not the test's (FLAKE-37). And a turn whose gate is PARKED asks nothing at
+/// binlog's business, not the test's (#342). And a turn whose gate is PARKED asks nothing at
 /// all: it only retries `heal_control`, which reports at INFO. A wait that names one line is
 /// therefore a wait for one of several honest notices, and can time out on an engine that healed in
 /// milliseconds; the notice to wait for is the one in the database (the lock's new live holder),
-/// with the lines as corroboration of what the statement answered (FLAKE-37, again).
+/// with the lines as corroboration of what the statement answered (#342, again).
 ///
 /// No needle can attribute those, so a test that reads one does it in two moves: `warn_baselines` /
 /// `warn_grew` make the line carry a reason (a wording of [`DEAD_CONNECTION`], or an error text of
