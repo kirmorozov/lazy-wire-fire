@@ -4688,6 +4688,22 @@ impl Engine {
         std::mem::replace(&mut self.boundary, pos)
     }
 
+    /// End the current transaction group the way a commit ends it: take the marks, call
+    /// `end_txn`, resolve a one-phase XA's body GTID into the consumed set if there is one,
+    /// and apply the marks. Shared by the `Item::Commit` and `Item::Incident` arms so they
+    /// cannot drift apart.
+    fn end_group(&mut self, pos: &Position) {
+        let marks = std::mem::take(&mut self.txn_marks);
+        let start = self.end_txn(pos.clone());
+        // A one-phase XA commits like a normal transaction; its number moved into the
+        // `XaTxn` at XA START, so it joins the consumed set here (a0823f3: dropped with
+        // the `XaTxn`, nothing ever claimed it).
+        if let Some((_, xa)) = self.xa_current.take() {
+            self.consumed.resolve_body(xa.gtid);
+        }
+        self.apply(marks, pos, &start);
+    }
+
     /// One event of the stream, applied synchronously (see [`OnItem`] for why nothing here — and
     /// nothing the item's handling needs of the reader — may reach into an `await`). The
     /// TABLE_MAP's route lookup is the one async step, and the loop runs it after this returns,
@@ -4887,15 +4903,7 @@ impl Engine {
                 }
             }
             Item::Commit { pos } => {
-                let marks = std::mem::take(&mut self.txn_marks);
-                let start = self.end_txn(pos.clone());
-                // A one-phase XA commits like a normal transaction; its number moved into the
-                // `XaTxn` at XA START, so it joins the consumed set here (a0823f3: dropped with
-                // the `XaTxn`, nothing ever claimed it).
-                if let Some((_, xa)) = self.xa_current.take() {
-                    self.consumed.resolve_body(xa.gtid);
-                }
-                self.apply(marks, &pos, &start);
+                self.end_group(&pos);
             }
             Item::Statement { schema, query, pos } => {
                 self.txn_foreign = true;
@@ -4905,36 +4913,19 @@ impl Engine {
             // An INCIDENT event says the source changed data it could not log. It is written
             // right after a GTID event with no COMMIT following it, so it is a group end of its
             // own: end the group the way a commit ends it, through the same code path
-            // (`end_txn` and `apply`), not a copy of it.
-            //
-            // lazyview's reader surfaces an INCIDENT event as its own item and logs nothing
-            // itself; warn here, at the one place that saw it before, and end the group.
+            // (`end_group`, which calls `end_txn` and `apply`), not a copy of it.
             Item::Incident { pos } => {
                 self.binlog_incidents += 1;
                 if let Some(m) = &self.metrics {
                     m.binlog_incident();
                 }
-                let marks = std::mem::take(&mut self.txn_marks);
                 let gtid = self.txn_gtid.clone();
-                let start = self.end_txn(pos.clone());
-                // A one-phase XA ends like a normal transaction: its number moved into the
-                // `XaTxn` at XA START, so it joins the consumed set here (the `Item::Commit`
-                // arm's handling of a one-phase XA is the model).
-                if let Some((_, xa)) = self.xa_current.take() {
-                    self.consumed.resolve_body(xa.gtid);
-                }
-                self.apply(marks, &pos, &start);
-                match gtid {
-                    Some(g) => warn!(
-                        at = %pos,
-                        gtid = %g,
-                        "INCIDENT event in the binlog: the source reports possibly lost changes"
-                    ),
-                    None => warn!(
-                        at = %pos,
-                        "INCIDENT event in the binlog: the source reports possibly lost changes"
-                    ),
-                }
+                self.end_group(&pos);
+                warn!(
+                    at = %pos,
+                    gtid = gtid.as_deref().unwrap_or(""),
+                    "INCIDENT event in the binlog: the source reports possibly lost changes"
+                );
             }
             Item::Heartbeat => {
                 // The head proof (the ported clock): the payload's position is where the

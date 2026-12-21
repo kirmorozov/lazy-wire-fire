@@ -1595,9 +1595,10 @@ async fn an_incident_ends_the_group_like_a_commit() {
     assert!(x.e.txn_marks.is_empty(), "no marks were left behind");
 }
 
-/// (b) GTID, INCIDENT, GTID, rows, COMMIT: both GTIDs are consumed, the second group's marks
-/// are applied at its own commit only. The first group's marks were already applied at the
-/// INCIDENT and must not leak into the second group.
+/// (b) GTID, rows (keys A), INCIDENT, GTID, rows (keys B), COMMIT: both GTIDs are consumed,
+/// and the marks do not leak between groups. After the INCIDENT, exactly keys A are pending
+/// and pinned at the first group's start. After the COMMIT, keys B are pending (applied at
+/// the second group's own commit) and keys A are gone (they were applied at the INCIDENT).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_incident_does_not_leak_marks_into_the_next_group() {
     let Some(mut x) = xa_engine(None).await else {
@@ -1608,19 +1609,33 @@ async fn an_incident_does_not_leak_marks_into_the_next_group() {
         "cccccccc-cccc-4ccc-8ccc-cccccccccccc:2",
     );
     let (incident_pos, commit_pos) = (x.pos(200), x.pos(400));
+    let keys_a = ["order-a1", "order-a2"];
+    let keys_b = ["order-b1", "order-b2"];
+    let start = x.e.boundary.clone();
 
-    // First group: GTID + INCIDENT (no rows — the source lost them).
+    // First group: GTID + rows (keys A) + INCIDENT.
     x.drive(Item::Gtid { gtid: g1.into() }).await;
+    x.stage_rows(&keys_a);
     x.drive(Item::Incident {
         pos: incident_pos.clone(),
     })
     .await;
     assert!(!x.e.in_txn, "the INCIDENT ended the first group");
+    assert_eq!(
+        x.buffer().pending_keys(),
+        2,
+        "keys A were applied at the INCIDENT"
+    );
+    assert_eq!(
+        x.buffer().core.pinned(),
+        Some(&start),
+        "keys A are pinned at the first group's start"
+    );
 
-    // Second group: GTID + rows + COMMIT.
+    // Second group: GTID + rows (keys B) + COMMIT.
     x.drive(Item::Gtid { gtid: g2.into() }).await;
     assert!(x.e.in_txn, "the second GTID opened a new transaction");
-    x.stage_rows(&XA_KEYS);
+    x.stage_rows(&keys_b);
     x.drive(Item::Commit {
         pos: commit_pos.clone(),
     })
@@ -1642,7 +1657,7 @@ async fn an_incident_does_not_leak_marks_into_the_next_group() {
     assert_eq!(
         x.buffer().pending_keys(),
         2,
-        "the second group's marks were applied at its own COMMIT"
+        "keys B were applied at the second group's COMMIT (keys A are gone)"
     );
     assert_eq!(
         x.e.boundary, commit_pos,
