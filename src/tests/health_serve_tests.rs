@@ -5,6 +5,7 @@
 //! `bearer_ok` accepts — are the module's own tests; these check the bytes around them.
 
 use super::*;
+use crate::log_capture;
 use serde_json::json;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -468,7 +469,7 @@ fn logged<T>(run: impl FnOnce() -> T) -> (T, String) {
         .with_writer(out.clone())
         .with_ansi(false)
         .finish();
-    let t = tracing::subscriber::with_default(sub, run);
+    let t = log_capture::with_default(sub, run);
     let log = String::from_utf8(out.0.lock().unwrap().clone()).unwrap();
     (t, log)
 }
@@ -538,7 +539,7 @@ fn the_endpoint_line_is_said_after_a_bind_that_worked() {
         .with_writer(out.clone())
         .with_ansi(false)
         .finish();
-    let addr = tracing::subscriber::with_default(sub, || {
+    let addr = log_capture::with_default(sub, || {
         rt.block_on(async {
             let listener = bind_endpoint("LAZYWF_HEALTH_ADDR", ([127, 0, 0, 1], 0).into())
                 .await

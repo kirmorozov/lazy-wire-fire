@@ -1,4 +1,5 @@
 use super::*;
+use crate::log_capture;
 use crate::model::RawTarget;
 
 fn raw(vars: &str, endpoint: &str) -> RawTarget {
@@ -470,7 +471,7 @@ fn a_no_status_verdict_waits_once_and_says_so() {
         reason: String::new(),
     };
     let count = std::sync::Arc::new(AtomicUsize::new(0));
-    tracing::subscriber::with_default(CountWarn(std::sync::Arc::clone(&count)), || {
+    log_capture::with_default(CountWarn(std::sync::Arc::clone(&count)), || {
         for _ in 0..3 {
             assert_eq!(
                 item_verdict(&client, &at, &no_status),

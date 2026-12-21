@@ -1,4 +1,5 @@
 use super::*;
+use crate::log_capture;
 use crate::model::{FirePer, RawRule, ResetStep, TargetDef};
 
 const QUEUE: &str = "aws-sqs://eu-west-1/123456789012/orders";
@@ -149,7 +150,7 @@ fn warn_lines(rule: &str, warns: &[PurgeWarn]) -> Vec<serde_json::Value> {
         .with_writer(out.clone())
         .with_max_level(tracing::Level::WARN)
         .finish();
-    tracing::subscriber::with_default(sub, || {
+    log_capture::with_default(sub, || {
         for w in warns {
             w.log(rule);
         }

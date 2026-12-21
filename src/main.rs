@@ -286,8 +286,13 @@ async fn healthcheck(addr: SocketAddr) -> ExitCode {
 }
 
 #[cfg(test)]
+#[path = "tests/log_capture.rs"]
+mod log_capture;
+
+#[cfg(test)]
 mod tests {
     use super::*;
+    use crate::log_capture;
     use anyhow::{anyhow, Context};
 
     #[test]
@@ -382,7 +387,7 @@ mod tests {
             .with_writer(out.clone())
             .with_ansi(false)
             .finish();
-        let code = tracing::subscriber::with_default(sub, run);
+        let code = log_capture::with_default(sub, run);
         let log = String::from_utf8(out.0.lock().unwrap().clone()).unwrap();
         Logged { code, log }
     }

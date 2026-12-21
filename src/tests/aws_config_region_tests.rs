@@ -1,4 +1,5 @@
 use super::*;
+use crate::log_capture;
 
 /// A `MakeWriter` into a shared buffer, for reading back what a subscriber wrote.
 #[derive(Clone, Default)]
@@ -29,9 +30,45 @@ fn warned(text: &str, profile: &str) -> String {
         .with_max_level(tracing::Level::WARN)
         .with_ansi(false)
         .finish();
-    tracing::subscriber::with_default(sub, || config_region(text, profile));
+    log_capture::with_default(sub, || config_region(text, profile));
     let logged = String::from_utf8(out.0.lock().unwrap().clone()).unwrap();
     logged
+}
+
+#[test]
+fn flake38_probe_forces_first_registration_without_the_capture() {
+    use std::sync::{Arc, Barrier};
+
+    let text = "[default]\nregion = us-east-1\n\n[profile default]\nregion = us-east-2\n";
+    let installed = Arc::new(Barrier::new(2));
+    let registered = Arc::new(Barrier::new(2));
+    let other_installed = Arc::clone(&installed);
+    let other_registered = Arc::clone(&registered);
+    let other_text = text.to_string();
+    let other = std::thread::spawn(move || {
+        other_installed.wait();
+        config_region(&other_text, "default");
+        other_registered.wait();
+    });
+
+    let out = Captured::default();
+    let sub = tracing_subscriber::fmt()
+        .with_writer(out.clone())
+        .with_max_level(tracing::Level::WARN)
+        .with_ansi(false)
+        .finish();
+    log_capture::with_default(sub, || {
+        installed.wait();
+        registered.wait();
+        config_region(text, "default");
+    });
+    other.join().unwrap();
+    let logged = String::from_utf8(out.0.lock().unwrap().clone()).unwrap();
+    assert_eq!(
+        logged.matches("profile `[default]` ignored").count(),
+        1,
+        "{logged}"
+    );
 }
 
 /// The acceptance case for the bug: the one spelling of the default profile this parser used to
