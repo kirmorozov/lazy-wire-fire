@@ -1664,7 +1664,7 @@ async fn varnish_purges_by_tag() {
     .await;
     for path in ["/p/1", "/p/2", "/p/1", "/p/2"] {
         let r = client
-            .send(&get(path), Duration::from_secs(5))
+            .send(&get(path), deadline(Duration::from_secs(5)))
             .await
             .unwrap();
         assert_eq!(r.status, 200);
@@ -1679,14 +1679,14 @@ async fn varnish_purges_by_tag() {
         .await;
     wait_for(Duration::from_secs(10), "page 1 purged", || async {
         client
-            .send(&get("/p/1"), Duration::from_secs(5))
+            .send(&get("/p/1"), deadline(Duration::from_secs(5)))
             .await
             .ok()?;
         (hits(&backend, "/p/1") >= 2).then_some(())
     })
     .await;
     client
-        .send(&get("/p/2"), Duration::from_secs(5))
+        .send(&get("/p/2"), deadline(Duration::from_secs(5)))
         .await
         .unwrap();
     assert_eq!(hits(&backend, "/p/2"), 1, "page 2 is still cached");
@@ -1729,7 +1729,10 @@ async fn s3_target() {
         r
     };
     let made = client
-        .send(&s3("PUT", format!("/{bucket}")), Duration::from_secs(5))
+        .send(
+            &s3("PUT", format!("/{bucket}")),
+            deadline(Duration::from_secs(5)),
+        )
         .await
         .unwrap();
     assert!(
@@ -1766,7 +1769,7 @@ async fn s3_target() {
             let r = client
                 .send(
                     &s3("GET", format!("/{bucket}/customers/{id}.json")),
-                    Duration::from_secs(5),
+                    deadline(Duration::from_secs(5)),
                 )
                 .await
                 .ok()?;
@@ -1783,7 +1786,7 @@ async fn s3_target() {
         let r = client
             .send(
                 &s3("GET", format!("/{bucket}/customers/7.json")),
-                Duration::from_secs(5),
+                deadline(Duration::from_secs(5)),
             )
             .await
             .ok()?;
@@ -1802,7 +1805,7 @@ async fn s3_target() {
         let r = client
             .send(
                 &s3("DELETE", format!("/{bucket}/customers/{id}.json")),
-                Duration::from_secs(5),
+                deadline(Duration::from_secs(5)),
             )
             .await
             .unwrap();
@@ -1814,7 +1817,10 @@ async fn s3_target() {
         );
     }
     let gone = client
-        .send(&s3("DELETE", format!("/{bucket}")), Duration::from_secs(5))
+        .send(
+            &s3("DELETE", format!("/{bucket}")),
+            deadline(Duration::from_secs(5)),
+        )
         .await
         .unwrap();
     assert!(
@@ -5314,7 +5320,7 @@ impl Sqs {
         req.set_header("X-Amz-Target", format!("AmazonSQS.{action}"));
         let resp = self
             .client
-            .send(&req, Duration::from_secs(5))
+            .send(&req, deadline(Duration::from_secs(5)))
             .await
             .unwrap();
         assert!(
@@ -5997,7 +6003,7 @@ impl Kinesis {
         );
         let resp = self
             .client
-            .send(&req, Duration::from_secs(5))
+            .send(&req, deadline(Duration::from_secs(5)))
             .await
             .unwrap();
         assert!(
@@ -6059,7 +6065,7 @@ impl Kinesis {
         );
         let resp = self
             .client
-            .send(&req, Duration::from_secs(5))
+            .send(&req, deadline(Duration::from_secs(5)))
             .await
             .unwrap();
         assert!(
@@ -6093,7 +6099,7 @@ impl Kinesis {
         );
         let resp = self
             .client
-            .send(&req, Duration::from_secs(5))
+            .send(&req, deadline(Duration::from_secs(5)))
             .await
             .unwrap();
         if resp.status == 200 {
@@ -7758,7 +7764,7 @@ impl Mailpit {
         req.set_header("Host", format!("{}:{}", self.host, self.port));
         let resp = self
             .client
-            .send(&req, Duration::from_secs(10))
+            .send(&req, deadline(Duration::from_secs(10)))
             .await
             .unwrap_or_else(|e| panic!("{method} {path}: {e:#}"));
         assert!(
@@ -12323,7 +12329,7 @@ impl Pubsub {
         req.set_header("Content-Type", "application/json".into());
         let resp = self
             .client
-            .send(&req, Duration::from_secs(10))
+            .send(&req, deadline(Duration::from_secs(10)))
             .await
             .unwrap();
         assert!(
@@ -12356,7 +12362,7 @@ impl Pubsub {
         };
         req.set_header("Host", self.host.clone());
         self.client
-            .send(&req, Duration::from_secs(10))
+            .send(&req, deadline(Duration::from_secs(10)))
             .await
             .unwrap();
         self.call(
@@ -13265,7 +13271,7 @@ impl Moto {
         );
         let resp = self
             .client
-            .send(&req, Duration::from_secs(5))
+            .send(&req, deadline(Duration::from_secs(5)))
             .await
             .unwrap();
         assert!(
@@ -13558,7 +13564,7 @@ impl Moto {
         );
         let resp = self
             .client
-            .send(&req, Duration::from_secs(10))
+            .send(&req, deadline(Duration::from_secs(10)))
             .await
             .unwrap();
         (
