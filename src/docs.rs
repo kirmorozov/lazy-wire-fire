@@ -405,7 +405,7 @@ impl Merger {
                     row[i] = parse_json(std::mem::take(&mut row[i]));
                 }
                 match role {
-                    Role::Set(p) => p.set(&mut e.doc, row[i].clone()),
+                    Role::Set(p) => p.set(&mut e.doc, std::mem::take(&mut row[i])),
                     Role::Op if crate::template::text(&row[i]).eq_ignore_ascii_case("delete") => {
                         e.delete = true;
                     }
@@ -419,11 +419,11 @@ impl Merger {
                     continue;
                 }
                 let elem = if ms.len() == 1 && ms[0].1.is_root() {
-                    row[ms[0].0].clone()
+                    std::mem::take(&mut row[ms[0].0])
                 } else {
                     let mut el = Value::Object(Map::new());
                     for (i, inner) in ms {
-                        inner.set(&mut el, row[*i].clone());
+                        inner.set(&mut el, std::mem::take(&mut row[*i]));
                     }
                     el
                 };
@@ -443,13 +443,13 @@ impl Merger {
                         Some(i) if i + 1 == p.0.len() => {
                             p.prefix(i).ensure_array(&mut e.doc);
                             if !row[vi].is_null() {
-                                p.set(&mut e.doc, row[vi].clone());
+                                p.set(&mut e.doc, std::mem::take(&mut row[vi]));
                             }
                         }
                         Some(_) => self
                             .warnings
                             .push(format!("_path `{raw}`: `[]` only at the end")),
-                        None => p.set(&mut e.doc, row[vi].clone()),
+                        None => p.set(&mut e.doc, std::mem::take(&mut row[vi])),
                     },
                     Ok(_) => self.warnings.push("empty _path".into()),
                     Err(err) => self.warnings.push(format!("_path `{raw}`: {err}")),

@@ -1,6 +1,91 @@
 use super::*;
 use serde_json::json;
 
+#[test]
+fn cached_select_expansions_match_direct_expansion() {
+    let templates = Templates::new();
+    let sql = "SELECT id AS _key, sku FROM orders WHERE id IN (:keys)";
+    for padded in [1, 2, 4, 8, 16, 32, 64, 128, 256, 512, 1024] {
+        for hex in [false, true] {
+            let param = if hex {
+                lazyview::catalog::HEX_PARAM
+            } else {
+                "?"
+            };
+            let (expected, names) = crate::sql::expand_with(sql, |_| padded, |_| param);
+            let first = templates.expanded_select("items", sql, padded, hex);
+            let second = templates.expanded_select("items", sql, padded, hex);
+            assert_eq!(first.sql.as_ref(), expected);
+            assert_eq!(first.slots, names.len());
+            assert_eq!(second.sql.as_ref(), expected);
+            assert_eq!(second.slots, names.len());
+            assert!(Arc::ptr_eq(&first, &second));
+        }
+    }
+    let cache = templates
+        .select_expansions
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    assert_eq!(cache.entries.len(), 1);
+    assert_eq!(cache.entries["items"].entries.len(), 22);
+}
+
+#[test]
+fn select_expansions_invalidate_sql_and_stay_bounded() {
+    let templates = Templates::new();
+    let sql = "SELECT id AS _key FROM orders WHERE id IN (:keys)";
+    let changed = "SELECT id AS _key, sku FROM orders WHERE id IN (:keys)";
+
+    let original = templates.expanded_select("items", sql, 1, false);
+    assert!(Arc::ptr_eq(
+        &original,
+        &templates.expanded_select("items", sql, 1, false)
+    ));
+    let replacement = templates.expanded_select("items", changed, 1, false);
+    assert_eq!(
+        replacement.sql.as_ref(),
+        crate::sql::expand(changed, |_| 1).0
+    );
+    assert_eq!(
+        templates
+            .expanded_select("items", sql, 1, false)
+            .sql
+            .as_ref(),
+        crate::sql::expand(sql, |_| 1).0
+    );
+
+    for i in 0..65 {
+        let name = format!("select-{i}");
+        templates.expanded_select(&name, sql, 1, false);
+    }
+    {
+        let cache = templates
+            .select_expansions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        assert_eq!(cache.entries.len(), MAX_SELECT_STATEMENTS);
+        assert!(cache
+            .entries
+            .values()
+            .all(|select| select.entries.len() <= 22));
+    }
+
+    let existing = templates.expanded_select("items", sql, 2, false);
+    assert_eq!(existing.sql.as_ref(), crate::sql::expand(sql, |_| 2).0);
+    assert!(Arc::ptr_eq(
+        &existing,
+        &templates.expanded_select("items", sql, 2, false)
+    ));
+    let uncached = templates.expanded_select("uncached", sql, 1, false);
+    assert_eq!(uncached.sql.as_ref(), crate::sql::expand(sql, |_| 1).0);
+    let cache = templates
+        .select_expansions
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    assert_eq!(cache.entries.len(), MAX_SELECT_STATEMENTS);
+    assert!(!cache.entries.contains_key("uncached"));
+}
+
 fn render(src: &str, ctx: Value) -> String {
     let mut t = Templates::new();
     t.add("t", src, ACTION_ROOTS).unwrap();

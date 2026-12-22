@@ -37,24 +37,24 @@ src/config.rs	let authority = &rest[..authority_end];
 src/config.rs	pool_size: num("LAZYWF_POOL_SIZE", 16)?.max(2) as usize,
 src/config.rs	send_concurrency: num("LAZYWF_SEND_CONCURRENCY", 16)?.max(1) as usize,
 src/docs.rs	.expect("plan has _key");
-src/docs.rs	None => p.set(&mut e.doc, row[vi].clone()),
+src/docs.rs	None => p.set(&mut e.doc, std::mem::take(&mut row[vi])),
 src/docs.rs	Role::Op if crate::template::text(&row[i]).eq_ignore_ascii_case("delete") => {
-src/docs.rs	Role::Set(p) => p.set(&mut e.doc, row[i].clone()),
+src/docs.rs	Role::Set(p) => p.set(&mut e.doc, std::mem::take(&mut row[i])),
 src/docs.rs	decimals as usize
 src/docs.rs	for (nb, b) in &plans[i + 1..] {
 src/docs.rs	for b in &places[i + 1..] {
 src/docs.rs	format!(".{}", &s[..d])
 src/docs.rs	if !row[vi].is_null() {
 src/docs.rs	if ms.iter().all(|(i, _)| row[*i].is_null()) {
-src/docs.rs	inner.set(&mut el, row[*i].clone());
+src/docs.rs	inner.set(&mut el, std::mem::take(&mut row[*i]));
 src/docs.rs	let elem = if ms.len() == 1 && ms[0].1.is_root() {
 src/docs.rs	let key = match &row[key_at] {
 src/docs.rs	let ms = &members[&g];
 src/docs.rs	let mut full = self.groups[*g].clone();
 src/docs.rs	let raw = crate::template::text(&row[pi]);
-src/docs.rs	p.set(&mut e.doc, row[vi].clone());
+src/docs.rs	p.set(&mut e.doc, std::mem::take(&mut row[vi]));
 src/docs.rs	row[i] = parse_json(std::mem::take(&mut row[i]));
-src/docs.rs	row[ms[0].0].clone()
+src/docs.rs	std::mem::take(&mut row[ms[0].0])
 src/docs.rs	self.groups[*g].clone(),
 src/engine.rs	"paused_ms": self.bp.since.map(|s| s.elapsed().as_millis() as u64),
 src/engine.rs	(crate::time::unix_now() as i64 + self.offset).max(0) as u64
