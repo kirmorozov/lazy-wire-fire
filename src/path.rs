@@ -144,7 +144,10 @@ impl Path {
                         m.insert(name.clone(), value);
                         return;
                     }
-                    cur = m.entry(name.clone()).or_insert(Value::Null);
+                    if !m.contains_key(name) {
+                        m.insert(name.clone(), Value::Null);
+                    }
+                    cur = m.get_mut(name).expect("just inserted");
                 }
                 Step::Index(idx) => {
                     let idx = *idx as usize;

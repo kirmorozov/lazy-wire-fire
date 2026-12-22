@@ -120,6 +120,7 @@ src/path.rs	Path(self.0[n..].to_vec())
 src/path.rs	a[idx] = value;
 src/path.rs	cur = &mut a[idx];
 src/path.rs	cur = a.last_mut().expect("pushed");
+src/path.rs	cur = m.get_mut(name).expect("just inserted");
 src/path.rs	let Some(close) = rest[i..].find(']') else {
 src/path.rs	let a = cur.as_array_mut().expect("array");	2
 src/path.rs	let end = rest[i..].find(['.', '[', ']']).map_or(b.len(), |n| i + n);
