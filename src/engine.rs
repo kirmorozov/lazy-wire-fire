@@ -700,7 +700,7 @@ fn end_stream_round(
 /// source, the source's clock, what each buffer is holding — so they are owed on
 /// `cfg.status_every` in every state the loop can be in: the gate parked, the lock question
 /// failed or timed out, the status write failed, and [`Engine::idle`] between two rounds with the
-/// endpoint refusing connections. Before OBS-2 each of those four published nothing: `housekeeping`
+/// endpoint refusing connections. Before #332 each of those four published nothing: `housekeeping`
 /// returned before [`Engine::persist`] while the gate was parked, and `persist` published only
 /// after [`lock::verify`] had answered, so a source server that took the dump and the control
 /// connection with it — the most common outage — left `lazywf_binlog_lag_seconds`,
@@ -801,7 +801,7 @@ fn next_tick_wake(now: Instant, in_txn: bool, parked: bool, c: &LoopCadences) ->
 /// returns from the parked branch has no work in the poll, however overdue the poll is.
 ///
 /// * the figures are due → the turn runs in either half of the loop, and publishes whatever the SQL
-///   can ask (this is OBS-2: `parked` has no term here either, because the gate is a fact about the
+///   can ask (this is #332: `parked` has no term here either, because the gate is a fact about the
 ///   connection and the figures are memory's);
 /// * the gate is parked and the heal is due → the turn runs to make the bounded reconnect attempt
 ///   the parked branches own, on `CONTROL_RETRY_WAIT` rather than on the status cadence — the case
@@ -972,7 +972,7 @@ impl Default for Buffer {
     }
 }
 
-/// The backpressure state of the reader (BP-1): one budget over the keys buffered across all
+/// The backpressure state of the reader (#282): one budget over the keys buffered across all
 /// rules, no per-rule budgets (lv-super's ruling — one number an operator can reason about).
 /// The reader is pull-based and `next()` is cancel-safe (lazyview's design), so pausing is
 /// simply *not polling* the reader: everything the reader keeps between `next()` calls is
@@ -1006,7 +1006,7 @@ enum BpEvent {
 }
 
 impl Backpressure {
-    /// `budget` in buffered keys; `0` disables backpressure entirely (the pre-BP-1 behaviour,
+    /// `budget` in buffered keys; `0` disables backpressure entirely (the pre-#282 behaviour,
     /// which stays one integer compare per loop turn to test).
     fn new(budget: u64) -> Self {
         let budget = if budget == 0 { u64::MAX } else { budget };
@@ -1055,7 +1055,7 @@ impl Backpressure {
     }
 }
 
-/// Moves one rule's pending-count change into the engine-wide total (BP-1): re-read the
+/// Moves one rule's pending-count change into the engine-wide total (#282): re-read the
 /// rule's buffer, shift the difference between what the total already carries for it
 /// (`pending_cached`) and what it now holds into `total`, and rest the cache.
 ///
@@ -1198,7 +1198,7 @@ struct RuleState {
     buffer: Buffer,
     /// This rule's share of `Engine::buffered_keys`: its `buffer.pending_keys()` as of the
     /// last [`Engine::sync_buffered`]. The sync moves the difference into the engine total,
-    /// so the backpressure check never walks the buffers (BP-1).
+    /// so the backpressure check never walks the buffers (#282).
     pending_cached: u64,
     lane: Option<Lane>,
     /// A read-only reset job (snapshot keys, stray listing) is running.
@@ -2044,7 +2044,7 @@ pub struct Engine {
     /// statements burned their whole bounds still leaves a full `status_every` of streaming before
     /// the next one. A successful [`Engine::persist`] arms it too: a write is a publish, and a
     /// better one than the memory-only half can offer. This is the one field for both halves since
-    /// OBS-2: outside a transaction the cadence used to hang off `last_persist`, a *write*'s
+    /// #332: outside a transaction the cadence used to hang off `last_persist`, a *write*'s
     /// timestamp — and while the gate is parked no write is ever owed, which is how a parked gate
     /// came to publish nothing at all.
     next_publish: Instant,
@@ -2077,7 +2077,7 @@ pub struct Engine {
     /// four sites that change a buffer's pending count ([`Engine::sync_buffered`]) and
     /// re-derived from the buffers on every `persist`, so the stream loop's backpressure
     /// check reads a cached `u64` — one integer compare per loop turn, no allocation, no
-    /// walk over the rules (BP-1).
+    /// walk over the rules (#282).
     buffered_keys: u64,
     /// The reader's backpressure state (see [`Backpressure`]).
     bp: Backpressure,
@@ -2137,7 +2137,7 @@ fn binlog_unusable(e: &anyhow::Error) -> bool {
 }
 
 /// The session settings a run puts on its replication connection before it asks for the dump
-/// (BP-2, follows lazyview #567): empty unless the operator asked for a value with
+/// (#325, follows lazyview #567): empty unless the operator asked for a value with
 /// [`Config::net_write_timeout`], which is the case where every connect is exactly what it
 /// always was — no statement, no byte. One place builds them because every connect of the stream
 /// loop (the first and every reconnect) must ask the server to hold its blocked dump write open
@@ -3466,7 +3466,7 @@ impl Engine {
                 for i in items {
                     st.buffer.core.item(i, p);
                 }
-                // BP-1: the drain took the generation in flight back into pending too, so
+                // #282: the drain took the generation in flight back into pending too, so
                 // this rule's share moved; pending-only buffers re-mark identically and the
                 // sync is a no-op for them.
                 sync_buffered(st, buffered_keys);
@@ -3749,7 +3749,7 @@ impl Engine {
         for name in existing {
             if !compiled.contains_key(&name) {
                 let st = self.rules.remove(&name).expect("present");
-                // BP-1: the removed rule's buffered keys leave the engine total with it.
+                // #282: the removed rule's buffered keys leave the engine total with it.
                 self.buffered_keys = self.buffered_keys.saturating_sub(st.pending_cached);
                 let pos = self.rule_pos(&st);
                 if disabled.contains(&name) {
@@ -3793,7 +3793,7 @@ impl Engine {
                     // Asking it about the other slot as well swallowed the first `cannot mark
                     // keys` of a rule whose own row was fine: `old` was the stored `None` and the
                     // new `error` was `None` too, so neither comparison held and a rule frozen by
-                    // its triggers was never said out loud (FLAKE-16). The WARN
+                    // its triggers was never said out loud (#277). The WARN
                     // `a_broken_rule_freezes_where_it_stands_and_heals_by_its_reset` waits for is
                     // that line, and it reached the log only when a commit landed between the two
                     // reads of `model::load` — the one state that shows the trigger error without
@@ -4085,7 +4085,7 @@ impl Engine {
         // still delivers the events before the offending one.
         let mut kept_position = false;
         let silence = (self.cfg.heartbeat * 3).max(Duration::from_secs(15));
-        // The session settings of the replication connection (BP-2): what the server has to keep a
+        // The session settings of the replication connection (#325): what the server has to keep a
         // blocked dump write open for belongs to the caller, and the connect is where the server
         // still reads it. Nothing when the operator set no value, so the connect stays byte for
         // byte what it was. Cost: one statement per connect, at most. Built once for the run:
@@ -4094,7 +4094,7 @@ impl Engine {
         // One dead-stream detector for the whole stream loop, held across its reconnect rounds: it is
         // the loop that owns the connection, and the counting waker is one allocation per task rather
         // than one per round. The read branch drives it, the silence arm asks it, and `proved()`
-        // re-bases it at each round's start and at the end of a BP-1 pause — lazyview's own engine
+        // re-bases it at each round's start and at the end of a #282 pause — lazyview's own engine
         // loop is the twin (`source::liveness`, #669).
         let mut live = Liveness::new();
         self.health.set_phase("streaming");
@@ -4231,7 +4231,7 @@ impl Engine {
                 self.health.beat();
                 let wake = self.next_wakeup();
                 let mut quiet = false;
-                // BP-1 backpressure (see [`Backpressure`]): over the budget, the reader arm is
+                // #282 backpressure (see [`Backpressure`]): over the budget, the reader arm is
                 // not polled. The shutdown, flush-completion (`rx`) and wake arms stay armed,
                 // so the flushes keep draining while the reader stands still — the pause is
                 // not a stall of the engine, only of the pull on the reader — and the silence
@@ -6017,7 +6017,7 @@ impl Engine {
             st.buffer.hold_ts(ts);
             st.buffer.first.get_or_insert(now);
             st.buffer.last = Some(now);
-            // BP-1: this transaction's keys have now entered the buffer, which is what the
+            // #282: this transaction's keys have now entered the buffer, which is what the
             // reader's backpressure check reads.
             sync_buffered(st, buffered_keys);
         }
@@ -6269,7 +6269,7 @@ impl Engine {
         // must still not take the engine down: skipping one tick costs nothing.
         if !buf.core.begin() {
             warn!(rule = %name, "flush skipped: empty or a generation is already in flight");
-            // BP-1: `begin` is all-or-nothing, so nothing moved here; the sync keeps the
+            // #282: `begin` is all-or-nothing, so nothing moved here; the sync keeps the
             // cached share honest with the buffer on this path too (a no-op when it is).
             sync_buffered(st, buffered_keys);
             return;
@@ -6309,7 +6309,7 @@ impl Engine {
         buf.since_ts = 0;
         buf.first = None;
         buf.last = None;
-        // BP-1: `begin` moved everything pending into the generation this line pair just
+        // #282: `begin` moved everything pending into the generation this line pair just
         // took, so the buffer is empty: the engine total loses this rule's whole share,
         // which is what can take a paused reader back below the resume mark.
         sync_buffered(st, buffered_keys);
@@ -6713,7 +6713,7 @@ impl Engine {
                     p.flush(FlushOutcome::classify(had_refusals, expect_met));
                 }
                 st.dirty = true;
-                // BP-1: the flush just settled its pending set (everything delivered, or the
+                // #282: the flush just settled its pending set (everything delivered, or the
                 // refused keys and queries put back) — the drain a paused reader waits on.
                 sync_buffered(st, buffered_keys);
             }
@@ -6831,7 +6831,7 @@ impl Engine {
         let now = Instant::now();
         // The two halves of the tick, decided once and in one place (see [`status_tick`]), and the
         // memory half runs HERE — before any question this tick might not get an answer to. That
-        // is the whole of OBS-2: below the parked return used to be the only place the figures were
+        // is the whole of #332: below the parked return used to be the only place the figures were
         // published outside a transaction, and `persist` published them only after `lock::verify`
         // answered, so while the source server was down `/status`, `lazywf_binlog_lag_seconds`,
         // `lazywf_pending_keys` and `lazywf_source_lag_seconds` kept the values of the moment
@@ -7312,7 +7312,7 @@ impl Engine {
                 {
                     st.applied_ts = clock.fed_ts;
                 }
-                // BP-1: the status tick is also where the engine-wide buffered count is
+                // #282: the status tick is also where the engine-wide buffered count is
                 // re-derived from the buffers themselves, so the incremental maintenance of
                 // `sync_buffered` is self-healing: any drift a missed call site could leave
                 // is repaired at the latest on this tick.
@@ -7538,7 +7538,7 @@ impl Engine {
         if let Some(reg) = &self.metrics {
             reg.set_binlog_lag(self.stream_lag_ms() as f64 / 1000.0);
         }
-        // The backpressure fields of `/status` (BP-1): the same numbers the pause's WARN line
+        // The backpressure fields of `/status` (#282): the same numbers the pause's WARN line
         // names, in memory only.
         let backpressure = json!({
             "paused": self.bp.paused,
@@ -8203,7 +8203,7 @@ fn status_json(
         "statement_events_ignored": statement_events_ignored,
         "binlog_incidents": binlog_incidents,
         "undecodable": undecodable,
-        // The reader's backpressure (BP-1): what an an operator reads when the reader stands at
+        // The reader's backpressure (#282): what an an operator reads when the reader stands at
         // one position and nothing moves by choice — paused, since when (`paused_ms`), what is
         // buffered against the budget. `budget_keys` is `null` when backpressure is disabled
         // (`LAZYWF_PENDING_BUDGET=0`). In-memory facts only: nothing here is persisted (owner rule).
