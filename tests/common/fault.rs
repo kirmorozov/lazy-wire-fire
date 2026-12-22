@@ -20,7 +20,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::task::JoinHandle;
 
-use super::{quit, test_server_id, Db, Mock};
+use super::{deadline, quit, test_server_id, Db, Mock};
 
 /// The monotonic, in-memory record of every fault the harness injected: proxy commands, mock
 /// fault-mode firings and child kills, each with the instant it happened. P4's duplicate
@@ -720,7 +720,8 @@ impl FaultProxy {
 
     /// Event gating: poll the proxy's observability until `pred` holds (60 s budget).
     pub async fn wait(&self, pred: impl Fn(&ProxyStat) -> bool, what: &str) {
-        let deadline = Instant::now() + Duration::from_secs(60);
+        let allowed = deadline(Duration::from_secs(60));
+        let deadline = Instant::now() + allowed;
         loop {
             let st = self.stat();
             if pred(&st) {
@@ -728,8 +729,13 @@ impl FaultProxy {
             }
             if Instant::now() > deadline {
                 panic!(
-                    "proxy {}: timed out waiting for {what} (mode={}, conns={}, bytes={})",
-                    st.label, st.mode, st.conns, st.bytes
+                    "proxy {}: timed out waiting for {what} after {allowed:?} (an idle box allows {:?}); \
+                     mode={}, conns={}, bytes={}",
+                    st.label,
+                    Duration::from_secs(60),
+                    st.mode,
+                    st.conns,
+                    st.bytes
                 );
             }
             tokio::time::sleep(Duration::from_millis(50)).await;
