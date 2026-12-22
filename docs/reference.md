@@ -2091,7 +2091,7 @@ rendered by hand and the hot-path state is plain atomics.
 | `lazywf_source_silence_seconds` | gauge | — (the age in seconds of the last **answered** round trip to the **source**: a control statement, the instance-lock ping, a fence step, a key query, a document select, a binlog item the dump delivered, or a liveness probe the query account answered ([timeouts and what a half-open session costs](deployment.md#timeouts-and-what-a-half-open-session-costs)). It is `0` while the source is answering and rises while it is silent — the one surface that says "nothing behind these sockets has answered me for N seconds" when a peer accepts connections and serves nothing, the stream still holding its position, `lazywf_flush_total{outcome="retry"}` growing only at the retry cadence and `/livez` staying green. It ages from the stamp of the last answer when it is scraped, not from the last publish, so it climbs straight through any gap in the figures. It says nothing about the **targets**: a target that stopped answering ages nothing here. The series is left out of the exposition until the engine attaches it, so a process with no engine attached says nothing rather than a reassuring `0`) |
 | `lazywf_source_lag_seconds` | gauge | `rule` (how far behind the source the rule is, on the source's own clock; the same source as the `/status` `source_lag_seconds` field, and deliberately **not** `lazywf_binlog_lag_seconds`, which is the reader's own distance. A settled rule the reader cannot prove at the head is bounded by what the reader has in hand — the newer of the newest event it read and the last heartbeat — so a rule is never held to account for bytes the reader was never handed) |
 | `lazywf_flush_total` | counter | `rule`, `target`, `outcome` (`success`: expect met, `retry`: transient, kept pending, `refused`: permanent refusal) |
-| `lazywf_dropped_keys_total` | counter | `rule`, `target` (keys dropped after the fifth refusal) |
+| `lazywf_dropped_keys_total` | counter | `rule`, `target` (keys dropped after the fifth refusal; each drop also logs one WARN on the event target `lazywf::undelivered` with the full key — [Undelivered keys](../README.md#undelivered-keys)) |
 | `lazywf_flush_duration_seconds` | histogram | `rule` (the flush's wall time) |
 
 The only label values are names from the loaded config: a rule name, that rule's target names,
@@ -2276,9 +2276,13 @@ What the tool enforces on its own:
   When the target has several endpoints, a refusal is judged only once every endpoint has
   answered: a transient failure on any endpoint makes the whole action transient, so the refused
   keys collect no strike. A key refused 5 times while others went through is dropped, named in
-  `last_error`, and logged on the event target `lazywf::undelivered` ([the log event](../README.md#undelivered-keys)).
-  When everything is refused, nothing is dropped (the template or the target is at fault).
-  Transient failures (connection, timeout, 5xx, 429, Redis `LOADING`/`READONLY`/…) only wait.
+  `last_error` (short form, key cut at 200 characters), and logged on the event target
+  `lazywf::undelivered` with the full key ([the log event](../README.md#undelivered-keys)). This
+  is an exception to the general rule that a position advances only after its actions met
+  `expect`: the dropped key is given up and the rule's position moves on, so one poison key
+  cannot hold a rule forever. When everything is refused, nothing is dropped (the template or the
+  target is at fault) and the action is retried instead. Transient failures (connection, timeout,
+  5xx, 429, Redis `LOADING`/`READONLY`/…) only wait.
 * **Bounded parsing**: response bodies, Redis replies and path indexes (`_path`, `a[n]`, at most
   10000) are capped. Partials (`{{> …}}`) are refused.
 * **A SQL target action is one statement.** A rendered statement holding a top-level `;`

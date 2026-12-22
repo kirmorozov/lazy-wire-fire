@@ -471,25 +471,36 @@ each one changes, what you meet if you do nothing, and the way out:
 ## Undelivered keys
 
 A key is dropped only when the target refuses it for good: it is refused five times while other
-keys of the same actions go through (the strikes live in memory only; when a whole flush is
-refused, the template or the target is at fault, and nothing is dropped). Transient failures
-(connection errors, timeouts, 5xx, 408, 429, AWS throttling codes, a Redis error reply, an SMTP
-4xx reply, a retriable Kafka broker error, a RabbitMQ stream publish code that says nothing,
-transient SQL errors) never drop a key: it stays pending and the rule retries it with backoff.
+keys of the same actions go through. This is an exception to the general rule that a position
+advances only after its actions met `expect`: the dropped key is given up and the rule's position
+moves on, so one poison key cannot hold a rule forever. A whole-action refusal with no successful
+key is different: nothing is dropped, the template or the target is at fault, and the action is
+retried instead. Transient failures (connection errors, timeouts, 5xx, 408, 429, AWS throttling
+codes, a Redis error reply, an SMTP 4xx reply, a retriable Kafka broker error, a RabbitMQ stream
+publish code that says nothing, transient SQL errors) never drop a key: it stays pending and the
+rule retries it with backoff.
 
-A dropped key is named in the rule's `last_error` (`/status`, `lazy_wire_fire_status`). With
-`LAZYWF_LOG_FORMAT=json` it is also one WARN event per key, on the event target
-`lazywf::undelivered`:
+A dropped key is named in the rule's `last_error` (`/status`, `lazy_wire_fire_status`), in its
+short form with the key cut at 200 characters. With `LAZYWF_LOG_FORMAT=json` it is also one WARN
+event per key, on the event target `lazywf::undelivered`:
 
 ```json
 {"timestamp":"2026-11-02T10:15:04.123456Z","level":"WARN","fields":{"message":"undelivered key dropped","rule":"orders_sync","target":"search","key":"42","reason":"400 Bad Request: document is not valid","strikes":5},"target":"lazywf::undelivered"}
 ```
 
-Fields: `rule` the rule name; `target` the target's name in the configuration; `key` the key
-(truncated to 200 characters); `reason` the last refusal; `strikes` the number of refusals at
-the drop (5). The `op` (insert, update or delete) is not logged: a flush merges the keys of all
-triggers. To filter for dropped keys in a log pipeline, match the top-level `target`
+Fields: `rule` the rule name; `target` the target's name in the configuration; `key` the full
+key, without the former 200-character truncation (JSON strings escape control characters and
+quotes as required by JSON; the text log format uses the logging layer's escaping so a key
+remains on one log line); `reason` the last refusal; `strikes` the number of refusals at the
+drop (5); `timestamp` supplied by the logging layer. The `op` (insert, update or delete) is not
+logged: a flush merges the keys of all triggers. There is no document payload and nothing is
+stored: the record is metadata only, and the operator's log pipeline is the durable trail. To
+filter for dropped keys in a log pipeline, match the top-level `target`
 `lazywf::undelivered`. The event is WARN, so a `RUST_LOG` of `error` hides it.
+
+The strikes live in memory only: after a restart the same key can be dropped and recorded again,
+so record production is at-least-once. Route `lazywf::undelivered` to a durable store, alert on
+`lazywf_dropped_keys_total`, and replay or reset by hand if a target must be made whole.
 
 ## Operations
 
