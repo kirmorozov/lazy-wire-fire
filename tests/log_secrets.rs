@@ -3137,6 +3137,118 @@ async fn no_secret_in_the_logs_oauth() {
     assert!(leaks.is_empty(), "secrets in the logs: {leaks:#?}");
 }
 
+// ---- A strike-limit drop of an OAuth-protected HTTP target.
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn dropped_key_refusal_does_not_log_credentials() {
+    const CLIENT_SECRET: &str = "LWFSECRET-drop-client-4c81";
+    const ACCESS_TOKEN: &str = "LWFSECRET-drop-access-6d92";
+
+    let root = need_db!();
+    install();
+    let db = Db::fresh(&root, "logdrop").await;
+    db.exec("CREATE TABLE customers (id INT PRIMARY KEY, name VARCHAR(50))")
+        .await;
+    tables(&db).await;
+
+    let dir = std::env::current_dir()
+        .unwrap()
+        .join("tmp/out/secrets-logs");
+    std::fs::create_dir_all(&dir).unwrap();
+    let secret_file = dir.join("drop-client-secret");
+    std::fs::write(&secret_file, format!("{CLIENT_SECRET}\n")).unwrap();
+    std::env::set_var("LAZYWF_SECRET_DIRS", dir.display().to_string());
+
+    let mock = Mock::start().await;
+    mock.respond(|r| {
+        if r.path == "/token" {
+            (
+                200,
+                format!(
+                    r#"{{"access_token":"{ACCESS_TOKEN}","token_type":"Bearer","expires_in":3600}}"#
+                ),
+            )
+        } else if r.body.contains(r#""key":"2""#) {
+            // Echo the credential in a permanent refusal. The engine must scrub it before the
+            // refusal becomes the dropped-key record or the rule's last error.
+            (
+                400,
+                format!(
+                    r#"{{"error":"refused","authorization":"{}"}}"#,
+                    r.header("authorization").unwrap_or_default()
+                ),
+            )
+        } else {
+            (200, "ok".into())
+        }
+    });
+
+    db.target(
+        "wh",
+        "http",
+        &mock.url(),
+        None,
+        &json!({
+            "oauth": "client_credentials",
+            "token_url": format!("{}/token", mock.url()),
+            "client_id": "lwf-drop-client",
+            "client_secret_ref": format!("file://{}", secret_file.display()),
+        })
+        .to_string(),
+    )
+    .await;
+    db.exec_params(
+        "INSERT INTO lazy_wire_fire_rule (name, target, fire_per, selects, template, debounce_ms) \
+         VALUES (?, ?, 'batch', ?, ?, 50)",
+        (
+            "wh",
+            "wh",
+            "SELECT id AS _key, name FROM customers WHERE id IN (:keys)",
+            "POST /hook HTTP/1.1\n\n{{json docs}}",
+        ),
+    )
+    .await;
+    db.trigger("wh", "customers", Some("{{new.id}}"), None)
+        .await;
+    let inst = Instance::ready(config(&db, &[])).await;
+    db.exec("INSERT INTO customers VALUES (1, 'Ann'), (2, 'Bob')")
+        .await;
+
+    let err = wait_for(Duration::from_secs(60), "the fifth-strike drop", || async {
+        db.status("wh")
+            .await
+            .and_then(|s| s.3)
+            .filter(|e| e.contains("refused 5 times, dropped"))
+    })
+    .await;
+    assert!(
+        !err.contains(CLIENT_SECRET),
+        "the client secret escaped: {err}"
+    );
+    assert!(
+        !err.contains(ACCESS_TOKEN),
+        "the access token escaped: {err}"
+    );
+    inst.stop().await;
+
+    let out = captured();
+    assert!(
+        out.contains("undelivered key dropped"),
+        "the dropped-key record was not logged"
+    );
+    let leaks = leaks(
+        &out,
+        &[
+            ("drop client secret", CLIENT_SECRET),
+            ("drop access token", ACCESS_TOKEN),
+        ],
+    );
+    if !leaks.is_empty() {
+        dump(&out);
+    }
+    assert!(leaks.is_empty(), "secrets in the logs: {leaks:#?}");
+}
+
 // ---- The JWT bearer grant of `vars.oauth` (RFC 7523 §2.1, src/oauth.rs).
 
 /// The access token the token endpoint hands out (the hit's number appended). The private
