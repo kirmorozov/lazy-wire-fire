@@ -218,15 +218,14 @@ fn a_load_docs_chunk_reports_its_allocation_cost() {
     });
     assert_eq!(docs.len(), n, "the chunk rendered every key");
     eprintln!("load_docs chunk of {n} keys x 2 selects (3 columns): {m} allocations");
-    // The bound is the point of the test, not the print: the same chunk on the commit this
-    // branch starts from (91ef9e7) costs 49,594 allocations and on this branch 40,546, so a
-    // reintroduced copy of the rowset or of the per-select parameters walks the count back
-    // past this line. (The counter's own credibility is pinned by
-    // action_keyquery_tests::counting_the_allocator_counts_allocations_on_this_thread.)
+    // The bound is the point of the test, not the print: the same chunk costs 49,594 allocations
+    // before the hot-path fixes and 36,426 with them, so a reintroduced copy of the rowset or of
+    // the per-select parameters walks the count back past this line. (The counter's own credibility
+    // is pinned by `counting_the_allocator_counts_allocations_on_this_thread`.)
     assert!(
-        m <= 44_000,
-        "the chunk's handover is copying again: {m} allocations against base 49,594 and \
-         40,546 as measured here; the rowset or the per-select params/columns clones are back"
+        m <= 37_000,
+        "the chunk's handover is copying again: {m} allocations against the 36,426 measured here; \
+         the rowset or the per-select params/columns clones are back"
     );
     rt.block_on(drop_schema(&dsn, "cost"));
 }

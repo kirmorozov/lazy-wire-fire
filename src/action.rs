@@ -894,17 +894,9 @@ pub async fn load_docs(
                 async move {
                     // Each `:keys` becomes `n` parameters — of the bytes themselves when the
                     // rule's keys are hex (see [`load_docs`]).
-                    let (sql, slots) = crate::sql::expand_with(
-                        &s.sql,
-                        |_| n,
-                        |_| {
-                            if keys_hex {
-                                lazyview::catalog::HEX_PARAM
-                            } else {
-                                "?"
-                            }
-                        },
-                    );
+                    let expanded = rule.templates.expanded_select(&s.name, &s.sql, n, keys_hex);
+                    let sql = expanded.sql.clone();
+                    let slots = expanded.slots;
                     let conn = query_conn(&env.query, "a document `select`", env.statement_timeout)
                         .await?;
                     let name = s.name.clone();
@@ -915,7 +907,7 @@ pub async fn load_docs(
                     let (plan, rows) = query_io(env, "a document `select`", async move {
                         let mut conn = conn;
                         let stmt = conn
-                            .prep(sql.as_str())
+                            .prep(sql.as_ref())
                             .await
                             .with_context(|| name.clone())?;
                         // One materialization of the statement's columns, read both as names (the
@@ -925,12 +917,10 @@ pub async fn load_docs(
                         let names: Vec<String> =
                             cols.iter().map(|c| c.name_str().into_owned()).collect();
                         let plan = Plan::new(&names).with_context(|| name.clone())?;
-                        let p = if slots.is_empty() {
+                        let p = if slots == 0 {
                             Params::Empty
                         } else {
-                            Params::Positional(
-                                params.iter().cycle().take(slots.len()).cloned().collect(),
-                            )
+                            Params::Positional(params.iter().cycle().take(slots).cloned().collect())
                         };
                         let rows: Vec<Row> =
                             conn.exec(&stmt, p).await.with_context(|| name.clone())?;

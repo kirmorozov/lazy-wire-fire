@@ -152,7 +152,7 @@ fn h_add(h: &Helper<'_>) -> Result<Value, RenderError> {
 }
 
 fn h_json(h: &Helper<'_>) -> Result<Value, RenderError> {
-    let v = h.param(0).map(|p| p.value().clone()).unwrap_or(Value::Null);
+    let v = h.param(0).map(|p| p.value()).unwrap_or(&Value::Null);
     Ok(Value::String(v.to_string()))
 }
 
@@ -751,9 +751,43 @@ impl HelperDef for Sql {
     }
 }
 
+#[derive(Debug)]
+pub(crate) struct ExpandedSelect {
+    pub(crate) sql: Arc<str>,
+    pub(crate) slots: usize,
+}
+
+#[derive(Default)]
+struct SelectExpansions {
+    entries: HashMap<String, SelectExpansion>,
+}
+
+#[derive(Default)]
+struct SelectExpansion {
+    sql: String,
+    entries: HashMap<(usize, bool), Arc<ExpandedSelect>>,
+}
+
+const MAX_SELECT_STATEMENTS: usize = 64;
+const MAX_EXPANSIONS_PER_SELECT: usize = 22;
+
 /// A set of named templates sharing the helpers.
 pub struct Templates {
     hb: Handlebars<'static>,
+    select_expansions: Mutex<SelectExpansions>,
+}
+
+fn expand_select(sql: &str, padded: usize, hex: bool) -> ExpandedSelect {
+    let param = if hex {
+        lazyview::catalog::HEX_PARAM
+    } else {
+        "?"
+    };
+    let (sql, names) = crate::sql::expand_with(sql, |_| padded, |_| param);
+    ExpandedSelect {
+        sql: Arc::from(sql),
+        slots: names.len(),
+    }
 }
 
 impl std::fmt::Debug for Templates {
@@ -809,7 +843,54 @@ impl Templates {
                 ident: true,
             }),
         );
-        Templates { hb }
+        Templates {
+            hb,
+            select_expansions: Mutex::new(SelectExpansions::default()),
+        }
+    }
+
+    /// The expanded document select for one padded size and parameter mode. Each select has at
+    /// most 22 entries: the 11 padded sizes (1 through 1024) in each parameter mode. The rule
+    /// cache holds at most 64 selects; unsupported shapes and new selects beyond that cap bypass it.
+    pub(crate) fn expanded_select(
+        &self,
+        name: &str,
+        sql: &str,
+        padded: usize,
+        hex: bool,
+    ) -> Arc<ExpandedSelect> {
+        if !(1..=1024).contains(&padded) || !padded.is_power_of_two() {
+            return Arc::new(expand_select(sql, padded, hex));
+        }
+        let mut cache = self
+            .select_expansions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(select) = cache.entries.get(name) {
+            if select.sql == sql {
+                if let Some(expanded) = select.entries.get(&(padded, hex)) {
+                    return expanded.clone();
+                }
+            }
+        }
+        let expanded = Arc::new(expand_select(sql, padded, hex));
+        if cache.entries.len() < MAX_SELECT_STATEMENTS || cache.entries.contains_key(name) {
+            let select = cache
+                .entries
+                .entry(name.to_string())
+                .or_insert_with(|| SelectExpansion {
+                    sql: sql.to_string(),
+                    entries: HashMap::new(),
+                });
+            if select.sql != sql {
+                select.sql = sql.to_string();
+                select.entries.clear();
+            }
+            if select.entries.len() < MAX_EXPANSIONS_PER_SELECT {
+                select.entries.insert((padded, hex), expanded.clone());
+            }
+        }
+        expanded
     }
 
     /// Compiles `source` under `name` (top-level `roots` resolved inside blocks, see
