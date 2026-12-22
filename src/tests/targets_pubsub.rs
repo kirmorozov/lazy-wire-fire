@@ -114,7 +114,7 @@ fn rendered_request_passes_the_checks() {
     });
     let mut t = crate::template::Templates::new();
     t.add("t", tpl, crate::template::ACTION_ROOTS).unwrap();
-    let text = t.render("t", &ctx).unwrap();
+    let text = t.render("t", ctx).unwrap();
     let req = RawRequest::parse(&text).unwrap().unwrap();
     assert_eq!(req.target, "/v1/projects/p/topics/t:publish");
     let p = check_body(&req.body).unwrap();

@@ -1066,7 +1066,7 @@ async fn send_all(
         let ctx = context(rule, target, keys, docs, &ep.ctx, reset);
         let r = rule
             .templates
-            .render(template, &ctx)
+            .render(template, ctx)
             .map_err(|e| (e, Fail::Rejected))?;
         rendered.push((i, r));
     }
@@ -1180,7 +1180,7 @@ async fn send_batch_items(
     let ctx = context(rule, target, keys, docs, &endpoint.ctx, reset);
     let rendered = rule
         .templates
-        .render(template, &ctx)
+        .render(template, ctx)
         .map_err(|e| (e, Fail::Rejected))?;
     target.send_items(ep, &rendered, keys).await.map_err(|e| {
         let fail = if crate::target::is_rejected(&e) {
@@ -1309,7 +1309,7 @@ fn split_by_bytes(
             .templates
             .render(
                 template,
-                &context(rule, target, &keys[a..b], &docs[a..b], &ep, reset),
+                context(rule, target, &keys[a..b], &docs[a..b], &ep, reset),
             )?
             .len();
         if len <= max || b - a <= 1 {
@@ -1560,7 +1560,7 @@ pub async fn list_strays(env: &Env, rule: &Rule, step: usize) -> Result<Vec<IdSe
         for page in 0..MAX_PAGES {
             let reset = json!({"step": s.name, "keys": [], "next": cursor, "page": page});
             let ctx = context(rule, &target, &[], &[], &ep.ctx, &reset);
-            let req = rule.templates.render(&rule::list_template(step), &ctx)?;
+            let req = rule.templates.render(&rule::list_template(step), ctx)?;
             let resp = target
                 .fetch(i, &req, read.uses)
                 .await

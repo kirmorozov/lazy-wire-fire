@@ -10,7 +10,7 @@
 # `count` is written only when the same text occurs several times in the file. A site that is
 # not here fails `make lint`; an entry whose site no longer exists only warns, and
 # `scripts/check-panic-sites.sh --prune` drops it.
-src/action.rs	&context(rule, target, &keys[a..b], &docs[a..b], &ep, reset),
+src/action.rs	context(rule, target, &keys[a..b], &docs[a..b], &ep, reset),
 src/action.rs	&docs[*a..*b],
 src/action.rs	&docs[a..b],	2
 src/action.rs	&keys[*a..*b],

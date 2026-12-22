@@ -907,9 +907,9 @@ impl Templates {
         self.hb.has_template(name)
     }
 
-    pub fn render(&self, name: &str, ctx: &Value) -> Result<String> {
+    pub fn render(&self, name: &str, ctx: Value) -> Result<String> {
         self.hb
-            .render(name, ctx)
+            .render_with_context(name, &Context::from(ctx))
             .map_err(|e| anyhow!("{e}"))
             .with_context(|| format!("rendering template `{name}`"))
     }
