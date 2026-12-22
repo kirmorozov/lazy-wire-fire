@@ -1100,15 +1100,29 @@ const UNDELIVERED: &str = "lazywf::undelivered";
 /// name), `key`, `reason` (the last refusal), `strikes`. `op` is not recorded: a flush merges
 /// the keys of all triggers, so the insert/update/delete of a key is not known here.
 fn log_undelivered(rule: &str, target: &str, key: &str, reason: &str, strikes: u32) {
-    warn!(
-        target: UNDELIVERED,
-        rule = %rule,
-        target = %target,
-        key = %key,
-        reason = %reason,
-        strikes,
-        "undelivered key dropped"
-    );
+    // Keep the established text spelling for plain keys. A string field makes the formatter
+    // debug-escape control characters and quotes while JSON keeps the original full string.
+    if key.chars().any(|c| c.is_control() || c == '"' || c == '\\') {
+        warn!(
+            target: UNDELIVERED,
+            rule = %rule,
+            target = %target,
+            key = key,
+            reason = %reason,
+            strikes,
+            "undelivered key dropped"
+        );
+    } else {
+        warn!(
+            target: UNDELIVERED,
+            rule = %rule,
+            target = %target,
+            key = %key,
+            reason = %reason,
+            strikes,
+            "undelivered key dropped"
+        );
+    }
 }
 
 /// Splits refused keys into those to try again and those dropped (strikes in `strikes`). A
@@ -1243,8 +1257,7 @@ impl RuleState {
     ) {
         let mpair = self.mpair.clone();
         for (k, why) in dropped {
-            let k: String = k.chars().take(200).collect();
-            log_undelivered(rule, target, &k, why, STRIKES);
+            log_undelivered(rule, target, k, why, STRIKES);
             // The one place a key is given up after the fifth strike: count it here, next to the
             // `lazywf::undelivered` WARN. The label pair is the pre-resolved handle, no name is
             // named to the registry.
@@ -1252,7 +1265,10 @@ impl RuleState {
                 p.dropped(1);
             }
             self.last_error = Some((
-                format!("key `{k}` refused {STRIKES} times, dropped: {why}"),
+                format!(
+                    "key `{}` refused {STRIKES} times, dropped: {why}",
+                    k.chars().take(200).collect::<String>()
+                ),
                 now_ms,
             ));
         }

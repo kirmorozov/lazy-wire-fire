@@ -48,6 +48,141 @@ fn undelivered_event_carries_its_fields() {
     assert_eq!(v["fields"]["reason"], "400 bad document");
     assert_eq!(v["fields"]["strikes"], STRIKES);
     assert!(v["fields"].get("op").is_none());
+
+    let out = Captured::default();
+    let sub = tracing_subscriber::fmt()
+        .with_writer(out.clone())
+        .with_ansi(false)
+        .with_max_level(tracing::Level::WARN)
+        .finish();
+    log_capture::with_default(sub, || {
+        log_undelivered("orders_sync", "search", "42", "400 bad document", STRIKES);
+    });
+    let text = String::from_utf8(out.0.lock().unwrap().clone()).unwrap();
+    assert_eq!(text.lines().count(), 1, "one text record: {text:?}");
+    assert!(
+        text.contains("key=42"),
+        "existing text filters keep matching: {text:?}"
+    );
+    assert!(
+        !text.contains("key=\"42\""),
+        "plain keys stay unquoted: {text:?}"
+    );
+}
+
+/// The drop path records the full key in both log formats, updates the counter and `last_error`,
+/// and puts no document payload in the record.
+#[test]
+fn dropped_key_record_keeps_the_full_key() {
+    let def = crate::model::RuleDef::placeholder(&crate::model::RawRule {
+        name: "orders_sync".into(),
+        enabled: true,
+        ..Default::default()
+    });
+    let rule = Arc::new(Rule {
+        def,
+        fingerprint: String::new(),
+        templates: crate::template::Templates::default(),
+        selects: Vec::new(),
+        triggers: Vec::new(),
+        target: None,
+        error: None,
+        trigger_error: None,
+    });
+    let metrics = Arc::new(crate::metrics::Metrics::default());
+    let pair = metrics.pair("orders_sync", "search");
+    let mut state = RuleState {
+        rule,
+        incarnation: 1,
+        buffer: Buffer::default(),
+        pending_cached: 0,
+        lane: None,
+        prep: false,
+        skip_until: None,
+        frozen_at: None,
+        reset: None,
+        reset_state: String::new(),
+        last_error: None,
+        backoff: Backoff::default(),
+        reset_again: false,
+        counters: Counters::default(),
+        applied_ts: 0,
+        strikes: HashMap::new(),
+        written: None,
+        dirty: false,
+        mrule: None,
+        mpair: Some(pair),
+    };
+    // A key with a newline, a quote and a control character (NUL), padded past 200 chars.
+    let key = format!("order\nwith\"quote\0and-control-{}", "x".repeat(250));
+    let reason = "400 bad document";
+    let dropped = vec![(key.clone(), reason.to_string())];
+    let now_ms = 1_234;
+
+    let out = Captured::default();
+    let sub = tracing_subscriber::fmt()
+        .json()
+        .with_writer(out.clone())
+        .with_max_level(tracing::Level::WARN)
+        .finish();
+    log_capture::with_default(sub, || {
+        state.report_dropped("orders_sync", "search", &dropped, now_ms);
+    });
+    let text = String::from_utf8(out.0.lock().unwrap().clone()).unwrap();
+    let lines: Vec<&str> = text.lines().collect();
+    assert_eq!(lines.len(), 1, "one event per key: {text}");
+    let v: Value = serde_json::from_str(lines[0]).unwrap();
+    assert_eq!(v["level"], "WARN");
+    assert_eq!(v["target"], UNDELIVERED);
+    assert_eq!(v["fields"]["message"], "undelivered key dropped");
+    assert_eq!(v["fields"]["rule"], "orders_sync");
+    assert_eq!(v["fields"]["target"], "search");
+    assert_eq!(v["fields"]["key"], key, "full key round-trips through JSON");
+    assert_eq!(v["fields"]["reason"], reason);
+    assert_eq!(v["fields"]["strikes"], STRIKES);
+    assert!(v["timestamp"].is_string(), "the record carries its time");
+    assert!(v["fields"].get("op").is_none());
+    assert!(v["fields"].get("payload").is_none());
+    assert!(v["fields"].get("body").is_none());
+    assert!(
+        key.len() > 200,
+        "test key is longer than the old truncation limit"
+    );
+    assert_eq!(
+        state.last_error,
+        Some((
+            format!(
+                "key `{}` refused {STRIKES} times, dropped: {reason}",
+                key.chars().take(200).collect::<String>()
+            ),
+            now_ms,
+        ))
+    );
+    let rendered = metrics.render();
+    assert!(
+        rendered.contains("lazywf_dropped_keys_total{rule=\"orders_sync\",target=\"search\"} 1"),
+        "{rendered}"
+    );
+
+    let out = Captured::default();
+    let sub = tracing_subscriber::fmt()
+        .with_writer(out.clone())
+        .with_ansi(false)
+        .with_max_level(tracing::Level::WARN)
+        .finish();
+    log_capture::with_default(sub, || {
+        state.report_dropped("orders_sync", "search", &dropped, now_ms);
+    });
+    let text = String::from_utf8(out.0.lock().unwrap().clone()).unwrap();
+    assert_eq!(text.lines().count(), 1, "one text record per key: {text:?}");
+    assert!(
+        !text.contains('\0'),
+        "the control character is escaped: {text:?}"
+    );
+    assert!(
+        text.contains("key=\"order\\nwith\\\"quote\\0and-control-"),
+        "{text:?}"
+    );
 }
 
 #[test]
