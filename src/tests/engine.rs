@@ -1285,7 +1285,7 @@ async fn xa_engine(fence_flavor: Option<lazyview::source::Flavor>) -> Option<XaE
 /// rule view can name the save's end after the action is confirmed; the saved and resume positions
 /// must stay at the last source change so reading that save cannot arm another save.
 #[tokio::test(flavor = "current_thread")]
-async fn live_position_crosses_own_status_transaction_after_confirmation() {
+async fn confirmed_through_crosses_own_status_transaction_after_confirmation() {
     let Some(mut x) = xa_engine(Some(Flavor::MySql)).await else {
         return;
     };
@@ -1312,6 +1312,13 @@ async fn live_position_crosses_own_status_transaction_after_confirmation() {
     let pending = x.e.health.status();
     assert_eq!(
         pending["rules"][XA_RULE]["position"].as_str().unwrap(),
+        foreign_start.to_string(),
+        "an unconfirmed flush still holds the saved position"
+    );
+    assert_eq!(
+        pending["rules"][XA_RULE]["confirmed_through"]
+            .as_str()
+            .unwrap(),
         foreign_start.to_string(),
         "an unconfirmed flush still holds the live position"
     );
@@ -1361,11 +1368,91 @@ async fn live_position_crosses_own_status_transaction_after_confirmation() {
     let health = x.e.health.status();
     let shown = health["rules"][XA_RULE]["position"]
         .as_str()
-        .expect("the live rule position");
+        .expect("the saved rule position");
     assert_eq!(
         shown,
+        foreign_end.to_string(),
+        "the saved position still excludes own bookkeeping"
+    );
+    let confirmed = health["rules"][XA_RULE]["confirmed_through"]
+        .as_str()
+        .expect("the live confirmed position");
+    assert_eq!(
+        confirmed,
         own_status_end.to_string(),
         "after confirmation the live view can cross the own status transaction"
+    );
+}
+
+/// A failed flush puts its marks back, so the live watermark cannot pass that transaction.
+#[tokio::test(flavor = "current_thread")]
+async fn confirmed_through_holds_after_a_failed_flush() {
+    let Some(mut x) = xa_engine(Some(Flavor::MySql)).await else {
+        return;
+    };
+    let foreign_start = x.pos(100);
+    let foreign_end = x.pos(200);
+    x.e.boundary = foreign_start.clone();
+    x.e.settled = foreign_start.clone();
+    x.stage_rows(&["order-00001"]);
+    x.e.txn_foreign = true;
+    x.drive(Item::Commit {
+        pos: foreign_end.clone(),
+    })
+    .await;
+
+    x.e.spawn_flush(XA_RULE);
+    x.e.on_done(Done {
+        rule: XA_RULE.to_string(),
+        incarnation: 1,
+        outcome: Outcome::Flush {
+            fired: Fired::failed(vec!["order-00001".into()]),
+            keep_queries: true,
+            resolved: Vec::new(),
+        },
+    });
+    x.e.publish_figures(false);
+    let health = x.e.health.status();
+    assert_eq!(
+        health["rules"][XA_RULE]["confirmed_through"]
+            .as_str()
+            .unwrap(),
+        foreign_start.to_string(),
+        "a failed flush leaves the transaction unconfirmed"
+    );
+    assert_eq!(
+        health["rules"][XA_RULE]["position"].as_str().unwrap(),
+        foreign_start.to_string(),
+        "the saved position has the same unconfirmed floor"
+    );
+}
+
+/// A freeze floor applies to the live watermark as well as the saved one.
+#[tokio::test(flavor = "current_thread")]
+async fn confirmed_through_holds_at_a_frozen_position() {
+    let Some(mut x) = xa_engine(Some(Flavor::MySql)).await else {
+        return;
+    };
+    let frozen = x.pos(100);
+    let foreign_end = x.pos(200);
+    let own_status_end = x.pos(300);
+    x.e.boundary = own_status_end;
+    x.e.settled = foreign_end;
+    x.e.rules.get_mut(XA_RULE).unwrap().frozen_at = Some(frozen.clone());
+
+    x.e.publish_figures(false);
+    let health = x.e.health.status();
+    assert_eq!(
+        health["rules"][XA_RULE]["confirmed_through"]
+            .as_str()
+            .unwrap(),
+        frozen.to_string(),
+        "a frozen rule cannot report changes after its freeze"
+    );
+    assert_eq!(
+        health["rules"][XA_RULE]["position"].as_str().unwrap(),
+        frozen.to_string(),
+        "the saved position keeps the same freeze floor"
     );
 }
 
