@@ -2871,8 +2871,8 @@ impl Engine {
 
     // ---- positions ----------------------------------------------------------------------
 
-    fn rule_pos(&self, st: &RuleState) -> Position {
-        let mut p = self.settled.clone();
+    fn rule_pos_from(&self, st: &RuleState, base: &Position) -> Position {
+        let mut p = base.clone();
         if let Some(s) = &st.skip_until {
             if *s > p {
                 p = s.clone();
@@ -2892,6 +2892,17 @@ impl Engine {
             lower(f);
         }
         p
+    }
+
+    fn rule_pos(&self, st: &RuleState) -> Position {
+        self.rule_pos_from(st, &self.settled)
+    }
+
+    /// The live position a watcher can wait for, including bookkeeping transactions read after
+    /// the last foreign change. The same core and freeze floors as the saved position keep an
+    /// unconfirmed rule change behind this watermark.
+    fn rule_confirmed_through(&self, st: &RuleState) -> Position {
+        self.rule_pos_from(st, &self.boundary)
     }
 
     /// Where a restart must resume: no rule, and no open XA transaction, is behind it.
@@ -7353,6 +7364,11 @@ impl Engine {
                 Some(p) => p,
                 None => self.rule_pos(st),
             };
+            let confirmed_through = if unreal {
+                pos.clone()
+            } else {
+                self.rule_confirmed_through(st)
+            };
             let lag = self.rule_lag_ms(st);
             // The honest per-rule lag on the source's clock (see [`SourceClock`]): the reader's
             // distance from the source's own timestamps, per rule. It is not `lag_ms`, which
@@ -7385,6 +7401,7 @@ impl Engine {
                 name.clone(),
                 json!({
                     "position": pos.to_string(),
+                    "confirmed_through": confirmed_through.to_string(),
                     "lag_ms": lag,
                     "source_lag_seconds": source_lag_seconds,
                     "pending_keys": st.pending_cached,
