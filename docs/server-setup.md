@@ -39,8 +39,9 @@ source connection. With `binlog_order_commits=ON`
 server commits transactions in binlog order, so the write returns only after every transaction
 up to the flush's boundary is visible. One write per flush boundary: flushes at the same boundary
 share the write, events never write it, and the counter grows with flushes, not with changes.
-The table's own transactions are lazywf's bookkeeping: they never move a rule's position, and
-routing never treats the table as a source. Nothing else needs to be configured.
+The status and fence tables' own transactions are lazywf's bookkeeping: they never move a rule's
+saved position (the live `confirmed_through` on `/status` may pass them), and routing never treats
+either table as a source. Nothing else needs to be configured.
 
 The fence needs `INSERT` and `UPDATE` on `lazy_wire_fire_fence`, and `CREATE` on the schema only
 while the table is missing (the probe creates it then; once it exists — for example created by an
