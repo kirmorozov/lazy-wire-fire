@@ -342,23 +342,37 @@ line an older version wrote without the token, starts the walk at step 1. The ne
 the request's own row event replays up behind that run it joins it at that step rather than buying a
 second walk ([Reset steps](reference.md#reset-steps)).
 
-**The stop grace.** SIGTERM (or Ctrl-C) logs `shutdown requested`, stops claiming to be ready, lets
-the running flushes and reset batches finish up to `LAZYWF_STOP_GRACE_MS` (10 s by default), writes
-the positions, releases the instance lock under the same 10 s bound as every other control
-statement, logs `stopped` and exits 0. A source that answers nothing costs the run the grace plus
-**one** control-statement bound, and nothing more: a stop asked while the loop is waiting on the dump
-connect, or on a statement of its own, is honoured, and a control plane that cannot answer is asked
-neither the final save nor the release — one WARN says `stopping with the control plane parked: …`
-and the positions stay where the last successful save left them. Three things follow:
+**The stop grace.** SIGTERM (or Ctrl-C) logs `shutdown requested`, stops claiming to be ready, and
+lets the running flushes and reset batches finish up to `LAZYWF_STOP_GRACE_MS` (10 s by default).
+The final position save and the instance-lock release then share **one** 10 s control-statement
+bound. The two connection disconnects and the runtime shutdown each have a **2 s** bound, so the
+exit tail is at most 6 s with the current constants. End to end, a stop is bounded by the grace plus
+that one shared bound plus the exit tail — with the default grace and current constants,
+10 s + 10 s + 6 s = 26 s — and nothing more. The child logs `stopped` and exits 0. A source that
+answers nothing costs no additional statement bounds: a stop asked while the loop is waiting on the
+dump connect, or on a statement of its own, is honoured, and a control plane that cannot answer is
+asked neither the final save nor the release — one WARN says
+`stopping with the control plane parked: …` and the positions stay where the last successful save
+left them. If the shared bound runs out, one WARN says
+`the final save did not finish within one control-statement bound; the positions stay at the last
+save; the instance lock goes with the socket`, or, when the save finished and only the release did
+not, `the final save finished, but DO RELEASE_LOCK did not finish within the remaining
+control-statement bound; the positions stay at the last save; the instance lock goes with the
+socket`. The positions stay at the last successful save, and the next start resends the keys sent
+since (at-least-once, nothing lost). Three things follow:
 
-* give a supervisor **more** than the grace: the drain of running actions is bounded by it and the
-  position write and the lock release come *after* it, so a run whose actions used the whole grace can
-  still be writing its positions when a SIGKILL lands `LAZYWF_STOP_GRACE_MS` after the SIGTERM — and
-  the next start replays that much more (at-least-once, so nothing is lost — but it is sent twice);
-* a send already on its way when the stop comes is awaited **inside** the grace, and a source that
-  answers still makes its save behind it. Where that save was the statement nobody could answer, the
-  keys that went out since the last save are sent again by the next start: the same at-least-once a
-  restart always is (above), so a stop through an outage costs a repeat, never a key;
+* give a supervisor **more** than `LAZYWF_STOP_GRACE_MS` + 10 s + the exit tail: the drain of running
+  actions is bounded by the grace, the final save and lock release then share one **10 s**
+  control-statement bound, and the two connection disconnects and the runtime shutdown have a **2 s**
+  bound each, so the exit tail is at most **6 s** with the current constants. With the defaults, that
+  is **10 s + 10 s + 6 s = 26 s**, so for example a Kubernetes `terminationGracePeriodSeconds` of
+  **30 s** is suitable. A SIGKILL at only `LAZYWF_STOP_GRACE_MS` can still land while the final save
+  or release is running; the next start replays that much more (at-least-once, so nothing is lost —
+  but it is sent twice);
+* a send already on its way when the stop comes is awaited **inside** the grace, and, when asked, the
+  final save and release share their one bound. Where the final save did not finish, the keys that
+  went out since the last save are sent again by the next start: the same at-least-once a restart
+  always is (above), so a stop through an outage costs a repeat, never a key;
 * a stopped node never holds the lock open past its own socket: if the release does not answer — or
   is not asked, because the plane was parked — the lock dies with the session anyway.
 

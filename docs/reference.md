@@ -1979,11 +1979,11 @@ target tables it re-reads, the `lazy_wire_fire_status` writes, the instance lock
 (`lazy_wire_fire_fence`) is not on that connection — it goes on a pooled one of the main account —
 but it is bounded the same way, because a flush that cannot fence is a flush that never returns.
 
-Every one of those statements is awaited under a **10 s** bound — the shutdown's `DO RELEASE_LOCK`
-included, so a held connection cannot hold the stop grace open either: the lock is the server's own
-session state and dies with the socket when the process exits. A statement that does not answer in
-time is treated as the transient fault the engine already had for a broken control connection, not
-as a hang:
+Every one of those statements is awaited under a **10 s** bound during normal operation. At shutdown,
+the final save and `DO RELEASE_LOCK` share **one** 10 s bound, so a held connection cannot add separate
+save and release bounds to the stop: the lock is the server's own session state and dies with the
+socket when the process exits. In normal operation, a statement that does not answer in time is
+treated as the transient fault the engine already had for a broken control connection, not as a hang:
 
 * it is logged **once per stall episode** rather than once per tick, and the connection is replaced
   on the heal path (the abandoned statement's answer may still be unread on the socket, so a ping
