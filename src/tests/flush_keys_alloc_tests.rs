@@ -181,8 +181,8 @@ fn mock_target(fail_on: Option<&[u8]>) -> std::net::SocketAddr {
 /// so the only copies of them left are the ones the flush's own data must own (the docs'
 /// keys, and the context's `keys` array, which is what a template renders).
 ///
-/// The bound is about 5% above the 26,115 allocations measured on this branch. A reintroduced
-/// context copy or field-name copy walks the count past this line.
+/// The bound is about 5% above the 26,115 allocations this flush cost when the bound was set.
+/// A reintroduced context copy or field-name copy walks the count past this line.
 #[test]
 fn a_flush_that_goes_well_copies_no_key() {
     let addr = mock_target(None);
