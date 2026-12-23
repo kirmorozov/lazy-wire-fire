@@ -89,7 +89,7 @@ fn select_expansions_invalidate_sql_and_stay_bounded() {
 fn render(src: &str, ctx: Value) -> String {
     let mut t = Templates::new();
     t.add("t", src, ACTION_ROOTS).unwrap();
-    t.render("t", &ctx).unwrap()
+    t.render("t", ctx).unwrap()
 }
 
 #[test]
@@ -209,7 +209,7 @@ fn add_helper() {
     let bad = |src: &str, ctx: Value| -> String {
         let mut t = Templates::new();
         t.add("t", src, ACTION_ROOTS).unwrap();
-        format!("{:#}", t.render("t", &ctx).unwrap_err())
+        format!("{:#}", t.render("t", ctx).unwrap_err())
     };
     for (src, ctx) in [
         ("{{add x 1}}", json!({"x": "seven"})),
@@ -761,7 +761,7 @@ fn replace_arms_and_helper_names_in_errors() {
     let err = |src: &str| {
         let mut t = Templates::new();
         t.add("t", src, ACTION_ROOTS).unwrap();
-        format!("{:#}", t.render("t", &json!({"x": "a1b22"})).unwrap_err())
+        format!("{:#}", t.render("t", json!({"x": "a1b22"})).unwrap_err())
     };
 
     // The third parameter is optional: without it a match is deleted, as with an empty one.

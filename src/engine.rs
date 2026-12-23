@@ -5854,7 +5854,7 @@ impl Engine {
                         ctx.insert("table".into(), Value::String(w.table.clone()));
                         let ctx = Value::Object(ctx);
                         for tpl in lines {
-                            match rule.templates.render(tpl, &ctx) {
+                            match rule.templates.render(tpl, ctx.clone()) {
                                 Ok(s) => {
                                     let k = s.trim();
                                     // A rendered key holding a replacement character may hold

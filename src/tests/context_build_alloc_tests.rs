@@ -209,8 +209,10 @@ fn a_context_is_the_context_the_rule_always_rendered() {
                     "{what}, endpoint {ep}, reset {reset}: the roots themselves changed"
                 );
                 assert_eq!(
-                    rule.templates.render(ACTION, &built).expect("renders"),
-                    rule.templates.render(ACTION, &old).expect("renders"),
+                    rule.templates
+                        .render(ACTION, built.clone())
+                        .expect("renders"),
+                    rule.templates.render(ACTION, old.clone()).expect("renders"),
                     "{what}, endpoint {ep}, reset {reset}: the bytes differ"
                 );
             }
@@ -232,7 +234,7 @@ fn building_a_context_copies_the_group_once() {
     let (ks, ds) = (keys(n), docs(n));
     // warm: the counted run is not the first, and the data is built outside the count
     let warm = context(&rule, target, &ks, &ds, ep, &Value::Null);
-    assert!(!rule.templates.render(ACTION, &warm).unwrap().is_empty());
+    assert!(!rule.templates.render(ACTION, warm).unwrap().is_empty());
     let (_, n) =
         alloc_measure::count(|| black_box(context(&rule, target, &ks, &ds, ep, &Value::Null)));
     eprintln!("context of a 1,000-doc group: {n} allocations (main: 53,058)");

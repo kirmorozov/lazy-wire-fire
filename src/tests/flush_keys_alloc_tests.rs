@@ -181,10 +181,8 @@ fn mock_target(fail_on: Option<&[u8]>) -> std::net::SocketAddr {
 /// so the only copies of them left are the ones the flush's own data must own (the docs'
 /// keys, and the context's `keys` array, which is what a template renders).
 ///
-/// The bound is the chunking copy: on main the same call costs 109,180 allocations, of
-/// which 1,002 are `keys.chunks(group).map(<[String]>::to_vec)` — every key deep-copied
-/// once to build the groups it then takes back out. A reintroduced copy of the list walks
-/// the count past this line.
+/// The bound is about 5% above the 26,115 allocations this flush cost when the bound was set.
+/// A reintroduced context copy or field-name copy walks the count past this line.
 #[test]
 fn a_flush_that_goes_well_copies_no_key() {
     let addr = mock_target(None);
@@ -226,7 +224,7 @@ fn a_flush_that_goes_well_copies_no_key() {
     };
     eprintln!(
         "fire_keys of 1,000 keys in one group, docs pinned: {whole} allocations \
-         ({cost_a} and {cost_b}; main: 109,180, of which 1,002 the chunking copy)"
+         ({cost_a} and {cost_b})"
     );
     assert_eq!(
         fired.ok, 1,
@@ -235,9 +233,8 @@ fn a_flush_that_goes_well_copies_no_key() {
     );
     assert_eq!(fired.keys_done, 1000);
     assert!(
-        whole <= 108_600,
-        "the flush is copying its key list again: {whole} allocations against the 108,178 \
-         measured here and main's 109,180 (1,002 of them the chunking copy)"
+        whole <= 27_500,
+        "the flush is allocating again: {whole} allocations against the 26,115 measured here"
     );
 }
 
