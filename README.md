@@ -44,8 +44,9 @@ LAZYWF_DSN=mysql://lazywf:secret@db:3306/app LAZYWF_ALLOWED_HOSTS=opensearch laz
 
 Since 0.3.0 an unset `LAZYWF_ALLOWED_HOSTS` denies every target host, so the run lists the one
 host the search target below points at (`opensearch`); a target to an unlisted host fails at
-load with a refusal naming the setting. Upgrading? [Upgrading to 0.3.0](#upgrading-to-030),
-[Upgrading to 0.4.0](#upgrading-to-040) and [Upgrading to 0.5.0](#upgrading-to-050).
+load with a refusal naming the setting. Upgrading? [Upgrading to the next release (unreleased)](#upgrading-to-the-next-release-unreleased),
+[Upgrading to 0.3.0](#upgrading-to-030), [Upgrading to 0.4.0](#upgrading-to-040) and
+[Upgrading to 0.5.0](#upgrading-to-050).
 
 On macOS or Windows, run that inside Docker or WSL 2: [Platforms](#platforms).
 
@@ -332,6 +333,33 @@ reads as a URL the next config reload delivers that target's pending keys with n
   so is one trigger that mixes the kinds inside its own key: that stays a per-trigger refusal, the
   rule going on with what its other triggers mark.
 
+## Upgrading to the next release (unreleased)
+
+The next release has these operator-facing changes:
+
+* **dropped-key WARN records carry the full key.** The `lazywf::undelivered` event now records the
+  complete `key`, without the former 200-character cut. JSON and text logging escape control
+  characters and quotes so the record remains one safe event. The rule's `last_error` keeps its
+  short form with the key cut at 200 characters; read the WARN event when you need the complete
+  key. The strikes remain in memory, so after a restart the same key can be dropped and recorded
+  again. No configuration migration is needed ([Undelivered keys](#undelivered-keys)).
+* **each `/status` rule has `confirmed_through`.** This additive field is the live per-rule
+  confirmation watermark; the existing `position` is unchanged and remains the saved and resume
+  position. It can pass lazywf's own status and fence transactions after the rule's actions meet
+  `expect`, while an unconfirmed or failed flush and a frozen rule hold it back. A watcher that
+  commits and then reads `SHOW BINARY LOG STATUS` or `SHOW MASTER STATUS` should compare that
+  commit's end with `confirmed_through`, not wait for `position` to reach lazywf's own bookkeeping
+  position ([Status](docs/reference.md#status)).
+* **shutdown has one shared post-grace bound and a bounded exit tail.** After
+  `LAZYWF_STOP_GRACE_MS` (10 s by default), the final position save and instance-lock release share
+  one 10 s control-statement bound. Each connection disconnect and the runtime shutdown has a 2 s
+  bound; with the two disconnects, the exit tail is at most 6 s. Give a supervisor more than grace
+  + 10 s + 6 s: with the defaults that is 26 s, so a Kubernetes
+  `terminationGracePeriodSeconds` of 30 s is suitable. If the shared bound expires, positions stay
+  at the last successful save and the next start resends the keys sent since
+  ([Upgrades and restarts](docs/deployment.md#upgrades-and-restarts)).
+* **the flush allocation work needs no action.** Rendered output and delivery are unchanged.
+
 ## Upgrading to 0.5.0
 
 0.5.0 gives a `binary`-family column one spelling, moves one refusal earlier, to where the rule is
@@ -453,18 +481,15 @@ each one changes, what you meet if you do nothing, and the way out:
   SIGTERM that landed while the run was waiting on the binlog connect — a source that accepts the socket
   and completes no handshake — was noticed only when that connect gave up, after its 60 s. What the
   stop costs depends on how the control plane is answering when SIGTERM lands. A **slow but answering**
-  one still gets the final save and lock release, but together they share **one** 10 s control-statement
-  bound after the grace. If that bound expires, one WARN says
-  `the final save did not finish within one control-statement bound; the positions stay at the last
-  save; the instance lock goes with the socket` (or the variant where the save finished and only the
-  release did not), and the positions stay at the last successful save. A **parked or silent** one — a
-  source that accepts the socket and answers nothing — asks neither the final save nor the lock
-  release: one WARN says `stopping with the control plane parked: …` and the positions stand where
-  the last save left them.
+  one still finishes its statement and saves inside the grace: the stop drains, saves, releases and
+  exits 0, as a healthy stop always did. A **parked or silent** one — a source that accepts the socket
+  and answers nothing — costs the grace plus **one** control statement's bound at most, and neither
+  the final save nor the lock release is asked: one WARN says
+  `stopping with the control plane parked: …` and the positions stand where the last save left them.
   `LAZYWF_STOP_GRACE_MS` (10 s by default) still bounds the drain of running sends, and a send already on
-  its way is awaited inside it; where the final save did not finish, the keys that went out since the
-  last save are sent again by the next start — the at-least-once a restart always is, so a stop through
-  an outage costs a repeat, never a key. One more change rides on this bullet: an
+  its way is awaited inside it; where the save behind it was the statement nobody could answer, the keys
+  that went out since that save are sent again by the next start — the at-least-once a restart always is,
+  so a stop through an outage costs a repeat, never a key. One more change rides on this bullet: an
   `idle()` housekeeping error — for example a lost instance lock discovered while the run sat idle
   between binlog rounds — is no longer logged and ignored; it now ends the process with **exit 1**,
   where before it was only a WARN. That includes the lost-instance-lock case, so a lock lost during
