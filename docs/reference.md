@@ -1847,6 +1847,10 @@ reads anything ([Prometheus metrics](#prometheus-metrics)).
 
 ### The reader's pause
 
+There is no separate per-flush key limit: a flush takes the rule's pending keys. The pending
+budget (default 1,000,000 keys across the instance's rules, about 68 MB of heap at the text-key
+worst case) is what bounds a flush as well as the buffer.
+
 `LAZYWF_PENDING_BUDGET` is the one bound on what the instance buffers. When the keys the rules hold
 waiting pass it — the sum of their `pending_keys`, all of it in memory — the binlog reader stops
 polling **at the next transaction boundary**, and starts again on its own once the count falls to 90 %

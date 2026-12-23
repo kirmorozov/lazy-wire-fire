@@ -882,3 +882,5 @@ the `OTEL_CONFIG_FILE` test's fixture for "on" and the documented example of wha
 accepts, so the host owns it.
 
 License: MIT.
+
+For security vulnerability reports, see [SECURITY.md](SECURITY.md).
