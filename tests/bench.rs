@@ -23,17 +23,17 @@
 //!   THIS rule applied THIS change. Three things must hold together, in one read:
 //!   1. the rule's own `actions_ok` counter is greater than its settled pre-sample value (it moves
 //!      only when one of this rule's actions met `expect`),
-//!   2. the rule's `position` is at or beyond the binlog end the statement left behind (`SHOW BINARY
-//!      LOG STATUS` / `SHOW MASTER STATUS` taken immediately after the commit returned), and
+//!   2. the rule's `confirmed_through` is at or beyond the binlog end the statement left behind
+//!      (`SHOW BINARY LOG STATUS` / `SHOW MASTER STATUS` taken immediately after the commit
+//!      returned), and
 //!   3. the rule is settled: `pending_keys == 0`, `firing == false`, and no reset walking (the
 //!      engine's own reading, `unfinished_reset`: `pending…`/`running…` owe steps; `none`, `done:`
 //!      and `missing:` ask for nothing).
 //!
-//!   The position alone would not be a witness: `/status`'s rule position is `Engine::rule_pos`
-//!   (`src/engine.rs`), the engine-wide settled position clamped down by the rule's own unflushed
-//!   marks, so on a server with other writers it can move on someone else's events. It is the
-//!   `actions_ok` gate that makes t1b mean this sample. Both stamps are written to the CSV `notes`
-//!   column, so every sample can be checked against its own witnesses.
+//!   The live position alone would not be a witness: `confirmed_through` follows the stream
+//!   boundary and can move on another writer's events. It is the `actions_ok` gate that makes t1b
+//!   mean this sample. The saved `position` and live `confirmed_through` are both written to the
+//!   CSV `notes` column, so every sample can be checked against its own witnesses.
 //!
 //! `lazy_wire_fire_status.lag_ms` and `.updated_at` are deliberately not used as latency:
 //! `docs/reference.md` (the status-table section) is explicit that they are gauges, not claims — a
@@ -132,6 +132,7 @@ fn cfg(db: &Db) -> Config {
 #[derive(Clone, Debug)]
 struct RuleStat {
     position: String,
+    confirmed_through: String,
     pending_keys: u64,
     firing: bool,
     reset: String,
@@ -171,6 +172,7 @@ fn rule_stat(inst: &Instance, rule: &str) -> Option<RuleStat> {
         .to_string();
     Some(RuleStat {
         position: r.get("position")?.as_str()?.to_string(),
+        confirmed_through: r.get("confirmed_through")?.as_str()?.to_string(),
         pending_keys: num("pending_keys")?,
         firing: r.get("firing")?.as_bool()?,
         reset: r
@@ -290,7 +292,7 @@ fn pos_at_least(a: &(String, u64), b: &(String, u64)) -> bool {
 
 /// Where the server's binlog has reached at this moment, on a connection the caller owns. The
 /// statement's own end is a `SHOW … LOG STATUS` taken right after its commit returns, and it is the
-/// bound a rule's position has to pass before the change can be called confirmed. The verb is
+/// bound a rule's `confirmed_through` has to pass before the change can be called confirmed. The verb is
 /// `SHOW BINARY LOG STATUS` from MySQL 8.2 on (the suite's `binlog_end` makes the same choice);
 /// MariaDB keeps `SHOW MASTER STATUS`.
 async fn binlog_end(c: &mut Conn) -> (String, u64) {
@@ -575,12 +577,12 @@ where
             if t_attest == MISS && quiet && st.actions_ok > b.actions_ok {
                 t_attest = base.elapsed().as_micros() as u64;
             }
-            // The position past the change: the rule's `/status` position at or beyond the binlog
-            // end this statement left behind. Held by the attestation above, because on a busy
-            // server the position (which follows the reader's settled position while the rule is
-            // quiet) can move on another writer's events.
+            // The confirmed position past the change: the rule's live `/status` watermark at or
+            // beyond the binlog end this statement left behind. It may cross the engine's own
+            // bookkeeping transactions after this rule's actions are confirmed. Held by the
+            // attestation above, because on a busy server it can move on another writer's events.
             if t_pos == MISS && quiet && st.actions_ok > b.actions_ok {
-                if let Some(p) = parse_pos(&st.position) {
+                if let Some(p) = parse_pos(&st.confirmed_through) {
                     if pos_at_least(&p, &target) {
                         t_pos = base.elapsed().as_micros() as u64;
                     }
@@ -606,7 +608,7 @@ where
         None => return (None, "timeout", format!("no /status slice for rule {rule}")),
     };
     let sub = format!(
-        "attest_us={} pos_us={} act+={} fail+={} ev+={} target={}:{} eng_pos={} stream_lag_ms={} src_lag_s={} gate_us={}",
+        "attest_us={} pos_us={} act+={} fail+={} ev+={} target={}:{} rule_pos={} confirmed_through={} eng_pos={} stream_lag_ms={} src_lag_s={} gate_us={}",
         t_attest,
         t_pos,
         st.actions_ok.saturating_sub(b.actions_ok),
@@ -614,6 +616,8 @@ where
         st.events.saturating_sub(b.events),
         target.0,
         target.1,
+        st.position,
+        st.confirmed_through,
         st.eng_position,
         st.stream_lag_ms,
         st.source_lag_seconds,
