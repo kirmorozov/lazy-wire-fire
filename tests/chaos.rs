@@ -6483,6 +6483,198 @@ async fn p4_a_stop_delivers_a_running_flush_in_the_grace_and_the_restart_resends
     sp.stop();
 }
 
+/// A slow but answerable control plane cannot make the post-grace tail several statement bounds long.
+///
+/// The first child saves a healthy phase and stops. The second disables the periodic status and config
+/// polls, so the only control work while the next flush is in flight is the shutdown tail itself. The
+/// proxy then adds 1.2 s to every relayed chunk. The forced save has a lock question and a two-row
+/// transaction (begin, two upserts, commit): each stays inside its own 10 s bound on an idle runner,
+/// while the lock question, that transaction, and the release add up to more than one bound together.
+/// The target answer is delayed as well, so the flush is still running when SIGTERM arrives.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn p4_a_slow_control_plane_cannot_extend_the_stop_tail() {
+    let root = need_db!();
+    let db = Db::fresh(&root, "chaos_p4_slow_tail").await;
+    chaos_shop(&db).await;
+    let log = FaultLog::new();
+    let mock = Mock::start().await;
+    mock.set_fault_log(log.clone());
+    mock.tag("p4-slow-tail");
+    let host = server_addr(&root);
+    let mainp = FaultProxy::start(&host, "main", Some(log.clone())).await;
+    let binp = FaultProxy::start(&host, "binlog", Some(log.clone())).await;
+    let qp = FaultProxy::start(&host, "query", Some(log.clone())).await;
+    db.target("hook", "http", &mock.url(), None, "{}").await;
+    join_rule(&db, "o", "hook", "orders").await;
+    let (dsn_main, dsn_bin, dsn_q) = (
+        via(&root, mainp.addr(), &db.schema),
+        via(&root, binp.addr(), &db.schema),
+        via(&root, qp.addr(), &db.schema),
+    );
+    let name = "p4_a_slow_control_plane_cannot_extend_the_stop_tail";
+    let mut lazy = Lazy::start(
+        name,
+        &db,
+        &proxy_env(&dsn_main, &dsn_bin, &dsn_q),
+        Some(log.clone()),
+    );
+    ready_or_skip!(lazy, 60);
+    let sp = Sampler::start(&db, log.clone());
+    sp.add_proxy(&mainp);
+    sp.add_proxy(&binp);
+    sp.add_proxy(&qp);
+    sp.add_log(&lazy.log_path);
+
+    bulk_orders(&db, 1, 30).await;
+    let cp1 = binlog_end(&db).await;
+    db.tick().await;
+    sp.add_phase(
+        "o",
+        "phase 1 (before the slow tail)",
+        cp1.clone(),
+        keyset(1, 30),
+        &mock,
+    );
+    drain(&sp, &lazy, &db, "o", cp1.clone(), 60).await;
+
+    // Save the first phase and release its lock before starting the quiet-cadence child. This keeps
+    // periodic control statements out of the window being measured.
+    let first_stop = lazy.term().await;
+    if first_stop.is_environment_kill() {
+        sp.stop();
+        return;
+    }
+    assert!(
+        matches!(first_stop, Stop::Exited(0)),
+        "the healthy first child did not stop cleanly: {first_stop:?}"
+    );
+    drop(lazy);
+
+    let mut lazy = Lazy::start(
+        name,
+        &db,
+        &[
+            ("LAZYWF_DSN", dsn_main.as_str()),
+            ("LAZYWF_BINLOG_DSN", dsn_bin.as_str()),
+            ("LAZYWF_QUERY_DSN", dsn_q.as_str()),
+            ("LAZYWF_STATUS_MS", "600000"),
+            ("LAZYWF_CONFIG_POLL_MS", "600000"),
+        ],
+        Some(log.clone()),
+    );
+    ready_or_skip!(lazy, 60);
+    sp.add_log(&lazy.log_path);
+
+    mock.delay(1800, 3000);
+    let reqs_before = mock.requests().len();
+    let del_before = mock.delivery_count();
+    bulk_orders(&db, 31, 60).await;
+    let cp2 = binlog_end(&db).await;
+    db.tick().await;
+    sp.add_phase(
+        "o",
+        "phase 2 (flush in flight at the slow stop)",
+        cp2.clone(),
+        keyset(31, 60),
+        &mock,
+    );
+    wait_for(
+        Duration::from_secs(60),
+        "the phase-2 flush to be in flight while its position is still unsaved",
+        || async {
+            let in_flight =
+                mock.requests().len() > reqs_before && mock.delivery_count() == del_before;
+            let row_short = db
+                .status("o")
+                .await
+                .is_some_and(|(f, p, _, _)| (f.as_str(), p) < (cp2.0.as_str(), cp2.1));
+            (in_flight && row_short).then_some(())
+        },
+    )
+    .await;
+
+    // There is no periodic control turn in this window. Slow the control role only now, while the
+    // target flush is still awaiting its answer, and then ask for the stop.
+    mainp.latency(1200);
+    assert_eq!(mainp.stat().mode, "latency");
+    let slack = deadline(Duration::from_secs(2));
+    let stopped_budget = Duration::from_secs(3) + CONTROL_BOUND + slack;
+    // Two disconnects and the runtime each get the same short exit bound.
+    let exit_tail = Duration::from_secs(6) + slack;
+    let exit_budget = stopped_budget + exit_tail;
+    let log_path = lazy.log_path.clone();
+    let barrier = Arc::new(tokio::sync::Barrier::new(2));
+    let observer = {
+        let log_path = log_path.clone();
+        let barrier = Arc::clone(&barrier);
+        tokio::spawn(async move {
+            barrier.wait().await;
+            let started = Instant::now();
+            loop {
+                // Watch the file, not the child handle: if the stop times out and the test unwinds,
+                // `Lazy::drop` can still kill the child instead of being kept alive by this task.
+                let stopped = std::fs::read_to_string(&log_path).is_ok_and(|text| {
+                    text.lines().filter(|l| l.contains("\"stopped\"")).any(|l| {
+                        serde_json::from_str::<serde_json::Value>(l)
+                            .ok()
+                            .is_some_and(|v| v["fields"]["message"].as_str() == Some("stopped"))
+                    })
+                });
+                if stopped {
+                    return Some(started.elapsed());
+                }
+                if started.elapsed() > exit_budget {
+                    return None;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+    };
+    barrier.wait().await;
+    let t_stop = Instant::now();
+    let stop = lazy.term_within(exit_budget).await;
+    if stop.is_environment_kill() {
+        observer.abort();
+        let _ = observer.await;
+        sp.stop();
+        return;
+    }
+    let stopped_elapsed = observer
+        .await
+        .expect("the stopped observer panicked")
+        .expect("the child exited without logging `stopped`");
+    let elapsed = t_stop.elapsed();
+    eprintln!(
+        "slow control tail: stopped at {stopped_elapsed:?}, exited at {elapsed:?} (stopped bound \
+         {stopped_budget:?}, exit bound {exit_budget:?})"
+    );
+    assert!(
+        matches!(stop, Stop::Exited(0)),
+        "the slow-control stop ended {stop:?}, not a clean exit 0"
+    );
+    assert!(
+        stopped_elapsed <= stopped_budget,
+        "`stopped` appeared after {stopped_elapsed:?}, beyond the grace plus one control bound \
+         ({stopped_budget:?}); the final save and release used more than one bound"
+    );
+    assert!(
+        elapsed <= exit_budget,
+        "the child exited after {elapsed:?}, beyond the stopped bound plus the exit tail \
+         ({exit_budget:?})"
+    );
+    let bounded =
+        lazy.log_lines_matching("the final save did not finish within one control-statement bound");
+    assert_eq!(
+        bounded.len(),
+        1,
+        "the slow tail did not produce exactly one bounded-tail warning: {bounded:?}; {:?}",
+        lazy.log_path
+    );
+    sp.check();
+    assert_all_keys(&mock, 1, 60, "slow control tail");
+    sp.stop();
+}
+
 /// A stop must not throw away a save the server was about to make.
 ///
 /// `stop_aware` races the loop's control-plane turn against a stop, but a stop that arrives while a

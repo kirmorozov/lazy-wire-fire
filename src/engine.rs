@@ -81,6 +81,9 @@ const STREAM_FAST_PATH: Duration = Duration::from_millis(200);
 /// filter probe); a statement that legitimately needs longer fails transiently and is retried
 /// by the heal path — no position is ever advanced on a timed-out write.
 pub(crate) const CONTROL_STATEMENT_TIMEOUT: Duration = Duration::from_secs(10);
+/// The short bound for each connection disconnect and for the runtime's final task drain during
+/// process exit. The binary uses the same value as the engine.
+pub const EXIT_TIMEOUT: Duration = Duration::from_secs(2);
 /// While the control connection is known-stalled, [`Engine::housekeeping`] retries a
 /// replacement at this cadence instead of per tick, so a held connection costs one bounded
 /// connect per retry and the stream loop keeps beating between them.
@@ -2830,9 +2833,9 @@ pub async fn run(
     // The last spans go out on the exit path, bounded by a timeout inside the module so a collector
     // that has gone cannot hold a shutdown open. A no-op with telemetry off.
     otel::shutdown();
-    pool.disconnect().await.ok();
+    let _ = tokio::time::timeout(EXIT_TIMEOUT, pool.disconnect()).await;
     if query_account {
-        query.disconnect().await.ok();
+        let _ = tokio::time::timeout(EXIT_TIMEOUT, query.disconnect()).await;
     }
     r
 }
@@ -4552,50 +4555,56 @@ impl Engine {
                 _ => break,
             }
         }
-        // The final save and the lock release are control-connection statements. On a
-        // control plane that is parked (a statement timed out, or the lock is owed) or known-stalled
-        // they cannot answer, and asking them would make the stop wait out two more statement bounds
-        // for answers it can never get. So a parked control plane asks NEITHER: the positions stay
-        // where the last successful save left them — nothing is lost by a kill, a position is
-        // confirmed only after its actions delivered, and keys sent since the last save are sent
-        // again — and the instance lock is the server's session state, gone with the socket when the
-        // process exits. One line says where the positions stand.
-        if self.gate.parked() {
-            warn!(
-                "stopping with the control plane parked: the final save and DO RELEASE_LOCK are \
-                 not asked (a connection that answers nothing answers neither); the positions stay \
-                 at the last save"
-            );
-        } else {
-            if let Err(e) = self.persist(true).await {
-                warn!("saving positions at shutdown: {e:#}");
+        // The final save and the lock release share ONE post-grace bound. A parked control plane
+        // asks neither: the positions stay where the last successful save left them, and the
+        // instance lock is the server's session state, gone with the socket when the process exits.
+        // Both parked-plane shortcuts stay inside the timeout so they cannot add another wait.
+        let mut save_finished = false;
+        let tail = async {
+            if self.gate.parked() {
+                warn!(
+                    "stopping with the control plane parked: the final save and DO RELEASE_LOCK are \
+                     not asked (a connection that answers nothing answers neither); the positions stay \
+                     at the last save"
+                );
+                return;
             }
-            // A save whose lock question timed out has marked the connection stalled; the release
-            // behind it could not answer either, so ask it only while the plane still looks
-            // answerable. This is what bounds the stop to the grace plus ONE control statement:
-            // `persist` returns on its first error, so at most the save's lock question burns a
-            // bound here, and once it stalls we stop asking. A healthy connection answers both in
-            // milliseconds and the final save runs exactly as before (settled pair included).
+            match self.persist_inner(true, false).await {
+                Ok(()) => save_finished = true,
+                Err(e) => warn!("saving positions at shutdown: {e:#}"),
+            }
             if self.gate.parked() {
                 warn!(
                     "stopping after the final save did not answer: DO RELEASE_LOCK is not asked; \
                      the positions stay at the last save and the instance lock goes with the socket \
                      as the process exits"
                 );
+                return;
+            }
+            // The release rides the same outer bound as the save. lock::release already ignores its
+            // own result, just as the previous per-statement wrapper did.
+            lock::release(&mut self.control, &self.lock).await;
+        };
+        // Cancelling the save is safe: a position is confirmed only after its actions delivered,
+        // the status write is one transaction, and dropping the cancelled save and then the
+        // connection rolls that transaction back. Keys sent since the last save are sent again on
+        // restart (never lose, may resend). The lock is likewise released by closing its socket.
+        if tokio::time::timeout(CONTROL_STATEMENT_TIMEOUT, tail)
+            .await
+            .is_err()
+        {
+            self.gate.control_stalled.store(true, Ordering::Relaxed);
+            if save_finished {
+                warn!(
+                    "the final save finished, but DO RELEASE_LOCK did not finish within the remaining \
+                     control-statement bound; the positions stay at the last save; the instance lock \
+                     goes with the socket"
+                );
             } else {
-                // Bounded like every other control statement: a held connection must not hold the
-                // stop grace open — the lock is the server's own session state and dies with the
-                // socket when the process exits anyway.
-                let _ = ctl(
-                    &self.gate.control_stalled,
-                    "DO RELEASE_LOCK",
-                    CONTROL_STATEMENT_TIMEOUT,
-                    async {
-                        lock::release(&mut self.control, &self.lock).await;
-                        Ok(())
-                    },
-                )
-                .await;
+                warn!(
+                    "the final save did not finish within one control-statement bound; the positions \
+                     stay at the last save; the instance lock goes with the socket"
+                );
             }
         }
         info!("stopped");
@@ -7243,6 +7252,13 @@ impl Engine {
     /// of a state that no longer exists. The cost is one extra memory pass per `cfg.status_every`,
     /// never per loop turn, and the loop's own turn pays nothing for it.
     async fn persist(&mut self, force: bool) -> Result<()> {
+        self.persist_inner(force, true).await
+    }
+
+    /// `inner_bounds` is false only for the shutdown tail. There the caller supplies one timeout for
+    /// the save and the release together; adding the usual per-statement wrappers here would give
+    /// the tail several bounds and could emit a second warning when the outer one fires.
+    async fn persist_inner(&mut self, force: bool, inner_bounds: bool) -> Result<()> {
         // A write is a publish, and a better one than the memory-only half can offer: the next
         // tick of either kind is owed one `status_every` from here, not before. (The tick that got
         // here already published at its top — `housekeeping` owes the figures before it asks
@@ -7251,20 +7267,24 @@ impl Engine {
         // The label names the SQL, not the lock: housekeeping's persist arm reads the
         // "instance lock" phrase as "we lost the lock" and exits — a stalled statement is
         // not a lost lock, and must go to the heal path instead.
-        ctl(
-            &self.gate.control_stalled,
-            "SELECT IS_USED_LOCK",
-            CONTROL_STATEMENT_TIMEOUT,
-            lock::verify(&mut self.control, &self.lock),
-        )
-        .await?;
+        if inner_bounds {
+            ctl(
+                &self.gate.control_stalled,
+                "SELECT IS_USED_LOCK",
+                CONTROL_STATEMENT_TIMEOUT,
+                lock::verify(&mut self.control, &self.lock),
+            )
+            .await?;
+        } else {
+            lock::verify(&mut self.control, &self.lock).await?;
+        }
         // The status tick's first question is the instance's proof that the control plane still
         // answers it, and it is due every `LAZYWF_STATUS_MS`: the round trip
         // `lazywf_source_silence_seconds` ages on is this one when the stream and the flushes are
         // both idle.
         self.env.note_source_answered();
         let rows = self.publish_figures(force);
-        self.write_status_rows(rows).await
+        self.write_status_rows(rows, inner_bounds).await
     }
 
     /// The memory-only half of a due status tick, and the arm of its cadence: what both halves of
@@ -7589,25 +7609,34 @@ impl Engine {
     ///
     /// The rows are the ones `publish_figures` said moved; nothing here recomputes a figure, and
     /// nothing counts as written until the statement has answered.
-    async fn write_status_rows(&mut self, rows: Vec<status::Write>) -> Result<()> {
+    async fn write_status_rows(
+        &mut self,
+        rows: Vec<status::Write>,
+        inner_bounds: bool,
+    ) -> Result<()> {
         if rows.is_empty() {
             return Ok(());
         }
         // The write is one transaction: on a timeout the whole attempt is abandoned and
         // the rows stay dirty, so no position is marked written and the next tick retries
         // the same idempotent UPSERTs — a timed-out write never advances a position. The
-        // connection is dropped by the heal path; the server rolls its orphan transaction
-        // back when the socket closes.
+        // connection is dropped by the heal path during normal operation, or by engine teardown on
+        // the bounded shutdown path; the server rolls its orphan transaction back when the socket
+        // closes.
         // Chosen from the same fact that decides whether a cursor is ever offered (`Consumed`), so
         // the statement and the row cannot disagree about the column existing.
         let columns = self.consumed.columns();
-        ctl(
-            &self.gate.control_stalled,
-            "the lazy_wire_fire_status write",
-            CONTROL_STATEMENT_TIMEOUT,
-            status::write(&mut self.control, &self.cfg.instance, &rows, columns),
-        )
-        .await?;
+        if inner_bounds {
+            ctl(
+                &self.gate.control_stalled,
+                "the lazy_wire_fire_status write",
+                CONTROL_STATEMENT_TIMEOUT,
+                status::write(&mut self.control, &self.cfg.instance, &rows, columns),
+            )
+            .await?;
+        } else {
+            status::write(&mut self.control, &self.cfg.instance, &rows, columns).await?;
+        }
         for w in rows {
             if w.rule == INSTANCE_ROW {
                 let pos = w.pos.clone();

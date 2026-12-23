@@ -101,10 +101,14 @@ fn main() -> ExitCode {
         .name("lazywf".into())
         .stack_size(MAIN_STACK)
         .spawn(|| {
-            tokio::runtime::Builder::new_multi_thread()
+            let rt = tokio::runtime::Builder::new_multi_thread()
                 .enable_all()
-                .build()
-                .map(|rt| rt.block_on(run()))
+                .build()?;
+            let code = rt.block_on(run());
+            // The runtime may still have blocking work when `run` returns. Use its bounded shutdown
+            // API rather than an unbounded drop; async tasks are cancelled by the shutdown.
+            rt.shutdown_timeout(lazy_wire_fire::engine::EXIT_TIMEOUT);
+            Ok::<ExitCode, std::io::Error>(code)
         });
     match thread.map(|t| t.join()) {
         Ok(Ok(Ok(code))) => code,
