@@ -2469,8 +2469,8 @@ checksum = "20870f649af7073d53e38067b2a84312175d56ea15217e1b15bc83506ec50afb"
 
 [[package]]
 name = "lazyview"
-version = "0.2.0-rc.1"
-source = "git+https://github.com/kirmorozov/lazyview?rev=2e145180150ffa6006ae732f68b56f05c8e252ad#2e145180150ffa6006ae732f68b56f05c8e252ad"
+version = "0.2.0-rc.2"
+source = "git+https://github.com/kirmorozov/lazyview?rev=78a5413667b5b77a8bded794dba0438dd7294e93#78a5413667b5b77a8bded794dba0438dd7294e93"
 dependencies = [
  "anyhow",
  "foldhash",
