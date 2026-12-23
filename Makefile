@@ -7,7 +7,7 @@ IMAGE ?= lazywf:dev
 # Keep in step with the FROM lines of the Dockerfile.
 BASE_IMAGES := docker.io/library/rust:1.100.1-slim-bookworm gcr.io/distroless/static-debian12:nonroot
 
-.PHONY: build release test test-roaring test-grpc lint servers servers-down test-e2e test-e2e-all test-e2e-search \
+.PHONY: build release test bench test-roaring test-grpc lint servers servers-down test-e2e test-e2e-all test-e2e-search \
 	test-e2e-queues test-e2e-pgsrc test-e2e-purge test-chaos test-chaos-all test-matrix test-prerelease coverage coverage-unit coverage-e2e coverage-report \
 	docker-smoke docker-e2e image-digests
 
@@ -87,6 +87,12 @@ servers-down:
 	  --profile sqs --profile kinesis --profile amqp --profile pubsub --profile smtp \
 	  --profile kafka --profile eventbridge --profile sns --profile pgsrc --profile fences \
 	  --profile purge down -v
+
+# The time-to-synced benchmark is opt-in: its tests are ignored during ordinary test runs. The
+# runner holds the suite lock while it builds, starts the required services, runs the legs, and
+# removes those services again. Output defaults to target/bench; BENCH_OUT overrides it.
+bench:
+	scripts/bench.sh
 
 # The integration servers and test threads; override them to run against other servers.
 E2E_DSN ?= mysql://root:root@127.0.0.1:34184
