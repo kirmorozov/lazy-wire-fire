@@ -453,15 +453,18 @@ each one changes, what you meet if you do nothing, and the way out:
   SIGTERM that landed while the run was waiting on the binlog connect — a source that accepts the socket
   and completes no handshake — was noticed only when that connect gave up, after its 60 s. What the
   stop costs depends on how the control plane is answering when SIGTERM lands. A **slow but answering**
-  one still finishes its statement and saves inside the grace: the stop drains, saves, releases and
-  exits 0, as a healthy stop always did. A **parked or silent** one — a source that accepts the socket
-  and answers nothing — costs the grace plus **one** control statement's bound at most, and neither
-  the final save nor the lock release is asked: one WARN says
-  `stopping with the control plane parked: …` and the positions stand where the last save left them.
+  one still gets the final save and lock release, but together they share **one** 10 s control-statement
+  bound after the grace. If that bound expires, one WARN says
+  `the final save did not finish within one control-statement bound; the positions stay at the last
+  save; the instance lock goes with the socket` (or the variant where the save finished and only the
+  release did not), and the positions stay at the last successful save. A **parked or silent** one — a
+  source that accepts the socket and answers nothing — asks neither the final save nor the lock
+  release: one WARN says `stopping with the control plane parked: …` and the positions stand where
+  the last save left them.
   `LAZYWF_STOP_GRACE_MS` (10 s by default) still bounds the drain of running sends, and a send already on
-  its way is awaited inside it; where the save behind it was the statement nobody could answer, the keys
-  that went out since that save are sent again by the next start — the at-least-once a restart always is,
-  so a stop through an outage costs a repeat, never a key. One more change rides on this bullet: an
+  its way is awaited inside it; where the final save did not finish, the keys that went out since the
+  last save are sent again by the next start — the at-least-once a restart always is, so a stop through
+  an outage costs a repeat, never a key. One more change rides on this bullet: an
   `idle()` housekeeping error — for example a lost instance lock discovered while the run sat idle
   between binlog rounds — is no longer logged and ignored; it now ends the process with **exit 1**,
   where before it was only a WARN. That includes the lost-instance-lock case, so a lock lost during
@@ -508,8 +511,11 @@ so record production is at-least-once. Route `lazywf::undelivered` to a durable 
   per schema and instance name and what a standby does while it waits, the source server's binlog
   settings and timeouts and what a half-open session costs, what to alert on from `/metrics` and
   `/status`, and what survives a restart.
-* SIGTERM stops gracefully: running actions finish (up to `LAZYWF_STOP_GRACE_MS`), positions are
-  saved, exit 0. A non-zero exit means a real failure (bad configuration, lost instance lock,
+* SIGTERM stops gracefully: running actions finish (up to `LAZYWF_STOP_GRACE_MS`), the final position
+  save and instance-lock release share one 10 s control-statement bound, and the bounded exit tail
+  follows (2 s for each disconnect and the runtime shutdown). A clean stop exits 0; if the shared
+  bound expires, positions stay at the last successful save and the next start resends the keys sent
+  since. A non-zero exit means a real failure (bad configuration, lost instance lock,
   missing privileges), and three of them name themselves as they happen: a SIGTERM handler that
   cannot be registered is a startup failure — the log line
   `configuration error: registering the SIGTERM handler: <reason>` and exit 2, the code a bad
