@@ -709,6 +709,7 @@ make test-e2e-search           # OpenSearch, Elasticsearch 7 and 8, one at a tim
 make test-e2e-queues           # SQS, Kinesis, AMQP, Service Bus, RabbitMQ Streams, Pub/Sub, SMTP, Kafka, EventBridge and SNS against their emulators (the sqs, kinesis, amqp, pubsub, smtp, kafka, eventbridge and sns compose profiles; the servicebus flows ride the amqp profile's RabbitMQ, whose listener answers AMQP 1.0 too, and the rabbitmq-stream flows its stream plugin on port 5552)
 make test-e2e-pgsrc            # the pgoutput source tests (`pg_*`) against the opt-in `pgsrc` service: a PostgreSQL 17 with wal_level=logical, its own container (not started by `make servers`) — the engine cannot read a PostgreSQL source yet; CI's postgres-src job is advisory
 make test-e2e-purge            # the purged-binlog reset tests (`purged_binlog_*`) against the opt-in `mysql84purge` service: a MySQL 8.4 of the tests' own (same image and server options as `mysql84`, its own named volume), its own container (not started by `make servers`) — these tests run real `PURGE BINARY LOGS`, so the server they purge exists for the run alone and no shared server loses a file another session's engine is reading; CI's `mysql-purge` job is advisory
+make bench                     # opt-in time-to-synced benchmark (details below)
 make coverage                  # unit tests, the e2e suite, the queue kinds, `grpc_stream`, `reserved` and `log_secrets` under cargo-llvm-cov 0.9.1 into tmp/coverage (informational, not a gate; the instrumented build and its profile data stay in this checkout's own tmp/llvm-cov-target, so a report sees only this tree's binaries — COV_TARGET_DIR moves it)
 docker buildx build -t lazywf:dev --load .   # static musl binary on distroless
 make docker-smoke docker-e2e   # the loaded lazywf:dev: no shell, uid 65532; a row fires through Redis
@@ -723,6 +724,14 @@ same suite lock, under `LAZYWF_TEST_REQUIRE_DSN=1`: on such a run a gated test t
 neither direction of the flag can pass vacuously). A test that skips for a reason of its own keeps
 its skip and its own message: one half of the XA commit fence belongs to the other flavor and says
 so.
+
+**Benchmark.** `make bench` runs the opt-in time-to-synced benchmark: from the client's commit to
+sink visibility and to confirmation on `/status` via `confirmed_through`. Its tests are ignored in
+ordinary runs and CI; the runner takes the suite lock and, by default, starts and stops the servers
+it needs. Output goes to `target/bench` (`BENCH_OUT` overrides it). `BENCH_SERVER` selects `mysql84`,
+`mariadb1011` or `both`, `BENCH_LEGS` selects the legs, `BENCH_N_A`, `BENCH_N_B`, `BENCH_N_C` and
+`BENCH_N_D` set sample counts, and `BENCH_WARMUP` and `BENCH_WARMUP_D` set warmups.
+`python3 scripts/bench-report.py` turns the CSVs into nearest-rank percentile tables.
 
 Both the dev and the test profile compile this crate with `debug = "line-tables-only"`
 (`Cargo.toml`): a failing test's backtrace keeps its file and line, and the crate's own `rustc` peak
@@ -741,7 +750,7 @@ Docker for the test servers.
 
 The compose project these targets bring up has fixed container names and fixed host ports, so it is
 one host's resource rather than a run's own: every target that brings it up or runs its tests
-against it — `servers`, `servers-down`, `test-e2e`, `test-e2e-all`, `test-e2e-search`,
+against it — `servers`, `servers-down`, `bench`, `test-e2e`, `test-e2e-all`, `test-e2e-search`,
 `test-e2e-queues`, `test-e2e-pgsrc`, `test-e2e-purge`, `test-chaos`, `test-chaos-all`, `test-matrix`
 (`test-prerelease` delegates to it), `coverage-e2e`, `docker-e2e` — holds one **suite lock** for its
 whole body, `up`, tests and teardown alike, so two runs take turns instead of colliding on a port or
