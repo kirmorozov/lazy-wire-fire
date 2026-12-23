@@ -519,7 +519,7 @@ jobs:
         run: make servers-down
 
   mysql-purge:
-    # The purged-binlog reset paths (backlog C-9). These tests run real `PURGE BINARY LOGS`, so
+    # The purged-binlog reset paths (#319). These tests run real `PURGE BINARY LOGS`, so
     # they get a MySQL 8.4 of their own: `make test-e2e-purge` starts the `mysql84purge` compose
     # service (profile `purge`, its own port and named volume) and runs the e2e binary with
     # LAZYWF_TEST_PURGE=1. Without that variable the same three tests skip with a message naming the
@@ -587,6 +587,92 @@ jobs:
       - name: stop the servers
         if: always()
         run: make servers-down
+
+  lazyview-pin:
+    # Blocking on every event that runs this workflow: both Cargo.toml pins and the lock
+    # source must agree, and the pinned commit must be reachable from lazyview's main.
+    name: lazyview pin (on main)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: check the pinned lazyview rev
+        run: |
+          set -euo pipefail
+
+          fail() {
+            echo "::error title=lazyview pin::$*"
+            exit 1
+          }
+
+          mapfile -t toml_revs < <(
+            sed -n 's/^lazyview = .*rev = "\([0-9a-f]*\)".*/\1/p' Cargo.toml
+          )
+          if [ "${#toml_revs[@]}" -ne 2 ]; then
+            fail "Cargo.toml must name two lazyview rev pins; found ${#toml_revs[@]}"
+          fi
+          for toml_rev in "${toml_revs[@]}"; do
+            if [[ ! "$toml_rev" =~ ^[0-9a-f]{40}$ ]]; then
+              fail "Cargo.toml has a missing or invalid lazyview rev: '$toml_rev'"
+            fi
+          done
+          if [ "${toml_revs[0]}" != "${toml_revs[1]}" ]; then
+            fail "Cargo.toml lazyview revs differ: ${toml_revs[0]} != ${toml_revs[1]}"
+          fi
+          rev=${toml_revs[0]}
+
+          mapfile -t lock_sources < <(
+            sed -n '/^name = "lazyview"$/,/^$/s/^source = "\(.*\)"$/\1/p' Cargo.lock
+          )
+          if [ "${#lock_sources[@]}" -ne 1 ]; then
+            fail "Cargo.lock must name one lazyview git source; found ${#lock_sources[@]}"
+          fi
+          lock_source=${lock_sources[0]}
+          lock_pattern='^git\+https://github\.com/kirmorozov/lazyview\?rev=([0-9a-f]{40})#([0-9a-f]{40})$'
+          if [[ $lock_source =~ $lock_pattern ]]; then
+            lock_rev=${BASH_REMATCH[1]}
+            lock_fragment=${BASH_REMATCH[2]}
+          else
+            fail "Cargo.lock has no valid lazyview source with matching 40-hex rev and commit"
+          fi
+          if [ "$lock_rev" != "$rev" ] || [ "$lock_fragment" != "$rev" ]; then
+            fail "Cargo.toml pins lazyview at $rev, but Cargo.lock has $lock_source"
+          fi
+
+          clone_dir="${RUNNER_TEMP:?RUNNER_TEMP is required}/lazyview-pin"
+          rm -rf "$clone_dir"
+          cloned=false
+          for attempt in 1 2 3; do
+            if git clone --filter=blob:none --no-checkout \
+              https://github.com/kirmorozov/lazyview "$clone_dir"; then
+              cloned=true
+              break
+            fi
+            rm -rf "$clone_dir"
+            if [ "$attempt" -lt 3 ]; then
+              sleep $((attempt * 2))
+            fi
+          done
+          if [ "$cloned" != true ]; then
+            fail "failed to clone https://github.com/kirmorozov/lazyview after 3 attempts; the lazyview pin could not be checked"
+          fi
+          if ! git -C "$clone_dir" rev-parse --verify origin/main >/dev/null 2>&1; then
+            fail "the lazyview clone has no origin/main; the pinned rev could not be checked"
+          fi
+          if ! git -C "$clone_dir" cat-file -e "$rev^{commit}" 2>/dev/null; then
+            fail "the pinned lazyview rev $rev is not on lazyview's main: pin a commit from main"
+          fi
+          if git -C "$clone_dir" merge-base --is-ancestor "$rev" origin/main; then
+            echo "Lazyview pin \`$rev\` is on lazyview's main." >> "${GITHUB_STEP_SUMMARY:-/dev/null}"
+          else
+            check_status=$?
+            if [ "$check_status" -eq 1 ]; then
+              fail "the pinned lazyview rev $rev is not on lazyview's main: pin a commit from main"
+            fi
+            fail "could not check whether lazyview rev $rev is on main (git merge-base exited $check_status)"
+          fi
 
   lazyview-rev:
     # Advisory: how far the pinned lazyview rev (Cargo.toml) sits behind lazyview's main. The
