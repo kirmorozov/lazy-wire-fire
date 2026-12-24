@@ -356,6 +356,13 @@ pub struct Merger {
     pub warnings: Vec<String>,
 }
 
+fn path_warning(select: Option<&str>, message: &str) -> String {
+    match select {
+        Some(name) => format!("select `{name}`: {message}"),
+        None => message.to_string(),
+    }
+}
+
 impl Merger {
     pub fn new(keys: &[String]) -> Merger {
         Merger {
@@ -379,6 +386,16 @@ impl Merger {
 
     /// Adds the rows of one select (values already converted to JSON).
     pub fn add(&mut self, plan: &Plan, rows: Vec<Vec<Value>>) {
+        self.add_inner(plan, rows, None);
+    }
+
+    /// Adds one select's rows and attributes path warnings to that select. The rule is added by
+    /// the action's WARN field; no row value is needed to identify either of them.
+    pub fn add_named(&mut self, select: &str, plan: &Plan, rows: Vec<Vec<Value>>) {
+        self.add_inner(plan, rows, Some(select));
+    }
+
+    fn add_inner(&mut self, plan: &Plan, rows: Vec<Vec<Value>>, select: Option<&str>) {
         self.any_op |= plan.has_op;
         let key_at = plan
             .roles
@@ -448,11 +465,13 @@ impl Merger {
                         }
                         Some(_) => self
                             .warnings
-                            .push(format!("_path `{raw}`: `[]` only at the end")),
+                            .push(path_warning(select, "_path: `[]` only at the end")),
                         None => p.set(&mut e.doc, std::mem::take(&mut row[vi])),
                     },
-                    Ok(_) => self.warnings.push("empty _path".into()),
-                    Err(err) => self.warnings.push(format!("_path `{raw}`: {err}")),
+                    Ok(_) => self.warnings.push(path_warning(select, "empty _path")),
+                    Err(_) => self
+                        .warnings
+                        .push(path_warning(select, "_path: invalid path grammar")),
                 }
             }
         }

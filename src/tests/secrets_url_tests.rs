@@ -3,6 +3,7 @@
 //! so this is where a new backend's spelling would have to be added to.
 
 use super::*;
+use crate::log_capture::{self, LogBuffer};
 
 /// The grammar, in both directions: what parses to what, and what is refused.
 #[test]
@@ -138,6 +139,46 @@ fn a_literal_in_a_reference_field_is_refused_naming_the_schemes() {
         .unwrap()
         .to_string();
     assert!(e.contains("vars.password"), "{e}");
+}
+
+#[test]
+fn url_literal_errors_and_load_warns_do_not_echo_credentials() {
+    let cases = [
+        (
+            "https://LWF-URL-USER-8a1:LWF-URL-PASSWORD-8b2@example.test/",
+            &["LWF-URL-USER-8a1", "LWF-URL-PASSWORD-8b2"][..],
+        ),
+        (
+            "https://user%3ALWF-URL-ENCODED-8c3%3Apw@example.test/",
+            &["LWF-URL-ENCODED-8c3"][..],
+        ),
+        (
+            "https://example.test/?password=LWF-URL-QUERY-8d4",
+            &["LWF-URL-QUERY-8d4"][..],
+        ),
+    ];
+    for (value, markers) in cases {
+        let out = LogBuffer::default();
+        let sub = tracing_subscriber::fmt()
+            .with_writer(out.clone())
+            .with_ansi(false)
+            .with_max_level(tracing::Level::WARN)
+            .finish();
+        let error = log_capture::with_default(sub, || {
+            let error = not_reference("`vars.token`", value).to_string();
+            tracing::warn!(target = "orders", "invalid target: {error}");
+            error
+        });
+        let logged = out.text();
+        for text in [&error, &logged] {
+            for &marker in markers {
+                assert!(!text.contains(marker), "credential in {text:?}");
+            }
+            assert!(text.contains("vars.token"), "field missing from {text:?}");
+            assert!(text.contains("https"), "scheme missing from {text:?}");
+        }
+        assert!(logged.contains("invalid target"), "{logged}");
+    }
 }
 
 #[test]
