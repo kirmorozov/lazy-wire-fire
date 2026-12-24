@@ -1291,7 +1291,7 @@ fn stream_entries(reply: lazy_wire_fire::targets::redis::Reply) -> Vec<Entry> {
 
 /// The entries of a stream, once there are at least `n`.
 async fn entries_at_least(redis: &lazy_wire_fire::targets::redis::Client, n: usize) -> Vec<Entry> {
-    let t = Duration::from_secs(3);
+    let t = deadline(Duration::from_secs(3));
     wait_for(
         Duration::from_secs(30),
         &format!("{n} stream entries"),
@@ -1397,7 +1397,7 @@ async fn redis_stream_target() {
         Some("redispw".into()),
     )
     .unwrap();
-    let t = Duration::from_secs(3);
+    let t = deadline(Duration::from_secs(3));
     direct.command(&[b"FLUSHDB".to_vec()], t).await.unwrap();
 
     let vars = json!({"password": format!("env://{pw_var}")});
@@ -2763,12 +2763,13 @@ where
     let until = std::time::Instant::now() + deadline(Duration::from_secs(30));
     let mut seen = 0;
     while seen < events && std::time::Instant::now() < until {
-        let item = match tokio::time::timeout(Duration::from_secs(10), reader.next()).await {
-            Ok(Ok(Some(i))) => i,
-            Ok(Ok(None)) => break,
-            Ok(Err(e)) => panic!("reading the binlog of `{table}`: {e:#}"),
-            Err(_) => break, // an idle stretch: the events we want were committed already
-        };
+        let item =
+            match tokio::time::timeout(deadline(Duration::from_secs(10)), reader.next()).await {
+                Ok(Ok(Some(i))) => i,
+                Ok(Ok(None)) => break,
+                Ok(Err(e)) => panic!("reading the binlog of `{table}`: {e:#}"),
+                Err(_) => break, // an idle stretch: the events we want were committed already
+            };
         let (kind, table_id, event) = match item {
             Item::Rows {
                 table_id,
@@ -4646,7 +4647,7 @@ async fn pg_target_reports_the_class_it_reached() {
         });
         let (c, ours) = ours.await.expect("our statement came back");
         let _ = let_go.send(());
-        let theirs = match tokio::time::timeout(Duration::from_secs(20), asked).await {
+        let theirs = match tokio::time::timeout(deadline(Duration::from_secs(20)), asked).await {
             Ok(Ok(Ok(s))) => s,
             Ok(Ok(Err(s))) => s,
             Ok(Err(_)) => "join".into(),
@@ -6025,7 +6026,9 @@ impl Kinesis {
     async fn create_stream(&self, name: &str) {
         self.call("CreateStream", json!({"StreamName": name, "ShardCount": 1}))
             .await;
-        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        let base = Duration::from_secs(30);
+        let allowed = deadline(base);
+        let until = std::time::Instant::now() + allowed;
         loop {
             let got = self
                 .call("DescribeStreamSummary", json!({"StreamName": name}))
@@ -6038,8 +6041,8 @@ impl Kinesis {
                 return;
             }
             assert!(
-                std::time::Instant::now() < deadline,
-                "stream {name} is still {status} after 30 s"
+                std::time::Instant::now() < until,
+                "stream {name} is still {status} after {allowed:?} (an idle box allows {base:?})"
             );
             sleep_ms(200).await;
         }
@@ -8185,7 +8188,9 @@ impl Kafka {
     /// A client for one call, connected (retrying while the broker is down). Its metadata is read
     /// now, which is the point of building one per call: see the struct.
     async fn client(&self) -> rskafka::client::Client {
-        let deadline = std::time::Instant::now() + Duration::from_secs(60);
+        let base = Duration::from_secs(60);
+        let allowed = deadline(base);
+        let until = std::time::Instant::now() + allowed;
         loop {
             match rskafka::client::ClientBuilder::new(vec![self.broker.clone()])
                 .client_id("lazywf-e2e")
@@ -8197,7 +8202,7 @@ impl Kafka {
                 .await
             {
                 Ok(client) => return client,
-                Err(e) if std::time::Instant::now() < deadline => {
+                Err(e) if std::time::Instant::now() < until => {
                     eprintln!(
                         "the kafka broker at {} is not up yet ({e:#}): retrying",
                         self.broker
@@ -8205,7 +8210,8 @@ impl Kafka {
                     sleep_ms(500).await;
                 }
                 Err(e) => panic!(
-                    "the kafka broker at {} did not answer in 60 s: {e:#}",
+                    "the kafka broker at {} did not answer in {allowed:?} (an idle box allows \
+                     {base:?}): {e:#}",
                     self.broker
                 ),
             }
@@ -8237,7 +8243,9 @@ impl Kafka {
 
     /// The topic's partitions, sorted (0..n).
     async fn partitions(&self, name: &str) -> Vec<i32> {
-        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        let base = Duration::from_secs(30);
+        let allowed = deadline(base);
+        let until = std::time::Instant::now() + allowed;
         loop {
             let topics = self
                 .client()
@@ -8252,8 +8260,9 @@ impl Kafka {
                 }
             }
             assert!(
-                std::time::Instant::now() < deadline,
-                "the topic `{name}` did not appear in the metadata in 30 s"
+                std::time::Instant::now() < until,
+                "the topic `{name}` did not appear in the metadata in {allowed:?} (an idle box \
+                 allows {base:?})"
             );
             sleep_ms(200).await;
         }
@@ -8268,7 +8277,9 @@ impl Kafka {
         pid: i32,
     ) -> rskafka::client::partition::PartitionClient {
         use rskafka::client::partition::UnknownTopicHandling;
-        let deadline = std::time::Instant::now() + Duration::from_secs(120);
+        let base = Duration::from_secs(120);
+        let allowed = deadline(base);
+        let until = std::time::Instant::now() + allowed;
         loop {
             // A fresh client per attempt: a held one answers the leader read from the metadata
             // it was built with, and no retry inside rskafka asks the broker again.
@@ -8279,11 +8290,14 @@ impl Kafka {
                 .await
             {
                 Ok(pc) => return pc,
-                Err(e) if std::time::Instant::now() < deadline => {
+                Err(e) if std::time::Instant::now() < until => {
                     eprintln!("the leader of `{name}/{pid}` is not ready yet ({e:#}): retrying");
                     sleep_ms(250).await;
                 }
-                Err(e) => panic!("the leader of `{name}/{pid}`: {e:#}"),
+                Err(e) => panic!(
+                    "the leader of `{name}/{pid}` did not answer in {allowed:?} (an idle box \
+                     allows {base:?}): {e:#}"
+                ),
             }
         }
     }
@@ -8358,7 +8372,9 @@ impl BrokerRestart {
     /// counts the leaderless partitions. Reading a partition while it has no leader is what the
     /// reader used to wait out for minutes.
     async fn healthy(&self) {
-        let deadline = std::time::Instant::now() + Duration::from_secs(120);
+        let base = Duration::from_secs(120);
+        let allowed = deadline(base);
+        let until = std::time::Instant::now() + allowed;
         loop {
             let health = rpk_try("rpk cluster health", 10);
             if container_health() == "healthy" && health.as_deref().is_some_and(cluster_is_healthy)
@@ -8366,8 +8382,8 @@ impl BrokerRestart {
                 return;
             }
             assert!(
-                std::time::Instant::now() < deadline,
-                "the broker did not report healthy in 120 s: {}",
+                std::time::Instant::now() < until,
+                "the broker did not report healthy in {allowed:?} (an idle box allows {base:?}): {}",
                 health
                     .as_deref()
                     .unwrap_or("`rpk cluster health` did not run")
@@ -8939,41 +8955,44 @@ async fn kafka_the_fake_broker_answers_rskafka_itself() {
 
     // Every step is bounded: a peer that does not answer its own client must fail the test rather
     // than sit on the suite.
-    let (names, partitions, offsets, refused) =
-        tokio::time::timeout(Duration::from_secs(60), async move {
-            let client = ClientBuilder::new(vec![endpoint])
-                .client_id("lwf-fake-check")
-                .build()
+    let base = Duration::from_secs(60);
+    let allowed = deadline(base);
+    let (names, partitions, offsets, refused) = tokio::time::timeout(allowed, async move {
+        let client = ClientBuilder::new(vec![endpoint])
+            .client_id("lwf-fake-check")
+            .build()
+            .await
+            .expect("the fake answers ApiVersions");
+        let topics = client
+            .list_topics()
+            .await
+            .expect("the fake answers Metadata");
+        let pc = client
+            .partition_client("orders", 1, UnknownTopicHandling::Retry)
+            .await
+            .expect("the fake names a leader");
+        let offsets = pc
+            .produce(vec![rec("one", r#"{"sku":"A-1"}"#)], Compression::Zstd)
+            .await
+            .expect("the fake takes the batch");
+        let refused = format!(
+            "{:?}",
+            pc.produce(vec![rec("big", "{}")], Compression::NoCompression)
                 .await
-                .expect("the fake answers ApiVersions");
-            let topics = client
-                .list_topics()
-                .await
-                .expect("the fake answers Metadata");
-            let pc = client
-                .partition_client("orders", 1, UnknownTopicHandling::Retry)
-                .await
-                .expect("the fake names a leader");
-            let offsets = pc
-                .produce(vec![rec("one", r#"{"sku":"A-1"}"#)], Compression::Zstd)
-                .await
-                .expect("the fake takes the batch");
-            let refused = format!(
-                "{:?}",
-                pc.produce(vec![rec("big", "{}")], Compression::NoCompression)
-                    .await
-                    .unwrap_err()
-            );
-            let t = &topics[0];
-            (
-                t.name.clone(),
-                t.partitions.iter().copied().collect::<Vec<i32>>(),
-                offsets,
-                refused,
-            )
-        })
-        .await
-        .expect("the fake answered its own client within a minute");
+                .unwrap_err()
+        );
+        let t = &topics[0];
+        (
+            t.name.clone(),
+            t.partitions.iter().copied().collect::<Vec<i32>>(),
+            offsets,
+            refused,
+        )
+    })
+    .await
+    .unwrap_or_else(|_| {
+        panic!("the fake answered its own client within {allowed:?} (an idle box allows {base:?})")
+    });
 
     assert_eq!(names, "orders");
     assert_eq!(partitions, [0, 1], "the declared partitions, sorted");
@@ -12405,7 +12424,9 @@ impl Pubsub {
 
 /// Pulls until `n` messages have arrived (or the time is up).
 async fn pubsub_pull_until(ps: &Pubsub, sub: &str, n: usize, secs: u64) -> Vec<Value> {
-    let deadline = std::time::Instant::now() + Duration::from_secs(secs);
+    let base = Duration::from_secs(secs);
+    let allowed = deadline(base);
+    let until = std::time::Instant::now() + allowed;
     let mut got = Vec::new();
     loop {
         got.extend(ps.pull(sub).await);
@@ -12413,8 +12434,8 @@ async fn pubsub_pull_until(ps: &Pubsub, sub: &str, n: usize, secs: u64) -> Vec<V
             return got;
         }
         assert!(
-            std::time::Instant::now() < deadline,
-            "timed out with {} of {n} messages",
+            std::time::Instant::now() < until,
+            "timed out with {} of {n} messages after {allowed:?} (an idle box allows {base:?})",
             got.len()
         );
         sleep_ms(100).await;
@@ -13191,13 +13212,16 @@ fn moto_waits_are_gated_by_a_compose_healthcheck() {
         hc.contains("http://127.0.0.1:5000/"),
         "the moto healthcheck must answer-check the server's own port 5000, as Moto::new does: {hc}"
     );
-    // And the failure message must state the budget it enforces (the repo's habit: an assertion
-    // that names its own number, so a raised budget that left the message behind is caught here).
+    // And the failure message must state both the scaled allowance and its idle-box base (the
+    // repo's habit: an assertion that names its own numbers, so a raised budget that left the
+    // message behind is caught here).
     let harness =
         std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/e2e.rs")).unwrap();
     assert!(
-        harness.contains(&format!("did not come up within {MOTO_UP_BUDGET_SECS} s")),
-        "Moto::new's failure message must state the budget it enforces ({MOTO_UP_BUDGET_SECS} s)"
+        harness.contains("did not come up within {allowed:?}")
+            && harness.contains("an idle box allows {base:?}")
+            && harness.contains("let base = Duration::from_secs(MOTO_UP_BUDGET_SECS);"),
+        "Moto::new's failure message must state the scaled budget and its idle-box base"
     );
 }
 
@@ -13241,15 +13265,17 @@ impl Moto {
             body: Vec::new(),
         };
         req.set_header("Host", root.trim_start_matches("http://").to_string());
-        let deadline = std::time::Instant::now() + Duration::from_secs(MOTO_UP_BUDGET_SECS);
+        let base = Duration::from_secs(MOTO_UP_BUDGET_SECS);
+        let allowed = deadline(base);
+        let until = std::time::Instant::now() + allowed;
         loop {
-            if matches!(moto.client.send(&req, Duration::from_secs(2)).await, Ok(r) if r.status < 500)
+            if matches!(moto.client.send(&req, deadline(Duration::from_secs(2))).await, Ok(r) if r.status < 500)
             {
                 return moto;
             }
             assert!(
-                std::time::Instant::now() < deadline,
-                "moto at {root} did not come up within 120 s"
+                std::time::Instant::now() < until,
+                "moto at {root} did not come up within {allowed:?} (an idle box allows {base:?})"
             );
             sleep_ms(200).await;
         }
@@ -14750,7 +14776,9 @@ fn start_direct(cfg: lazy_wire_fire::config::Config) -> Direct {
 
 impl Direct {
     async fn ready(&self) {
-        let mut until = std::time::Instant::now() + Duration::from_secs(30);
+        let base = Duration::from_secs(30);
+        let mut allowed = deadline(base);
+        let mut until = std::time::Instant::now() + allowed;
         let mut seen = 0;
         while !self.health.is_ready() {
             if self.died() {
@@ -14765,11 +14793,13 @@ impl Direct {
             let now = self.restarts.load(std::sync::atomic::Ordering::Relaxed);
             if now != seen {
                 seen = now;
-                until = std::time::Instant::now() + Duration::from_secs(30);
+                allowed = deadline(base);
+                until = std::time::Instant::now() + allowed;
             }
             assert!(
                 std::time::Instant::now() < until,
-                "the engine did not get ready in 30 s ({} restart(s) of a boot the box took so far)",
+                "the engine did not get ready in {allowed:?} (an idle box allows {base:?}; {} \
+                 restart(s) of a boot the box took so far)",
                 seen
             );
             sleep_ms(20).await;
@@ -14783,10 +14813,14 @@ impl Direct {
     /// The engine's own answer once it has finished (it must have finished cleanly).
     async fn stop_clean(self) {
         let _ = self.stop.send(true);
-        let grace = Duration::from_secs(20);
+        let base = Duration::from_secs(20);
+        let grace = deadline(base);
         match tokio::time::timeout(grace, self.task).await {
             Ok(Ok(())) => {}
-            other => panic!("engine did not stop cleanly: {other:?} after {grace:?}"),
+            other => panic!(
+                "engine did not stop cleanly: {other:?} after {grace:?} (an idle box allows \
+                 {base:?})"
+            ),
         }
         let engine = self.done.lock().unwrap().take();
         match engine {
@@ -18394,7 +18428,7 @@ async fn a_stop_mid_transaction_keeps_the_saved_set_on_the_row() {
     // what the stopped instance left there.
     let left = star_column(&db, "binlog_cursor").await;
     // The rest of the big transaction flows to the now-polling engine and the INSERT lands.
-    tokio::time::timeout(Duration::from_secs(60), big)
+    tokio::time::timeout(deadline(Duration::from_secs(60)), big)
         .await
         .expect("the big insert to land once the engine reads on")
         .expect("the big insert task");
@@ -19267,9 +19301,14 @@ async fn purge_turn() -> tokio::sync::MutexGuard<'static, ()> {
 async fn purge_admin(root: &str) -> mysql_async::Conn {
     let opts = mysql_async::Opts::from_url(&format!("{root}/?prefer_socket=false"))
         .expect("the purge server's DSN");
-    match tokio::time::timeout(Duration::from_secs(20), mysql_async::Conn::new(opts)).await {
+    let base = Duration::from_secs(20);
+    let allowed = deadline(base);
+    match tokio::time::timeout(allowed, mysql_async::Conn::new(opts)).await {
         Ok(Ok(c)) => c,
-        _ => panic!("{root}: the purge server did not answer a new connection in 20 s"),
+        _ => panic!(
+            "{root}: the purge server did not answer a new connection in {allowed:?} (an idle box \
+             allows {base:?})"
+        ),
     }
 }
 
@@ -22488,7 +22527,9 @@ async fn a_health_port_held_by_another_process_stops_the_child_before_the_binlog
         ))
         .stderr(std::process::Stdio::from(file));
     let mut child = cmd.spawn().expect("spawn lazywf");
-    let status = tokio::time::timeout(Duration::from_secs(60), child.wait()).await;
+    let base = Duration::from_secs(60);
+    let allowed = deadline(base);
+    let status = tokio::time::timeout(allowed, child.wait()).await;
     let status = match status {
         Ok(Ok(st)) => st,
         Ok(Err(e)) => panic!("waiting for the child: {e} (log {})", log_path.display()),
@@ -22497,8 +22538,8 @@ async fn a_health_port_held_by_another_process_stops_the_child_before_the_binlog
             // regression: a refused bind that retries instead of stopping.
             let _ = child.start_kill();
             panic!(
-                "the child kept running 60 s on a refused health port: a bind failure must \
-                 stop the startup, not retry it (log {})",
+                "the child kept running for {allowed:?} on a refused health port (an idle box \
+                 allows {base:?}): a bind failure must stop the startup, not retry it (log {})",
                 log_path.display()
             );
         }
@@ -22621,7 +22662,7 @@ async fn a_boot_the_box_took_is_restarted_and_a_third_stall_fails_in_process() {
     // owner no longer exists.
     let before = restarts();
     let releaser = tokio::spawn(async move {
-        let until = std::time::Instant::now() + Duration::from_secs(240);
+        let until = std::time::Instant::now() + deadline(Duration::from_secs(240));
         while restarts() < before + 2 && std::time::Instant::now() < until {
             sleep_ms(200).await;
         }
@@ -23920,9 +23961,11 @@ async fn nwt_read(
     let mut ids: Vec<i64> = Vec::new();
     let mut at_stop = false;
     let mut saved: Option<lazyview::source::Position> = None;
-    let deadline = std::time::Instant::now() + Duration::from_secs(120);
+    let base = Duration::from_secs(120);
+    let allowed = deadline(base);
+    let until = std::time::Instant::now() + allowed;
     while saved.is_none() {
-        let left = deadline.saturating_duration_since(std::time::Instant::now());
+        let left = until.saturating_duration_since(std::time::Instant::now());
         let item = match tokio::time::timeout(left, r.next()).await {
             Ok(Ok(Some(i))) => i,
             Ok(Ok(None)) => panic!(
@@ -23931,7 +23974,8 @@ async fn nwt_read(
             ),
             Ok(Err(e)) => panic!("{tag}: the stream failed after {} ids: {e:#}", ids.len()),
             Err(_) => panic!(
-                "{tag}: nothing to read for 120s after {} ids (want {stop})",
+                "{tag}: nothing to read for {allowed:?} (an idle box allows {base:?}) after {} \
+                 ids (want {stop})",
                 ids.len()
             ),
         };

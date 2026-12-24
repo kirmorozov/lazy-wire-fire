@@ -56,7 +56,8 @@ pub struct Db {
 /// come back, and a harness that hangs on it explains nothing (observed: the suite sitting on a
 /// finished statement's disconnect). Every disconnect the harness does on its own connections is
 /// bounded: after the grace period the socket is simply dropped, which for a test connection is
-/// the same outcome.
+/// the same outcome. The load probe's own guard stays fixed: `db_rtt` calls `quit` while
+/// `wait_scale` holds its sample lock, so scaling this timeout would recursively probe the load.
 pub async fn quit(c: Conn) {
     if tokio::time::timeout(Duration::from_secs(15), c.disconnect())
         .await
@@ -70,14 +71,19 @@ impl Db {
     /// A fresh, empty schema `lwf_<name>`.
     pub async fn fresh(root: &str, name: &str) -> Db {
         let schema = format!("lwf_{name}");
+        let base = Duration::from_secs(20);
+        let allowed = deadline(base);
         let mut c = match tokio::time::timeout(
-            Duration::from_secs(20),
+            allowed,
             Conn::new(Opts::from_url(&format!("{root}/?prefer_socket=false")).unwrap()),
         )
         .await
         {
             Ok(c) => c.unwrap(),
-            Err(_) => panic!("{root}: the server did not answer a new connection in 20 s"),
+            Err(_) => panic!(
+                "{root}: the server did not answer a new connection in {allowed:?} (an idle box \
+                 allows {base:?})"
+            ),
         };
         c.query_drop(format!("DROP DATABASE IF EXISTS `{schema}`"))
             .await
@@ -94,10 +100,13 @@ impl Db {
 
     pub async fn conn(&self) -> Conn {
         let opts = Opts::from_url(&self.dsn).unwrap();
-        match tokio::time::timeout(Duration::from_secs(10), Conn::new(opts)).await {
+        let base = Duration::from_secs(10);
+        let allowed = deadline(base);
+        match tokio::time::timeout(allowed, Conn::new(opts)).await {
             Ok(c) => c.unwrap(),
             Err(_) => panic!(
-                "{}: no answer from the server within 10 s (new connection)",
+                "{}: no answer from the server within {allowed:?} (an idle box allows {base:?}; \
+                 new connection)",
                 self.dsn
             ),
         }
@@ -1729,8 +1738,10 @@ pub async fn status_dump(db: &Db) -> String {
 /// printed by this function, once, so the callers cannot word it four ways. It asks on the root DSN,
 /// so a test that has not created its schema yet can decide before it does.
 pub async fn gtid_resume_available(root: &str) -> bool {
+    let base = Duration::from_secs(20);
+    let allowed = deadline(base);
     let mut c = match tokio::time::timeout(
-        Duration::from_secs(20),
+        allowed,
         mysql_async::Conn::new(
             mysql_async::Opts::from_url(format!("{root}/?prefer_socket=false").as_str()).unwrap(),
         ),
@@ -1738,7 +1749,10 @@ pub async fn gtid_resume_available(root: &str) -> bool {
     .await
     {
         Ok(c) => c.unwrap(),
-        Err(_) => panic!("{root}: the server did not answer a new connection in 20 s"),
+        Err(_) => panic!(
+            "{root}: the server did not answer a new connection in {allowed:?} (an idle box \
+             allows {base:?})"
+        ),
     };
     let version: String = c
         .query_first("SELECT VERSION()")

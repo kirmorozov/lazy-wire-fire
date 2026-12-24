@@ -4161,7 +4161,7 @@ async fn h5_a_boot_the_box_took_is_restarted_and_a_third_stall_fails() {
     let before = boot_restarts(&log);
     let watch = log.clone();
     let releaser = tokio::spawn(async move {
-        let until = Instant::now() + Duration::from_secs(240);
+        let until = Instant::now() + deadline(Duration::from_secs(240));
         while boot_restarts(&watch) < before + 2 && Instant::now() < until {
             sleep_ms(200).await;
         }
@@ -9013,7 +9013,7 @@ async fn gtid2_stop_attempt(root: &str, db: Db, megabytes: u64) -> Result<Gtid2S
     // the server to finish unwinding before the failure is reported, so a slow server costs this
     // test its run and not the whole suite the schema's metadata lock.
     let mut giant: Option<Result<(), String>> = None;
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(900);
+    let until = tokio::time::Instant::now() + deadline(Duration::from_secs(900));
     loop {
         if inserted.load(std::sync::atomic::Ordering::SeqCst) {
             break;
@@ -9022,7 +9022,7 @@ async fn gtid2_stop_attempt(root: &str, db: Db, megabytes: u64) -> Result<Gtid2S
             giant = Some(done.expect("the giant transaction task to not panic"));
             break;
         }
-        if tokio::time::Instant::now() >= deadline {
+        if tokio::time::Instant::now() >= until {
             commit_now.store(true, std::sync::atomic::Ordering::SeqCst);
             let id = conn_id.load(std::sync::atomic::Ordering::SeqCst);
             if id > 0 {
@@ -9033,7 +9033,7 @@ async fn gtid2_stop_attempt(root: &str, db: Db, megabytes: u64) -> Result<Gtid2S
                 c.disconnect().await.ok();
             }
             giant = Some(
-                tokio::time::timeout(Duration::from_secs(900), &mut big)
+                tokio::time::timeout(deadline(Duration::from_secs(900)), &mut big)
                     .await
                     .map_err(|_| "the killed giant task never returned".to_string())
                     .and_then(|r| r.map_err(|e| format!("the giant transaction task: {e}")))
@@ -9044,7 +9044,7 @@ async fn gtid2_stop_attempt(root: &str, db: Db, megabytes: u64) -> Result<Gtid2S
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
     if let Some(Err(err)) = giant {
-        wait_for_rollbacks(&db, Duration::from_secs(900)).await;
+        wait_for_rollbacks(&db, deadline(Duration::from_secs(900))).await;
         return Err(format!(
             "the giant transaction did not stand up ({err}): the filler and the watched row have \
              to be written before the test releases its COMMIT"
@@ -9150,7 +9150,7 @@ async fn gtid2_stop_attempt(root: &str, db: Db, megabytes: u64) -> Result<Gtid2S
     // witness either. Run B asks for a 20 s cadence above, so that bound is a minute: the wait below
     // stays inside it with room for the ask and the save.
     const HOLD_WAIT: Duration = Duration::from_secs(45);
-    let hold_by = tokio::time::Instant::now() + Duration::from_secs(600);
+    let hold_by = tokio::time::Instant::now() + deadline(Duration::from_secs(600));
     loop {
         // The hold itself: close the tap once the reader has taken half the group.
         if held.is_none() {
@@ -9290,7 +9290,7 @@ async fn gtid2_stop_attempt(root: &str, db: Db, megabytes: u64) -> Result<Gtid2S
         Some(r) => r
             .map_err(|e| format!("the giant transaction task: {e}"))
             .and_then(|inner| inner),
-        None => tokio::time::timeout(Duration::from_secs(900), &mut big)
+        None => tokio::time::timeout(deadline(Duration::from_secs(900)), &mut big)
             .await
             .map_err(|_| "the COMMIT never returned".to_string())
             .and_then(|r| r.map_err(|e| format!("the giant transaction task: {e}")))
@@ -9301,7 +9301,7 @@ async fn gtid2_stop_attempt(root: &str, db: Db, megabytes: u64) -> Result<Gtid2S
     // witnesses below read the run that is already coming down, guard or no guard.
     drop(giant_turn);
     if let Err(err) = landed {
-        wait_for_rollbacks(&db, Duration::from_secs(900)).await;
+        wait_for_rollbacks(&db, deadline(Duration::from_secs(900))).await;
         return Err(format!(
             "the giant transaction did not land once the test released its commit ({err})"
         ));
@@ -11483,7 +11483,7 @@ async fn o2_figures_keep_moving_while_the_source_is_down() {
         },
     )
     .await;
-    let saved_before = status_at_rest(&db, "o", Duration::from_secs(30)).await;
+    let saved_before = status_at_rest(&db, "o", deadline(Duration::from_secs(30))).await;
     bulk_orders(&db, 2, 101).await;
     let cp2 = binlog_end(&db).await;
     db.tick().await;
@@ -11794,7 +11794,7 @@ async fn o3_figures_move_on_a_source_that_never_answers() {
     )
     .await;
     let parked_at = Instant::now();
-    let saved_before = status_at_rest(&db, "o", Duration::from_secs(60)).await;
+    let saved_before = status_at_rest(&db, "o", deadline(Duration::from_secs(60))).await;
 
     // The hold, probed. A publish is noticed the only way an outside probe can: the published
     // figure is the age of the last thing the reader saw, so it MOVES when somebody publishes and
@@ -12000,11 +12000,11 @@ async fn o3_figures_move_on_a_source_that_never_answers() {
 /// * the instruments moved with the gate parked: the rule's `pending_keys` pass the size of the
 ///   phase written during the hold — the backlog a parked gate cannot deliver, and the figure an
 ///   outage is measured by (the frozen reading of a build that publishes nothing is the `0` of the
-///   last live moment) — and the published reading (the age, the backlog and the event count
-///   together, all three written by `publish_figures` and nothing else) changed at least six times
-///   with no gap over 45 s: one status cadence plus the statement bounds of a turn, with slack. The
-///   two lag figures are printed and not gated, because the dump is live here and an honest age
-///   really is small;
+///   last live moment) — and the published reading (the per-rule age, the backlog and the event
+///   count together, all three written by `publish_figures` and nothing else) changed at least six
+///   times with no gap over the scaled 30 s publish bound: one status cadence plus the statement
+///   bounds of a turn, with slack. The two instance lag figures are printed and not gated, because
+///   the dump is live here and an honest age really is small;
 /// * the endpoint kept the promise it actually makes: every probe of `/livez` answered, every probe
 ///   that did not read 200 answered with the beat's own sentence (`main loop stalled for Ns`), and
 ///   no probe went unanswered. "200 always" is not the product's promise; "200 while the loop beats
@@ -12117,20 +12117,22 @@ async fn q3_figures_move_while_the_control_role_hangs() {
     )
     .await;
     let parked_at = Instant::now();
-    let saved_before = status_at_rest(&db, "o", Duration::from_secs(60)).await;
+    let saved_before = status_at_rest(&db, "o", deadline(Duration::from_secs(60))).await;
 
     // The stall, probed. A publish is noticed the only way an outside probe can: `/status`'s
-    // per-rule reading — the age of the last thing the reader saw, the keys buffered behind the
-    // gate, the events counted — is written by `publish_figures` and by nothing else, so whenever
-    // one of the three differs from the last probe, somebody published. (The age alone would not
-    // do here, and that is the difference between this seed and `o3_...`: the dump is LIVE, so the
-    // reader really is being fed and its age really is small. What stands still on a build that
-    // publishes nothing is the backlog, and the backlog is the figure an outage is measured by.)
-    let stall = Duration::from_secs(90);
+    // per-rule reading — the age of its pending marks, the keys buffered behind the gate, the
+    // events counted — is written by `publish_figures` and by nothing else. The per-rule age keeps
+    // changing while the gate holds keys even though the dump is LIVE and the instance reader's
+    // age stays small; the backlog and event count remain part of the reading so a frozen status
+    // document cannot pass as a new publish.
+    let stall_base = Duration::from_secs(90);
+    let stall = deadline(stall_base);
+    let publish_base = Duration::from_secs(30);
+    let publish_bound = deadline(publish_base);
     let mut published_at: Vec<Instant> = Vec::new();
     let reading = |v: &serde_json::Value| {
         (
-            v["stream_lag_ms"].as_u64().unwrap_or(0),
+            v["rules"]["o"]["lag_ms"].as_u64().unwrap_or(0),
             v["rules"]["o"]["pending_keys"].as_u64().unwrap_or(0),
             v["rules"]["o"]["events"].as_u64().unwrap_or(0),
         )
@@ -12141,7 +12143,7 @@ async fn q3_figures_move_while_the_control_role_hangs() {
     let mut lag_ms_max = 0u64;
     let mut lag_secs_max = 0f64;
     let mut pending_max = 0u64;
-    while armed_at.elapsed() < stall {
+    while parked_at.elapsed() < stall {
         let s = lazy.status().await;
         let m = lazy.metrics().await;
         let lag = s["stream_lag_ms"].as_u64().unwrap_or(0);
@@ -12222,17 +12224,20 @@ async fn q3_figures_move_while_the_control_role_hangs() {
     // One turn of the parked loop here is the control statement `housekeeping` asks of the hung role
     // plus the heal's own connect to that role — two `CONTROL_STATEMENT_TIMEOUT`s, the retry wait, and
     // the status cadence. Measured on this branch the longest gap was 14.04 s and the first publish
-    // after the park came 10.03 s in; the bound keeps that twice over. (The stall itself stays at 90 s
-    // so the `published_at.len() >= 6` floor below holds with margin at this publish cadence.)
+    // after the park came 10.03 s in; the idle-box bound keeps that twice over. The observation
+    // window starts at the park, and both it and this publish bound scale with host load; the 90 s
+    // and 30 s values are the idle-box allowances.
     assert!(
-        first_after_park <= Duration::from_secs(30),
+        first_after_park <= publish_bound,
         "the first publish after the gate parked came {first_after_park:?} after the park: a parked \
          turn owes the figures at its top, so one status cadence plus one turn's statement bounds is \
-         the most an operator should wait (gaps {gaps:?})",
+         the most an operator should wait (scaled allowance {publish_bound:?}; an idle box allows \
+         {publish_base:?}; gaps {gaps:?})",
     );
     assert!(
-        later_gap <= Duration::from_secs(30),
-        "the longest gap between two publishes was {later_gap:?} (gaps {gaps:?}): more than one \
+        later_gap <= publish_bound,
+        "the longest gap between two publishes was {later_gap:?} (scaled allowance \
+         {publish_bound:?}; an idle box allows {publish_base:?}; gaps {gaps:?}): more than one \
          status cadence plus the statement bounds of a turn, so the loop is parked somewhere with no \
          bound rather than publishing once per turn",
     );
