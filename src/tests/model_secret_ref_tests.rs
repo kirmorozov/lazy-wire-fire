@@ -448,7 +448,7 @@ fn a_scheme_no_backend_serves_is_refused_naming_the_two() {
         .err()
         .unwrap_or_else(|| panic!("`envx://NAME` loaded as a bearer token"))
     );
-    assert!(e.contains("no scheme `envx://`"), "{e}");
+    assert!(e.contains("scheme `envx://` is not a reference"), "{e}");
     assert!(
         e.contains("env://NAME") && e.contains("file:///absolute/path"),
         "{e} does not name the schemes"

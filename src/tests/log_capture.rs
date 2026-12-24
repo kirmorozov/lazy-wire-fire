@@ -17,6 +17,37 @@
 
 use std::sync::OnceLock;
 
+/// A shared writer for tests that inspect the actual formatted WARN output.
+#[allow(dead_code)] // The binary test target does not include the library's regression tests.
+#[derive(Clone, Default)]
+pub struct LogBuffer(pub std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+impl std::io::Write for LogBuffer {
+    fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(b);
+        Ok(b.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for LogBuffer {
+    type Writer = LogBuffer;
+
+    fn make_writer(&'a self) -> LogBuffer {
+        self.clone()
+    }
+}
+
+impl LogBuffer {
+    #[allow(dead_code)] // See the binary test target note on `LogBuffer`.
+    pub fn text(&self) -> String {
+        String::from_utf8(self.0.lock().unwrap().clone()).unwrap()
+    }
+}
+
 struct Sentinel;
 
 impl tracing::Subscriber for Sentinel {
@@ -60,4 +91,18 @@ where
     let _guard = tracing::dispatcher::set_default(&dispatch);
     tracing::callsite::rebuild_interest_cache();
     f()
+}
+
+/// The async counterpart keeps the scoped dispatcher installed while the future is polled.
+#[allow(dead_code)] // The binary test target does not include the OAuth regression tests.
+pub async fn with_default_async<S, T, F>(subscriber: S, f: impl FnOnce() -> F) -> T
+where
+    S: tracing::Subscriber + Send + Sync + 'static,
+    F: std::future::Future<Output = T>,
+{
+    install_sentinels();
+    let dispatch = tracing::Dispatch::new(subscriber);
+    let _guard = tracing::dispatcher::set_default(&dispatch);
+    tracing::callsite::rebuild_interest_cache();
+    f().await
 }

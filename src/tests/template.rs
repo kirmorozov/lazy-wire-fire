@@ -1,4 +1,5 @@
 use super::*;
+use crate::log_capture::{self, LogBuffer};
 use serde_json::json;
 
 #[test]
@@ -778,14 +779,14 @@ fn replace_arms_and_helper_names_in_errors() {
         render("{{replace x \"(a)(b+)\" \"$2$1\"}}", json!({"x": "abb"})),
         "bba"
     );
-    // A pattern that does not compile is the template's error, and the message names the
-    // pattern it could not read.
+    // A pattern that does not compile is the template's error. The message names the cause,
+    // not the pattern (which can be rendered from a row).
     let e = err("{{replace x \"(\"}}");
     assert!(
-        e.contains("replace: invalid regex `(`"),
-        "the refusal names the pattern: {e}"
+        e.contains("replace: invalid regex"),
+        "the refusal names the helper and cause: {e}"
     );
-    assert!(e.contains("unclosed group"), "and says why: {e}");
+    assert!(e.contains("could not be compiled"), "and says why: {e}");
     // A missing parameter is refused by name.
     let e = err("{{replace}}");
     assert!(e.contains("replace"), "{e}");
@@ -796,6 +797,62 @@ fn replace_arms_and_helper_names_in_errors() {
     let e = err("{{redis_quote}}");
     assert!(e.contains("redis_quote"), "{e}");
     assert!(e.contains("index 0"), "{e}");
+}
+
+#[test]
+fn helper_errors_and_their_warns_do_not_echo_row_values() {
+    let cases = [
+        (
+            "{{add x 1}}",
+            json!({"x": "LWF-ADD-STRING-6a1"}),
+            "LWF-ADD-STRING-6a1",
+            "add",
+        ),
+        (
+            "{{add x 1}}",
+            json!({"x": {"secret": "LWF-ADD-OBJECT-6b2"}}),
+            "LWF-ADD-OBJECT-6b2",
+            "add",
+        ),
+        (
+            "{{add x 1}}",
+            json!({"x": ["LWF-ADD-ARRAY-6c3"]}),
+            "LWF-ADD-ARRAY-6c3",
+            "add",
+        ),
+        (
+            "{{replace x pattern}}",
+            json!({"x": "LWF-REPLACE-VALUE-6e5", "pattern": "LWF-REPLACE-REGEX-6d4("}),
+            "LWF-REPLACE-REGEX-6d4",
+            "replace",
+        ),
+    ];
+    for (src, ctx, marker, helper) in cases {
+        let out = LogBuffer::default();
+        let sub = tracing_subscriber::fmt()
+            .with_writer(out.clone())
+            .with_ansi(false)
+            .with_max_level(tracing::Level::WARN)
+            .finish();
+        let error = log_capture::with_default(sub, || {
+            let mut t = Templates::new();
+            t.add("t", src, ACTION_ROOTS).unwrap();
+            let error = format!("{:#}", t.render("t", ctx).unwrap_err());
+            tracing::warn!(rule = "orders", "trigger 7 key: {error}");
+            error
+        });
+        let logged = out.text();
+        for text in [&error, &logged] {
+            assert!(!text.contains(marker), "row value in {text:?}");
+            assert!(text.contains(helper), "helper missing from {text:?}");
+        }
+        assert!(!error.contains("LWF-REPLACE-VALUE-6e5"), "{error}");
+        assert!(!logged.contains("LWF-REPLACE-VALUE-6e5"), "{logged}");
+        assert!(
+            error.contains("not a whole number") || error.contains("invalid regex"),
+            "cause missing from {error:?}"
+        );
+    }
 }
 
 /// `push_text` appends exactly what `text` returns, for every shape a column's value can have:

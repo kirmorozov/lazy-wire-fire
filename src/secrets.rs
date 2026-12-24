@@ -158,8 +158,8 @@ pub fn parse_reference(field: &str, v: &str) -> Result<Reference> {
 pub fn not_reference(field: &str, v: &str) -> anyhow::Error {
     match v.split_once("://") {
         Some((scheme, _)) if !is_reference(v) => anyhow!(
-            "{field}: `{v}` is not a reference: no scheme `{scheme}://` is one. Write \
-             `env://NAME` or `file:///absolute/path`; a credential is never a literal"
+            "{field}: scheme `{scheme}://` is not a reference. Write `env://NAME` or \
+             `file:///absolute/path`; a credential is never a literal"
         ),
         _ => anyhow!(
             "{field} must be a reference (`env://NAME` or `file:///absolute/path`), never a \

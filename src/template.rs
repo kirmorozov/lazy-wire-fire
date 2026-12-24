@@ -31,6 +31,18 @@ pub fn text(v: &Value) -> String {
     s
 }
 
+/// The JSON type of a value, for errors that must not echo the value itself.
+fn value_shape(v: &Value) -> &'static str {
+    match v {
+        Value::Null => "null",
+        Value::Bool(_) => "boolean",
+        Value::Number(_) => "number",
+        Value::String(_) => "string",
+        Value::Array(_) => "array",
+        Value::Object(_) => "object",
+    }
+}
+
 /// Appends what [`text`] returns, to a string the caller reuses: a trigger key is built one
 /// row at a time and a fresh `String` per column would allocate on every row. The rendering is
 /// the same `Display` `text` goes through, so the bytes are identical.
@@ -130,23 +142,24 @@ fn h_url_encode(h: &Helper<'_>) -> Result<Value, RenderError> {
 fn h_add(h: &Helper<'_>) -> Result<Value, RenderError> {
     fn whole(v: &Value, what: &str) -> Result<i64, RenderErrorReason> {
         match v {
-            Value::Number(n) => n
-                .as_i64()
-                .ok_or_else(|| RenderErrorReason::Other(format!("{what} is not a whole number"))),
-            // A column can hold the number as text.
+            Value::Number(n) => n.as_i64().ok_or_else(|| {
+                RenderErrorReason::Other(format!("{what} is not a whole number (number)"))
+            }),
+            // A column can hold the number as text. Only its JSON type is named: a column can
+            // hold a document or credential rather than a number.
             Value::String(s) => s.trim().parse::<i64>().map_err(|_| {
-                RenderErrorReason::Other(format!("{what} is `{s}`, not a whole number"))
+                RenderErrorReason::Other(format!("{what} is not a whole number (string)"))
             }),
             other => Err(RenderErrorReason::Other(format!(
-                "{what} is `{}`, not a whole number",
-                text(other)
+                "{what} is not a whole number ({})",
+                value_shape(other)
             ))),
         }
     }
     let a = whole(param(h, 0, "add")?, "the first number of `add`")?;
     let b = whole(param(h, 1, "add")?, "the second number of `add`")?;
     let sum = a.checked_add(b).ok_or_else(|| {
-        RenderErrorReason::Other(format!("`add`: {a} + {b} is out of the range of a number"))
+        RenderErrorReason::Other("`add`: the sum is out of the range of a number".into())
     })?;
     Ok(Value::Number(sum.into()))
 }
@@ -522,8 +535,11 @@ impl Replace {
         if let Some(r) = c.get(pat) {
             return Ok(r.clone());
         }
-        let r = Arc::new(regex::Regex::new(pat).map_err(|e| {
-            RenderErrorReason::Other(format!("replace: invalid regex `{pat}`: {e}"))
+        let r = Arc::new(regex::Regex::new(pat).map_err(|_| {
+            // Both the pattern and the regex crate's display of it can contain row data.
+            RenderErrorReason::Other(
+                "replace: invalid regex; the pattern could not be compiled".into(),
+            )
         })?);
         if c.len() > 256 {
             c.clear();

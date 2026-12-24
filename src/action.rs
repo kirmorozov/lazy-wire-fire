@@ -891,6 +891,7 @@ pub async fn load_docs(
                 // a reference) rather than cloned per select: what each select does need as its
                 // own `Vec` is the positional list below, which `Params::Positional` owns.
                 let params = &params;
+                let select_name = s.name.clone();
                 async move {
                     // Each `:keys` becomes `n` parameters — of the bytes themselves when the
                     // rule's keys are hex (see [`load_docs`]).
@@ -899,7 +900,7 @@ pub async fn load_docs(
                     let slots = expanded.slots;
                     let conn = query_conn(&env.query, "a document `select`", env.statement_timeout)
                         .await?;
-                    let name = s.name.clone();
+                    let name = select_name.clone();
                     // `prep` and `exec` together are one statement's round trip, so they go under
                     // the liveness rule as one: a select the configuration wrote is exactly the
                     // thing a held query role can hold open with no answer, and the columns it
@@ -945,17 +946,17 @@ pub async fn load_docs(
                     })
                     .await?;
                     env.note_query_answered();
-                    Ok::<_, anyhow::Error>((plan, rows))
+                    Ok::<_, anyhow::Error>((select_name, plan, rows))
                 }
             })
             .collect();
-        let results: Vec<(Plan, Vec<Vec<Value>>)> =
+        let results: Vec<(String, Plan, Vec<Vec<Value>>)> =
             futures_util::future::try_join_all(futs).await?;
         let mut m = Merger::new(chunk);
         // Each select's rowset goes to the merger by value: it is the only reader left of it,
         // so the merger takes it instead of deep-cloning every value out of it.
-        for (plan, rows) in results {
-            m.add(&plan, rows);
+        for (name, plan, rows) in results {
+            m.add_named(&name, &plan, rows);
         }
         for w in m.warnings.iter().take(3) {
             tracing::warn!(rule = %rule.name(), "{w}");
