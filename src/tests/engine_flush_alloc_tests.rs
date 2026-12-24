@@ -255,8 +255,9 @@ async fn starting_a_flush_reports_its_allocation_cost() {
     // closure `spawn_job` calls only if the task died, so a flush that goes out well renders
     // its keys once. A reintroduced up-front copy — `queries.clone()` or `keys.clone()` —
     // walks the count back over this line.
+    // 227 is about 5% above the 216 allocations measured here.
     assert!(
-        n <= 300,
+        n <= 227,
         "the flush is copying its own data again: {n} allocations against main's 417 and the \
          216 measured here (201 to render the keys, the rest the lane and the Arcs); an \
          up-front keys or queries clone is back"
