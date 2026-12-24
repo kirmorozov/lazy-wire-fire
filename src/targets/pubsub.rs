@@ -310,6 +310,15 @@ impl Client {
         })
     }
 
+    /// Masks the Google access token held by this client's auth provider. The target's common
+    /// scrub boundary calls this for Pub/Sub just as it calls the OAuth provider for HTTP.
+    pub(crate) fn scrub(&self, s: &str) -> String {
+        match &self.auth {
+            Some(auth) => auth.scrub(s),
+            None => s.to_string(),
+        }
+    }
+
     /// Headers every request carries: User-Agent, Host, and the bearer token when there is one.
     async fn prepare(&self, req: &mut RawRequest) -> Result<()> {
         if req.header("user-agent").is_none() {
