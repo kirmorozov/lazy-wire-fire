@@ -40,7 +40,7 @@ characters into spaces, so a value cannot start a second header or request (`{{{
 values go through the helper of the place they land in — `json` in JSON, `url_encode` in a path or
 query ([reference → security](reference.md#security)).
 
-**Auth is the kind**, and the credential is a `vars` reference:
+**Auth is the kind**, and the credential lives in `vars`:
 
 | kind | credential | sends |
 |---|---|---|
@@ -50,13 +50,17 @@ query ([reference → security](reference.md#security)).
 | `http.header` | `vars.header`, `vars.value` | `<vars.header>: <resolved value>` — one header |
 
 The credential of each kind (`vars.password`, `vars.token`, `vars.value`) is **reference-only
-since 0.3.0**, and since 0.4.0 a reference is a URL — `env://NAME` or `file:///absolute/path`,
-the 0.3.0 `env:NAME` and `file:/path` being refused at load; a literal in these fields is refused
-too. `vars.username` and `vars.header` name things and may stay literals. A file's trailing newline
-is dropped and a reference is resolved on every request, so a rotated secret applies without a
-restart. `file://` must resolve inside `LAZYWF_SECRET_DIRS` (default
-`/run/secrets:/var/run/secrets`) and `env://` cannot name lazywf's own `LAZYWF_*` settings.
-**References are resolved in `vars` and, for these
+since 0.3.0**, with the empty-value exception below, and since 0.4.0 a reference is a URL —
+`env://NAME` or `file:///absolute/path`, the 0.3.0 `env:NAME` and `file:/path` being refused at
+load; a nonempty literal in these fields is refused too. For `http.basic` (`vars.password`),
+`http.bearer` (`vars.token`) and `http.header` (`vars.value`), an empty string is deliberately
+accepted as a present empty credential; a reference that resolves to empty is valid too.
+`vars.username` and `vars.header` name things and may stay literals; `vars.header` is used
+literally, not resolved as a reference. A file's trailing newline is dropped and a reference is
+resolved on every request, so a rotated secret applies without a restart. `file://` must resolve
+inside `LAZYWF_SECRET_DIRS` (default `/run/secrets:/var/run/secrets`) and `env://` cannot name
+lazywf's own `LAZYWF_*` settings.
+**References are resolved in `vars` fields that take them, and, for these
 four kinds, in `endpoints`** — there an entry may be a whole webhook URL, the case where the URL
 below the host *is* the credential
 ([reference → secret http endpoints](reference.md#secret-http-endpoints)). Nothing is resolved in

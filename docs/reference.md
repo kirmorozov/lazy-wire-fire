@@ -26,11 +26,19 @@ SQS queue, below), `kinesis` (SigV4, an Amazon Kinesis stream, below), `lambda` 
 Lambda function, below), `eventbridge` (SigV4, an Amazon EventBridge event bus, below), `sns`
 (SigV4, an Amazon SNS topic, below), `amqp` (an AMQP 0-9-1
 broker with publisher confirms, below), `smtp` (an SMTP server, one mail per action, below), `pubsub` (a Google Cloud Pub/Sub topic, below), `kafka` (a broker of the Kafka protocol — Apache Kafka, Redpanda, MSK, Event Hubs — below), `rabbitmq-stream` (a RabbitMQ stream or super stream over the native stream protocol, below), `grpc` (a server of the gRPC protocol, reached over one long-lived bidirectional stream, below), `servicebus` (an Azure Service Bus queue or topic over AMQP 1.0, below), `redis` (`vars.password`, optional `vars.username` for ACLs), `mysql` (also `mariadb`) / `pgsql` (also `postgres`, `postgresql`) (`vars.username`, `vars.password`; [SQL targets](#sql-targets)) |
-| `endpoints` | list. http: base URLs `http(s)://host:port[/prefix]` (the prefix is put before every path), or, for the four plain http kinds only, one `env://` / `file://` reference whose value is the whole URL ([secret http endpoints](#secret-http-endpoints)). redis: `host:port/db` (or `redis://…`, `rediss://…` for TLS). mysql / pgsql: `host:port/database` (the scheme, `mysql://` / `postgres://`, … is optional). `http.s3`: optional, the service URL; derived from `vars` when empty. `sqs`: exactly one: `aws-sqs://[<region>/]<account-id>/<queue-name>`. `kinesis`: exactly one: `aws-kinesis://[<region>/]<stream-name>`. `lambda`: exactly one: `aws-lambda://[<region>/]<function-name>[:<qualifier>]` (the `aws-` URL form, `?endpoint=`, `?invocation=` and the region: below). `eventbridge`: exactly one: `aws-eventbridge://[<region>/]<event-bus-name-or-arn>` (the `aws-` URL form and the region: below). `sns`: exactly one: `aws-sns://[<region>/]<account-id>/<topic-name>` (the `aws-` URL form and the region: below). `amqp`: `amqp(s)://host[:port][/vhost]` (no credentials in the URL). `smtp`: `smtp(s)://host[:port]` (no credentials in the URL, no path or query; port 587 for `smtp://`, 465 for `smtps://`). `pubsub`: exactly one: `gc-pubsub://<project>/<topic>` (`?endpoint=` for the emulator: below). `kafka`: exactly one: `kafka(s)://<broker>[:port][,<broker>[:port]…]/<topic>` (no credentials in the URL: below). `rabbitmq-stream`: exactly one: `rabbitmq-stream://<host>[:port]/[<vhost>/]<stream>` or `rabbitmq-stream+tls://…` (ports 5552 / 5551; no credentials in the URL: below). `servicebus`: exactly one: `sb://<namespace>.servicebus.windows.net/<queue-or-topic>` (no credentials in the URL, TLS on port 5671, the local-broker form: below). `grpc`: exactly one: `grpc(s)://<host>[:port]/<package.Service>/<Method>` (default ports 80 / 443; no credentials, no query string, no fragment and no bracketed IPv6 literal: below). An action goes to every endpoint |
+| `endpoints` | list. http: base URLs `http(s)://host:port[/prefix]` (the prefix is put before every path), or, for the four plain http kinds only, one `env://` / `file://` reference whose value is the whole URL ([secret http endpoints](#secret-http-endpoints)). redis: `host:port/db` or `host:port` (or `redis://…`, `rediss://…` for TLS); `/db` is optional and defaults to database 0. mysql / pgsql: `host:port/database` (the scheme, `mysql://` / `postgres://`, … is optional). `http.s3`: optional, the service URL; derived from `vars` when empty. `sqs`: exactly one: `aws-sqs://[<region>/]<account-id>/<queue-name>`. `kinesis`: exactly one: `aws-kinesis://[<region>/]<stream-name>`. `lambda`: exactly one: `aws-lambda://[<region>/]<function-name>[:<qualifier>]` (the `aws-` URL form, `?endpoint=`, `?invocation=` and the region: below). `eventbridge`: exactly one: `aws-eventbridge://[<region>/]<event-bus-name-or-arn>` (the `aws-` URL form and the region: below). `sns`: exactly one: `aws-sns://[<region>/]<account-id>/<topic-name>` (the `aws-` URL form and the region: below). `amqp`: `amqp(s)://host[:port][/vhost]` (no credentials in the URL). `smtp`: `smtp(s)://host[:port]` (no credentials in the URL, no path or query; port 587 for `smtp://`, 465 for `smtps://`). `pubsub`: exactly one: `gc-pubsub://<project>/<topic>` (`?endpoint=` for the emulator: below). `kafka`: exactly one: `kafka(s)://<broker>[:port][,<broker>[:port]…]/<topic>` (no credentials in the URL: below). `rabbitmq-stream`: exactly one: `rabbitmq-stream://<host>[:port]/[<vhost>/]<stream>` or `rabbitmq-stream+tls://…` (ports 5552 / 5551; no credentials in the URL: below). `servicebus`: exactly one: `sb://<namespace>.servicebus.windows.net/<queue-or-topic>` (no credentials in the URL, TLS on port 5671, the local-broker form: below). `grpc`: exactly one: `grpc(s)://<host>[:port]/<package.Service>/<Method>` (default ports 80 / 443; no credentials, no query string, no fragment and no bracketed IPv6 literal: below). An action goes to every endpoint |
 | `tls` | empty (TLS for `https://` / `rediss://` / `amqps://` / `smtps://` / `kafkas://`, verified), `disabled`, `required` (no certificate checks), `verify-ca`, `verify-full`, or `{"mode": "verify-full", "ca": "/path/ca.pem", "server_name": "…"}` — `tls.ca` names a file as a plain path, taken as written, or as its `file:///absolute/path` URL, which is how the rest of the setup spells a file; a CA is not a credential, so it is not confined to `LAZYWF_SECRET_DIRS` (`amqp` takes only `verify-full` / empty / `disabled` on `amqp://`: [below](#amqp-targets); `smtp` takes them all but refuses `disabled` on `smtps://`: [below](#smtp-targets); `kafka` takes them all but refuses `disabled` on `kafkas://` and any `tls.server_name`: [below](#kafka-targets); `rabbitmq-stream` takes only `verify-full` with exactly one `tls.ca` file: [below](#rabbitmq-stream-targets); `servicebus` takes them all but refuses `disabled` on a `servicebus.windows.net` endpoint and any `tls.server_name`: [below](#service-bus-targets); `grpc` takes them all but refuses `disabled` on a `grpcs://` endpoint: [below](#grpc-targets)) |
-| `timeout_ms` | per action and endpoint, default 10000 |
+| `timeout_ms` | per action and endpoint, default 10000; NULL or 0 uses that default |
 | `expect` | success criterion: a SQL condition over the response, below |
 | `vars` | JSON object: credentials for `kind` and anything templates need (`target.vars`). Credentials never reach templates |
+
+TLS mode names are case-insensitive. In addition to the spellings in the table, `auto`
+selects the endpoint's automatic mode; `off`, `false` and `0` mean `disabled`; `insecure`
+means `required`; `verify_ca` means `verify-ca`; and `verify_full`, `verify`, `on`, `true`
+and `1` mean `verify-full`. In the object form, `ca` may be one path, an array of paths,
+or `null` (no CA); a nonempty CA list changes an automatic mode to `verify-full`, subject to
+the kind-specific rules below. Unknown keys in the TLS object are ignored; only `mode`, `ca`
+and `server_name` are read.
 
 A credential in `vars` is a literal or a reference, and a reference is a URL: `env://NAME`, or
 `file:///absolute/path` (trailing newline dropped, read on every use so rotated secrets apply). The
@@ -42,20 +50,28 @@ written — nothing is percent-decoded, so no escape language enters the table. 
 `env:NAME` and `file:/path`, are refused at load and the error names the field and the spelling to
 write ([Upgrading to 0.4.0](../README.md#upgrading-to-040)). References are recommended when other
 users can read the database. **Since 0.3.0 the fields whose value is the target's password, token
-or key accept a reference only** — a literal is refused at load, naming the field (the one table is
-`Kind::secret_ref_fields`, enforced in `TargetDef::from_row`): `vars.password` of `http.basic`,
+or key accept a reference only** — a nonempty literal is refused at load, naming the field (the
+one table is `Kind::secret_ref_fields`, enforced in `TargetDef::from_row`): `vars.password` of `http.basic`,
 `redis`, `mysql`, `pgsql`, `amqp`, `smtp`, `kafka` and `rabbitmq-stream`, `vars.token` of
 `http.bearer` and `grpc`, `vars.value` of `http.header`, and `vars.key` with `vars.password` of
 `servicebus`; the AWS kinds take `vars.access_key_ref`, `vars.secret_key_ref` and
 `vars.session_token_ref` and `pubsub` `vars.credentials_ref` (these were references-only before
 0.3.0), and so are the oauth option's `vars.credentials_ref`, `vars.client_secret_ref` and
-`vars.signing_key_ref` ([OAuth access tokens](#oauth-access-tokens)). Names and identifiers are not
-secrets and a literal is fine for them (`vars.username`, `vars.header`, `vars.client_id`,
-`vars.key_name`); references work there too. For the four plain http kinds an `endpoints` entry may
-be a reference too, and there it is the **whole** URL — for an incoming webhook the URL below the
-host *is* the credential: [secret http endpoints](#secret-http-endpoints). Every other kind refuses
-a reference endpoint at load: it takes its address in plain text and keeps its credentials in
-`vars`.
+`vars.signing_key_ref` ([OAuth access tokens](#oauth-access-tokens)). For `http.basic`
+(`vars.password`), `http.bearer` (`vars.token`) and `http.header` (`vars.value`), an empty
+string is a deliberate exception: it is accepted as a present empty credential, and a
+reference that resolves to the empty string is valid too. The exception is for those three
+required plain-HTTP fields; `amqp`, for example, still refuses an empty required `vars.password`.
+Names and identifiers are not secrets and a literal is fine for them (`vars.username`,
+`vars.header`, `vars.client_id`, `vars.key_name`). References resolve for `vars.username` and
+`vars.client_id` where the kind uses them; `vars.header` and `vars.key_name` are used literally,
+so write the actual
+header name or authorization-rule name rather than an `env://` or `file://` value. For the four
+plain http kinds an `endpoints` entry may be a reference too, and there it is the **whole** URL —
+for an incoming webhook the URL below the host *is* the credential:
+[secret http endpoints](#secret-http-endpoints). Every other kind refuses a reference endpoint at
+load: it takes its address in plain text and
+keeps its credentials in `vars`.
 
 **Order.** What lazywf promises is order per key and nothing else: a key's later state is never
 sent before its earlier one (each rule has one lane — one flush or reset batch at a time — and a key
@@ -133,8 +149,9 @@ session. One mail per action, the server's reply the answer: [below](#smtp-targe
 
 **`kafka`**: the endpoint is one broker set and the topic it writes to, as
 `kafka(s)://<broker>[:port][,<broker>[:port]…]/<topic>` (default ports 9092 / 9093; `kafkas://`
-is TLS), without credentials: `vars.sasl` (`plain`, `scram-sha-256` or `scram-sha-512`) with
-`vars.username` (a reference or a literal) and `vars.password` (a reference, never a literal),
+is TLS), without credentials: `vars.sasl` (`plain`, `scram-sha-256` / `scram_sha_256`, or
+`scram-sha-512` / `scram_sha_512`) with `vars.username` (a reference or a literal) and
+`vars.password` (a reference, never a literal),
 or no SASL at all for an anonymous connection. One action is one produce of a batch of records,
 record *i* answered by key *i*: [below](#kafka-targets).
 
@@ -848,8 +865,8 @@ own.
   goes on the wire as it was rendered (its line endings turned into CRLF): nothing of it is
   rebuilt, so the server sees what the template wrote. A blank render sends nothing.
 * **The envelope.** The sender is `From` and the recipients are `To` plus `Cc`, at most
-  `vars.recipients` of them (a number, 1 or more; 50 by default). A `Bcc` has no envelope to go
-  into, so the header is refused.
+  `vars.recipients` of them (an unsigned JSON integer or a string of digits, 1 or more; an omitted
+  or `null` value defaults to 50). A `Bcc` has no envelope to go into, so the header is refused.
 * **The reply.** `expect` sees one row: the reply code as `status`, the reply as `text`
   ([above](#targets)). With `expect` empty, a 2xx after the message is met. A 4xx (421 and 451
   among them: throttling, greylisting) is transient: the key waits and is sent again with
@@ -908,17 +925,22 @@ not by key, so one publish is either met, refused or transient for all of its me
   /v1/projects/<project>/topics/<topic>:publish` for the endpoint's own project and topic (any
   other rendered request is refused); the template gives the rest: `Content-Type:
   application/json` and a `{"messages": […]}` body. Each message's `data` is the document's JSON
-  in base64 (the `base64` helper), its `attributes` carry `key` and `op` (strings, checked), and
-  `orderingKey` is the key only when `vars.ordering` is `true` (a boolean, checked at load). The
+  in base64 (the `base64` helper), and its `attributes` carry `key` and `op` (strings, checked).
+  `orderingKey` is optional and comes from the template, not from the target: `vars.ordering`
+  is an optional boolean flag (checked at load) exposed to templates as
+  `@root.target.vars.ordering`. When it is true, render the field conditionally, for example
+  `{{#if @root.target.vars.ordering}}, "orderingKey": {{json key}}{{/if}}` inside each message;
+  the example below shows the complete body. The tool sends the rendered body unchanged. The
   endpoint's project and topic are `endpoint.project` / `endpoint.topic`.
 * **Batch limits.** `topics.publish` takes at most 1000 messages and 10 MB per request: with
   `fire_per = batch`, `batch_max_keys` is required and holds 1 to 1000; `batch_max_bytes` cannot
   exceed 10000000. A rendered body over the limits is refused on its own.
-* **Ordering.** With `vars.ordering`, the key is the message's `orderingKey`, and a subscriber
-  with message ordering on receives one key's messages in publish order. lazywf keeps that order
-  across retries: one lane per rule, and a failed publish is retried with the same key and the
-  same `orderingKey` (there is no resume step: `resumePublish` is a client-library method, and
-  lazywf publishes over REST). Without `vars.ordering`, no per-key order is promised.
+* **Ordering.** With `vars.ordering` true and the conditional above rendering an `orderingKey`
+  for each message, a subscriber with message ordering on receives one key's messages in publish
+  order. lazywf keeps that order across retries: one lane per rule, and a failed publish is
+  retried with the same key and the same rendered `orderingKey` (there is no resume step:
+  `resumePublish` is a client-library method, and lazywf publishes over REST). Without that flag
+  and conditional, no per-key order is promised.
 * **Outcomes.** A 2xx whose `messageIds` list reaches every message sent is judged by `expect`
   over the answer (a shorter list waits — it is not known to be stored). A 400
   `INVALID_ARGUMENT` is the only refusal: it is bisected down to the failing key (strikes; five
@@ -947,13 +969,15 @@ so the image grows no native Kafka dependency.
   TLS (default ports 9092 / 9093); exactly one endpoint: one broker set and the one topic it
   writes to (a batch is answered per item, which the engine sends to a single endpoint — as
   `sqs`, `kinesis` and `lambda` take one endpoint too). The topic is 1 to 249 letters, digits,
-  `-` or `.`; the target never creates one: a topic the broker does not list is refused (below).
+  `-` or `.`, except the exact names `-` and `..`, which are refused; the target never creates
+  one: a topic the broker does not list is refused (below).
   No credentials in the URL (a `@` is a load error), no query string and no fragment; a
   `kafka://` or `kafkas://` URL belongs to `kind kafka` only. The endpoint context names the
   topic (`endpoint.topic`) and the broker set (`endpoint.brokers`: `{host, port}` per broker),
   and [LAZYWF_ALLOWED_HOSTS](#security) matches every broker of the set.
-* **Credentials and TLS.** `vars.sasl` selects the SASL mechanism — `plain`, `scram-sha-256` or
-  `scram-sha-512` — and needs `vars.username` (a reference or a literal, as `amqp` takes it) and
+* **Credentials and TLS.** `vars.sasl` selects the SASL mechanism — `plain`, `scram-sha-256`
+  (also `scram_sha_256`) or `scram-sha-512` (also `scram_sha_512`) — and needs `vars.username`
+  (a reference or a literal, as `amqp` takes it) and
   `vars.password` (a reference, never a literal; it is a secret of the kind); both are resolved
   on every connect, so a rotated secret file applies at the next connection. Without
   `vars.sasl` the connection is anonymous. `kafkas://` is TLS, `verify-full` by default: the
@@ -1150,11 +1174,12 @@ grows no native AMQP dependency.
   form is `/queues/<name>`) and `tls: disabled` is allowed. Its own set is letters, digits, `-`,
   `.`, `_`, `/` and `%`, and the `$` and subscription refusals are asked ahead of it there too, in
   their own words (`an address does not start with $`), so a typo cannot reach a system node.
-* **Credentials: a SAS rule.** `vars.key_name` (the authorization rule name) together with
-  `vars.key` (the key: a reference, `env://` or `file://`, never a literal; one without the other is
-  a load error). The token is put to the connection's `$cbs` node and refreshed before it
-  expires, and the key is resolved on every put, so a rotated secret file applies at the next
-  refresh. **Microsoft Entra ID is not supported** by this kind. For a broker that speaks
+* **Credentials: a SAS rule.** `vars.key_name` (the authorization rule name, used literally)
+  together with `vars.key` (the key: a reference, `env://` or `file://`, never a literal; one
+  without the other is a load error). The token is put to the connection's `$cbs` node and
+  refreshed before it expires, and the key is resolved on every put, so a rotated secret file
+  applies at the next refresh. **Microsoft Entra ID is not supported** by this kind. For a broker
+  that speaks
   AMQP 1.0 but not CBS, `vars.username` (a reference or a literal) with `vars.password` (a
   reference, never a literal) select SASL PLAIN instead; the two forms cannot be combined (Service
   Bus accepts CBS only on a SASL ANONYMOUS handshake) and neither at all means an anonymous
@@ -1175,7 +1200,8 @@ grows no native AMQP dependency.
   `session` and `properties` only, and the messages' count must match the keys'. A `once` reset
   step has no keys, so its messages are keyless. A blank render sends nothing; a body that is not
   that JSON is refused.
-* **Sessions.** `vars.session` states that the entity takes sessions; then every message must
+* **Sessions.** `vars.session` is an optional JSON boolean (default `false`; other JSON types are
+  refused at load). When true, it states that the entity takes sessions; then every message must
   render its `session` — the AMQP group id, what the entity groups by — or that one message is
   refused while its neighbours go through.
 * **Size.** The most one message takes is the entity's maximum message size, 256 KiB by default,
@@ -1184,7 +1210,8 @@ grows no native AMQP dependency.
   the wire. The same number bounds the batch: with `fire_per = batch`, a `batch_max_bytes` above
   the target's limit does not load, and a batch the link's own limits will not take is halved and
   sent again, as for `kafka`.
-* **Duplicate detection.** `vars.dedup` (off by default) gives every message the `MessageId`
+* **Duplicate detection.** `vars.dedup` is an optional JSON boolean (default `false`; other JSON
+  types are refused at load). When true, it gives every message the `MessageId`
   `hex(sha256(key + NUL + value))`, which is what the entity's own duplicate-detection window
   filters on. It is opt-in: a document that legitimately returns to an earlier value inside that
   window would otherwise be dropped as a duplicate.
@@ -1267,7 +1294,7 @@ and verify modes as every other kind and the image grows no second libcrypto.
   `rpc (stream lazywf.v1.Envelope) returns (stream lazywf.v1.Acks)` — and the item message, all
   checked when the rule loads; the rule's payload columns are checked against the item message's
   fields where they can be, and an item field no column covers is a warning. The vars an owner
-  reaches for when the schema lives elsewhere — `schema`, `message`, `message_type`,
+  reaches for when the schema lives elsewhere — `schema`, `schema_ref`, `message`, `message_type`,
   `request_type`, `response_type`, `service`, `method` — are refused at load, naming the two this
   kind reads.
 * **The mapping.** Protobuf's own JSON mapping, restricted to what a document is: a field name or
@@ -1288,10 +1315,12 @@ and verify modes as every other kind and the image grows no second libcrypto.
 * **Size and compression.** The largest message the server takes is `vars.max_message_bytes`
   (4 194 304 bytes by default, at least 64); with `fire_per = batch`, a `batch_max_bytes` above it
   does not load. Messages of at least `vars.compress_min_bytes` (1024 by default) are compressed:
-  `vars.compression` is `auto` (the default — zstd, stepping down to gzip and to identity when
-  the server says it lacks the codec), `none`, `gzip` or `zstd`; a pinned codec the server lacks
-  does not step down: the flush is a moment whose message quotes the server's own words, so the
-  target keeps the codec it was told and says who lacks it.
+  `vars.compression` is `auto` (the default; an unset or empty value also selects `auto` — zstd,
+  stepping down to gzip and to identity when the server says it lacks the codec), `none` (alias
+  `identity`), `gzip` or `zstd`; a pinned codec the server lacks does not step down: the flush is
+  a moment whose message quotes the server's own words, so the target keeps the codec it was told
+  and says who lacks it. Both byte settings accept an unsigned JSON integer or a string of digits;
+  an omitted or `null` value selects the default.
 * **The stream.** One long-lived bidirectional stream per endpoint, opened by the first flush that
   needs it and kept while it is healthy: nothing waits to fill a batch, sequence numbers restart
   at 1 with each stream, and up to 512 items / 8 MiB ride unacknowledged at a time (HTTP/2's own
@@ -1330,11 +1359,11 @@ and verify modes as every other kind and the image grows no second libcrypto.
 |---|---|
 | `name`, `enabled` | identity and switch |
 | `target` | a target's `name` |
-| `selects` | zero or more queries: SQL separated by `;`, or a JSON array of strings or `{"name", "sql"}`. Each returns `_key` plus [path-named columns](#documents-from-path-named-columns) and uses `:keys` for the changed keys (`WHERE id IN (:keys)`). They run concurrently, each on its own connection |
+| `selects` | zero or more queries: SQL separated by `;`, or a JSON array of strings or objects with a required string `sql` and optional `name` (default `select N`); unknown keys in an object are ignored. Each returns `_key` plus [path-named columns](#documents-from-path-named-columns) and uses `:keys` for the changed keys (`WHERE id IN (:keys)`). They run concurrently, each on its own connection |
 | `snapshot_keys_sql` | returns every key (`_key`), for `for_each` reset steps |
 | `template` | the action, [below](#templates) |
-| `fire_per` | `batch` (one action per batch of keys) or `key` (one per key; `docs` has one entry). `amqp` and `smtp` take `key` only (one message / one mail per action: [AMQP targets](#amqp-targets), [SMTP targets](#smtp-targets)); `sqs`, `kinesis`, `lambda`, `eventbridge`, `sns`, `kafka`, `rabbitmq-stream`, `grpc` and `servicebus` answer per item ([SQS targets](#sqs-targets), [Kinesis targets](#kinesis-targets), [EventBridge targets](#eventbridge-targets), [SNS targets](#sns-targets), [Kafka targets](#kafka-targets), [RabbitMQ stream targets](#rabbitmq-stream-targets), [gRPC targets](#grpc-targets), [Service Bus targets](#service-bus-targets)) |
-| `batch_max_keys`, `batch_max_bytes` | split a flush above these limits. Bytes count the rendered action. Without `batch_max_keys`, a batch holds at most 10000 keys. `sqs`: `batch_max_keys` is required with `fire_per = batch` and holds 1 to 10, and `batch_max_bytes` cannot exceed 262144 ([SQS targets](#sqs-targets)). `kinesis`: `batch_max_keys`
+| `fire_per` | `batch` (one action per batch of keys; also the default for NULL or a blank value) or `key` (one per key; `docs` has one entry). The value is trimmed and case-insensitive. `amqp` and `smtp` take `key` only (one message / one mail per action: [AMQP targets](#amqp-targets), [SMTP targets](#smtp-targets)); `sqs`, `kinesis`, `lambda`, `eventbridge`, `sns`, `kafka`, `rabbitmq-stream`, `grpc` and `servicebus` answer per item ([SQS targets](#sqs-targets), [Kinesis targets](#kinesis-targets), [EventBridge targets](#eventbridge-targets), [SNS targets](#sns-targets), [Kafka targets](#kafka-targets), [RabbitMQ stream targets](#rabbitmq-stream-targets), [gRPC targets](#grpc-targets), [Service Bus targets](#service-bus-targets)) |
+| `batch_max_keys`, `batch_max_bytes` | split a flush above these limits; zero is treated as unset for both. Bytes count the rendered action. Without `batch_max_keys`, a batch holds at most 10000 keys. `sqs`: `batch_max_keys` is required with `fire_per = batch` and holds 1 to 10, and `batch_max_bytes` cannot exceed 262144 ([SQS targets](#sqs-targets)). `kinesis`: `batch_max_keys`
 is required with `fire_per = batch` and holds 1 to 500, and `batch_max_bytes` cannot exceed
 5242880 ([Kinesis targets](#kinesis-targets)). `eventbridge`: `batch_max_keys` is required with
 `fire_per = batch` and holds 1 to 10, and `batch_max_bytes` cannot exceed 1048576
@@ -1352,7 +1381,7 @@ target's `vars.max_message_bytes` (4 194 304 bytes by default: [gRPC targets](#g
 `servicebus`: `batch_max_bytes`
 cannot exceed the target's entity message size, 262144 (256 KiB) by default, raised by its
 `vars.max_message_size` up to 104857600 ([Service Bus targets](#service-bus-targets)) |
-| `debounce_ms`, `max_delay_ms` | default 1000 and 5000: fire when nothing was marked for `debounce_ms`, at the latest `max_delay_ms` after the oldest pending change |
+| `debounce_ms`, `max_delay_ms` | defaults 1000 and 5000: fire when nothing was marked for `debounce_ms`, at the latest `max_delay_ms` after the oldest pending change. Zero `debounce_ms` is kept as zero; zero `max_delay_ms` becomes 1 ms |
 | `reset_steps` | JSON array, [below](#reset-steps) |
 | `reset_requested` | the operator's **request stamp**: `DATETIME(6) NULL`, written by the operator and never by the engine. The `UPDATE` row event that changes its value is one request (`SET reset_requested = NOW(6)`); an insert or a delete of the rule row is not one, and neither is a write that leaves it exactly as it was. A stamp nobody touched asks for nothing — the change is the request, not the value. Excluded from the rule's fingerprint, so stamping a rule rebuilds nothing and does not restart a running reset. A pre-0.4.0 install still holds the old `TINYINT` flag: one `ERROR` names the `ALTER` to run, and requests are served on the old column meanwhile — [Reset steps](#reset-steps) |
 | `vars` | JSON object, `vars` in templates |
@@ -1591,16 +1620,19 @@ Inside `{{#each}}` / `{{#with}}` the names above still mean the top level (as wi
 compat mode), so `{{target.vars.prefix}}` works inside `{{#each keys}}`. A field of the current
 element with one of these names is `this.<name>`.
 
-Helpers: `join list sep`, `upper`, `lower`, `regex_escape`, `url_encode`, `json`, `yaml v` (the
-value as a YAML document: block style, two-space indents, the value's own key order, no `---`
-header), `base64 s` (the standard base64 alphabet, padded: a Kinesis record's `Data`, a
-Pub/Sub message's `data`), `replace s regex replacement`, `add a b` (the sum of two whole
-numbers, a value that is not one being an error rather than a blank; it numbers the entries of
-an `sns` batch, `…member.{{add @index 1}}`), `redis_quote s…` (its arguments
-concatenated, as one Redis argument), `sql_quote v`, `sql_ident name` (in the dialect of the
-rule's target: PostgreSQL for `pgsql`, MySQL otherwise), plus the built-ins `if`, `unless`,
-`each`, `with`, `lookup`, `eq`, `ne`, `gt`, `lt`, `and`, `or`, `not`, `len`. String literals in
-templates take JSON escapes: write `"\\d"` for the regex `\d`.
+Helpers: `join list [sep]` (an array is joined; any other value is rendered as text, and an
+omitted separator defaults to a comma), `upper`, `lower`, `regex_escape`, `url_encode`,
+`json [v]`, `yaml [v]` (the value as a YAML document: block style, two-space indents, the
+value's own key order, no `---` header; an omitted value is `null` for either helper), `base64 s`
+(the standard base64 alphabet, padded: a Kinesis record's `Data`, a Pub/Sub message's `data`),
+`replace s regex [replacement]` (an omitted replacement is empty), `add a b` (the sum of two
+whole numbers, including decimal strings; a value that is not one is an error rather than a
+blank; it numbers the entries of an `sns` batch, `…member.{{add @index 1}}`), `redis_quote s…`
+(its arguments concatenated, as one Redis argument), `sql_quote [v]` (an omitted or `null` value
+gives `NULL`), `sql_ident name` (a nonempty name is required; in the dialect of the rule's target:
+PostgreSQL for `pgsql`, MySQL otherwise), plus the built-ins `if`, `unless`, `each`, `with`,
+`lookup`, `eq`, `ne`, `gt`, `lt`, `and`, `or`, `not`, `len`. String literals in templates take
+JSON escapes: write `"\\d"` for the regex `\d`.
 
 **`{{yaml v}}`** writes its argument as a YAML document, for a body: an empty object or list is
 `{}` or `[]`, an object's entries are one per line and a nested block indents two spaces, a
@@ -1748,6 +1780,11 @@ run and wants a further walk stamps it again once the rule's `reset_state` says 
    "next": "JSON_EXTRACT(body, '$.hits.hits[last].sort')", "template": "…"}
 ]
 ```
+
+Each step object selects its kind with `kind` (`once`, `snapshot` or `stray`), `for_each`
+(`once`, `snapshot` or `stray`), or `once` set to any JSON value other than `false` or `null`.
+Selector names are case-insensitive. `kind` takes precedence over `for_each`, and `for_each` over
+`once`. `name` is optional and defaults to `step N`; unknown keys in the step object are ignored.
 
 * `once`: one action from `template`.
 * `for_each: snapshot`: every key of `snapshot_keys_sql`, in batches, through the rule's selects
@@ -2262,9 +2299,9 @@ What the tool enforces on its own:
   address, `localhost`, or a `socket=` DSN connects in plaintext); when TLS is unset or empty,
   `LAZYWF_TLS_CA` implies `verify-full`; an explicit `LAZYWF_TLS=disabled` to a non-loopback
   connection still connects and logs one loud WARN per start.
-* **A target credential is never a literal** (0.3.0): the password-, token- and key-bearing
-  `vars` fields accept `env://` / `file://` references only and a literal is refused at load
-  ([Targets](#targets)).
+* **A target credential is never a nonempty literal** (0.3.0): the password-, token- and key-bearing
+  `vars` fields accept `env://` / `file://` references only, with the plain-HTTP empty-credential
+  exception described in [Targets](#targets); a nonempty literal is refused at load.
 * **The health endpoints can be token-gated**: with `LAZYWF_HEALTH_TOKEN` set (or
   `LAZYWF_HEALTH_TOKEN_FILE`, the path of a file holding it) `/status` on the health listener and
   `/metrics` on the metrics one answer 401 with `WWW-Authenticate: Bearer` unless the request
@@ -2574,9 +2611,10 @@ Content-Type: application/json
 A trigger on `customers` marks `{{new.id}}`. One publish carries up to 1000 messages: `data` is
 the document's JSON in base64, `attributes` the `key` and the `op` (a hard-deleted row arrives
 with `"op": "delete"`, the select's `_op` column making keys no select returns deletions), and
-`orderingKey` the key (here, `vars.ordering`), so a subscriber with message ordering on receives
-each key's messages in publish order. For the emulator, `?endpoint=` in the endpoint names its
-address (with no `credentials_ref`, no credentials are sent).
+`orderingKey` the key, rendered by the conditional when `vars.ordering` is true, so a subscriber
+with message ordering on receives each key's messages in publish order. For the emulator,
+`?endpoint=` in the endpoint names its address (with no `credentials_ref`, no credentials are
+sent).
 
 **Messages to an Azure Service Bus queue**, one batch per flush (a reader keeps the newest
 message per key):
