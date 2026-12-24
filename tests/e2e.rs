@@ -10708,10 +10708,11 @@ async fn fence_falls_to_the_commit_fence_on_a_malformed_gtid() {
 }
 
 /// A probe the server refuses is not a flush the engine loses: the account may read the schema and
-/// the server's variables but not create, so `fence::probe`'s `CREATE TABLE` is refused (ER 1142),
-/// the fence remembers the connection as one it cannot fence on, says why once, and the flush waits
-/// `LAZYWF_VISIBILITY_DELAY_MS` instead. The refusal is the point: a fence that could not be exact
-/// degrades to the delay rather than failing the flush or pretending to be exact. The boundary is
+/// the server's variables but not create, so `fence::probe`'s `CREATE TABLE` is refused for the
+/// missing privilege. The fence remembers the connection as one it cannot fence on, says why once,
+/// and the flush waits `LAZYWF_VISIBILITY_DELAY_MS` instead. The refusal is the point: a fence that
+/// could not be exact degrades to the delay rather than failing the flush or pretending to be exact.
+/// The boundary is
 /// asked for with no GTID set — the answer a MySQL server without GTIDs gives every transaction, and
 /// equivalent to the malformed set of the test above: either way the flush reaches the commit fence
 /// because the exact wait was not available, and what the fence then does with the connection does
@@ -10734,7 +10735,7 @@ async fn fence_probe_failure_falls_back_to_the_delay() {
     let (file, pos) = binlog_end(&db).await;
     let env = fence_env(&dsn, flavor, Duration::from_millis(400));
     let (r, took) = fence_call(&env, &file, pos, None).await;
-    let w = warn_lines(&["commit fence probe failed", "lwf_feprobe"]);
+    let w = warn_lines(&["commit fence probe failed", "the account lacks CREATE"]);
     env.pool.disconnect().await.ok();
     db.exec(&format!("DROP USER '{user}'@'%'")).await;
 
@@ -10749,10 +10750,13 @@ async fn fence_probe_failure_falls_back_to_the_delay() {
     assert_eq!(
         w.len(),
         1,
-        "one WARN for the refused probe, naming the account: {w:?}"
+        "one WARN for the refused probe, naming the cause: {w:?}"
     );
-    assert!(w[0].contains("CREATE"), "the probe failed on: {}", w[0]);
-    assert!(w[0].contains("1142"), "the server's own refusal: {}", w[0]);
+    assert!(
+        w[0].contains("the account lacks CREATE"),
+        "the probe explains the missing privilege: {}",
+        w[0]
+    );
     assert_eq!(
         fence_count(&db).await,
         0,
