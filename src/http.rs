@@ -53,12 +53,18 @@ impl std::fmt::Debug for RawRequest {
 impl RawRequest {
     /// Parses rendered template output; `Ok(None)` when it is blank (nothing to send).
     pub fn parse(text: &str) -> Result<Option<RawRequest>> {
-        let text = text.trim_start_matches(['\r', '\n', ' ', '\t']);
+        let input = text;
+        let text = input.trim_start_matches(['\r', '\n', ' ', '\t']);
         if text.trim().is_empty() {
             return Ok(None);
         }
+        // Keep physical line numbers even when leading blank lines were ignored. The request and
+        // its headers are template output: an error names their location, never their contents.
+        let leading = input.strip_suffix(text).unwrap_or(input);
+        let first_line = leading.bytes().filter(|b| *b == b'\n').count() + 1;
         let mut rest = text;
-        let mut next_line = || -> Option<&str> {
+        let mut line_number = first_line;
+        let mut next_line = || -> Option<(&str, usize)> {
             if rest.is_empty() {
                 return None;
             }
@@ -67,53 +73,57 @@ impl RawRequest {
                 None => (rest, ""),
             };
             rest = tail;
-            Some(line.strip_suffix('\r').unwrap_or(line))
+            let current = line_number;
+            line_number += 1;
+            Some((line.strip_suffix('\r').unwrap_or(line), current))
         };
-        let line = next_line().unwrap_or_default();
+        let (line, request_line) = next_line().unwrap_or(("", first_line));
         // A control character (a stray CR, a NUL…) in the request line or a header is never
         // meant: it is how data smuggles extra lines in.
         let control = |s: &str| s.bytes().any(|c| (c < b' ' && c != b'\t') || c == 0x7f);
         if control(line) {
-            bail!("the request line holds a control character");
+            bail!("request line {request_line} holds a control character");
         }
         let mut parts = line.split_whitespace();
         let method = parts.next().unwrap_or_default().to_string();
         let target = parts
             .next()
-            .ok_or_else(|| anyhow!("request line `{line}` has no path"))?
+            .ok_or_else(|| anyhow!("request line {request_line} has no path"))?
             .to_string();
         if let Some(v) = parts.next() {
             if !v.starts_with("HTTP/") {
-                bail!("request line `{line}`: `{v}` is not an HTTP version");
+                bail!("request line {request_line} has an invalid HTTP version");
             }
         }
         if parts.next().is_some() {
-            bail!("request line `{line}` has extra words (spaces in the path must be encoded)");
+            bail!(
+                "request line {request_line} has extra words (spaces in the path must be encoded)"
+            );
         }
         if !method
             .bytes()
             .all(|c| c.is_ascii_alphanumeric() || c == b'-' || c == b'_')
         {
-            bail!("request line `{line}`: `{method}` is not a method");
+            bail!("request line {request_line} has an invalid method");
         }
         if !(target.starts_with('/') || target == "*") {
-            bail!("request line `{line}`: the path must start with `/`");
+            bail!("request line {request_line}: the path must start with `/`");
         }
         let mut headers = Vec::new();
         loop {
             match next_line() {
                 None => break,
-                Some("") => break,
-                Some(h) => {
+                Some(("", _)) => break,
+                Some((h, header_line)) => {
                     let (name, value) = h
                         .split_once(':')
-                        .ok_or_else(|| anyhow!("header line `{h}` has no `:`"))?;
+                        .ok_or_else(|| anyhow!("header line {header_line} has no `:`"))?;
                     let name = name.trim();
                     if name.is_empty() || name.bytes().any(|c| c <= b' ' || c >= 0x7f) {
-                        bail!("header line `{h}`: invalid header name");
+                        bail!("header line {header_line}: invalid header name");
                     }
                     if control(value) {
-                        bail!("header `{name}` holds a control character");
+                        bail!("header line {header_line}: the value holds a control character");
                     }
                     headers.push((name.to_string(), value.trim().to_string()));
                 }

@@ -254,6 +254,46 @@ async fn the_secret_path_reaches_the_wire_and_no_message() {
 }
 
 #[tokio::test]
+async fn http_errors_scrub_credentials_and_secret_url_parts() {
+    let _env = crate::secrets::ENV_LOCK.lock().await;
+    let credential = "http-credential-marker-61ab";
+    let path = "http-path-marker-62bc";
+    let query = "http-query-marker-63cd";
+    std::env::set_var("LWF_SCRUB_HTTP_PASSWORD", credential);
+    let (addr, _) = serve(400, &format!("bad response: {credential} {path} {query}")).await;
+    std::env::set_var(
+        "LWF_SCRUB_HTTP_ENDPOINT",
+        format!("http://{addr}/hooks/{path}?token={query}"),
+    );
+    let t = load(
+        "http.basic",
+        "env://LWF_SCRUB_HTTP_ENDPOINT",
+        r#"{"username":"u","password":"env://LWF_SCRUB_HTTP_PASSWORD"}"#,
+        "",
+    )
+    .unwrap();
+
+    let e = t.send(0, "POST / HTTP/1.1\n\nx").await.unwrap_err();
+    let msg = chain(&e);
+    for marker in [credential, path, query] {
+        assert!(!msg.contains(marker), "{marker} escaped: {msg}");
+    }
+    assert!(msg.contains("bad response"), "{msg}");
+    assert!(msg.contains("***"), "{msg}");
+
+    // The parser names the bad header's location without quoting either secret-bearing line.
+    let e = t
+        .send(0, &format!("POST / HTTP/1.1\nX-Test {credential}\n\n"))
+        .await
+        .unwrap_err();
+    let msg = chain(&e);
+    assert!(msg.contains("header line 2"), "{msg}");
+    for marker in [credential, path, query] {
+        assert!(!msg.contains(marker), "{marker} escaped: {msg}");
+    }
+}
+
+#[tokio::test]
 async fn the_endpoint_s_path_and_query_are_the_request_line() {
     let _env = crate::secrets::ENV_LOCK.lock().await;
     let (addr, got) = serve(200, "ok").await;

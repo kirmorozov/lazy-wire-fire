@@ -689,6 +689,28 @@ async fn a_listing_that_denies_or_answers_garbage_fails_the_step() {
     );
 }
 
+#[tokio::test]
+async fn pubsub_errors_scrub_the_credential_without_losing_the_cause() {
+    let _env = crate::secrets::ENV_LOCK.lock().await;
+    let marker = "pubsub-credential-marker-85ef";
+    std::env::set_var("LWF_SCRUB_PUBSUB_CREDENTIAL", marker);
+    let t = target(
+        "pubsub",
+        "gc-pubsub://p/t",
+        r#"{"credentials_ref":"env://LWF_SCRUB_PUBSUB_CREDENTIAL"}"#,
+    );
+    // The wrong-path refusal is produced before authentication. Its rendered target is server
+    // input too, so the target boundary must remove the credential echoed there.
+    let e = t
+        .send(0, &format!("POST /wrong/{marker} HTTP/1.1\n\n"))
+        .await
+        .unwrap_err();
+    let msg = chain(&e);
+    assert!(!msg.contains(marker), "{msg}");
+    assert!(msg.contains("only publish"), "{msg}");
+    assert!(msg.contains("***"), "{msg}");
+}
+
 // ——— the Lambda verdicts —————————————————————————————————————————————————————
 
 #[tokio::test]
@@ -716,11 +738,14 @@ async fn a_lambda_naming_failures_on_its_own_leaves_the_action_unconfirmed() {
 async fn a_function_error_is_refused_and_an_event_answered_wrong_waits() {
     let _env = crate::secrets::ENV_LOCK.lock().await;
     set_aws_env();
-    // `X-Amz-Function-Error` on a 200: the function raised, and it would raise again.
+    let lambda_secret = "lambda-secret-marker-74de";
+    std::env::set_var("LWF_TEST_AWS_SK", lambda_secret);
+    // `X-Amz-Function-Error` on a 200: the function raised, and it would raise again. Its
+    // response excerpt is operator diagnostics, but a credential echoed by it is not.
     let (addr, _) = serve_with(
         200,
         &[("X-Amz-Function-Error", "Unhandled")],
-        r#"{"errorMessage":"boom"}"#,
+        &format!(r#"{{"errorMessage":"boom {lambda_secret}"}}"#),
     )
     .await;
     let t = lambda(addr, false);
@@ -730,6 +755,8 @@ async fn a_function_error_is_refused_and_an_event_answered_wrong_waits() {
         chain(&e).contains("the function raised an error (Unhandled)"),
         "{e:#}"
     );
+    assert!(chain(&e).contains("boom"), "{e:#}");
+    assert!(!chain(&e).contains(lambda_secret), "{e:#}");
     // An event invocation that is answered 200: Lambda itself says 202; anything else is
     // something the endpoint should not be doing (a proxy in front, say) — wait.
     let (addr, _) = serve(200, "").await;
