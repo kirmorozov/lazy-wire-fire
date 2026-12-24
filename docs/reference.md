@@ -1870,7 +1870,7 @@ a pause it chose with a reconnect and a re-read from the boundary — a stream r
 nothing new in `backpressure`. `LAZYWF_NET_WRITE_TIMEOUT_MS` is the word the operator gets to say
 about that wait: a session value of the **replication** connection alone, sent as whole seconds
 rounded up (`ceil(ms/1000)`, never below 1 s) before each dump request, and no statement at all when
-unset. The count can therefore stand one transaction's keys above the budget: the marks of a
+unset or `0`. The count can therefore stand one transaction's keys above the budget: the marks of a
 half-read transaction reach the buffers only at its commit, so pausing inside one could wait forever
 on keys still unread in the reader. One `WARN` per pause names both numbers (`reader paused: the
 buffered keys are over the budget, waiting for the flushes to drain`, with `budget` and `buffered` —
@@ -2081,11 +2081,11 @@ The lines an operator sees, the first once per episode and the last when the wai
 ### Prometheus metrics
 
 With `LAZYWF_METRICS_ADDR=host:port` set, `GET /metrics` answers on that **own listener**
-(separate from the health one) in the Prometheus text exposition format. Opt-in: unset or `off`
-means the endpoint does not exist at all — no listener, no counters, no cost; a malformed
-`host:port` is a startup error (exit 2). Like the health listener, it is bound in `main` **before**
-the engine opens the binlog dump, so a bind the OS refuses — the port in use, or not permitted —
-logs one ERROR naming the variable, the address and the OS error,
+(separate from the health one) in the Prometheus text exposition format. Opt-in: unset, empty, or
+`off` (case-insensitive) means the endpoint does not exist at all — no listener, no counters, no
+cost; a malformed `host:port` is a startup error (exit 2). Like the health listener, it is bound in
+`main` **before** the engine opens the binlog dump, so a bind the OS refuses — the port in use, or not
+permitted — logs one ERROR naming the variable, the address and the OS error,
 `LAZYWF_METRICS_ADDR=<addr>: cannot listen: <os error> (the port is in use or not permitted; choose
 a free address, or set it to \`off\`)`, and stops the start with exit **1**, with no retry; the
 metrics INFO line comes only after a bind that worked ([Status](#status)). The exposition is
@@ -2257,10 +2257,11 @@ rows go through the helper of the place they land in**:
 
 What the tool enforces on its own:
 
-* **The source connection is encrypted by default** (0.3.0): unset `LAZYWF_TLS` means `required`
-  unless the source DSN host is loopback (a loopback address, `localhost`, or a `socket=` DSN
-  connects in plaintext); `LAZYWF_TLS_CA` implies `verify-full`; an explicit `LAZYWF_TLS=disabled`
-  to a non-loopback host still connects and logs one loud WARN per start.
+* **The main, binlog and query connections are encrypted by default** (0.3.0): unset `LAZYWF_TLS`
+  means `required` for each of those connections unless its DSN host is loopback (a loopback
+  address, `localhost`, or a `socket=` DSN connects in plaintext); when TLS is unset or empty,
+  `LAZYWF_TLS_CA` implies `verify-full`; an explicit `LAZYWF_TLS=disabled` to a non-loopback
+  connection still connects and logs one loud WARN per start.
 * **A target credential is never a literal** (0.3.0): the password-, token- and key-bearing
   `vars` fields accept `env://` / `file://` references only and a literal is refused at load
   ([Targets](#targets)).
