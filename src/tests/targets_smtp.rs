@@ -17,6 +17,15 @@ fn raw(endpoints: &str, tls: Option<&str>, vars: &str) -> RawTarget {
     }
 }
 
+fn assert_refusal<T>(result: Result<T>, url: &str, expected: &str) {
+    let e = match result {
+        Ok(_) => panic!("accepted {url}"),
+        Err(e) => e,
+    };
+    let message = format!("{e:#}");
+    assert!(message.contains(expected), "{url}: {message}");
+}
+
 #[test]
 fn rendered_form() {
     let m = Message::parse(
@@ -184,18 +193,18 @@ fn endpoints() {
     assert_eq!((a.implicit, a.port), (true, 465));
     assert_eq!(Addr::parse("smtps://b").unwrap().port, 465);
     assert_eq!(Addr::parse("smtp://h:25").unwrap().port, 25);
-    for bad in [
-        "http://h",
-        "smtp://u:p@h",
-        "smtp://h/p",
-        "smtp://h?x=1",
-        "smtp://h#f",
-        "smtp://h:x",
-        "smtp://[::1]",
-        "smtp://",
-        "smtps://:465",
+    for (bad, expected) in [
+        ("http://h", "use smtp://host:port"),
+        ("smtp://u:p@h", "credentials belong in vars.username"),
+        ("smtp://h/p", "no path, query string or fragment"),
+        ("smtp://h?x=1", "no path, query string or fragment"),
+        ("smtp://h#f", "no path, query string or fragment"),
+        ("smtp://h:x", "port `x`"),
+        ("smtp://[::1]", "IPv6 addresses are not supported"),
+        ("smtp://", "no host"),
+        ("smtps://:465", "no host"),
     ] {
-        assert!(Addr::parse(bad).is_err(), "accepted {bad}");
+        assert_refusal(Addr::parse(bad), bad, expected);
     }
 }
 

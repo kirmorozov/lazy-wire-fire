@@ -4,6 +4,15 @@ fn check_url(url: &str) -> Result<Addr> {
     Addr::parse(url)
 }
 
+fn assert_refusal<T>(result: Result<T>, url: &str, expected: &str) {
+    let e = match result {
+        Ok(_) => panic!("accepted {url}"),
+        Err(e) => e,
+    };
+    let message = format!("{e:#}");
+    assert!(message.contains(expected), "{url}: {message}");
+}
+
 #[test]
 fn endpoint_parses_project_topic_and_the_emulator_address() {
     let a = check_url("gc-pubsub://lwf-test/orders").unwrap();
@@ -22,19 +31,37 @@ fn endpoint_parses_project_topic_and_the_emulator_address() {
 
 #[test]
 fn endpoint_refusals() {
-    for bad in [
-        "gc-pubsub://p",                       // no topic
-        "gc-pubsub://p/t/extra",               // extra segment
-        "gc-pubsub:///t",                      // empty project
-        "gc-pubsub://u:pw@p/t",                // userinfo
-        "gc-pubsub://p/t?endpoint=http://u@h", // userinfo in the address
-        "gc-pubsub://p/t?unknown=1",           // unknown query key
-        "gc-pubsub://p/t?endpoint=ftp://h",    // not http(s)
-        "gc-pubsub://p/t?endpoint",            // no value
-        "gc-pubsub://p/a%20b",                 // characters a path must not carry
-        "redis://p/t",                         // another scheme
+    for (bad, expected) in [
+        (
+            "gc-pubsub://p",
+            "the pubsub endpoint is gc-pubsub://<project>/<topic>",
+        ), // no topic
+        (
+            "gc-pubsub://p/t/extra",
+            "the pubsub endpoint is gc-pubsub://<project>/<topic>",
+        ), // extra segment
+        ("gc-pubsub:///t", "the pubsub project name"), // empty project
+        ("gc-pubsub://u:pw@p/t", "carries no userinfo"), // userinfo
+        (
+            "gc-pubsub://p/t?endpoint=http://u@h",
+            "`?endpoint=` carries no userinfo",
+        ), // userinfo in the address
+        (
+            "gc-pubsub://p/t?unknown=1",
+            "unknown pubsub endpoint query key `unknown`",
+        ), // unknown query key
+        (
+            "gc-pubsub://p/t?endpoint=ftp://h",
+            "`?endpoint=` must be an http:// or https:// address",
+        ), // not http(s)
+        (
+            "gc-pubsub://p/t?endpoint",
+            "the pubsub endpoint query is `endpoint=<url>`",
+        ), // no value
+        ("gc-pubsub://p/a%20b", "the pubsub topic name"), // characters a path must not carry
+        ("redis://p/t", "a pubsub endpoint starts with gc-pubsub://"), // another scheme
     ] {
-        assert!(Addr::parse(bad).is_err(), "accepted {bad}");
+        assert_refusal(Addr::parse(bad), bad, expected);
     }
 }
 

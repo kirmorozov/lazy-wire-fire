@@ -10,6 +10,18 @@ fn row(kind: &str, endpoints: Option<&str>, vars: &str) -> RawTarget {
     }
 }
 
+fn assert_refusal<T>(result: Result<T>, expected: &str) {
+    let e = match result {
+        Ok(_) => panic!("accepted the target"),
+        Err(e) => e,
+    };
+    let message = format!("{e:#}");
+    assert!(
+        message.contains(expected),
+        "expected {expected:?}: {message}"
+    );
+}
+
 const QUEUE: &str = "aws-sqs://eu-west-1/123456789012/orders";
 const STREAM: &str = "aws-kinesis://eu-west-1/orders";
 const CREDS: &str = r#""access_key_ref":"env://AK","secret_key_ref":"env://SK""#;
@@ -39,34 +51,53 @@ fn sqs_accepts_the_url_forms_with_references() {
 fn sqs_refuses_bad_endpoints() {
     let ok = "{}";
     // exactly one endpoint
-    assert!(TargetDef::from_row(&row("sqs", None, ok)).is_err());
-    assert!(TargetDef::from_row(&row("sqs", Some(&format!("{QUEUE},{QUEUE}")), ok)).is_err());
+    assert_refusal(
+        TargetDef::from_row(&row("sqs", None, ok)),
+        "kind sqs takes exactly one endpoint",
+    );
+    assert_refusal(
+        TargetDef::from_row(&row("sqs", Some(&format!("{QUEUE},{QUEUE}")), ok)),
+        "kind sqs takes exactly one endpoint",
+    );
     // the scheme: aws-sqs://, never a plain URL or another aws- scheme
-    assert!(TargetDef::from_row(&row(
-        "sqs",
-        Some("https://sqs.eu-west-1.amazonaws.com/123456789012/orders"),
-        ok
-    ))
-    .is_err());
-    assert!(TargetDef::from_row(&row("sqs", Some(STREAM), ok)).is_err());
+    assert_refusal(
+        TargetDef::from_row(&row(
+            "sqs",
+            Some("https://sqs.eu-west-1.amazonaws.com/123456789012/orders"),
+            ok,
+        )),
+        "not a plain http(s) URL",
+    );
+    assert_refusal(
+        TargetDef::from_row(&row("sqs", Some(STREAM), ok)),
+        "not `aws-kinesis://`",
+    );
     // the region is not in vars any more
-    assert!(TargetDef::from_row(&row("sqs", Some(QUEUE), r#"{"region":"eu-west-1"}"#)).is_err());
+    assert_refusal(
+        TargetDef::from_row(&row("sqs", Some(QUEUE), r#"{"region":"eu-west-1"}"#)),
+        "`vars.region` is not used",
+    );
     // userinfo is never in the URL
-    assert!(TargetDef::from_row(&row(
-        "sqs",
-        Some("aws-sqs://eu-west-1/u:p@123456789012/orders"),
-        ok
-    ))
-    .is_err());
+    assert_refusal(
+        TargetDef::from_row(&row(
+            "sqs",
+            Some("aws-sqs://eu-west-1/u:p@123456789012/orders"),
+            ok,
+        )),
+        "credentials belong in the target's vars",
+    );
     // credentials are references, never literals, and come in pairs
-    assert!(TargetDef::from_row(&row(
-        "sqs",
-        Some(QUEUE),
-        r#"{"access_key_ref":"AKIA","secret_key_ref":"env://SK"}"#
-    ))
-    .is_err());
-    assert!(
-        TargetDef::from_row(&row("sqs", Some(QUEUE), r#"{"access_key_ref":"env://AK"}"#)).is_err()
+    assert_refusal(
+        TargetDef::from_row(&row(
+            "sqs",
+            Some(QUEUE),
+            r#"{"access_key_ref":"AKIA","secret_key_ref":"env://SK"}"#,
+        )),
+        "`vars.access_key_ref` must be a reference",
+    );
+    assert_refusal(
+        TargetDef::from_row(&row("sqs", Some(QUEUE), r#"{"access_key_ref":"env://AK"}"#)),
+        "`vars.access_key_ref` and `vars.secret_key_ref` go together",
     );
 }
 
@@ -88,35 +119,57 @@ fn kinesis_accepts_the_url_forms_with_references() {
 #[test]
 fn kinesis_refuses_bad_endpoints() {
     let ok = "{}";
-    assert!(TargetDef::from_row(&row("kinesis", None, ok)).is_err());
-    assert!(TargetDef::from_row(&row("kinesis", Some(&format!("{STREAM},{STREAM}")), ok)).is_err());
+    assert_refusal(
+        TargetDef::from_row(&row("kinesis", None, ok)),
+        "kind kinesis takes exactly one endpoint",
+    );
+    assert_refusal(
+        TargetDef::from_row(&row("kinesis", Some(&format!("{STREAM},{STREAM}")), ok)),
+        "kind kinesis takes exactly one endpoint",
+    );
     // the scheme, and no plain service URL
-    assert!(TargetDef::from_row(&row(
-        "kinesis",
-        Some("https://kinesis.eu-west-1.amazonaws.com"),
-        ok
-    ))
-    .is_err());
-    assert!(TargetDef::from_row(&row("kinesis", Some(QUEUE), ok)).is_err());
+    assert_refusal(
+        TargetDef::from_row(&row(
+            "kinesis",
+            Some("https://kinesis.eu-west-1.amazonaws.com"),
+            ok,
+        )),
+        "not a plain http(s) URL",
+    );
+    assert_refusal(
+        TargetDef::from_row(&row("kinesis", Some(QUEUE), ok)),
+        "not `aws-sqs://`",
+    );
     // the stream and region are not in vars any more
-    for v in [
-        r#"{"stream_name":"orders"}"#,
-        r#"{"stream_arn":"arn:aws:kinesis:eu-west-1:123456789012:stream/orders"}"#,
-        r#"{"region":"eu-west-1"}"#,
+    for (v, expected) in [
+        (
+            r#"{"stream_name":"orders"}"#,
+            "`vars.stream_name` is not used",
+        ),
+        (
+            r#"{"stream_arn":"arn:aws:kinesis:eu-west-1:123456789012:stream/orders"}"#,
+            "`vars.stream_arn` is not used",
+        ),
+        (r#"{"region":"eu-west-1"}"#, "`vars.region` is not used"),
     ] {
-        assert!(
-            TargetDef::from_row(&row("kinesis", Some(STREAM), v)).is_err(),
-            "{v}"
+        assert_refusal(
+            TargetDef::from_row(&row("kinesis", Some(STREAM), v)),
+            expected,
         );
     }
     // userinfo and literal credentials are refused
-    assert!(TargetDef::from_row(&row("kinesis", Some("aws-kinesis://u:p@orders"), ok)).is_err());
-    assert!(TargetDef::from_row(&row(
-        "kinesis",
-        Some(STREAM),
-        r#"{"access_key_ref":"AKIA","secret_key_ref":"env://SK"}"#
-    ))
-    .is_err());
+    assert_refusal(
+        TargetDef::from_row(&row("kinesis", Some("aws-kinesis://u:p@orders"), ok)),
+        "credentials belong in the target's vars",
+    );
+    assert_refusal(
+        TargetDef::from_row(&row(
+            "kinesis",
+            Some(STREAM),
+            r#"{"access_key_ref":"AKIA","secret_key_ref":"env://SK"}"#,
+        )),
+        "`vars.access_key_ref` must be a reference",
+    );
 }
 
 #[test]
@@ -154,42 +207,66 @@ fn eventbridge_accepts_the_url_forms_with_references() {
 #[test]
 fn eventbridge_refuses_bad_endpoints() {
     let ok = "{}";
-    assert!(TargetDef::from_row(&row("eventbridge", None, ok)).is_err());
-    assert!(TargetDef::from_row(&row("eventbridge", Some(&format!("{BUS},{BUS}")), ok)).is_err());
+    assert_refusal(
+        TargetDef::from_row(&row("eventbridge", None, ok)),
+        "kind eventbridge takes exactly one endpoint",
+    );
+    assert_refusal(
+        TargetDef::from_row(&row("eventbridge", Some(&format!("{BUS},{BUS}")), ok)),
+        "kind eventbridge takes exactly one endpoint",
+    );
     // the scheme, and no plain service URL, no other aws- scheme
-    assert!(TargetDef::from_row(&row(
-        "eventbridge",
-        Some("https://events.eu-west-1.amazonaws.com"),
-        ok
-    ))
-    .is_err());
-    assert!(TargetDef::from_row(&row("eventbridge", Some(QUEUE), ok)).is_err());
+    assert_refusal(
+        TargetDef::from_row(&row(
+            "eventbridge",
+            Some("https://events.eu-west-1.amazonaws.com"),
+            ok,
+        )),
+        "not a plain http(s) URL",
+    );
+    assert_refusal(
+        TargetDef::from_row(&row("eventbridge", Some(QUEUE), ok)),
+        "not `aws-sqs://`",
+    );
     // the bus and the region are not in vars
-    for v in [
-        r#"{"region":"eu-west-1"}"#,
-        r#"{"event_bus_name":"orders"}"#,
-        r#"{"event_bus_arn":"arn:aws:events:eu-west-1:123456789012:event-bus/orders"}"#,
+    for (v, expected) in [
+        (r#"{"region":"eu-west-1"}"#, "`vars.region` is not used"),
+        (
+            r#"{"event_bus_name":"orders"}"#,
+            "`vars.event_bus_name` is not used",
+        ),
+        (
+            r#"{"event_bus_arn":"arn:aws:events:eu-west-1:123456789012:event-bus/orders"}"#,
+            "`vars.event_bus_arn` is not used",
+        ),
     ] {
-        assert!(
-            TargetDef::from_row(&row("eventbridge", Some(BUS), v)).is_err(),
-            "{v}"
+        assert_refusal(
+            TargetDef::from_row(&row("eventbridge", Some(BUS), v)),
+            expected,
         );
     }
     // userinfo and literal credentials are refused
-    assert!(TargetDef::from_row(&row(
-        "eventbridge",
-        Some("aws-eventbridge://u:p@orders"),
-        ok
-    ))
-    .is_err());
-    assert!(TargetDef::from_row(&row(
-        "eventbridge",
-        Some(BUS),
-        r#"{"access_key_ref":"AKIA","secret_key_ref":"env://SK"}"#
-    ))
-    .is_err());
+    assert_refusal(
+        TargetDef::from_row(&row(
+            "eventbridge",
+            Some("aws-eventbridge://u:p@orders"),
+            ok,
+        )),
+        "credentials belong in the target's vars",
+    );
+    assert_refusal(
+        TargetDef::from_row(&row(
+            "eventbridge",
+            Some(BUS),
+            r#"{"access_key_ref":"AKIA","secret_key_ref":"env://SK"}"#,
+        )),
+        "`vars.access_key_ref` must be a reference",
+    );
     // the other kinds refuse an aws-eventbridge:// endpoint
-    assert!(TargetDef::from_row(&row("http", Some("aws-eventbridge://orders"), "{}")).is_err());
+    assert_refusal(
+        TargetDef::from_row(&row("http", Some("aws-eventbridge://orders"), "{}")),
+        "not of kind http",
+    );
 }
 
 const TOPIC: &str = "aws-sns://eu-west-1/123456789012/orders";
@@ -225,39 +302,77 @@ fn sns_accepts_the_url_forms_with_references() {
 #[test]
 fn sns_refuses_bad_endpoints_and_vars() {
     let ok = "{}";
-    assert!(TargetDef::from_row(&row("sns", None, ok)).is_err());
-    assert!(TargetDef::from_row(&row("sns", Some(&format!("{TOPIC},{TOPIC}")), ok)).is_err());
-    // the scheme, and no plain service URL, no other aws- scheme
-    assert!(
-        TargetDef::from_row(&row("sns", Some("https://sns.eu-west-1.amazonaws.com"), ok)).is_err()
+    assert_refusal(
+        TargetDef::from_row(&row("sns", None, ok)),
+        "kind sns takes exactly one endpoint",
     );
-    assert!(TargetDef::from_row(&row("sns", Some(QUEUE), ok)).is_err());
+    assert_refusal(
+        TargetDef::from_row(&row("sns", Some(&format!("{TOPIC},{TOPIC}")), ok)),
+        "kind sns takes exactly one endpoint",
+    );
+    // the scheme, and no plain service URL, no other aws- scheme
+    assert_refusal(
+        TargetDef::from_row(&row("sns", Some("https://sns.eu-west-1.amazonaws.com"), ok)),
+        "not a plain http(s) URL",
+    );
+    assert_refusal(
+        TargetDef::from_row(&row("sns", Some(QUEUE), ok)),
+        "not `aws-sqs://`",
+    );
     // the account, the topic and the region are in the endpoint, not in vars
-    for v in [
-        r#"{"region":"eu-west-1"}"#,
-        r#"{"account_id":"123456789012"}"#,
-        r#"{"topic_name":"orders"}"#,
-        r#"{"topic_arn":"arn:aws:sns:eu-west-1:123456789012:orders"}"#,
+    for (v, expected) in [
+        (r#"{"region":"eu-west-1"}"#, "`vars.region` is not used"),
+        (
+            r#"{"account_id":"123456789012"}"#,
+            "`vars.account_id` is not used",
+        ),
+        (
+            r#"{"topic_name":"orders"}"#,
+            "`vars.topic_name` is not used",
+        ),
+        (
+            r#"{"topic_arn":"arn:aws:sns:eu-west-1:123456789012:orders"}"#,
+            "`vars.topic_arn` is not used",
+        ),
     ] {
-        assert!(
-            TargetDef::from_row(&row("sns", Some(TOPIC), v)).is_err(),
-            "{v}"
-        );
+        assert_refusal(TargetDef::from_row(&row("sns", Some(TOPIC), v)), expected);
     }
     // the endpoint: the account is twelve digits, the topic name is a topic name
-    for url in [
-        "aws-sns://eu-west-1/12345678901/orders",
-        "aws-sns://eu-west-1/123456789012x/orders",
-        "aws-sns://eu-west-1/123456789012/",
-        "aws-sns://eu-west-1/123456789012/order.s",
-        "aws-sns://eu-west-1/123456789012/orders.fif",
-        "aws-sns://eu-west-1/123456789012/ord ers",
-        "aws-sns://eu-west-1/123456789012",
+    for (url, expected) in [
+        (
+            "aws-sns://eu-west-1/12345678901/orders",
+            "account id is twelve digits",
+        ),
+        (
+            "aws-sns://eu-west-1/123456789012x/orders",
+            "account id is twelve digits",
+        ),
+        (
+            "aws-sns://eu-west-1/123456789012/",
+            "path has an empty segment",
+        ),
+        (
+            "aws-sns://eu-west-1/123456789012/order.s",
+            "topic name is 1 to 256",
+        ),
+        (
+            "aws-sns://eu-west-1/123456789012/orders.fif",
+            "topic name is 1 to 256",
+        ),
+        (
+            "aws-sns://eu-west-1/123456789012/ord ers",
+            "kind sns takes exactly one endpoint",
+        ),
+        (
+            "aws-sns://eu-west-1/123456789012/ord!ers",
+            "topic name is 1 to 256",
+        ),
+        (
+            "aws-sns://eu-west-1/123456789012",
+            "account id is twelve digits",
+        ),
     ] {
-        assert!(
-            TargetDef::from_row(&row("sns", Some(url), ok)).is_err(),
-            "{url}"
-        );
+        assert_refusal(TargetDef::from_row(&row("sns", Some(url), ok)), expected);
     }
     // MaximumMessageSize: what a topic can hold, no more
     for v in [
@@ -266,23 +381,29 @@ fn sns_refuses_bad_endpoints_and_vars() {
         r#"{"maximum_message_size":"262144"}"#,
         r#"{"maximum_message_size":null}"#,
     ] {
-        assert!(
-            TargetDef::from_row(&row("sns", Some(TOPIC), v)).is_err(),
-            "{v}"
+        assert_refusal(
+            TargetDef::from_row(&row("sns", Some(TOPIC), v)),
+            "`vars.maximum_message_size`",
         );
     }
     // userinfo and literal credentials are refused
-    assert!(
-        TargetDef::from_row(&row("sns", Some("aws-sns://u:p@123456789012/orders"), ok)).is_err()
+    assert_refusal(
+        TargetDef::from_row(&row("sns", Some("aws-sns://u:p@123456789012/orders"), ok)),
+        "credentials belong in the target's vars",
     );
-    assert!(TargetDef::from_row(&row(
-        "sns",
-        Some(TOPIC),
-        r#"{"access_key_ref":"AKIA","secret_key_ref":"env://SK"}"#
-    ))
-    .is_err());
+    assert_refusal(
+        TargetDef::from_row(&row(
+            "sns",
+            Some(TOPIC),
+            r#"{"access_key_ref":"AKIA","secret_key_ref":"env://SK"}"#,
+        )),
+        "`vars.access_key_ref` must be a reference",
+    );
     // the other kinds refuse an aws-sns:// endpoint
-    assert!(TargetDef::from_row(&row("http", Some(TOPIC), "{}")).is_err());
+    assert_refusal(
+        TargetDef::from_row(&row("http", Some(TOPIC), "{}")),
+        "not of kind http",
+    );
 }
 
 #[test]

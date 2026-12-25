@@ -89,6 +89,14 @@ fn eventbridge(addr: SocketAddr) -> Arc<Target> {
     )
 }
 
+fn s3(addr: SocketAddr) -> Arc<Target> {
+    target(
+        "http.s3",
+        &format!("http://{addr}"),
+        r#"{"bucket":"orders","region":"us-east-1","path_style":true,"access_key_ref":"env://LWF_TEST_AWS_AK","secret_key_ref":"env://LWF_TEST_AWS_SK"}"#,
+    )
+}
+
 /// One http server on loopback: it reads the whole request (head and body) and answers
 /// `status` with `body` and the extra headers, with `Connection: close` so no connection
 /// is pooled and the client re-connects for every request.
@@ -272,6 +280,42 @@ async fn an_aws_error_code_says_not_now_whatever_the_status() {
             !throttled,
             "{headers:?} {body}: {}",
             chain(&e)
+        );
+    }
+}
+
+#[tokio::test]
+async fn s3_throttling_waits_and_access_denied_refuses_with_their_causes() {
+    let _env = crate::secrets::ENV_LOCK.lock().await;
+    set_aws_env();
+    for (status, body, refused, code) in [
+        (
+            400,
+            r#"{"__type":"ThrottlingException","message":"slow down"}"#,
+            false,
+            "ThrottlingException",
+        ),
+        (
+            403,
+            r#"{"__type":"AccessDenied","message":"denied"}"#,
+            true,
+            "AccessDenied",
+        ),
+    ] {
+        let (addr, got) = serve(status, body).await;
+        let t = s3(addr);
+        let e = t
+            .send(0, "PUT /customers/1.json HTTP/1.1\n\n{}")
+            .await
+            .unwrap_err();
+        assert_eq!(is_rejected(&e), refused, "status {status}: {}", chain(&e));
+        let message = chain(&e);
+        assert!(message.contains(&format!("status {status}")), "{message}");
+        assert!(message.contains(code), "{message}");
+        assert_eq!(
+            got.lock().unwrap().len(),
+            1,
+            "the mock did not see the action"
         );
     }
 }
