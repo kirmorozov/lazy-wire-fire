@@ -825,17 +825,17 @@ async fn stray_listing_stops_at_each_documented_cursor_sentinel() {
         ("SQL NULL", "NULL", r#"[{"id":"listed","next":"ignored"}]"#),
         (
             "JSON null",
-            "JSON_EXTRACT(body, '$[last].next')",
+            "JSON_EXTRACT(body, '$[0].next')",
             r#"[{"id":"listed","next":null}]"#,
         ),
         (
             "numeric zero",
-            "JSON_EXTRACT(body, '$[last].next')",
+            "JSON_EXTRACT(body, '$[0].next')",
             r#"[{"id":"listed","next":0}]"#,
         ),
         (
             "string zero",
-            "JSON_EXTRACT(body, '$[last].next')",
+            "JSON_EXTRACT(body, '$[0].next')",
             r#"[{"id":"listed","next":"0"}]"#,
         ),
     ];
@@ -899,7 +899,7 @@ async fn stray_http_listing_stops_when_a_page_has_no_new_keys() {
         "http",
         mock.url(),
         "{}".into(),
-        Some("JSON_EXTRACT(body, '$[last].next')".into()),
+        Some("JSON_EXTRACT(body, '$[0].next')".into()),
         "GET /items/_ids HTTP/1.1\n\n".into(),
     )
     .await;
@@ -952,7 +952,7 @@ async fn stray_sql_listing_stops_when_its_cursor_repeats() {
         "mysql",
         endpoint,
         vars,
-        Some("JSON_EXTRACT(body, '$[last].next')".into()),
+        Some("JSON_EXTRACT(body, '$[0].next')".into()),
         "SELECT id, `next` FROM listing WHERE page = {{reset.page}}".into(),
     )
     .await;
@@ -978,24 +978,19 @@ async fn a_key_marked_during_stray_listing_is_not_deleted_as_a_stray() {
         .await;
     tables(&db).await;
     let mock = Mock::start().await;
-    mock.respond(|r| {
-        if r.path == "/mark/ids" {
-            (
-                200,
-                r#"[{"id":"1","next":"p1"},{"id":"2","next":null}]"#.into(),
-            )
-        } else {
-            (200, "{}".into())
-        }
+    mock.respond(|r| match r.path.as_str() {
+        "/mark/ids?page=0" => (200, r#"[{"id":"1","next":"p1"}]"#.into()),
+        "/mark/ids?page=1" => (200, r#"[{"id":"2","next":null}]"#.into()),
+        _ => (200, "{}".into()),
     });
     db.target("idx", "http", &mock.url(), None, "{}").await;
     db.exec("UPDATE lazy_wire_fire_target SET timeout_ms = 10000 WHERE name = 'idx'")
         .await;
     let steps = json!([{
         "for_each": "stray",
-        "list_template": "GET /mark/ids HTTP/1.1\n\n",
+        "list_template": "GET /mark/ids?page={{reset.page}} HTTP/1.1\n\n",
         "keys": "JSON_EXTRACT(body, '$[*].id')",
-        "next": "JSON_EXTRACT(body, '$[last].next')",
+        "next": "JSON_EXTRACT(body, '$[0].next')",
         "template": "POST /mark/strays HTTP/1.1\n\n{{json reset.keys}}"
     }]);
     db.exec_params(
@@ -1017,7 +1012,13 @@ async fn a_key_marked_during_stray_listing_is_not_deleted_as_a_stray() {
     wait_for(
         Duration::from_secs(20),
         "the delayed stray listing",
-        || async { (mock.requests().iter().any(|r| r.path == "/mark/ids")).then_some(()) },
+        || async {
+            (mock
+                .requests()
+                .iter()
+                .any(|r| r.path.starts_with("/mark/ids")))
+            .then_some(())
+        },
     )
     .await;
     db.exec("INSERT INTO orders VALUES (1)").await;
