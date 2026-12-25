@@ -1,6 +1,11 @@
 use super::*;
 use crate::model::RawTarget;
 
+use crate::tls_support::{
+    assert_no_certificate_cause, ca_file, leaf, new_ca, spec as tls_spec, tls_peer, Conversation,
+    TlsPeer,
+};
+
 fn spec(s: &str) -> TlsSpec {
     TlsSpec::parse(Some(s)).unwrap()
 }
@@ -193,4 +198,95 @@ fn from_row_checks() {
 fn batch_is_refused() {
     assert_eq!(rule_errors(FirePer::Batch).len(), 1);
     assert!(rule_errors(FirePer::Key).is_empty());
+}
+
+fn amqp_tls_client(port: u16, tls: TlsSpec) -> Client {
+    let endpoint = format!("amqps://127.0.0.1:{port}/");
+    let def = TargetDef {
+        name: "events".into(),
+        kind: crate::model::Kind::Amqp,
+        endpoints: vec![endpoint.clone()],
+        tls,
+        timeout: Duration::from_secs(1),
+        expect: None,
+        vars: serde_json::from_str(r#"{"username":"lwf","password":"test"}"#).unwrap(),
+    };
+    Client::new(&def, &endpoint).unwrap().1
+}
+
+async fn amqp_open_error(client: &Client) -> String {
+    match tokio::time::timeout(Duration::from_secs(2), client.open()).await {
+        Ok(Ok(_)) => panic!("the AMQP application handshake unexpectedly succeeded"),
+        Ok(Err(e)) => format!("{e:#}"),
+        Err(_) => panic!("the AMQP open did not finish after the TLS attempt"),
+    }
+}
+
+async fn amqp_tls_handshake(port: u16, tls: TlsSpec, peer: &TlsPeer) {
+    let client = amqp_tls_client(port, tls);
+    match tokio::time::timeout(Duration::from_secs(2), client.open()).await {
+        Ok(Ok(_)) => {}
+        Ok(Err(e)) => assert_no_certificate_cause(&format!("{e:#}")),
+        Err(_) => {}
+    }
+    peer.wait_for_handshake().await;
+    assert!(peer.handshakes() >= 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn amqp_verify_full_refuses_an_untrusted_ca_with_its_cause() {
+    let trusted = new_ca("AMQP trusted root");
+    let other = new_ca("AMQP other root");
+    let ca = ca_file(&trusted);
+    let (cert, key) = leaf(&other, &["127.0.0.1"]);
+    let peer = tls_peer(cert, key, Conversation::Hold).await;
+    let client = amqp_tls_client(peer.port(), tls_spec("verify-full", Some(&ca)));
+    let message = amqp_open_error(&client).await;
+    let lower = message.to_ascii_lowercase();
+    assert!(
+        lower.contains("certificate") || lower.contains("issuer"),
+        "the untrusted chain must be named as the cause: {message}"
+    );
+    peer.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn amqp_verify_full_refuses_a_wrong_host_with_its_cause() {
+    let trusted = new_ca("AMQP trusted root");
+    let ca = ca_file(&trusted);
+    let (cert, key) = leaf(&trusted, &["other.example.test"]);
+    let peer = tls_peer(cert, key, Conversation::Hold).await;
+    let client = amqp_tls_client(peer.port(), tls_spec("verify-full", Some(&ca)));
+    let message = amqp_open_error(&client).await;
+    let lower = message.to_ascii_lowercase();
+    assert!(
+        lower.contains("name") && lower.contains("certificate"),
+        "the wrong host name must be named as the cause: {message}"
+    );
+    peer.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn amqp_verify_full_accepts_a_trusted_chain_for_its_name() {
+    let trusted = new_ca("AMQP trusted root");
+    let ca = ca_file(&trusted);
+    let (cert, key) = leaf(&trusted, &["127.0.0.1"]);
+    let peer = tls_peer(cert, key, Conversation::Hold).await;
+    amqp_tls_handshake(peer.port(), tls_spec("verify-full", Some(&ca)), &peer).await;
+    peer.finish().await;
+}
+
+#[test]
+fn amqp_secure_scheme_refuses_disabled_and_modes_lapin_cannot_express() {
+    for (mode, cause) in [
+        ("disabled", "disabled"),
+        ("required", "required"),
+        ("verify-ca", "verify-ca"),
+    ] {
+        let message = tls_config(&spec(mode), true).unwrap_err().to_string();
+        assert!(
+            message.contains(cause) && message.contains("amqp"),
+            "{mode} must be refused with its kind and cause: {message}"
+        );
+    }
 }

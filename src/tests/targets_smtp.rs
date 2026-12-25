@@ -1,6 +1,10 @@
 use super::*;
 use crate::model::RawTarget;
 
+use crate::tls_support::{
+    ca_file, error_message, leaf, new_ca, self_signed, spec as tls_spec, tls_peer, Conversation,
+};
+
 fn spec(s: &str) -> TlsSpec {
     TlsSpec::parse(Some(s)).unwrap()
 }
@@ -269,4 +273,97 @@ fn from_row_checks() {
 fn batch_is_refused() {
     assert_eq!(rule_errors(FirePer::Batch).len(), 1);
     assert!(rule_errors(FirePer::Key).is_empty());
+}
+
+fn smtp_tls_client(port: u16, tls: TlsSpec) -> Client {
+    let endpoint = format!("smtps://127.0.0.1:{port}");
+    let def = TargetDef {
+        name: "mail".into(),
+        kind: crate::model::Kind::Smtp,
+        endpoints: vec![endpoint.clone()],
+        tls,
+        timeout: Duration::from_secs(2),
+        expect: None,
+        vars: Map::new(),
+    };
+    Client::new(&def, &endpoint).unwrap().1
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn smtp_verify_full_refuses_an_untrusted_ca_with_its_cause() {
+    let trusted = new_ca("SMTP trusted root");
+    let other = new_ca("SMTP other root");
+    let ca = ca_file(&trusted);
+    let (cert, key) = leaf(&other, &["127.0.0.1"]);
+    let peer = tls_peer(cert, key, Conversation::Close).await;
+    let client = smtp_tls_client(peer.port(), tls_spec("verify-full", Some(&ca)));
+    let message = error_message(client.open().await);
+    let lower = message.to_ascii_lowercase();
+    assert!(
+        lower.contains("certificate") || lower.contains("issuer"),
+        "the untrusted chain must be named as the cause: {message}"
+    );
+    peer.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn smtp_verify_full_refuses_a_wrong_host_with_its_cause() {
+    let trusted = new_ca("SMTP trusted root");
+    let ca = ca_file(&trusted);
+    let (cert, key) = leaf(&trusted, &["other.example.test"]);
+    let peer = tls_peer(cert, key, Conversation::Close).await;
+    let client = smtp_tls_client(peer.port(), tls_spec("verify-full", Some(&ca)));
+    let message = error_message(client.open().await);
+    let lower = message.to_ascii_lowercase();
+    assert!(
+        lower.contains("name") && lower.contains("certificate"),
+        "the wrong host name must be named as the cause: {message}"
+    );
+    peer.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn smtp_verify_ca_accepts_a_trusted_chain_for_another_name() {
+    let trusted = new_ca("SMTP trusted root");
+    let ca = ca_file(&trusted);
+    let (cert, key) = leaf(&trusted, &["other.example.test"]);
+    let peer = tls_peer(cert, key, Conversation::Smtp).await;
+    let client = smtp_tls_client(peer.port(), tls_spec("verify-ca", Some(&ca)));
+    match client.open().await {
+        Ok(_) => {}
+        Err(e) => panic!("verify-ca must accept the chain without the name check: {e:#}"),
+    }
+    peer.wait_for_handshake().await;
+    assert!(peer.handshakes() >= 1);
+    peer.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn smtp_required_connects_without_certificate_checks() {
+    let (cert, key) = self_signed(&["other.example.test"]);
+    let peer = tls_peer(cert, key, Conversation::Smtp).await;
+    let client = smtp_tls_client(peer.port(), tls_spec("required", None));
+    match client.open().await {
+        Ok(_) => {}
+        Err(e) => panic!("required must connect without checking the certificate: {e:#}"),
+    }
+    peer.wait_for_handshake().await;
+    assert!(peer.handshakes() >= 1);
+    peer.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn smtp_verify_full_accepts_a_trusted_chain_for_its_name() {
+    let trusted = new_ca("SMTP trusted root");
+    let ca = ca_file(&trusted);
+    let (cert, key) = leaf(&trusted, &["127.0.0.1"]);
+    let peer = tls_peer(cert, key, Conversation::Smtp).await;
+    let client = smtp_tls_client(peer.port(), tls_spec("verify-full", Some(&ca)));
+    match client.open().await {
+        Ok(_) => {}
+        Err(e) => panic!("verify-full must accept the trusted chain and host: {e:#}"),
+    }
+    peer.wait_for_handshake().await;
+    assert!(peer.handshakes() >= 1);
+    peer.finish().await;
 }

@@ -1,6 +1,10 @@
 use super::*;
 use tonic::metadata::MetadataMap;
 
+use crate::tls_support::{
+    ca_file, leaf, new_ca, self_signed, spec as tls_spec, tls_peer, Conversation,
+};
+
 fn codec_ask(ask: Option<Codec>) -> Arc<Shared> {
     Arc::new(Shared::new(Endpoint0 {
         url: "grpc://ingest.example.test:9000/catalog.v1.Ingest/Push".into(),
@@ -521,4 +525,91 @@ async fn a_poisoned_ring_still_refuses_an_ack_it_cannot_stand_behind() {
         tail.over_now().is_none(),
         "answering is not what ends the stream"
     );
+}
+
+async fn grpc_tls_dial(port: u16, tls: crate::tls::TlsSpec) -> Result<(), String> {
+    let connector = tls::Connector::new("127.0.0.1", port, &tls, true, &[b"h2"]).unwrap();
+    let mut pipe = Pipe {
+        connector,
+        timeout: Duration::from_secs(2),
+    };
+    match TowerService::call(&mut pipe, http::Uri::from_static("https://localhost/")).await {
+        Ok(_) => Ok(()),
+        Err(e) => Err(format!("{e:#}")),
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn grpc_verify_full_refuses_an_untrusted_ca_with_its_cause() {
+    let trusted = new_ca("gRPC trusted root");
+    let other = new_ca("gRPC other root");
+    let ca = ca_file(&trusted);
+    let (cert, key) = leaf(&other, &["127.0.0.1"]);
+    let peer = tls_peer(cert, key, Conversation::Grpc).await;
+    let message = grpc_tls_dial(peer.port(), tls_spec("verify-full", Some(&ca)))
+        .await
+        .unwrap_err();
+    let lower = message.to_ascii_lowercase();
+    assert!(
+        lower.contains("certificate") || lower.contains("issuer"),
+        "the untrusted chain must be named as the cause: {message}"
+    );
+    peer.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn grpc_verify_full_refuses_a_wrong_host_with_its_cause() {
+    let trusted = new_ca("gRPC trusted root");
+    let ca = ca_file(&trusted);
+    let (cert, key) = leaf(&trusted, &["other.example.test"]);
+    let peer = tls_peer(cert, key, Conversation::Grpc).await;
+    let message = grpc_tls_dial(peer.port(), tls_spec("verify-full", Some(&ca)))
+        .await
+        .unwrap_err();
+    let lower = message.to_ascii_lowercase();
+    assert!(
+        lower.contains("name") && lower.contains("certificate"),
+        "the wrong host name must be named as the cause: {message}"
+    );
+    peer.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn grpc_verify_ca_accepts_a_trusted_chain_for_another_name() {
+    let trusted = new_ca("gRPC trusted root");
+    let ca = ca_file(&trusted);
+    let (cert, key) = leaf(&trusted, &["other.example.test"]);
+    let peer = tls_peer(cert, key, Conversation::Grpc).await;
+    grpc_tls_dial(peer.port(), tls_spec("verify-ca", Some(&ca)))
+        .await
+        .unwrap();
+    peer.wait_for_handshake().await;
+    assert!(peer.handshakes() >= 1);
+    peer.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn grpc_required_connects_without_certificate_checks() {
+    let (cert, key) = self_signed(&["other.example.test"]);
+    let peer = tls_peer(cert, key, Conversation::Grpc).await;
+    grpc_tls_dial(peer.port(), tls_spec("required", None))
+        .await
+        .unwrap();
+    peer.wait_for_handshake().await;
+    assert!(peer.handshakes() >= 1);
+    peer.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn grpc_verify_full_accepts_a_trusted_chain_for_its_name() {
+    let trusted = new_ca("gRPC trusted root");
+    let ca = ca_file(&trusted);
+    let (cert, key) = leaf(&trusted, &["127.0.0.1"]);
+    let peer = tls_peer(cert, key, Conversation::Grpc).await;
+    grpc_tls_dial(peer.port(), tls_spec("verify-full", Some(&ca)))
+        .await
+        .unwrap();
+    peer.wait_for_handshake().await;
+    assert!(peer.handshakes() >= 1);
+    peer.finish().await;
 }

@@ -2,6 +2,11 @@ use super::*;
 use crate::model::RawTarget;
 use serde_json::json;
 
+use crate::tls_support::{
+    assert_no_certificate_cause, ca_file, leaf, new_ca, spec as tls_spec, tls_peer, Conversation,
+    TlsPeer,
+};
+
 fn spec(s: &str) -> TlsSpec {
     TlsSpec::parse(Some(s)).unwrap()
 }
@@ -700,4 +705,101 @@ async fn a_broker_that_never_answers_waits_and_says_why() {
     let m = chain(&e);
     assert!(m.contains("127.0.0.1:1"), "the endpoint is named: {m}");
     assert!(m.contains("connecting failed"), "{m}");
+}
+
+fn rabbit_tls_client(port: u16, tls: TlsSpec) -> Client {
+    let endpoint = format!("rabbitmq-stream+tls://127.0.0.1:{port}/orders");
+    let def = TargetDef {
+        name: "events".into(),
+        kind: crate::model::Kind::RabbitMqStream,
+        endpoints: vec![endpoint.clone()],
+        tls,
+        timeout: Duration::from_secs(1),
+        expect: None,
+        vars: vars(CREDS),
+    };
+    Client::new(&def, &endpoint).unwrap().1
+}
+
+async fn rabbit_open_error(client: &Client) -> String {
+    match tokio::time::timeout(Duration::from_secs(3), client.open()).await {
+        Ok(Ok(_)) => panic!("the stream application handshake unexpectedly succeeded"),
+        Ok(Err(e)) => format!("{e:#}"),
+        Err(_) => panic!("the stream open did not finish after the TLS attempt"),
+    }
+}
+
+async fn rabbit_tls_handshake(port: u16, tls: TlsSpec, peer: &TlsPeer) {
+    let client = rabbit_tls_client(port, tls);
+    match tokio::time::timeout(Duration::from_secs(3), client.open()).await {
+        Ok(Ok(_)) => {}
+        Ok(Err(e)) => assert_no_certificate_cause(&format!("{e:#}")),
+        Err(_) => {}
+    }
+    peer.wait_for_handshake().await;
+    assert!(peer.handshakes() >= 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rabbitmq_stream_verify_full_refuses_an_untrusted_ca_with_its_cause() {
+    let _env = crate::secrets::ENV_LOCK.lock().await;
+    std::env::set_var("LWF_TEST_RMQSTREAM_PW", "test");
+    let trusted = new_ca("stream trusted root");
+    let other = new_ca("stream other root");
+    let ca = ca_file(&trusted);
+    let (cert, key) = leaf(&other, &["127.0.0.1"]);
+    let peer = tls_peer(cert, key, Conversation::Hold).await;
+    let client = rabbit_tls_client(peer.port(), tls_spec("verify-full", Some(&ca)));
+    let message = rabbit_open_error(&client).await;
+    let lower = message.to_ascii_lowercase();
+    assert!(
+        lower.contains("certificate") || lower.contains("issuer"),
+        "the untrusted chain must be named as the cause: {message}"
+    );
+    peer.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rabbitmq_stream_verify_full_refuses_a_wrong_host_with_its_cause() {
+    let _env = crate::secrets::ENV_LOCK.lock().await;
+    std::env::set_var("LWF_TEST_RMQSTREAM_PW", "test");
+    let trusted = new_ca("stream trusted root");
+    let ca = ca_file(&trusted);
+    let (cert, key) = leaf(&trusted, &["other.example.test"]);
+    let peer = tls_peer(cert, key, Conversation::Hold).await;
+    let client = rabbit_tls_client(peer.port(), tls_spec("verify-full", Some(&ca)));
+    let message = rabbit_open_error(&client).await;
+    let lower = message.to_ascii_lowercase();
+    assert!(
+        lower.contains("name") && lower.contains("certificate"),
+        "the wrong host name must be named as the cause: {message}"
+    );
+    peer.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rabbitmq_stream_verify_full_accepts_a_trusted_chain_for_its_name() {
+    let _env = crate::secrets::ENV_LOCK.lock().await;
+    std::env::set_var("LWF_TEST_RMQSTREAM_PW", "test");
+    let trusted = new_ca("stream trusted root");
+    let ca = ca_file(&trusted);
+    let (cert, key) = leaf(&trusted, &["127.0.0.1"]);
+    let peer = tls_peer(cert, key, Conversation::Hold).await;
+    rabbit_tls_handshake(peer.port(), tls_spec("verify-full", Some(&ca)), &peer).await;
+    peer.finish().await;
+}
+
+#[test]
+fn rabbitmq_stream_secure_scheme_refuses_disabled_and_unverified_modes() {
+    for (mode, cause) in [
+        ("disabled", "disabled"),
+        ("required", "required"),
+        ("verify-ca", "verify-ca"),
+    ] {
+        let message = format!("{:#}", tls_config(&spec(mode), true).err().unwrap());
+        assert!(
+            message.contains(cause) && message.contains("rabbitmq-stream"),
+            "{mode} must be refused with its kind and cause: {message}"
+        );
+    }
 }

@@ -2,6 +2,11 @@ use super::*;
 use crate::model::RawTarget;
 use serde_json::json;
 
+use crate::tls_support::{
+    assert_no_certificate_cause, ca_file, error_message, leaf, new_ca, self_signed,
+    spec as tls_spec, tls_peer, Conversation, TlsPeer,
+};
+
 fn spec(s: &str) -> TlsSpec {
     TlsSpec::parse(Some(s)).unwrap()
 }
@@ -723,4 +728,89 @@ async fn a_broker_that_never_answers_waits_and_says_why() {
     );
     let m = chain(&e);
     assert!(m.contains("127.0.0.1:1"), "the endpoint is named: {m}");
+}
+
+fn kafka_tls_client(port: u16, tls: TlsSpec) -> Client {
+    let endpoint = format!("kafkas://127.0.0.1:{port}/orders");
+    let def = TargetDef {
+        name: "events".into(),
+        kind: crate::model::Kind::Kafka,
+        endpoints: vec![endpoint.clone()],
+        tls,
+        timeout: Duration::from_secs(1),
+        expect: None,
+        vars: Map::new(),
+    };
+    Client::new(&def, &endpoint).unwrap().1
+}
+
+async fn kafka_tls_handshake(port: u16, tls: TlsSpec, peer: &TlsPeer) {
+    let client = kafka_tls_client(port, tls);
+    match client.open().await {
+        Ok(_) => {}
+        Err(e) => assert_no_certificate_cause(&format!("{e:#}")),
+    }
+    peer.wait_for_handshake().await;
+    assert!(peer.handshakes() >= 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn kafka_verify_full_refuses_an_untrusted_ca_with_its_cause() {
+    let trusted = new_ca("Kafka trusted root");
+    let other = new_ca("Kafka other root");
+    let ca = ca_file(&trusted);
+    let (cert, key) = leaf(&other, &["127.0.0.1"]);
+    let peer = tls_peer(cert, key, Conversation::Hold).await;
+    let client = kafka_tls_client(peer.port(), tls_spec("verify-full", Some(&ca)));
+    let message = error_message(client.open().await);
+    let lower = message.to_ascii_lowercase();
+    assert!(
+        lower.contains("certificate") || lower.contains("issuer"),
+        "the untrusted chain must be named as the cause: {message}"
+    );
+    peer.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn kafka_verify_full_refuses_a_wrong_host_with_its_cause() {
+    let trusted = new_ca("Kafka trusted root");
+    let ca = ca_file(&trusted);
+    let (cert, key) = leaf(&trusted, &["other.example.test"]);
+    let peer = tls_peer(cert, key, Conversation::Hold).await;
+    let client = kafka_tls_client(peer.port(), tls_spec("verify-full", Some(&ca)));
+    let message = error_message(client.open().await);
+    let lower = message.to_ascii_lowercase();
+    assert!(
+        lower.contains("name") && lower.contains("certificate"),
+        "the wrong host name must be named as the cause: {message}"
+    );
+    peer.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn kafka_verify_ca_accepts_a_trusted_chain_for_another_name() {
+    let trusted = new_ca("Kafka trusted root");
+    let ca = ca_file(&trusted);
+    let (cert, key) = leaf(&trusted, &["other.example.test"]);
+    let peer = tls_peer(cert, key, Conversation::Hold).await;
+    kafka_tls_handshake(peer.port(), tls_spec("verify-ca", Some(&ca)), &peer).await;
+    peer.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn kafka_required_connects_without_certificate_checks() {
+    let (cert, key) = self_signed(&["other.example.test"]);
+    let peer = tls_peer(cert, key, Conversation::Hold).await;
+    kafka_tls_handshake(peer.port(), tls_spec("required", None), &peer).await;
+    peer.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn kafka_verify_full_accepts_a_trusted_chain_for_its_name() {
+    let trusted = new_ca("Kafka trusted root");
+    let ca = ca_file(&trusted);
+    let (cert, key) = leaf(&trusted, &["127.0.0.1"]);
+    let peer = tls_peer(cert, key, Conversation::Hold).await;
+    kafka_tls_handshake(peer.port(), tls_spec("verify-full", Some(&ca)), &peer).await;
+    peer.finish().await;
 }
