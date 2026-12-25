@@ -50,6 +50,14 @@ pub struct TlsSpec {
 
 impl TlsSpec {
     pub fn parse(s: Option<&str>) -> Result<TlsSpec> {
+        Self::parse_inner(s, None)
+    }
+
+    pub(crate) fn parse_for_target(s: Option<&str>, target: &str) -> Result<TlsSpec> {
+        Self::parse_inner(s, Some(target))
+    }
+
+    fn parse_inner(s: Option<&str>, target: Option<&str>) -> Result<TlsSpec> {
         let s = s.unwrap_or("").trim();
         let mode = |m: &str| -> Result<Mode> {
             Ok(match m.to_ascii_lowercase().as_str() {
@@ -101,10 +109,20 @@ impl TlsSpec {
         if mode == Mode::Auto && !ca.is_empty() {
             mode = Mode::VerifyFull;
         }
+        let server_name =
+            string_value(v.get("server_name"), "tls.server_name")?.map(str::to_string);
+        if let (Some(target), Some(o)) = (target, v.as_object()) {
+            crate::logging::warn_unknown_keys(
+                o,
+                &["mode", "ca", "server_name"],
+                "tls reads `mode`, `ca` and `server_name`",
+                &format!("target `{target}`: tls"),
+            );
+        }
         Ok(TlsSpec {
             mode,
             ca,
-            server_name: string_value(v.get("server_name"), "tls.server_name")?.map(str::to_string),
+            server_name,
         })
     }
 

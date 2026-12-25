@@ -787,7 +787,7 @@ impl TargetDef {
             name: r.name.clone(),
             kind,
             endpoints,
-            tls: TlsSpec::parse(r.tls.as_deref()).context("`tls`")?,
+            tls: TlsSpec::parse_for_target(r.tls.as_deref(), &r.name).context("`tls`")?,
             timeout,
             expect: match r.expect.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
                 Some(s) => {
@@ -865,6 +865,10 @@ pub struct RuleDef {
 /// `selects`: a JSON array (strings, or objects `{"name", "sql"}`), or SQL statements separated
 /// by `;`.
 pub fn parse_selects(s: Option<&str>) -> Result<Vec<SelectDef>> {
+    parse_selects_inner(s, None)
+}
+
+fn parse_selects_inner(s: Option<&str>, rule: Option<&str>) -> Result<Vec<SelectDef>> {
     let s = s.unwrap_or("").trim();
     if s.is_empty() {
         return Ok(Vec::new());
@@ -882,6 +886,14 @@ pub fn parse_selects(s: Option<&str>) -> Result<Vec<SelectDef>> {
             .map(|(i, x)| match x {
                 Value::String(sql) => Ok(named(i, None, sql)),
                 Value::Object(o) => {
+                    if let Some(rule) = rule {
+                        crate::logging::warn_unknown_keys(
+                            &o,
+                            &["name", "sql"],
+                            "a select reads `name` and `sql`",
+                            &format!("rule `{rule}`: selects[{i}]"),
+                        );
+                    }
                     let sql = o
                         .get("sql")
                         .and_then(Value::as_str)
@@ -903,7 +915,23 @@ pub fn parse_selects(s: Option<&str>) -> Result<Vec<SelectDef>> {
         .collect())
 }
 
+const RESET_COMMON_KEYS: &[&str] = &["kind", "for_each", "once", "name", "template"];
+const RESET_STRAY_KEYS: &[&str] = &[
+    "kind",
+    "for_each",
+    "once",
+    "name",
+    "template",
+    "list_template",
+    "keys",
+    "next",
+];
+
 pub fn parse_reset_steps(s: Option<&str>) -> Result<Vec<ResetStep>> {
+    parse_reset_steps_inner(s, None)
+}
+
+fn parse_reset_steps_inner(s: Option<&str>, rule: Option<&str>) -> Result<Vec<ResetStep>> {
     let s = s.unwrap_or("").trim();
     if s.is_empty() {
         return Ok(Vec::new());
@@ -922,7 +950,7 @@ pub fn parse_reset_steps(s: Option<&str>) -> Result<Vec<ResetStep>> {
                 _ => bail!("`reset_steps[{i}]`: say `\"once\": true` or `\"for_each\": \"snapshot\"|\"stray\"`"),
             };
             let template = get("template").filter(|t| !t.trim().is_empty());
-            let kind = match kind.to_ascii_lowercase().as_str() {
+            let step_kind = match kind.to_ascii_lowercase().as_str() {
                 "once" => {
                     if template.is_none() {
                         bail!("`reset_steps[{i}]` (once) needs a `template`");
@@ -951,7 +979,33 @@ pub fn parse_reset_steps(s: Option<&str>) -> Result<Vec<ResetStep>> {
                 }
                 other => bail!("`reset_steps[{i}]`: unknown kind `{other}`"),
             };
-            Ok(ResetStep { name: get("name").unwrap_or_else(|| format!("step {}", i + 1)), kind, template })
+            let (allowed, accepted) = match &step_kind {
+                StepKind::Once => (
+                    RESET_COMMON_KEYS,
+                    "a once reset step reads `kind`, `for_each`, `once`, `name` and `template`",
+                ),
+                StepKind::Snapshot => (
+                    RESET_COMMON_KEYS,
+                    "a snapshot reset step reads `kind`, `for_each`, `once`, `name` and `template`",
+                ),
+                StepKind::Stray { .. } => (
+                    RESET_STRAY_KEYS,
+                    "a stray reset step reads `kind`, `for_each`, `once`, `name`, `template`, `list_template`, `keys` and `next`",
+                ),
+            };
+            if let Some(rule) = rule {
+                crate::logging::warn_unknown_keys(
+                    o,
+                    allowed,
+                    accepted,
+                    &format!("rule `{rule}`: reset_steps[{i}]"),
+                );
+            }
+            Ok(ResetStep {
+                name: get("name").unwrap_or_else(|| format!("step {}", i + 1)),
+                kind: step_kind,
+                template,
+            })
         })
         .collect()
 }
@@ -976,7 +1030,7 @@ impl RuleDef {
             name: r.name.clone(),
             enabled: r.enabled,
             target: r.target.clone().unwrap_or_default(),
-            selects: parse_selects(r.selects.as_deref())?,
+            selects: parse_selects_inner(r.selects.as_deref(), Some(&r.name))?,
             snapshot_keys_sql: r.snapshot_keys_sql.clone().filter(|s| !s.trim().is_empty()),
             template: r.template.clone().unwrap_or_default(),
             fire_per,
@@ -984,7 +1038,7 @@ impl RuleDef {
             batch_max_bytes: positive(r.batch_max_bytes),
             debounce: Duration::from_millis(r.debounce_ms.unwrap_or(1000)),
             max_delay: Duration::from_millis(r.max_delay_ms.unwrap_or(5000).max(1)),
-            reset_steps: parse_reset_steps(r.reset_steps.as_deref())?,
+            reset_steps: parse_reset_steps_inner(r.reset_steps.as_deref(), Some(&r.name))?,
             vars: json_object("vars", r.vars.as_deref())?,
         };
         if rule.target.is_empty() {
@@ -1321,6 +1375,10 @@ mod load_refusals_tests;
 #[cfg(test)]
 #[path = "tests/config_type_refusals_tests.rs"]
 mod config_type_refusals_tests;
+
+#[cfg(test)]
+#[path = "tests/config_unknown_key_tests.rs"]
+mod config_unknown_key_tests;
 
 /// The credential fields of `vars` are references only (0.3.0).
 #[cfg(test)]
