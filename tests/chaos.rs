@@ -3845,6 +3845,208 @@ async fn h4_sampler_reset_exempt_still_bites() {
     sp.stop();
 }
 
+type SamplerRecheckFixture = (Db, Lazy, Sampler, Mock, FaultLog, (String, u64));
+
+/// Build the same honest open phase used by the sampler self-tests: a drained warm-up phase, then
+/// a held phase whose keys cannot reach the mock and whose row must remain below its checkpoint.
+/// The caller stops the child before forging the row, so the row cannot be rewritten by the engine.
+async fn sampler_recheck_fixture(
+    root: &str,
+    name: &str,
+    schema: &str,
+) -> Option<SamplerRecheckFixture> {
+    let db = Db::fresh(root, schema).await;
+    chaos_shop(&db).await;
+    let log = FaultLog::new();
+    let mock = Mock::start().await;
+    mock.set_fault_log(log.clone());
+    mock.tag(name);
+    db.target("hook", "http", &mock.url(), None, "{}").await;
+    join_rule(&db, "h", "hook", "orders").await;
+    let mut lazy = Lazy::start(name, &db, &[], Some(log.clone()));
+    if !lazy.ready(60).await {
+        eprintln!("SKIPPED BY ENVIRONMENT: the harness child was taken");
+        return None;
+    }
+    let sp = Sampler::start(&db, log.clone());
+    sp.add_log(&lazy.log_path);
+
+    bulk_orders(&db, 1, 10).await;
+    let cp0 = binlog_end(&db).await;
+    db.tick().await;
+    sp.add_phase(
+        "h",
+        "the 10 delivered orders",
+        cp0.clone(),
+        keyset(1, 10),
+        &mock,
+    );
+    drain(&sp, &lazy, &db, "h", cp0.clone(), 60).await;
+
+    mock.hold_after(0);
+    bulk_orders(&db, 401, 410).await;
+    let cp = binlog_end(&db).await;
+    db.tick().await;
+    sp.add_phase(
+        "h",
+        "the 10 held orders",
+        cp.clone(),
+        keyset(401, 410),
+        &mock,
+    );
+    wait_for(
+        Duration::from_secs(60),
+        "the held flush to reach the target and be frozen",
+        || async { log.has("hold_after fired").then_some(()) },
+    )
+    .await;
+    let seen = sp.samples();
+    wait_for(
+        Duration::from_secs(30),
+        "the sampler to sample the open held phase",
+        || async { (sp.samples() >= seen + 3 || sp.violation().is_some()).then_some(()) },
+    )
+    .await;
+
+    let (before_f, before_p, _, _) = wait_for(
+        Duration::from_secs(30),
+        "the rule row the drained warm-up left behind",
+        || async { db.status("h").await },
+    )
+    .await;
+    assert!(
+        (before_f.clone(), before_p) < cp,
+        "the honest row {before_f}:{before_p} must be below the held phase checkpoint {cp:?}"
+    );
+    assert!(
+        sp.violation().is_none(),
+        "the honest open phase must not be a violation: {}",
+        sp.violation().expect("just checked")
+    );
+    assert!(
+        sp.open_phases()
+            .iter()
+            .any(|(rule, _, _, missing)| rule == "h" && *missing == 10),
+        "the held phase must be open with all 10 keys missing: {:?}",
+        sp.open_phases()
+    );
+    Some((db, lazy, sp, mock, log, cp))
+}
+
+/// A delivery and a saved position that arrive after the first delivery snapshot are not a P2
+/// violation: the post-row read must see the delivery and close the phase.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn sampler_accepts_delivery_and_position_between_reads() {
+    let root = need_db!();
+    let Some((db, lazy, sp, mock, log, cp)) = sampler_recheck_fixture(
+        &root,
+        "sampler_accepts_delivery_and_position_between_reads",
+        "chaos_sampler_fresh_delivery",
+    )
+    .await
+    else {
+        return;
+    };
+    if lazy.term().await.is_environment_kill() {
+        eprintln!("SKIPPED BY ENVIRONMENT: the harness child was taken");
+        sp.stop();
+        return;
+    }
+
+    sp.arm_p2_sample_gate();
+    wait_for(
+        Duration::from_secs(30),
+        "the sampler to pause after its first delivery snapshot",
+        || async { (sp.p2_sample_gate_entered() || sp.violation().is_some()).then_some(()) },
+    )
+    .await;
+    assert!(
+        sp.violation().is_none(),
+        "the honest row became a violation before the test changed it: {}",
+        sp.violation().expect("just checked")
+    );
+    let seen = sp.samples();
+    log.add("advance the row and deliver the held keys while the first snapshot is paused");
+    forge_row(&db, "h", &cp).await;
+    mock.record_delivery_for_sampler_test(keyset(401, 410));
+    sp.release_p2_sample_gate();
+
+    wait_for(
+        Duration::from_secs(30),
+        "the sampler to use the fresh delivery snapshot",
+        || async { (sp.samples() > seen || sp.violation().is_some()).then_some(()) },
+    )
+    .await;
+    assert!(
+        sp.violation().is_none(),
+        "the fresh complete delivery set must close the phase: {}",
+        sp.violation().expect("just checked")
+    );
+    assert!(
+        sp.open_phases().iter().all(|(rule, ..)| rule != "h"),
+        "the phase whose keys arrived in the fresh read is still open: {:?}",
+        sp.open_phases()
+    );
+    assert_no_undelivered(&lazy);
+    mock.heal();
+    sp.stop();
+}
+
+/// A saved position past the checkpoint is still a violation when the post-row delivery read
+/// still lacks the phase's keys. The fresh read must not turn into a way to hide lost work.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn sampler_rejects_position_with_keys_missing_after_recheck() {
+    let root = need_db!();
+    let Some((db, lazy, sp, mock, log, cp)) = sampler_recheck_fixture(
+        &root,
+        "sampler_rejects_position_with_keys_missing_after_recheck",
+        "chaos_sampler_fresh_missing",
+    )
+    .await
+    else {
+        return;
+    };
+    if lazy.term().await.is_environment_kill() {
+        eprintln!("SKIPPED BY ENVIRONMENT: the harness child was taken");
+        sp.stop();
+        return;
+    }
+
+    sp.arm_p2_sample_gate();
+    wait_for(
+        Duration::from_secs(30),
+        "the sampler to pause after its first delivery snapshot",
+        || async { (sp.p2_sample_gate_entered() || sp.violation().is_some()).then_some(()) },
+    )
+    .await;
+    assert!(
+        sp.violation().is_none(),
+        "the honest row became a violation before the test changed it: {}",
+        sp.violation().expect("just checked")
+    );
+    log.add("advance the row while the held keys remain absent from both delivery reads");
+    forge_row(&db, "h", &cp).await;
+    sp.release_p2_sample_gate();
+
+    let v = wait_for(
+        Duration::from_secs(30),
+        "the sampler to reject a position whose fresh delivery read is still incomplete",
+        || async { sp.violation() },
+    )
+    .await;
+    assert!(
+        v.contains("P2:") && v.contains("rule h") && v.contains("is open"),
+        "the fresh incomplete read must still produce P2 for the open phase, got {v}"
+    );
+    assert!(
+        v.contains("10 keys still missing"),
+        "the verdict must count the keys missing in the fresh read, got {v}"
+    );
+    assert_no_undelivered(&lazy);
+    mock.heal();
+    sp.stop();
+}
+
 /// The status table's instance row (`rule = '*'`): where a restart resumes from, because
 /// `resume_pos` takes the minimum over the rules *and* the open XA transactions (src/engine.rs).
 /// The rule row does not carry an unapplied XA's pin, so a seed that wants to know what a killed

@@ -2297,10 +2297,33 @@ impl XaPin {
     }
 }
 
+/// A test-only pause between the sampler's initial delivery snapshot and its status read.
+/// Ordinary samples have no gate; the sampler self-tests arm one to make the two reads deterministic.
+struct SampleGate {
+    armed: AtomicBool,
+    entered: AtomicBool,
+    released: AtomicBool,
+    entered_notify: tokio::sync::Notify,
+    release_notify: tokio::sync::Notify,
+}
+
+impl SampleGate {
+    fn new() -> SampleGate {
+        SampleGate {
+            armed: AtomicBool::new(true),
+            entered: AtomicBool::new(false),
+            released: AtomicBool::new(false),
+            entered_notify: tokio::sync::Notify::new(),
+            release_notify: tokio::sync::Notify::new(),
+        }
+    }
+}
+
 struct Shared {
     dsn: String,
     fault_log: FaultLog,
     phases: Mutex<Vec<Phase>>,
+    sample_gate: Mutex<Option<Arc<SampleGate>>>,
     pins: Mutex<Vec<Pin>>,
     /// The P6 regressions the sampler let through because a declared pin explained them, so a run
     /// reports them instead of silently passing (and a seed can name them in its own summary).
@@ -2342,6 +2365,7 @@ impl Sampler {
             dsn: db.dsn.clone(),
             fault_log,
             phases: Mutex::new(Vec::new()),
+            sample_gate: Mutex::new(None),
             pins: Mutex::new(Vec::new()),
             backslides: Mutex::new(Vec::new()),
             reset_exemptions: Mutex::new(BTreeSet::new()),
@@ -2468,6 +2492,28 @@ impl Sampler {
     /// react to waits on this first: the alternative is a sleep, which the harness does not do.
     pub fn samples(&self) -> u64 {
         self.shared.samples.load(Ordering::Relaxed)
+    }
+
+    /// Pause the next sample after its first delivery snapshot, before it reads status rows.
+    /// The sampler self-tests use this to change the row and mock between those two observations.
+    pub fn arm_p2_sample_gate(&self) {
+        *self.shared.sample_gate.lock().unwrap() = Some(Arc::new(SampleGate::new()));
+    }
+
+    pub fn p2_sample_gate_entered(&self) -> bool {
+        self.shared
+            .sample_gate
+            .lock()
+            .unwrap()
+            .as_ref()
+            .is_some_and(|gate| gate.entered.load(Ordering::Acquire))
+    }
+
+    pub fn release_p2_sample_gate(&self) {
+        if let Some(gate) = self.shared.sample_gate.lock().unwrap().as_ref() {
+            gate.released.store(true, Ordering::Release);
+            gate.release_notify.notify_one();
+        }
     }
 
     pub fn add_log(&self, path: &Path) {
@@ -2628,15 +2674,31 @@ fn reset_in_flight(state: &str) -> Option<&'static str> {
 /// it must deliver, and the mock that sees them.
 type SampledPhase = (usize, String, String, (String, u64), BTreeSet<String>, Mock);
 
+impl Mock {
+    /// Record a delivery directly for a sampler self-test. The accept task remains the only
+    /// producer during ordinary runs; this helper lets a test change the snapshot while the
+    /// sampler is paused between its two reads.
+    pub fn record_delivery_for_sampler_test(&self, keys: BTreeSet<String>) {
+        self.state
+            .lock()
+            .unwrap()
+            .deliveries
+            .push((Instant::now(), keys));
+    }
+}
+
 async fn sample(sp: &Arc<Shared>, conn: &mut Option<mysql_async::Conn>) {
-    // Keys are read *before* the status rows. Reading them after would turn a *stale* row into an
-    // accusation: the row behind, the keys ahead, and a phase whose deliveries all landed would
-    // read as one where nothing landed. The reverse skew exists too, and is worth naming: the mock
-    // records a delivery after its answer has left (`Mock`'s accept task), so a batch the engine
-    // has already confirmed can be in front of that bookkeeping by one hop. That hop is one
-    // uncontended mutex acquisition, and the position P2 weighs is a *persisted* one — a status
-    // tick behind the confirmation that moved it — so it has never decided a run; the exemption P2
-    // does carry is the engine's own, below.
+    // The phase list and an initial delivered-key snapshot are read *before* the status rows.
+    // A row at or past a checkpoint is only a P2 candidate while that earlier snapshot is missing
+    // keys and the row has no reset in flight. For such a candidate, `sample()` reads the mock's
+    // delivered set once more, *after* the rows, and judges P2 from that fresh set: all expected
+    // keys present closes the phase; keys still missing are reported. A delivery that lands between
+    // the reads is therefore not judged against the stale first snapshot, while a position with
+    // keys still absent remains a violation. There is no sleep and no retry.
+    //
+    // The mock's accept task records a full 2xx delivery after writing its answer. Moving that
+    // record ahead of a potentially failed write would change which answers count as deliveries,
+    // so the fresh read is one post-row observation, not a wait for that bookkeeping.
     let snapshot: Vec<SampledPhase> = {
         let ph = sp.phases.lock().unwrap();
         ph.iter()
@@ -2663,6 +2725,19 @@ async fn sample(sp: &Arc<Shared>, conn: &mut Option<mysql_async::Conn>) {
                 m
             });
 
+    // A sampler self-test can pause here, after the initial snapshot and before the rows. The gate
+    // is disarmed before waiting, so releasing it lets this sample and all later samples continue.
+    let gate = sp.sample_gate.lock().unwrap().clone();
+    if let Some(gate) = gate {
+        if gate.armed.swap(false, Ordering::AcqRel) {
+            gate.entered.store(true, Ordering::Release);
+            gate.entered_notify.notify_one();
+            while !gate.released.load(Ordering::Acquire) {
+                gate.release_notify.notified().await;
+            }
+        }
+    }
+
     // P2: while a phase's keys are not all delivered, its rule's position stays below the
     // checkpoint. Closed phases (all keys delivered) are exempt from then on.
     let mut still_open: Vec<usize> = Vec::new();
@@ -2678,7 +2753,7 @@ async fn sample(sp: &Arc<Shared>, conn: &mut Option<mysql_async::Conn>) {
         still_open.push(*i);
     }
     let rows = status_rows(&sp.dsn, conn).await;
-    for (_i, rule, name, cp, expected, _) in
+    for (i, rule, name, cp, expected, mock) in
         snapshot.iter().filter(|(i, ..)| still_open.contains(i))
     {
         let got = delivered.get(rule).cloned().unwrap_or_default();
@@ -2719,13 +2794,20 @@ async fn sample(sp: &Arc<Shared>, conn: &mut Option<mysql_async::Conn>) {
                     ));
                     continue;
                 }
+                // The candidate used the first snapshot. Judge it from one fresh mock read made
+                // after the status rows, not from that stale snapshot and not from another wait.
+                let fresh = mock.keys_received();
+                if expected.iter().all(|k| fresh.contains(k)) {
+                    sp.phases.lock().unwrap()[*i].open = false;
+                    continue;
+                }
                 let missing_n = expected
                     .iter()
-                    .filter(|k| !got.contains(k.as_str()))
+                    .filter(|k| !fresh.contains(k.as_str()))
                     .count();
                 let missing: Vec<_> = expected
                     .iter()
-                    .filter(|k| !got.contains(k.as_str()))
+                    .filter(|k| !fresh.contains(k.as_str()))
                     .take(8)
                     .collect();
                 return violate(
