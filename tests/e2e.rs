@@ -746,6 +746,318 @@ async fn reset_steps_run_in_order() {
     inst.stop().await;
 }
 
+/// Compile one stray step against a real target without starting another engine. The source
+/// schema supplies the snapshot query; the target can be the scripted HTTP mock or a MySQL sink.
+async fn compiled_stray_rule(
+    db: &Db,
+    kind: &str,
+    endpoint: String,
+    vars: String,
+    next: Option<String>,
+    list_template: String,
+) -> (lazy_wire_fire::action::Env, lazy_wire_fire::rule::Rule) {
+    let pool = mysql_async::Pool::new(mysql_async::Opts::from_url(&db.dsn).unwrap());
+    let env = lazy_wire_fire::action::Env::new(
+        pool.clone(),
+        pool.clone(),
+        lazyview::source::Flavor::MySql,
+        Duration::ZERO,
+        1,
+    );
+    let target_def =
+        lazy_wire_fire::model::TargetDef::from_row(&lazy_wire_fire::model::RawTarget {
+            name: "idx".into(),
+            kind: Some(kind.into()),
+            endpoints: Some(endpoint),
+            vars: Some(vars),
+            timeout_ms: Some(10_000),
+            ..Default::default()
+        })
+        .unwrap();
+    let target = lazy_wire_fire::target::Target::new(target_def, pool, None).unwrap();
+    let action = if kind == "http" {
+        "POST /strays HTTP/1.1\n\n{{json reset.keys}}"
+    } else {
+        "SELECT 1"
+    };
+    let steps = json!([{
+        "for_each": "stray",
+        "list_template": list_template,
+        "keys": "JSON_EXTRACT(body, '$[*].id')",
+        "next": next,
+        "template": action
+    }]);
+    let def = lazy_wire_fire::model::RuleDef::from_row(&lazy_wire_fire::model::RawRule {
+        name: "stray".into(),
+        enabled: true,
+        target: Some("idx".into()),
+        selects: Some("SELECT id AS _key FROM snapshot_items WHERE id IN (:keys)".into()),
+        snapshot_keys_sql: Some("SELECT id AS _key FROM snapshot_items".into()),
+        template: Some(action.into()),
+        reset_steps: Some(steps.to_string()),
+        ..Default::default()
+    })
+    .unwrap();
+    let mut targets = std::collections::HashMap::new();
+    targets.insert("idx".to_string(), Ok(target));
+    let mut conn = db.conn().await;
+    let rule = lazy_wire_fire::rule::compile(&mut conn, def, Vec::new(), &targets).await;
+    quit(conn).await;
+    assert!(
+        rule.error.is_none(),
+        "the stray fixture did not compile: {:?}",
+        rule.error
+    );
+    (env, rule)
+}
+
+/// Every documented cursor sentinel ends a listing after its first page. A later page would add
+/// `later`, so both the request count and the returned set distinguish a stop from a continuation.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn stray_listing_stops_at_each_documented_cursor_sentinel() {
+    use std::sync::atomic::Ordering;
+
+    let root = need_db!();
+    let db = Db::fresh(&root, "straycursors").await;
+    db.exec("CREATE TABLE snapshot_items (id INT PRIMARY KEY)")
+        .await;
+    let cases = [
+        ("SQL NULL", "NULL", r#"[{"id":"listed","next":"ignored"}]"#),
+        (
+            "JSON null",
+            "JSON_EXTRACT(body, '$[0].next')",
+            r#"[{"id":"listed","next":null}]"#,
+        ),
+        (
+            "numeric zero",
+            "JSON_EXTRACT(body, '$[0].next')",
+            r#"[{"id":"listed","next":0}]"#,
+        ),
+        (
+            "string zero",
+            "JSON_EXTRACT(body, '$[0].next')",
+            r#"[{"id":"listed","next":"0"}]"#,
+        ),
+    ];
+    for (name, next, first) in cases {
+        let mock = Mock::start().await;
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let observed = calls.clone();
+        mock.respond(move |_| {
+            if observed.fetch_add(1, Ordering::SeqCst) == 0 {
+                (200, first.into())
+            } else {
+                (200, r#"[{"id":"later","next":null}]"#.into())
+            }
+        });
+        let (env, rule) = compiled_stray_rule(
+            &db,
+            "http",
+            mock.url(),
+            "{}".into(),
+            Some(next.into()),
+            "GET /items/_ids HTTP/1.1\n\n".into(),
+        )
+        .await;
+        let strays = lazy_wire_fire::action::list_strays(&env, &rule, 0)
+            .await
+            .unwrap();
+        assert_eq!(strays.len(), 1, "{name}: one endpoint");
+        assert_eq!(
+            &strays[0],
+            &lazy_wire_fire::keyspace::text_set(["listed"]),
+            "{name}: the later page was read"
+        );
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            1,
+            "{name}: paging did not stop at the sentinel"
+        );
+    }
+}
+
+/// An HTTP page that repeats its keys has no fresh key, even when it supplies a new cursor. The
+/// following page would add `2` and must not be requested.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn stray_http_listing_stops_when_a_page_has_no_new_keys() {
+    use std::sync::atomic::Ordering;
+
+    let root = need_db!();
+    let db = Db::fresh(&root, "strayfresh").await;
+    db.exec("CREATE TABLE snapshot_items (id INT PRIMARY KEY)")
+        .await;
+    let mock = Mock::start().await;
+    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let observed = calls.clone();
+    mock.respond(move |_| match observed.fetch_add(1, Ordering::SeqCst) {
+        0 => (200, r#"[{"id":"1","next":"p1"}]"#.into()),
+        1 => (200, r#"[{"id":"1","next":"p2"}]"#.into()),
+        _ => (200, r#"[{"id":"2","next":null}]"#.into()),
+    });
+    let (env, rule) = compiled_stray_rule(
+        &db,
+        "http",
+        mock.url(),
+        "{}".into(),
+        Some("JSON_EXTRACT(body, '$[0].next')".into()),
+        "GET /items/_ids HTTP/1.1\n\n".into(),
+    )
+    .await;
+    let strays = lazy_wire_fire::action::list_strays(&env, &rule, 0)
+        .await
+        .unwrap();
+    assert_eq!(strays.len(), 1);
+    assert_eq!(
+        &strays[0],
+        &lazy_wire_fire::keyspace::text_set(["1"]),
+        "the repeated page or the page after it was included"
+    );
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        2,
+        "a page with no new key must end the HTTP listing"
+    );
+}
+
+/// A non-HTTP cursor that repeats stops the listing even when the page has a new key. The third
+/// page would add `3`; seeing only `1` and `2` proves the repeat was the stopping condition.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn stray_sql_listing_stops_when_its_cursor_repeats() {
+    let root = need_db!();
+    let db = Db::fresh(&root, "strayrepeat_src").await;
+    db.exec("CREATE TABLE snapshot_items (id INT PRIMARY KEY)")
+        .await;
+    let sink = Db::fresh(&root, "strayrepeat_sink").await;
+    sink.exec("CREATE TABLE listing (page INT PRIMARY KEY, id VARCHAR(32), `next` VARCHAR(32))")
+        .await;
+    sink.exec("INSERT INTO listing VALUES (0, '1', 'p1'), (1, '2', 'p1'), (2, '3', NULL)")
+        .await;
+    let opts = mysql_async::Opts::from_url(&root).unwrap();
+    let user = opts.user().unwrap_or("root").to_string();
+    let password = opts.pass().unwrap_or("").to_string();
+    std::env::set_var("LWF_TEST_STRAY_REPEAT_PW", password);
+    let endpoint = format!(
+        "{}:{}/{}",
+        opts.ip_or_hostname(),
+        opts.tcp_port(),
+        sink.schema
+    );
+    let vars = json!({
+        "username": user,
+        "password": "env://LWF_TEST_STRAY_REPEAT_PW"
+    })
+    .to_string();
+    let (env, rule) = compiled_stray_rule(
+        &db,
+        "mysql",
+        endpoint,
+        vars,
+        Some("JSON_EXTRACT(body, '$[0].next')".into()),
+        "SELECT id, `next` FROM listing WHERE page = {{reset.page}}".into(),
+    )
+    .await;
+    let strays = lazy_wire_fire::action::list_strays(&env, &rule, 0)
+        .await
+        .unwrap();
+    assert_eq!(strays.len(), 1);
+    assert_eq!(
+        &strays[0],
+        &lazy_wire_fire::keyspace::text_set(["1", "2"]),
+        "the page after the repeated cursor was included"
+    );
+}
+
+/// A key marked while the stray listing is in flight is not sent as a stray delete. The other
+/// listed key still is, so the assertion distinguishes filtering from skipping the whole step.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_key_marked_during_stray_listing_is_not_deleted_as_a_stray() {
+    let root = need_db!();
+    let db = Db::fresh(&root, "straymark").await;
+    db.exec("CREATE TABLE orders (id INT PRIMARY KEY)").await;
+    db.exec("CREATE TABLE snapshot_items (id INT PRIMARY KEY)")
+        .await;
+    tables(&db).await;
+    let mock = Mock::start().await;
+    mock.respond(|r| match r.path.as_str() {
+        "/mark/ids?page=0" => (200, r#"[{"id":"1","next":"p1"}]"#.into()),
+        "/mark/ids?page=1" => (200, r#"[{"id":"2","next":null}]"#.into()),
+        _ => (200, "{}".into()),
+    });
+    db.target("idx", "http", &mock.url(), None, "{}").await;
+    db.exec("UPDATE lazy_wire_fire_target SET timeout_ms = 10000 WHERE name = 'idx'")
+        .await;
+    let steps = json!([{
+        "for_each": "stray",
+        "list_template": "GET /mark/ids?page={{reset.page}} HTTP/1.1\n\n",
+        "keys": "JSON_EXTRACT(body, '$[*].id')",
+        "next": "JSON_EXTRACT(body, '$[0].next')",
+        "template": "POST /mark/strays HTTP/1.1\n\n{{json reset.keys}}"
+    }]);
+    db.exec_params(
+        "INSERT INTO lazy_wire_fire_rule (name, target, selects, snapshot_keys_sql, template, reset_steps, debounce_ms) \
+         VALUES ('mark', 'idx', ?, ?, ?, ?, 50)",
+        (
+            "SELECT id AS _key FROM orders WHERE id IN (:keys)",
+            "SELECT id AS _key FROM snapshot_items",
+            "POST /mark/bulk HTTP/1.1\n\n{{join keys \",\"}}",
+            steps.to_string(),
+        ),
+    )
+    .await;
+    db.trigger("mark", "orders", Some("{{new.id}}"), None).await;
+    // The listing is recorded before its answer is held back. The watched write can therefore be
+    // applied while the listing job is still running, without a timing-only sleep in the test.
+    mock.delay(2_000, 10_000);
+    let inst = Instance::ready(config(&db, &[])).await;
+    wait_for(
+        Duration::from_secs(20),
+        "the delayed stray listing",
+        || async {
+            (mock
+                .requests()
+                .iter()
+                .any(|r| r.path.starts_with("/mark/ids")))
+            .then_some(())
+        },
+    )
+    .await;
+    db.exec("INSERT INTO orders VALUES (1)").await;
+    wait_for(
+        Duration::from_secs(10),
+        "the key marked during the listing",
+        || async {
+            let status = inst.health.status();
+            (status["rules"]["mark"]["events"].as_u64().unwrap_or(0) >= 1).then_some(())
+        },
+    )
+    .await;
+    mock.heal();
+    let request = wait_for(
+        Duration::from_secs(20),
+        "the stray delete for the unmarked key",
+        || async {
+            mock.requests()
+                .into_iter()
+                .find(|r| r.path == "/mark/strays")
+        },
+    )
+    .await;
+    let keys: Vec<String> = serde_json::from_str(&request.body).unwrap();
+    assert_eq!(
+        keys,
+        vec!["2".to_string()],
+        "the marked key must not be deleted as a stray: {keys:?}"
+    );
+    wait_for(Duration::from_secs(15), "the reset done", || async {
+        db.status("mark")
+            .await
+            .filter(|s| s.2.starts_with("done"))
+            .map(|_| ())
+    })
+    .await;
+    inst.stop().await;
+}
+
 /// The Redis rules against one server: a document per key (SET / DEL) and the
 /// clear-by-tag script in the Cm_Cache_Backend_Redis layout.
 async fn redis_rules(
@@ -17537,6 +17849,99 @@ async fn cursor_column_exists(db: &Db) -> bool {
         .unwrap();
     quit(c).await;
     found.is_some()
+}
+
+/// A fragmented set whose serialized cursor cannot fit the status column is refused before the
+/// statement is sent. The previous complete position and cursor remain the saved pair.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_oversized_cursor_is_refused_without_replacing_the_saved_cursor() {
+    use lazyview::source::{Cursor, Flavor, Position};
+
+    let root = need_db!();
+    let db = Db::fresh(&root, "cursorrefuse").await;
+    tables(&db).await;
+    let mut conn = db.conn().await;
+    let instance = "cursor-refusal";
+    let previous_pos = Position {
+        file: "binlog.000001".into(),
+        pos: 4,
+    };
+    let previous_cursor = Cursor::from_parts(Flavor::MySql, previous_pos.file.clone(), 4)
+        .with_gtid(Some("aaaaaaaa-1111-2222-3333-444444444444:1-2".into()))
+        .to_string();
+    let row = |pos: Position, cursor: Option<String>| lazy_wire_fire::status::Write {
+        rule: lazy_wire_fire::status::INSTANCE_ROW.into(),
+        pos,
+        lag_ms: Some(0),
+        reset_state: String::new(),
+        last_error: None,
+        last_error_at: None,
+        server_identity: None,
+        cursor,
+    };
+    lazy_wire_fire::status::write(
+        &mut conn,
+        instance,
+        &[row(previous_pos.clone(), Some(previous_cursor.clone()))],
+        lazy_wire_fire::status::Columns::Present,
+    )
+    .await
+    .unwrap();
+
+    // Each interval is rendered with its source id. Enough disjoint, high-numbered intervals make
+    // the real cursor text larger than MEDIUMTEXT's usable bound without any database writes.
+    let mut set = lazyview::source::mysql::GtidSet::new();
+    set.insert(
+        "aaaaaaaa-1111-2222-3333-444444444444".into(),
+        (0..320_000u64)
+            .map(|i| {
+                let n = 1_000_000_000_000_000_000 + i * 2;
+                (n, n)
+            })
+            .collect(),
+    );
+    let set_text = lazyview::source::render_set(Flavor::MySql, &set);
+    let oversized = Cursor::from_parts(Flavor::MySql, "binlog.000002".into(), 100)
+        .with_gtid(Some(set_text))
+        .to_string();
+    assert!(
+        oversized.len() > lazy_wire_fire::status::MAX_CURSOR_BYTES,
+        "the fixture must exceed the cursor bound: {} bytes",
+        oversized.len()
+    );
+    let next_pos = Position {
+        file: "binlog.000002".into(),
+        pos: 100,
+    };
+    let err = lazy_wire_fire::status::write(
+        &mut conn,
+        instance,
+        &[row(next_pos, Some(oversized))],
+        lazy_wire_fire::status::Columns::Present,
+    )
+    .await
+    .unwrap_err();
+    let message = format!("{err:#}");
+    assert!(
+        message.contains("refusing to save a cursor")
+            && message.contains("binlog_cursor")
+            && message.contains("never shortened"),
+        "the refusal must name the column and the no-truncation rule: {message}"
+    );
+
+    let saved = lazy_wire_fire::status::load(
+        &mut conn,
+        instance,
+        lazy_wire_fire::status::Columns::Present,
+    )
+    .await
+    .unwrap();
+    let saved = saved
+        .get(lazy_wire_fire::status::INSTANCE_ROW)
+        .expect("the previous instance row");
+    assert_eq!(saved.pos, Some(previous_pos));
+    assert_eq!(saved.cursor.as_deref(), Some(previous_cursor.as_str()));
+    quit(conn).await;
 }
 
 /// The server's own identity, the way the engine reads it (`SELECT CAST(@@server_uuid AS CHAR)`,

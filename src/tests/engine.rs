@@ -1384,6 +1384,107 @@ async fn confirmed_through_crosses_own_status_transaction_after_confirmation() {
     );
 }
 
+/// The first resume on a new server identity has no real file position yet. Until the stream
+/// reports one, the rule must not claim to have confirmed anything beyond the saved position.
+#[tokio::test(flavor = "current_thread")]
+async fn first_resume_on_new_identity_holds_confirmed_through_at_position() {
+    let Some(mut x) = xa_engine(Some(Flavor::MySql)).await else {
+        return;
+    };
+    let saved_rule = x.pos(100);
+    let saved_instance = x.pos(200);
+    let no_position = Position {
+        file: String::new(),
+        pos: 0,
+    };
+    x.e.settled = no_position.clone();
+    x.e.boundary = no_position;
+    x.e.saved.insert(
+        XA_RULE.to_string(),
+        crate::status::Saved {
+            pos: Some(saved_rule.clone()),
+            ..Default::default()
+        },
+    );
+    x.e.saved.insert(
+        crate::status::INSTANCE_ROW.to_string(),
+        crate::status::Saved {
+            pos: Some(saved_instance),
+            ..Default::default()
+        },
+    );
+
+    x.e.publish_figures(false);
+    let health = x.e.health.status();
+    assert_eq!(
+        health["rules"][XA_RULE]["position"].as_str().unwrap(),
+        saved_rule.to_string(),
+        "the inherited position is the rule's position before the first real position"
+    );
+    assert_eq!(
+        health["rules"][XA_RULE]["confirmed_through"]
+            .as_str()
+            .unwrap(),
+        saved_rule.to_string(),
+        "the first resume cannot confirm beyond the inherited position"
+    );
+
+    // The stream now reports real positions. A confirmed flush moves the saved position, and a
+    // later status write may move only the live confirmed position.
+    let foreign_start = x.pos(300);
+    let foreign_end = x.pos(400);
+    let own_status_end = x.pos(500);
+    x.e.boundary = foreign_start.clone();
+    x.e.settled = foreign_start.clone();
+    x.stage_rows(&["order-00001"]);
+    x.e.txn_foreign = true;
+    x.drive(Item::Commit {
+        pos: foreign_end.clone(),
+    })
+    .await;
+    x.e.spawn_flush(XA_RULE);
+    x.e.on_done(Done {
+        rule: XA_RULE.to_string(),
+        incarnation: 1,
+        outcome: Outcome::Flush {
+            fired: Fired {
+                ok: 1,
+                keys_done: 1,
+                ..Default::default()
+            },
+            keep_queries: false,
+            resolved: Vec::new(),
+        },
+    });
+    assert_eq!(x.e.rules[XA_RULE].counters.actions_ok, 1);
+
+    x.drive(Item::TableMap {
+        table_id: u64::MAX,
+        schema: x.e.cfg.schema.clone(),
+        table: model::STATUS.into(),
+        columns: 0,
+    })
+    .await;
+    x.drive(Item::Commit {
+        pos: own_status_end.clone(),
+    })
+    .await;
+    x.e.publish_figures(false);
+    let health = x.e.health.status();
+    assert_eq!(
+        health["rules"][XA_RULE]["position"].as_str().unwrap(),
+        foreign_end.to_string(),
+        "the saved position excludes the engine's own status transaction"
+    );
+    assert_eq!(
+        health["rules"][XA_RULE]["confirmed_through"]
+            .as_str()
+            .unwrap(),
+        own_status_end.to_string(),
+        "after confirmation the live position crosses that bookkeeping transaction"
+    );
+}
+
 /// A failed flush puts its marks back, so the live watermark cannot pass that transaction.
 #[tokio::test(flavor = "current_thread")]
 async fn confirmed_through_holds_after_a_failed_flush() {
