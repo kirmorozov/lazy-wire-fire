@@ -19,12 +19,28 @@ fn the_request_line_is_checked_word_by_word() {
         .unwrap()
         .is_some());
     assert!(err("GET\r\n").contains("has no path"));
-    assert!(err("GET /a 1.1\r\n").contains("`1.1` is not an HTTP version"));
+    assert!(err("GET /a 1.1\r\n").contains("invalid HTTP version"));
     assert!(err("GET /a HTTP/1.1 x\r\n").contains("extra words"));
-    assert!(err("PO!ST /a HTTP/1.1\r\n").contains("`PO!ST` is not a method"));
+    assert!(err("PO!ST /a HTTP/1.1\r\n").contains("invalid method"));
     assert!(err("GET a/b HTTP/1.1\r\n").contains("the path must start with `/`"));
     // A stray control character is how a template smuggles extra lines in.
     assert!(err("GET /a\u{1} HTTP/1.1\r\n").contains("holds a control character"));
+}
+
+#[test]
+fn parse_errors_name_locations_without_quoting_template_secrets() {
+    let request = err("GET /path-secret?query-secret HTTP/1.1 extra\r\n");
+    assert!(request.contains("request line 1"), "{request}");
+    assert!(!request.contains("path-secret"), "{request}");
+    assert!(!request.contains("query-secret"), "{request}");
+
+    let header = err("GET / HTTP/1.1\r\nX-Secret header-secret\r\n\r\n");
+    assert!(header.contains("header line 2"), "{header}");
+    assert!(!header.contains("header-secret"), "{header}");
+
+    let malformed = err("\n\nGET / HTTP/1.1\r\nNoColonSecret\r\n\r\n");
+    assert!(malformed.contains("header line 4"), "{malformed}");
+    assert!(!malformed.contains("NoColonSecret"), "{malformed}");
 }
 
 #[test]

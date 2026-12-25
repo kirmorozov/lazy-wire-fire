@@ -1,4 +1,5 @@
 use super::*;
+use crate::log_capture::{self, LogBuffer};
 use serde_json::json;
 
 fn names(s: &[&str]) -> Vec<String> {
@@ -464,9 +465,9 @@ fn dynamic_paths_warn_and_move_on() {
     assert_eq!(
         m.warnings,
         vec![
-            "_path `a[].b`: `[]` only at the end",
+            "_path: `[]` only at the end",
             "empty _path",
-            "_path `a[`: path `a[`: `[` without `]`",
+            "_path: invalid path grammar",
         ]
     );
     let docs = m.finish();
@@ -479,4 +480,52 @@ fn dynamic_paths_warn_and_move_on() {
     assert_eq!(by_key["3"], json!({}));
     assert_eq!(by_key["4"], json!({}));
     assert_eq!(by_key["5"], json!({}));
+}
+
+#[test]
+fn dynamic_path_warnings_name_the_select_without_row_values() {
+    let markers = [
+        "LWF-PATH-OBJECT-7a1",
+        "LWF-PATH-ARRAY-7b2",
+        "LWF-PATH-EACH-7c3",
+        "LWF-PATH-BAD-7d4",
+    ];
+    let mut m = Merger::new(&keys(&["1"]));
+    let plan = Plan::new(&names(&["_key", "_path", "_value"])).unwrap();
+    m.add_named(
+        "documents",
+        &plan,
+        vec![
+            vec![json!("1"), json!({"secret": markers[0]}), json!(1)],
+            vec![json!("1"), json!([markers[1]]), json!(1)],
+            vec![json!("1"), json!(format!("{}[].b", markers[2])), json!(1)],
+            vec![json!("1"), json!(format!("{}[", markers[3])), json!(1)],
+        ],
+    );
+    let warnings = m.warnings.join("\n");
+    for marker in markers {
+        assert!(!warnings.contains(marker), "row value in {warnings:?}");
+    }
+    assert!(warnings.contains("select `documents`"), "{warnings}");
+    assert!(warnings.contains("invalid path grammar"), "{warnings}");
+    assert!(warnings.contains("`[]` only at the end"), "{warnings}");
+
+    let out = LogBuffer::default();
+    let sub = tracing_subscriber::fmt()
+        .with_writer(out.clone())
+        .with_ansi(false)
+        .with_max_level(tracing::Level::WARN)
+        .finish();
+    log_capture::with_default(sub, || {
+        for warning in &m.warnings {
+            tracing::warn!(rule = "orders", "{warning}");
+        }
+    });
+    let logged = out.text();
+    for marker in markers {
+        assert!(!logged.contains(marker), "row value in WARN: {logged:?}");
+    }
+    assert!(logged.contains("rule=\"orders\""), "{logged}");
+    assert!(logged.contains("select `documents`"), "{logged}");
+    assert!(logged.contains("invalid path grammar"), "{logged}");
 }

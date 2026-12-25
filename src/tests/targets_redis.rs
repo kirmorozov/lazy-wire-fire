@@ -1,5 +1,6 @@
 use super::*;
-use crate::model::Kind;
+use crate::model::{Kind, RawTarget};
+use crate::target::Target;
 
 #[test]
 fn transient_error_replies() {
@@ -181,6 +182,10 @@ fn encoding() {
 
 /// Reads what the client sends (one command) and answers with `reply`, then closes.
 async fn serve_reply(reply: &'static str) -> std::net::SocketAddr {
+    serve_reply_owned(reply.to_string()).await
+}
+
+async fn serve_reply_owned(reply: String) -> std::net::SocketAddr {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     tokio::spawn(async move {
@@ -277,6 +282,28 @@ async fn an_error_reply_waits_or_is_refused_by_its_code() {
         assert!(msg.contains(code), "{msg}");
         assert!(msg.contains("GET on"), "{msg}");
     }
+}
+
+#[tokio::test]
+async fn the_target_scrubs_redis_auth_error_replies() {
+    let _env = crate::secrets::ENV_LOCK.lock().await;
+    let marker = "redis-credential-marker-a7b8";
+    std::env::set_var("LWF_SCRUB_REDIS_PASSWORD", marker);
+    let addr = serve_reply_owned(format!("-ERR bad {marker}\r\n")).await;
+    let def = TargetDef::from_row(&RawTarget {
+        name: "redis-scrub".into(),
+        kind: Some("redis".into()),
+        endpoints: Some(format!("redis://{addr}/0")),
+        vars: Some(r#"{"password":"env://LWF_SCRUB_REDIS_PASSWORD"}"#.to_string()),
+        ..Default::default()
+    })
+    .unwrap();
+    let t = Target::new(def, pool(), None).unwrap();
+    let e = t.send(0, "GET k").await.unwrap_err();
+    let msg = format!("{e:#}");
+    assert!(!msg.contains(marker), "{msg}");
+    assert!(msg.contains("AUTH failed"), "{msg}");
+    assert!(msg.contains("***"), "{msg}");
 }
 
 #[tokio::test]

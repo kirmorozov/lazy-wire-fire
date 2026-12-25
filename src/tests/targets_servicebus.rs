@@ -1817,7 +1817,7 @@ async fn a_request_that_cannot_be_parsed_is_refused_with_the_parser_wording() {
     assert!(crate::target::is_rejected(&e), "{e:#}");
     assert_eq!(
         e.to_string(),
-        "the rendered request: request line `nonsense` has no path"
+        "the rendered request: request line 1 has no path"
     );
     assert!(p.seen().bodies.is_empty());
 }

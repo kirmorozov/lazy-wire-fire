@@ -1,4 +1,5 @@
 use super::*;
+use crate::log_capture::{self, LogBuffer};
 use crate::model::ResetStep;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
@@ -675,6 +676,127 @@ async fn every_token_endpoint_failure_class_is_transient_with_its_cause() {
     assert!(e.contains("status 400"), "{e}");
     assert_carries_no_secret(&e);
 }
+#[tokio::test]
+async fn endpoint_error_fields_are_scrubbed_in_errors_and_warns() {
+    let _env = crate::secrets::ENV_LOCK.lock().await;
+    std::env::set_var("LWF_OAUTH_TEST_SECRET", SECRET);
+    let server = TokenServer::start().await;
+    let p = cc_provider(&server, None);
+    let cases = [
+        (
+            400,
+            r#"{"error":"LWF-OAUTH-ERROR-9a1","access_token":"LWF-OAUTH-ERROR-9a1"}"#,
+            "LWF-OAUTH-ERROR-9a1",
+            "error",
+        ),
+        (
+            200,
+            r#"{"access_token":"LWF-OAUTH-TYPE-9b2","token_type":"LWF-OAUTH-TYPE-9b2"}"#,
+            "LWF-OAUTH-TYPE-9b2",
+            "token_type",
+        ),
+    ];
+    for (status, body, marker, cause) in cases {
+        server.set_answer(status, body);
+        let out = LogBuffer::default();
+        let sub = tracing_subscriber::fmt()
+            .with_writer(out.clone())
+            .with_ansi(false)
+            .with_max_level(tracing::Level::WARN)
+            .finish();
+        let error = log_capture::with_default_async(sub, || {
+            let p = &p;
+            async move { p.authorization().await.unwrap_err() }
+        })
+        .await;
+        let error = format!("{error:#}");
+        let logged = out.text();
+        for text in [&error, &logged] {
+            assert!(!text.contains(marker), "endpoint value in {text:?}");
+            assert!(text.contains(cause), "cause missing from {text:?}");
+            assert!(
+                text.contains("oauth token"),
+                "WARN context missing: {text:?}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn google_token_errors_are_scrubbed_in_errors_and_warns() {
+    let _env = crate::secrets::ENV_LOCK.lock().await;
+    let server = TokenServer::start().await;
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tmp")
+        .join("unit")
+        .join(format!("oauth-google-error-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("adc.json");
+    std::fs::write(
+        &file,
+        format!(
+            r#"{{"type":"authorized_user","client_id":"lazywf.apps.googleusercontent.com","client_secret":"lazywf-secret","refresh_token":"1//lazywf-refresh","token_uri":"{}/token"}}"#,
+            server.base.trim_end_matches("/token")
+        ),
+    )
+    .unwrap();
+    struct Restore(Option<String>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            match self.0.take() {
+                Some(value) => std::env::set_var("GOOGLE_APPLICATION_CREDENTIALS", value),
+                None => std::env::remove_var("GOOGLE_APPLICATION_CREDENTIALS"),
+            }
+        }
+    }
+    let _restore = Restore(std::env::var("GOOGLE_APPLICATION_CREDENTIALS").ok());
+    std::env::set_var("GOOGLE_APPLICATION_CREDENTIALS", &file);
+
+    let def = target_def(serde_json::json!({
+        "oauth": "google",
+        "scope": "https://www.googleapis.com/auth/spreadsheets"
+    }));
+    let p = Provider::new(&def, None).unwrap().unwrap();
+    let marker = "LWF-GOOGLE-TOKEN-9c3";
+    server.set_answer(
+        200,
+        &format!(r#"{{"access_token":"{marker}","token_type":"Bearer","expires_in":3600}}"#),
+    );
+    assert_eq!(p.authorization().await.unwrap(), format!("Bearer {marker}"));
+    p.invalidate();
+    // The dependency's error chain is the input to the same scrub boundary used by the Google
+    // branch. Keep a marker in that chain to prove the cached/last token is masked.
+    let raw = format!("Google access token: echo {marker}");
+    assert!(raw.contains(marker));
+    let out = LogBuffer::default();
+    let sub = tracing_subscriber::fmt()
+        .with_writer(out.clone())
+        .with_ansi(false)
+        .with_max_level(tracing::Level::WARN)
+        .finish();
+    let error = log_capture::with_default(sub, || {
+        let auth = match &p.grant {
+            Grant::Google(a) => a,
+            _ => unreachable!(),
+        };
+        google_token_error(&p.name, auth, anyhow::Error::msg(raw.clone()))
+    });
+    let error = format!("{error:#}");
+    let logged = out.text();
+    for text in [&error, &logged] {
+        assert!(!text.contains(marker), "Google token in {text:?}");
+        assert!(
+            text.contains("Google access token"),
+            "cause missing: {text:?}"
+        );
+        assert!(
+            text.contains("oauth token"),
+            "WARN context missing: {text:?}"
+        );
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[tokio::test]
 async fn the_access_token_stays_out_of_messages_and_debug() {
     let _env = crate::secrets::ENV_LOCK.lock().await;

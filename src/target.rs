@@ -23,6 +23,12 @@ use crate::targets::redis::Client as RedisClient;
 use crate::tls::TlsSpec;
 
 const USER_AGENT: &str = concat!("lazywf/", env!("CARGO_PKG_VERSION"));
+/// The marker written in place of a resolved secret in operator-facing text. It is no longer
+/// than the minimum secret below, so scrubbing cannot lengthen a bounded response excerpt.
+const REDACTED: &str = "***";
+/// Short values are not useful identifiers: replacing strings such as `abc` or `123` would
+/// destroy the cause of an error. Four bytes keeps meaningful credentials while avoiding that.
+const MIN_SECRET_BYTES: usize = 4;
 
 pub struct Endpoint {
     /// `endpoint` in the template context.
@@ -593,6 +599,12 @@ impl Target {
     /// [`Rejected`] means the target refused this action (it would refuse it again); any
     /// other error is transient (the target or the way to it is unwell).
     pub async fn send(&self, ep: usize, rendered: &str) -> Result<Sent> {
+        self.send_inner(ep, rendered)
+            .await
+            .map_err(|e| self.scrub_error(e))
+    }
+
+    async fn send_inner(&self, ep: usize, rendered: &str) -> Result<Sent> {
         let Some(endpoint) = self.endpoints.get(ep) else {
             bail!("endpoint {ep} of target `{}` is gone", self.def.name);
         };
@@ -721,6 +733,12 @@ impl Target {
     /// with the columns in `uses`: http must answer 2xx (and JSON when `body` is read), redis
     /// any reply but an error, SQL targets give their rows as `body`.
     pub async fn fetch(&self, ep: usize, rendered: &str, uses: Uses) -> Result<Row> {
+        self.fetch_inner(ep, rendered, uses)
+            .await
+            .map_err(|e| self.scrub_error(e))
+    }
+
+    async fn fetch_inner(&self, ep: usize, rendered: &str, uses: Uses) -> Result<Row> {
         let Some(endpoint) = self.endpoints.get(ep) else {
             bail!("endpoint {ep} of target `{}` is gone", self.def.name);
         };
@@ -785,6 +803,18 @@ impl Target {
     /// in order. `Err`: the whole request was refused (rejected) or failed (transient), as for
     /// [`Target::send`]; the items then have no outcome of their own.
     pub async fn send_items(
+        &self,
+        ep: usize,
+        rendered: &str,
+        keys: &[String],
+    ) -> Result<Vec<Item>> {
+        self.send_items_inner(ep, rendered, keys)
+            .await
+            .map(|items| self.scrub_items(items))
+            .map_err(|e| self.scrub_error(e))
+    }
+
+    async fn send_items_inner(
         &self,
         ep: usize,
         rendered: &str,
@@ -977,14 +1007,103 @@ impl Target {
     /// every request (so a rotated file applies), its host is checked against the allow-list
     /// again, and the answer names it by its origin only: the path and the query join the request
     /// line as [`HttpRequest::send`] writes the bytes, and reach no message.
-    /// The text of an http error message, with the oauth access token masked out of it: an
-    /// endpoint that echoes the request (or its own answer) cannot carry the token into a log
-    /// line or `last_error`. Without `vars.oauth` there is no token and nothing to mask.
+    /// The one scrubbing boundary for text leaving a target. OAuth and Pub/Sub keep their own
+    /// cached-token scrubs (those tokens are private to their providers); every reference-backed
+    /// credential and the secret endpoint's path and query are added here. Values are replaced
+    /// longest first so an overlapping credential cannot leave a shorter fragment behind.
     fn scrub(&self, s: &str) -> String {
-        match &self.oauth {
+        let mut masked = match &self.oauth {
             Some(o) => o.scrub(s),
             None => s.to_string(),
+        };
+        for endpoint in &self.endpoints {
+            if let Transport::PubSub(client) = &endpoint.transport {
+                masked = client.scrub(&masked);
+            }
         }
+        let mut values = self.secret_values();
+        values.sort();
+        values.dedup();
+        values.sort_by_key(|a| std::cmp::Reverse(a.len()));
+        for value in values {
+            if value.len() >= MIN_SECRET_BYTES {
+                masked = masked.replace(&value, REDACTED);
+            }
+        }
+        masked
+    }
+
+    /// The resolved values this target can put into an error. References are read again rather
+    /// than cached so a rotated file or environment value is scrubbed too. Sensitive literal
+    /// fields are included as well; non-sensitive literals are left alone. A secret endpoint
+    /// contributes its path and query, including their individual components when a server
+    /// echoes only part of the URL. Read or parse failures are deliberately ignored: scrubbing
+    /// must not create a new error that quotes the reference or its value.
+    fn secret_values(&self) -> Vec<String> {
+        let mut values = Vec::new();
+        for (key, value) in &self.def.vars {
+            let Some(raw) = value.as_str() else {
+                continue;
+            };
+            let sensitive = self.def.kind.secret_vars().contains(&key.as_str());
+            if !sensitive && !secrets::is_reference(raw) {
+                continue;
+            }
+            if let Ok(resolved) = secrets::resolve(raw) {
+                values.push(resolved);
+            }
+        }
+        for endpoint in &self.endpoints {
+            let Transport::HttpSecret { reference, .. } = &endpoint.transport else {
+                continue;
+            };
+            let Ok(resolved) = reference.read() else {
+                continue;
+            };
+            let Ok(url) = SecretUrl::parse(&resolved) else {
+                continue;
+            };
+            values.push(url.path.clone());
+            let path = url.path.trim_start_matches('/');
+            values.push(path.to_string());
+            values.extend(
+                path.split('/')
+                    .filter(|part| !part.is_empty())
+                    .map(str::to_string),
+            );
+            values.push(url.query.clone());
+            for part in url.query.split('&').filter(|part| !part.is_empty()) {
+                values.push(part.to_string());
+                if let Some((_, value)) = part.split_once('=') {
+                    values.push(value.to_string());
+                }
+            }
+        }
+        values
+    }
+
+    /// Scrub the complete error chain, not only its outer context. Keep the refusal bit: the
+    /// dispatcher uses it to decide whether an item may be retried.
+    fn scrub_error(&self, e: anyhow::Error) -> anyhow::Error {
+        let refusal = is_rejected(&e);
+        let text = self.scrub(&format!("{e:#}"));
+        if refusal {
+            rejected(text)
+        } else {
+            anyhow!(text)
+        }
+    }
+
+    /// Per-item outcomes carry server-provided reasons too, so they cross the same boundary.
+    fn scrub_items(&self, items: Vec<Item>) -> Vec<Item> {
+        items
+            .into_iter()
+            .map(|item| match item {
+                Item::Ok => Item::Ok,
+                Item::Rejected(text) => Item::Rejected(self.scrub(&text)),
+                Item::Transient(text) => Item::Transient(self.scrub(&text)),
+            })
+            .collect()
     }
 
     pub(crate) async fn http_bind(
@@ -1232,6 +1351,10 @@ mod dispatch_tests;
 #[cfg(test)]
 #[path = "tests/target_secret_endpoint_tests.rs"]
 mod secret_endpoint_tests;
+
+#[cfg(test)]
+#[path = "tests/target_scrub_tests.rs"]
+mod scrub_tests;
 
 #[cfg(test)]
 #[path = "tests/target_outcome_classify_tests.rs"]

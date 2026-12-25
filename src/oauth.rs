@@ -399,6 +399,12 @@ fn reference_field(vars: &Map<String, Value>, k: &str) -> Result<secrets::Refere
     secrets::parse_reference(k, text)
 }
 
+fn google_token_error(name: &str, auth: &gcp::Auth, error: anyhow::Error) -> anyhow::Error {
+    let message = auth.scrub(&format!("{error:#}"));
+    warn!(target = %name, "oauth token: {message}");
+    anyhow!("oauth token: {message}")
+}
+
 impl Provider {
     pub fn new(def: &TargetDef, allowed: Option<&HostList>) -> Result<Option<Provider>> {
         let Some(grant) = var(&def.vars, "oauth") else {
@@ -463,10 +469,11 @@ impl Provider {
     /// The value for the `Authorization` header of one request.
     pub async fn authorization(&self) -> Result<String> {
         match &self.grant {
-            Grant::Google(a) => a.token().await.map(|t| format!("Bearer {t}")).map_err(|e| {
-                warn!(target = %self.name, "oauth token: {e:#}");
-                anyhow!("oauth token: {e:#}")
-            }),
+            Grant::Google(a) => a
+                .token()
+                .await
+                .map(|t| format!("Bearer {t}"))
+                .map_err(|e| google_token_error(&self.name, a, e)),
             Grant::ClientCredentials(c) => c.authorization().await,
             Grant::JwtBearer(j) => j.authorization().await,
         }
@@ -797,7 +804,7 @@ fn parse_token_answer(
         let mut msg = format!("token endpoint at {shown}: status {}", resp.status);
         if let Some(v) = &parsed {
             if let Some(e) = v.get("error").and_then(Value::as_str) {
-                msg.push_str(&format!(", error `{e}`"));
+                msg.push_str(&format!(", error `{}`", clip_one_line(&echo(e))));
             }
             if let Some(d) = v.get("error_description").and_then(Value::as_str) {
                 msg.push_str(&format!(" ({})", clip_one_line(&echo(d))));
@@ -819,7 +826,10 @@ fn parse_token_answer(
         .and_then(Value::as_str)
         .filter(|t| !t.eq_ignore_ascii_case("bearer"))
     {
-        bail!("token endpoint at {shown}: token_type `{tt}` (lazywf sends Bearer tokens only)");
+        bail!(
+            "token endpoint at {shown}: token_type `{}` (lazywf sends Bearer tokens only)",
+            clip_one_line(&echo(tt))
+        );
     }
     let token = v
         .get("access_token")
