@@ -339,10 +339,19 @@ The next release has these operator-facing changes:
 
 * **dropped-key WARN records carry the full key.** The `lazywf::undelivered` event now records the
   complete `key`, without the former 200-character cut. JSON and text logging escape control
-  characters and quotes so the record remains one safe event. The rule's `last_error` keeps its
-  short form with the key cut at 200 characters; read the WARN event when you need the complete
-  key. The strikes remain in memory, so after a restart the same key can be dropped and recorded
-  again. No configuration migration is needed ([Undelivered keys](#undelivered-keys)).
+  characters and quotes so the record remains one safe event. For a trigger key it is whatever the
+  rule's key template renders; `keys_sql`, snapshot and stray keys come from those sources. A
+  whole-row template puts that row in the record, and the `reason` is scrubbed of the target's
+  secrets. The rule's `last_error` keeps its short form with the key cut at 200 characters; read the
+  WARN event when you need the complete key. The strikes remain in memory, so after a restart the
+  same key can be dropped and recorded again. No configuration migration is needed
+  ([Undelivered keys](#undelivered-keys)).
+* **target errors and credential, template and path diagnostics are scrubbed.** Target errors,
+  per-item reasons, the target-originated text in `last_error` and dead-letter `reason` are scrubbed
+  of resolved credentials, secret endpoint paths and queries, and OAuth/Pub/Sub tokens (values
+  shorter than four bytes are left). HTTP parse errors name only the line and part; template-helper
+  and `_path` warnings no longer echo values, and a mistaken credential literal's error names only
+  its field and scheme ([Targets](docs/reference.md#targets)).
 * **each `/status` rule has `confirmed_through`.** This additive field is the live per-rule
   confirmation watermark; the existing `position` is unchanged and remains the saved and resume
   position. It can pass lazywf's own status and fence transactions after the rule's actions meet
@@ -517,14 +526,17 @@ event per key, on the event target `lazywf::undelivered`:
 ```
 
 Fields: `rule` the rule name; `target` the target's name in the configuration; `key` the full
-key, without the former 200-character truncation (JSON strings escape control characters and
-quotes as required by JSON; the text log format uses the logging layer's escaping so a key
-remains on one log line); `reason` the last refusal; `strikes` the number of refusals at the
-drop (5); `timestamp` supplied by the logging layer. The `op` (insert, update or delete) is not
-logged: a flush merges the keys of all triggers. There is no document payload and nothing is
-stored: the record is metadata only, and the operator's log pipeline is the durable trail. To
-filter for dropped keys in a log pipeline, match the top-level `target`
-`lazywf::undelivered`. The event is WARN, so a `RUST_LOG` of `error` hides it.
+key, without the former 200-character truncation. For a trigger key it is whatever the rule's key
+template renders; `keys_sql`, snapshot and stray keys come from those configured sources. A
+template that renders a whole row puts that row in the key; the key is not scrubbed.
+JSON strings escape control characters and quotes as required by JSON; the text log format uses
+the logging layer's escaping so a key remains on one log line. `reason` is the last refusal after
+the target's secret scrub; `strikes` the number of refusals at the drop (5); `timestamp` supplied
+by the logging layer. The `op` (insert, update or delete) is not logged: a flush merges the keys
+of all triggers. There is no document payload and nothing is stored: the record is metadata only,
+and the operator's log pipeline is the durable trail. To filter for dropped keys in a log pipeline,
+match the top-level `target` `lazywf::undelivered`. The event is WARN, so a `RUST_LOG` of `error`
+hides it.
 
 The strikes live in memory only: after a restart the same key can be dropped and recorded again,
 so record production is at-least-once. Route `lazywf::undelivered` to a durable store, alert on

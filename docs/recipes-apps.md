@@ -152,8 +152,9 @@ Content-Length: 221
   exactly as given. The file must sit inside `LAZYWF_SECRET_DIRS` (default
   `/run/secrets:/var/run/secrets`) and an `env://` reference may not name a `LAZYWF_*` variable;
   rewriting it **is** the rotation, applied on the next request with no reload and no restart.
-  The log, `/status` and `last_error` name the request `POST https://workflow-host.example/…`, and
-  a template's `endpoint.url` is that same origin ([reference → secret http endpoints](reference.md#secret-http-endpoints)).
+  The template's `endpoint.url` is `https://workflow-host.example/…`; target errors, `/status`
+  `last_error` and dead-letter `reason` use the secret-endpoint scrub described in
+  [reference → secret http endpoints](reference.md#secret-http-endpoints).
 * **The fallback is weaker.** Keeping the origin in `endpoints` and the callback path in the
   template's request line is what this recipe taught before endpoint references existed, and it is
   what to fall back to only if the URL must stay in a row: the credential then sits in
@@ -220,9 +221,9 @@ Content-Length: 33
   `file://` reference; the file must sit inside `LAZYWF_SECRET_DIRS` (default
   `/run/secrets:/var/run/secrets`) and an `env://` reference may not name a `LAZYWF_*` variable.
   Rewriting the file **is** the rotation, applied on the next request with no reload and no
-  restart, and the log, `/status`, `last_error` and a template's `endpoint.url` name only
-  `https://chat.googleapis.com/…`
-  ([reference → secret http endpoints](reference.md#secret-http-endpoints)). Keep one webhook per
+  restart, and the template's `endpoint.url` names only `https://chat.googleapis.com/…`. Target
+  errors, `/status` `last_error` and dead-letter `reason` use the secret-endpoint scrub described
+  in [reference → secret http endpoints](reference.md#secret-http-endpoints). Keep one webhook per
   space, and keep the tables admin-only all the same.
 * **The fallback is weaker.** Keeping `https://chat.googleapis.com` in `endpoints` and writing
   `/v1/spaces/<space>/messages?key=…&token=…` in the template's request line is what this recipe
