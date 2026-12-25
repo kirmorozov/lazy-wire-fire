@@ -35,6 +35,24 @@ pub fn filter(rust_log: Option<&str>) -> EnvFilter {
     })
 }
 
+/// Report the keys a fixed-shape JSON object does not read. Only key names and the caller's
+/// static description are logged: values in these objects can be credentials or other secrets.
+pub(crate) fn warn_unknown_keys(
+    object: &serde_json::Map<String, serde_json::Value>,
+    allowed: &[&str],
+    accepted: &str,
+    location: &str,
+) {
+    for key in object.keys() {
+        if !allowed.contains(&key.as_str()) {
+            tracing::warn!(
+                unknown_key = %key,
+                "{location} has the unknown key `{key}` ({accepted}); it is ignored"
+            );
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
