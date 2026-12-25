@@ -227,7 +227,7 @@ fn a_file_with_both_default_spellings_warns_once() {
     assert_eq!(
         logged
             .matches(
-                "profile `[default]` ignored because `[profile default]` was found which takes priority"
+                "profile `[default]` ignored because `[profile default]` was found which takes priority; remove `[default]` or move its settings into `[profile default]`"
             )
             .count(),
         1,
@@ -244,7 +244,7 @@ fn the_warn_names_the_file_even_when_another_profile_is_asked() {
     assert_eq!(
         logged
             .matches(
-                "profile `[default]` ignored because `[profile default]` was found which takes priority"
+                "profile `[default]` ignored because `[profile default]` was found which takes priority; remove `[default]` or move its settings into `[profile default]`"
             )
             .count(),
         1,

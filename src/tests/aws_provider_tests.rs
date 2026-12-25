@@ -502,7 +502,7 @@ fn the_bracketed_profile_default_spelling_of_the_default_profile_is_read_too() {
     // profile is a config file, strip `profile` and trim whitespace (`profile foo` => `foo`)"),
     // and `default` is no exception: :100 says "A profile named `profile default` takes priority
     // over a profile named `default`", and :126-136 drops `[default]` with
-    // `profile `[default]` ignored because `[profile default]` was found which takes priority`.
+    // The warning names the ignored section and says to remove it or move its settings.
     // `config_region` used to take the other branch for this one name — the prefix that is
     // required for every other profile was forbidden for this one. The consequence was a
     // user-visible start failure: a shared config whose only `region` sits under

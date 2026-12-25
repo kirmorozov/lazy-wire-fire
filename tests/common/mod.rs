@@ -1623,9 +1623,9 @@ pub fn fired(reqs: &[Req], path: &str) -> Vec<String> {
 /// functions do not):
 ///
 /// ```text
-/// warn!("writing lazy_wire_fire_status: {e:#}")                    Engine::housekeeping, its persist arm
+/// warn!("writing lazy_wire_fire_status: {e:#}; healing the control connection and retrying") Engine::housekeeping, its persist arm
 /// warn!("reloading the configuration: {e:#}; retrying")            Engine::housekeeping, its reload arm
-/// warn!("asking the instance lock while a source transaction is open: {e:#}")
+/// warn!("asking the instance lock while a source transaction is open: {e:#}; healing the control connection and retrying the lock check")
 ///                                                                  Engine::tick_inside_txn
 /// warn!("standby: control connection lost ({e}); reconnecting")   lock::acquire, its standby loop
 /// ```

@@ -371,7 +371,7 @@ impl Call {
         {
             tracing::warn!(
                 endpoint = %url,
-                "grpc: the server acknowledged without a status"
+                "grpc: the server acknowledged without a status; check the server status implementation and retry"
             );
         }
     }
@@ -819,7 +819,7 @@ impl Tail {
                 tracing::warn!(
                     endpoint = %self.shared.url,
                     seq = item.seq,
-                    "grpc: a ring slot was still held; treating the window as full"
+                    "grpc: a ring slot was still held; treating the window as full; check the stream state and retry"
                 );
                 return None;
             }
@@ -934,7 +934,8 @@ impl Tail {
             tracing::warn!(
                 endpoint = %self.shared.url,
                 seq = ack.seq,
-                "grpc: an acknowledgement whose hash is not the one the item was sent with, ignored"
+                "grpc: an acknowledgement whose hash is not the one the item was sent with, ignored; \
+                 check the server acknowledgement and retry"
             );
             return;
         }

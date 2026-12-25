@@ -1581,10 +1581,26 @@ impl KeyScratch {
     }
 }
 
+/// A non-secret description of the source of an invalid key, for the operator warning.
+fn invalid_key_source(line: &[template::Seg]) -> String {
+    let columns: Vec<&str> = line
+        .iter()
+        .filter_map(|seg| match seg {
+            template::Seg::Col(column) => Some(column.as_str()),
+            template::Seg::Lit(_) => None,
+        })
+        .collect();
+    match columns.as_slice() {
+        [] => "the key template".to_string(),
+        [column] => format!("column `{column}`"),
+        _ => format!("columns `{}`", columns.join("`, `")),
+    }
+}
+
 /// What building one row's keys touches in the engine, borrowed as pieces: `marks` the rules
 /// this transaction has marked so far, `rules` their buffers, `scratch` the string a key line is
-/// built in, `render_warnings` the Full keys that did not render, `invalid` the keys holding
-/// control characters and `invalid_keys` how many were ever reported (the invalid ones are
+/// built in, `render_warnings` the Full keys that did not render, `invalid` the non-secret
+/// source of keys holding control characters and `invalid_keys` how many were ever reported (the invalid ones are
 /// reported once the rows are done), and `lossy` the keys whose bytes no charset could be read
 /// as — collected here and reported by [`Engine::on_rows`] once per trigger through
 /// `lossy_refusals` (the decode-point guard, see [`Layout::key_is_lossy`]).
@@ -3319,7 +3335,7 @@ impl Engine {
             return;
         };
         if st.rule.def.reset_steps.is_empty() {
-            warn!(rule = %name, schema = %self.cfg.schema, "continuity lost ({reason}); the rule has no reset_steps, changes in between are not covered");
+            warn!(rule = %name, schema = %self.cfg.schema, "continuity lost ({reason}); the rule has no reset_steps, changes in between are not covered; add reset_steps and request a reset");
             st.reset_state = format!("missing: {reason}");
             st.dirty = true;
         } else {
@@ -3384,7 +3400,7 @@ impl Engine {
             return;
         }
         if st.rule.def.reset_steps.is_empty() {
-            warn!(rule = %name, "reset requested; the rule has no reset_steps, so the request asks for nothing");
+            warn!(rule = %name, "reset requested; the rule has no reset_steps, so the request asks for nothing; add reset_steps before requesting a reset");
             return;
         }
         let carried = st
@@ -3792,7 +3808,7 @@ impl Engine {
                     )
                     .await
                     {
-                        warn!(rule = %name, "removing its status row: {e:#}");
+                        warn!(rule = %name, "removing its status row: {e:#}; check the control connection and remove the stale row");
                     }
                 }
             }
@@ -4592,7 +4608,7 @@ impl Engine {
             }
             match self.persist_inner(true, false).await {
                 Ok(()) => save_finished = true,
-                Err(e) => warn!("saving positions at shutdown: {e:#}"),
+                Err(e) => warn!("saving positions at shutdown: {e:#}; check the control connection before restarting"),
             }
             if self.gate.parked() {
                 warn!(
@@ -4950,7 +4966,7 @@ impl Engine {
                         }
                     }
                     None if commit => {
-                        warn!(%xid, "XA COMMIT of a transaction prepared before the start position: its changes are unknown");
+                        warn!(%xid, "XA COMMIT of a transaction prepared before the start position: its changes are unknown; check the source transaction log and request a reset for affected rules");
                         // Its prepared body is one the consumed set cannot name, and a dump
                         // anchored on an under-claiming set would re-send it on every connect:
                         // no save carries the set for the rest of the run (lazyview's
@@ -5000,7 +5016,8 @@ impl Engine {
                 warn!(
                     at = %pos,
                     gtid = gtid.as_deref().unwrap_or(""),
-                    "INCIDENT event in the binlog: the source reports possibly lost changes"
+                    "INCIDENT event in the binlog: the source reports possibly lost changes; \
+                     check the source error log and request a reset for affected rules"
                 );
             }
             Item::Heartbeat => {
@@ -5425,7 +5442,8 @@ impl Engine {
                     continue;
                 }
                 let msg = format!(
-                    "trigger {}: `{schema}`.`{table}` has no column `{c}`",
+                    "trigger {}: `{schema}`.`{table}` has no column `{c}`; add the column or fix \
+                     the trigger reference",
                     t.def.id
                 );
                 warn!(rule = %name, "{msg}");
@@ -5575,17 +5593,16 @@ impl Engine {
                 st.dirty = true;
             }
         }
-        for (name, trigger, k) in std::mem::take(&mut *ctx.invalid) {
+        for (name, trigger, source) in std::mem::take(&mut *ctx.invalid) {
             *ctx.invalid_keys += 1;
-            let shown: String = k.escape_debug().take(120).collect();
+            let msg = format!(
+                "trigger {trigger}: {source} holds control characters and is ignored; use a one-line text key or repair the key template"
+            );
             if *ctx.invalid_keys <= 10 || (*ctx.invalid_keys).is_multiple_of(1000) {
-                warn!(rule = %name, "trigger {trigger}: key \"{shown}\" holds control characters and is ignored");
+                warn!(rule = %name, "{msg}");
             }
             if let Some(st) = ctx.rules.get_mut(&name) {
-                st.last_error = Some((
-                    format!("trigger {trigger}: key \"{shown}\" holds control characters and is ignored"),
-                    crate::time::unix_now_ms(),
-                ));
+                st.last_error = Some((msg, crate::time::unix_now_ms()));
                 st.dirty = true;
             }
         }
@@ -5867,7 +5884,7 @@ impl Engine {
                                     rules.get_mut(name).expect("present").buffer.locate(k);
                                 marks.ids.insert(s, key);
                             } else if !k.is_empty() {
-                                invalid.push((name.clone(), t.def.id, k.to_string()));
+                                invalid.push((name.clone(), t.def.id, invalid_key_source(line)));
                             }
                         }
                     }
@@ -5925,7 +5942,11 @@ impl Engine {
                                             rules.get_mut(name).expect("present").buffer.locate(k);
                                         marks.ids.insert(s2, key);
                                     } else if !k.is_empty() {
-                                        invalid.push((name.clone(), t.def.id, k.to_string()));
+                                        invalid.push((
+                                            name.clone(),
+                                            t.def.id,
+                                            "the rendered key template".to_string(),
+                                        ));
                                     }
                                 }
                                 Err(e) => {
@@ -6309,7 +6330,14 @@ impl Engine {
         // lane is free (so no generation is in flight, see the report); a scheduling slip
         // must still not take the engine down: skipping one tick costs nothing.
         if !buf.core.begin() {
-            warn!(rule = %name, "flush skipped: empty or a generation is already in flight");
+            let reason = if buf.core.in_flight() {
+                "a generation is already in flight; wait for it to finish"
+            } else if buf.is_empty() {
+                "no buffered changes; wait for the next change"
+            } else {
+                "the buffer could not begin; retry on the next change"
+            };
+            warn!(rule = %name, "flush skipped: {reason}");
             // #282: `begin` is all-or-nothing, so nothing moved here; the sync keeps the
             // cached share honest with the buffer on this path too (a no-op when it is).
             sync_buffered(st, buffered_keys);
@@ -6961,7 +6989,7 @@ impl Engine {
                     return Err(e);
                 }
                 if !control_stalled_err(&e) {
-                    warn!("writing lazy_wire_fire_status: {e:#}");
+                    warn!("writing lazy_wire_fire_status: {e:#}; healing the control connection and retrying");
                 }
                 self.heal_control().await?;
             }
@@ -7032,7 +7060,7 @@ impl Engine {
                         return Err(e);
                     }
                     if !control_stalled_err(&e) {
-                        warn!("asking the instance lock while a source transaction is open: {e:#}");
+                        warn!("asking the instance lock while a source transaction is open: {e:#}; healing the control connection and retrying the lock check");
                     }
                     self.heal_control().await?;
                 }
@@ -7089,7 +7117,7 @@ impl Engine {
                 // is the unthrottled story of it (a refused connect is not an episode — there is
                 // no silence to report, the endpoint said no).
                 self.heal_conn_warned = false;
-                warn!("control connection: {e}");
+                warn!("control connection: {e}; check the database endpoint and retry on the heal cadence");
                 return Ok(());
             }
             Err(_) => {
@@ -7746,7 +7774,7 @@ fn spawn_job(
         let outcome = match tokio::spawn(job).await {
             Ok(o) => o,
             Err(e) => {
-                tracing::error!(rule = %rule, "job failed unexpectedly: {e}");
+                tracing::error!(rule = %rule, "job failed unexpectedly: {e}; the rule retries the job");
                 failed()
             }
         };
@@ -8116,7 +8144,7 @@ fn warn_undecodable_stream_error(e: &anyhow::Error, at: &Position, retry_in: Dur
         at = %at,
         retry_in = ?retry_in,
         "binlog event this build cannot decode: {e:#}; the position is kept, the event is not \
-         skipped, reading again in {retry_in:?}"
+         skipped, reading again in {retry_in:?}; deploy a build that can decode this event"
     );
 }
 
@@ -8132,10 +8160,12 @@ fn error_undecodable_rows(e: &anyhow::Error) {
             kind = %u.kind,
             table = %u.table.as_deref().unwrap_or("unknown"),
             at = %u.position,
-            "{u}"
+            "{u}; deploy a build that can decode this event"
         ),
         // `is_undecodable` also accepts an invalid-data packet the mapper never tagged.
-        None => tracing::error!("binlog rows this build cannot decode: {e:#}"),
+        None => tracing::error!(
+            "binlog rows this build cannot decode: {e:#}; deploy a build that can decode this event"
+        ),
     }
 }
 
@@ -8297,7 +8327,8 @@ fn stmt_dml_slot<'a>(
             warn!(
                 tables = MAX_STMT_DML_TABLES,
                 "too many tables logging DML in statement format: their WARN lines stop, \
-                 lazywf_statement_events_ignored_total still counts them"
+                 lazywf_statement_events_ignored_total still counts them; reduce the table count \
+                 or set the application session to ROW format"
             );
         }
         return None;
@@ -8339,7 +8370,8 @@ fn warn_statement_dml(d: &crate::sql::StmtDml, at: &Position, count: u64) {
         at = %at,
         count,
         "DML logged in statement format: its rows are not in the binlog, the rules on this \
-         table missed this change"
+         table missed this change; set the application session to ROW format and reset the \
+         affected rules"
     );
 }
 

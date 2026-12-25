@@ -325,7 +325,7 @@ fn query_stall_note(what: &'static str, timeout: Duration) {
             "{what} never got a connection within {timeout:?}: the endpoint behind it answers \
              nothing (the flush ends as a retry: its keys stay in the buffer, the rule's position \
              does not move, and no strike is counted; one line per stall episode, so a growing gap \
-             here is the outage, not the number of flushes)"
+             here is the outage, not the number of flushes); restore or inspect the query role"
         );
     }
     QUERY_STALL_WARNED.store(true, Ordering::Relaxed);
@@ -513,7 +513,7 @@ fn query_io_stall_note(what: &'static str, period: Duration, bound: Duration) {
              of the same account got no answer within {bound:?} either (the flush ends as a retry: \
              its keys stay in the buffer, the rule's position does not move, and no strike is \
              counted; one line per episode, so a growing gap here is the outage, not the number of \
-             flushes)"
+             flushes); restore or inspect the query role"
         );
     }
     QUERY_IO_WARNED.store(true, Ordering::Relaxed);
@@ -784,8 +784,9 @@ fn key_column(row: &Row) -> Option<usize> {
 }
 
 /// The `_key` values of `rows` (keys with control characters are dropped, see
-/// [`crate::template::valid_key`]).
-fn keys_of(rows: Vec<Row>) -> Vec<String> {
+/// [`crate::template::valid_key`]). The optional source identifies the query or rule without
+/// including any key value in the warning.
+fn keys_of(rows: Vec<Row>, query: Option<&KeyQuery>, rule_name: Option<&str>) -> Vec<String> {
     let Some(i) = rows.first().and_then(key_column) else {
         return Vec::new();
     };
@@ -807,7 +808,21 @@ fn keys_of(rows: Vec<Row>) -> Vec<String> {
         })
         .collect();
     if bad > 0 {
-        tracing::warn!("{bad} `_key` values hold control characters and are ignored");
+        match (query, rule_name) {
+            (Some(q), _) => tracing::warn!(
+                "trigger {} keys_sql: {bad} `_key` values hold control characters and are ignored; \
+                 use a one-line text key or repair the key template",
+                q.trigger
+            ),
+            (None, Some(name)) => tracing::warn!(
+                "rule {name} snapshot_keys_sql: {bad} `_key` values hold control characters and are \
+                 ignored; use a one-line text key or repair the key template"
+            ),
+            _ => tracing::warn!(
+                "{bad} `_key` values hold control characters and are ignored; use a one-line text \
+                 key or repair the key template"
+            ),
+        }
     }
     keys
 }
@@ -836,7 +851,7 @@ pub async fn resolve_keys<'a>(
             })
             .await?;
             env.note_query_answered();
-            Ok::<_, anyhow::Error>(keys_of(rows))
+            Ok::<_, anyhow::Error>(keys_of(rows, Some(q), None))
         })
         .collect();
     let lists: Vec<Vec<String>> = stream::iter(futs).buffer_unordered(8).try_collect().await?;
@@ -1530,7 +1545,11 @@ pub async fn snapshot_keys(env: &Env, rule: &Rule) -> Result<IdSet> {
         .ok_or_else(|| anyhow!("the rule has no snapshot_keys_sql"))?;
     let mut conn = env.query.get_conn().await?;
     let rows: Vec<Row> = conn.exec(q, ()).await.context("snapshot_keys_sql")?;
-    Ok(text_set(keys_of(rows).iter().map(String::as_str)))
+    Ok(text_set(
+        keys_of(rows, None, Some(rule.name()))
+            .iter()
+            .map(String::as_str),
+    ))
 }
 
 const MAX_PAGES: usize = 1_000_000;
