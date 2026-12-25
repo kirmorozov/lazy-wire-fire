@@ -15,6 +15,7 @@ use serde_json::{Map, Value};
 use sha2::Sha256;
 
 use crate::http::RawRequest;
+use crate::target::string_var;
 
 type HmacSha256 = Hmac<Sha256>;
 
@@ -87,6 +88,10 @@ pub fn first_var(vars: &Map<String, Value>) -> Option<&'static str> {
 /// The load check of an http target's signing vars: an unknown scheme, a missing secret or a
 /// literal where a reference belongs is an error naming the setting.
 pub fn check(vars: &Map<String, Value>) -> Result<()> {
+    // Validate these before the scheme branches: a wrong JSON type must not fall through to the
+    // defaults (or to the "signing needs vars.sign" error) as if the setting were absent.
+    let header = string_var(vars, "sign_header")?;
+    let encoding = string_var(vars, "sign_encoding")?;
     let Some(s) = vars.get("sign") else {
         // Without the scheme the other settings would go unused: name the first one found.
         if let Some(k) = [
@@ -128,12 +133,12 @@ pub fn check(vars: &Map<String, Value>) -> Result<()> {
             }
         }
         Scheme::Hmac => {
-            if let Some(h) = vars.get("sign_header").and_then(Value::as_str) {
+            if let Some(h) = header {
                 if h.is_empty() || h.bytes().any(|c| c <= b' ' || c >= 0x7f || c == b':') {
                     bail!("`vars.sign_header` is not a header name");
                 }
             }
-            if let Some(e) = vars.get("sign_encoding").and_then(Value::as_str) {
+            if let Some(e) = encoding {
                 Encoding::parse(e)?;
             }
             if let Some(p) = vars.get("sign_prefix") {
@@ -148,6 +153,8 @@ pub fn check(vars: &Map<String, Value>) -> Result<()> {
 
 /// The signing of `vars`, when it is signed (the checked form of [`check`]).
 pub fn spec(vars: &Map<String, Value>) -> Result<Option<Spec>> {
+    let header = string_var(vars, "sign_header")?;
+    let encoding = string_var(vars, "sign_encoding")?;
     let Some(s) = vars
         .get("sign")
         .and_then(Value::as_str)
@@ -156,12 +163,8 @@ pub fn spec(vars: &Map<String, Value>) -> Result<Option<Spec>> {
         return Ok(None);
     };
     // `check` runs at load; this cannot fail on a loaded definition.
-    let header = vars
-        .get("sign_header")
-        .and_then(Value::as_str)
-        .unwrap_or("X-Signature-256")
-        .to_string();
-    let encoding = match vars.get("sign_encoding").and_then(Value::as_str) {
+    let header = header.unwrap_or("X-Signature-256").to_string();
+    let encoding = match encoding {
         Some(e) => Encoding::parse(e)?,
         None => Encoding::Hex,
     };

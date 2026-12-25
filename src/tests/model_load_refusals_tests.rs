@@ -36,15 +36,20 @@ fn every_kind_is_named_the_way_it_is_written() {
     for (text, kind) in [
         ("", Kind::Http),
         ("HTTP", Kind::Http),
+        ("https", Kind::Http),
         (" mariadb ", Kind::MySql),
         ("PostgreSQL", Kind::PgSql),
         ("postgres", Kind::PgSql),
+        ("postgresql", Kind::PgSql),
     ] {
         assert_eq!(Kind::parse(text).unwrap(), kind, "{text:?}");
     }
     // A kind that does not exist is refused, and the message lists what does.
     let e = format!("{:#}", Kind::parse("rabbitmq").err().unwrap());
     assert!(e.contains("`rabbitmq`") && e.contains("amqp"), "{e}");
+    for alias in ["https", "mariadb", "postgres", "postgresql"] {
+        assert!(e.contains(alias), "the kind error omits {alias}: {e}");
+    }
 
     // The size a batch is cut to, per kind: too large and the service refuses
     // the whole request, so every key of it would be refused at once.
@@ -372,8 +377,12 @@ fn a_trigger_needs_a_table_and_a_way_to_name_the_key() {
         .unwrap()
     );
     assert!(e.contains(":other.id"), "{e}");
+    assert!(
+        e.contains("`:old.<col>`, `:new.<col>` or `:row.<col>`"),
+        "the placeholder error omits an accepted form: {e}"
+    );
     assert!(TriggerDef::from_row(
-        &t(9, "orders", None, Some("SELECT :new.id, :old.id")),
+        &t(9, "orders", None, Some("SELECT :new.id, :old.id, :row.id")),
         "app",
         false
     )

@@ -50,7 +50,7 @@ use crate::gcp;
 use crate::http::{BaseUrl, Client as HttpClient, RawRequest, Response};
 use crate::model::{Kind, RuleDef, StepKind, TargetDef};
 use crate::secrets;
-use crate::target::var;
+use crate::target::{string_var, var};
 use crate::tls::TlsSpec;
 
 /// The lifetime taken when the token endpoint reports no `expires_in` (Google's and Entra's
@@ -100,7 +100,7 @@ pub fn first_var(vars: &Map<String, Value>, kind: Kind) -> Option<&'static str> 
 /// belongs, an unsafe `token_url`, or a second source of `Authorization` is an error naming
 /// the setting.
 pub fn check(kind: Kind, vars: &Map<String, Value>) -> Result<()> {
-    let Some(grant) = var(vars, "oauth") else {
+    let Some(grant) = string_var(vars, "oauth")?.filter(|s| !s.is_empty()) else {
         // Without the grant the other settings would go unused: name the first one found.
         if let Some(k) = OAUTH_VARS
             .iter()

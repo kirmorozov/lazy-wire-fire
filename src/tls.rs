@@ -24,6 +24,8 @@ use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
 use rustls::{ClientConfig, DigitallySignedStruct, RootCertStore, SignatureScheme};
 use serde_json::Value;
+
+use crate::target::string_value;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::TcpStream;
 use tokio_rustls::client::TlsStream;
@@ -69,14 +71,19 @@ impl TlsSpec {
             });
         }
         let v: Value = serde_json::from_str(s).context("tls is not valid JSON")?;
-        let m = v.get("mode").and_then(Value::as_str).unwrap_or("");
+        let m = string_value(v.get("mode"), "tls.mode")?.unwrap_or("");
         let ca = match v.get("ca") {
             None | Some(Value::Null) => Vec::new(),
             Some(Value::String(c)) => vec![c.clone()],
-            Some(Value::Array(a)) => a
-                .iter()
-                .filter_map(|x| x.as_str().map(str::to_string))
-                .collect(),
+            Some(Value::Array(a)) => {
+                let mut ca = Vec::new();
+                for (i, entry) in a.iter().enumerate() {
+                    if let Some(path) = string_value(Some(entry), &format!("tls.ca[{i}]"))? {
+                        ca.push(path.to_string());
+                    }
+                }
+                ca
+            }
             Some(_) => bail!("tls.ca must be a path or a list of paths"),
         };
         // A `ca` may be written as a `file://` URL, the one way the setup names a file; a bare
@@ -97,10 +104,7 @@ impl TlsSpec {
         Ok(TlsSpec {
             mode,
             ca,
-            server_name: v
-                .get("server_name")
-                .and_then(Value::as_str)
-                .map(str::to_string),
+            server_name: string_value(v.get("server_name"), "tls.server_name")?.map(str::to_string),
         })
     }
 

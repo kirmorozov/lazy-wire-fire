@@ -98,7 +98,7 @@ use crate::docs;
 use crate::model::{FirePer, RuleDef, TargetDef};
 use crate::response::{Expect, Row, Uses};
 use crate::secrets;
-use crate::target::{rejected, var, Item, Sent};
+use crate::target::{rejected, string_var, var, Item, Sent};
 use crate::tls::{self, Mode, TlsSpec};
 
 pub mod contract;
@@ -302,11 +302,12 @@ fn bytes_var(vars: &Map<String, Value>, k: &str, default: usize) -> Result<usize
 
 /// The target's call options, from its vars.
 pub fn options(vars: &Map<String, Value>) -> Result<Options> {
+    let compression = string_var(vars, "compression")?.filter(|s| !s.is_empty());
     let opts = Options {
         token: var(vars, "token")
             .map(|t| secrets::parse_reference("vars.token", t))
             .transpose()?,
-        compression: Compression::parse(var(vars, "compression"))?,
+        compression: Compression::parse(compression)?,
         compress_min_bytes: bytes_var(vars, "compress_min_bytes", COMPRESS_MIN_BYTES)?,
         max_message_bytes: bytes_var(vars, "max_message_bytes", MAX_MESSAGE_BYTES)?,
     };

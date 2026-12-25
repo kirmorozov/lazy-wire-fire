@@ -82,7 +82,7 @@ use tokio::sync::Mutex;
 
 use crate::model::{FirePer, RuleDef, TargetDef};
 use crate::response::{Expect, Row};
-use crate::target::{rejected, var, Item, Sent};
+use crate::target::{rejected, string_var, var, Item, Sent};
 use crate::tls::{Mode, TlsSpec};
 
 /// The broker's default `message.max.bytes`: 1 MiB.
@@ -234,7 +234,7 @@ impl Sasl {
 
 /// `vars.compression`: the compression of the produce batch (zstd by default).
 pub fn compression(vars: &Map<String, Value>) -> Result<Compression> {
-    match vars.get("compression").and_then(Value::as_str) {
+    match string_var(vars, "compression")? {
         None => Ok(Compression::Zstd),
         Some(s) => Ok(match s.trim().to_ascii_lowercase().as_str() {
             "none" => Compression::NoCompression,
@@ -266,7 +266,7 @@ pub fn message_max_bytes(vars: &Map<String, Value>) -> Result<usize> {
 /// The target's SASL settings, when `vars.sasl` selects one. The password is a reference, never
 /// a literal (it is a secret); the username is a reference or a literal, as amqp takes it.
 fn sasl_of(vars: &Map<String, Value>) -> Result<Option<(Sasl, String, String)>> {
-    match var(vars, "sasl") {
+    match string_var(vars, "sasl")?.filter(|s| !s.is_empty()) {
         None => {
             if var(vars, "username").is_some() || var(vars, "password").is_some() {
                 bail!("`vars.username` / `vars.password` need `vars.sasl` (plain, scram-sha-256 or scram-sha-512)");

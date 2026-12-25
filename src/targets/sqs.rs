@@ -73,7 +73,7 @@ pub fn rule_errors(def: &RuleDef, fields: &[docs::Field], endpoints: &[String]) 
             Some(_) => {}
         }
     }
-    if def.batch_max_bytes.is_some_and(|n| n > 262_144) {
+    if def.fire_per == FirePer::Batch && def.batch_max_bytes.is_some_and(|n| n > 262_144) {
         out.push("`batch_max_bytes` is over 262144, the most a SendMessageBatch takes".into());
     }
     let fifo = endpoints
