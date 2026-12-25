@@ -24,6 +24,15 @@ fn raw(endpoints: &str, tls: Option<&str>, vars: &str) -> RawTarget {
 
 const CREDS: &str = r#"{"username": "lwf", "password": "env://LWF_TEST_RMQSTREAM_PW"}"#;
 
+fn assert_refusal<T>(result: Result<T>, url: &str, expected: &str) {
+    let e = match result {
+        Ok(_) => panic!("accepted {url}"),
+        Err(e) => e,
+    };
+    let message = format!("{e:#}");
+    assert!(message.contains(expected), "{url}: {message}");
+}
+
 #[test]
 fn endpoints() {
     let a = Addr::parse("rabbitmq-stream://broker:5552/orders").unwrap();
@@ -52,23 +61,39 @@ fn endpoints() {
 #[test]
 fn endpoints_that_do_not_parse() {
     // The scheme of another kind, credentials in the URL, a missing stream, a bad name.
-    for bad in [
-        "rabbitmq://h/orders",
-        "amqp://h/orders",
-        "rabbitmq-stream://user:pw@h/orders",
-        "rabbitmq-stream://h",
-        "rabbitmq-stream://h//orders",
-        "rabbitmq-stream://h/a/b/c",
-        "rabbitmq-stream://h/ord ers",
-        "rabbitmq-stream://h/orders?x=1",
-        "rabbitmq-stream://:5552/orders",
-        "rabbitmq-stream://h/[::1]",
+    for (bad, expected) in [
+        ("rabbitmq://h/orders", "use rabbitmq-stream://host"),
+        ("amqp://h/orders", "use rabbitmq-stream://host"),
+        (
+            "rabbitmq-stream://user:pw@h/orders",
+            "credentials belong in vars.username",
+        ),
+        ("rabbitmq-stream://h", "the path is `<stream>`"),
+        ("rabbitmq-stream://h//orders", "the path is `<stream>`"),
+        ("rabbitmq-stream://h/a/b/c", "the path is `<stream>`"),
+        (
+            "rabbitmq-stream://h/ord ers",
+            "the stream `ord ers` is 1 to 255",
+        ),
+        (
+            "rabbitmq-stream://h/orders?x=1",
+            "no query string or fragment",
+        ),
+        ("rabbitmq-stream://:5552/orders", "no host"),
+        (
+            "rabbitmq-stream://h/[::1]",
+            "the stream `[::1]` is 1 to 255",
+        ),
     ] {
-        assert!(Addr::parse(bad).is_err(), "accepted `{bad}`");
+        assert_refusal(Addr::parse(bad), bad, expected);
     }
     // An empty stream name and one with a forbidden character.
-    assert!(stream_name("").is_err());
-    assert!(stream_name("orders/1").is_err());
+    assert_refusal(stream_name(""), "", "the stream `` is 1 to 255");
+    assert_refusal(
+        stream_name("orders/1"),
+        "orders/1",
+        "the stream `orders/1` is 1 to 255",
+    );
     assert!(stream_name("orders:eu-2_x").is_ok());
 }
 

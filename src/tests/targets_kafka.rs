@@ -20,6 +20,15 @@ fn raw(endpoints: &str, tls: Option<&str>, vars: &str) -> RawTarget {
 
 const CREDS: &str = r#"{"sasl": "scram-sha-256", "username": "env://LWF_TEST_KAFKA_USER", "password": "env://LWF_TEST_KAFKA_PW"}"#;
 
+fn assert_refusal<T>(result: Result<T>, url: &str, expected: &str) {
+    let e = match result {
+        Ok(_) => panic!("accepted {url}"),
+        Err(e) => e,
+    };
+    let message = format!("{e:#}");
+    assert!(message.contains(expected), "{url}: {message}");
+}
+
 #[test]
 fn endpoints() {
     let a = Addr::parse("kafka://broker:9092/orders").unwrap();
@@ -41,22 +50,22 @@ fn endpoints() {
         Addr::parse("kafka://b1,b2/t").unwrap().bootstrap(),
         vec!["b1:9092", "b2:9092"]
     );
-    for bad in [
-        "http://h/t",
-        "kafka://u:p@h/t",
-        "kafka://h/t?tls=yes",
-        "kafka://h/t#frag",
-        "kafka://h",
-        "kafka:///t",
-        "kafka://:9092/t",
-        "kafka://h:x/t",
-        "kafka://[::1]/t",
-        "kafka://h,-/t",
-        "kafka://h/-",
-        "kafka://h/..",
-        "kafkas://h/a b",
+    for (bad, expected) in [
+        ("http://h/t", "use kafka://broker"),
+        ("kafka://u:p@h/t", "credentials belong in vars.sasl"),
+        ("kafka://h/t?tls=yes", "no query string or fragment"),
+        ("kafka://h/t#frag", "no query string or fragment"),
+        ("kafka://h", "the topic `` is 1 to 249"),
+        ("kafka:///t", "no broker"),
+        ("kafka://:9092/t", "a broker has no host"),
+        ("kafka://h:x/t", "port `x`"),
+        ("kafka://[::1]/t", "IPv6 addresses are not supported"),
+        ("kafka://h,-/t", "a broker has no host"),
+        ("kafka://h/-", "the topic `-` is 1 to 249"),
+        ("kafka://h/..", "the topic `..` is 1 to 249"),
+        ("kafkas://h/a b", "the topic `a b` is 1 to 249"),
     ] {
-        assert!(Addr::parse(bad).is_err(), "accepted {bad}");
+        assert_refusal(Addr::parse(bad), bad, expected);
     }
 }
 

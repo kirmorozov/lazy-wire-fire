@@ -656,6 +656,53 @@ async fn expect_is_sql_over_the_response() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn s3_an_unmet_expect_is_a_refusal_with_its_cause() {
+    let root = need_db!();
+    let db = Db::fresh(&root, "s3_expect").await;
+    let mock = Mock::start().await;
+    mock.respond(|_| (200, r#"{"stored":false}"#.into()));
+    std::env::set_var("LWF_TEST_S3_EXPECT_AK", "lazywfaccess");
+    std::env::set_var("LWF_TEST_S3_EXPECT_SK", "lazywfsecret");
+    let def = lazy_wire_fire::model::TargetDef::from_row(&lazy_wire_fire::model::RawTarget {
+        name: "s3-expect".into(),
+        kind: Some("http.s3".into()),
+        endpoints: Some(mock.url()),
+        expect: Some("JSON_UNQUOTE(JSON_EXTRACT(body, '$.stored')) = 'true'".into()),
+        vars: Some(
+            json!({
+                "bucket": "orders",
+                "region": "us-east-1",
+                "path_style": true,
+                "access_key_ref": "env://LWF_TEST_S3_EXPECT_AK",
+                "secret_key_ref": "env://LWF_TEST_S3_EXPECT_SK"
+            })
+            .to_string(),
+        ),
+        ..Default::default()
+    })
+    .unwrap();
+    let target =
+        lazy_wire_fire::target::Target::new(def, mysql_async::Pool::new(db.dsn.as_str()), None)
+            .unwrap();
+    let rendered = "PUT /customers/1.json HTTP/1.1\n\n{}";
+    let e = target.send(0, rendered).await.unwrap_err();
+    assert!(
+        lazy_wire_fire::target::is_rejected(&e),
+        "an unmet expect is a key refusal: {e:#}"
+    );
+    let message = format!("{e:#}");
+    assert!(message.contains("status 200"), "{message}");
+    assert!(message.contains("`expect` not met"), "{message}");
+    assert!(message.contains("JSON_EXTRACT"), "{message}");
+    assert_eq!(mock.requests().len(), 1);
+
+    // The same target succeeds when the condition is met; the mock is still the only target.
+    mock.respond(|_| (200, r#"{"stored":true}"#.into()));
+    target.send(0, rendered).await.unwrap();
+    assert_eq!(mock.requests().len(), 2);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn reset_steps_run_in_order() {
     let root = need_db!();
     let db = Db::fresh(&root, "reset").await;

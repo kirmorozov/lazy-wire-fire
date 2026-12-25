@@ -93,6 +93,12 @@ fn render(src: &str, ctx: Value) -> String {
     t.render("t", ctx).unwrap()
 }
 
+fn render_error(src: &str, ctx: Value) -> String {
+    let mut t = Templates::new();
+    t.add("t", src, ACTION_ROOTS).unwrap();
+    format!("{:#}", t.render("t", ctx).unwrap_err())
+}
+
 #[test]
 fn varnish_purge() {
     let src = "PURGE / HTTP/1.1\nHost: {{endpoint.host}}\nX-Cache-Tags-Pattern: {{#each keys}}((^|,){{this}}(,|$)){{#unless @last}}|{{/unless}}{{/each}}\n";
@@ -187,6 +193,107 @@ fn helpers() {
         "y"
     );
     assert_eq!(render("{{x}}", json!({"x": "<&>"})), "<&>");
+}
+
+#[test]
+fn with_and_lookup_render_values_for_present_missing_and_wrong_types() {
+    for (ctx, expected) in [
+        (json!({"x": true}), "yes"),
+        (json!({"x": false}), "no"),
+        (json!({}), "no"),
+        (json!({"x": "text"}), "yes"),
+        (json!({"x": {"name": "Ann"}}), "yes"),
+    ] {
+        assert_eq!(render("{{#with x}}yes{{else}}no{{/with}}", ctx), expected);
+    }
+    assert_eq!(
+        render(
+            "{{#with x}}{{name}}{{else}}no{{/with}}",
+            json!({"x": {"name": "Ann"}})
+        ),
+        "Ann"
+    );
+
+    assert_eq!(
+        render("{{lookup items 1}}", json!({"items": ["a", "b"]})),
+        "b"
+    );
+    assert_eq!(
+        render("{{lookup obj \"name\"}}", json!({"obj": {"name": "Ann"}})),
+        "Ann"
+    );
+    assert_eq!(render("{{lookup items 9}}", json!({"items": ["a"]})), "");
+    assert_eq!(render("{{lookup missing 0}}", json!({})), "");
+    // A scalar is not a lookup collection, and a boolean is not an index.
+    assert_eq!(render("{{lookup text 0}}", json!({"text": "abc"})), "");
+    assert_eq!(render("{{lookup items true}}", json!({"items": ["a"]})), "");
+}
+
+#[test]
+fn comparison_and_boolean_helpers_render_true_false_and_fallbacks() {
+    assert_eq!(render("{{ne a b}}", json!({"a": 1, "b": 2})), "true");
+    assert_eq!(render("{{ne a b}}", json!({"a": 1, "b": 1})), "false");
+    assert_eq!(render("{{ne missing \"x\"}}", json!({})), "true");
+    assert_eq!(render("{{ne obj \"x\"}}", json!({"obj": {"a": 1}})), "true");
+
+    assert_eq!(render("{{gt a b}}", json!({"a": 2, "b": 1})), "true");
+    assert_eq!(render("{{gt a b}}", json!({"a": 1, "b": 2})), "false");
+    assert_eq!(render("{{gt a b}}", json!({"a": "b", "b": "a"})), "true");
+    assert_eq!(render("{{gt obj 1}}", json!({"obj": {"a": 1}})), "false");
+    assert_eq!(render("{{gt missing 1}}", json!({})), "false");
+    assert_eq!(render("{{lt a b}}", json!({"a": 1, "b": 2})), "true");
+    assert_eq!(render("{{lt a b}}", json!({"a": 2, "b": 1})), "false");
+    assert_eq!(render("{{lt a b}}", json!({"a": "a", "b": "b"})), "true");
+    assert_eq!(render("{{lt obj 1}}", json!({"obj": {"a": 1}})), "false");
+    assert_eq!(render("{{lt missing 1}}", json!({})), "false");
+
+    assert_eq!(render("{{and a b}}", json!({"a": true, "b": true})), "true");
+    assert_eq!(
+        render("{{and a b}}", json!({"a": true, "b": false})),
+        "false"
+    );
+    assert_eq!(render("{{and missing true}}", json!({})), "false");
+    assert_eq!(render("{{and obj 1}}", json!({"obj": {"a": 1}})), "true");
+    assert_eq!(render("{{or a b}}", json!({"a": true, "b": false})), "true");
+    assert_eq!(
+        render("{{or a b}}", json!({"a": false, "b": false})),
+        "false"
+    );
+    assert_eq!(render("{{or missing false}}", json!({})), "false");
+    assert_eq!(render("{{or empty 1}}", json!({"empty": []})), "true");
+    assert_eq!(render("{{and}}", json!({})), "true");
+    assert_eq!(render("{{or}}", json!({})), "false");
+
+    assert_eq!(render("{{not a}}", json!({"a": true})), "false");
+    assert_eq!(render("{{not a}}", json!({"a": false})), "true");
+    assert_eq!(render("{{not missing}}", json!({})), "true");
+    assert_eq!(render("{{not zero}}", json!({"zero": 0})), "true");
+    assert_eq!(render("{{not text}}", json!({"text": "x"})), "false");
+}
+
+#[test]
+fn len_and_builtin_helper_failures_name_the_helper_and_cause() {
+    assert_eq!(render("{{len items}}", json!({"items": [1, 2]})), "2");
+    assert_eq!(render("{{len obj}}", json!({"obj": {"a": 1, "b": 2}})), "2");
+    assert_eq!(render("{{len text}}", json!({"text": "abc"})), "3");
+    assert_eq!(render("{{len missing}}", json!({})), "0");
+    assert_eq!(render("{{len number}}", json!({"number": 42})), "0");
+    assert_eq!(render("{{len boolean}}", json!({"boolean": true})), "0");
+
+    for (src, helper, cause) in [
+        ("{{#with}}{{/with}}", "with", "param at index 0"),
+        ("{{lookup}}", "lookup", "param at index 0"),
+        ("{{lookup items}}", "lookup", "param at index 1"),
+        ("{{ne 1}}", "ne", "param at index 1"),
+        ("{{gt 1}}", "gt", "param at index 1"),
+        ("{{lt 1}}", "lt", "param at index 1"),
+        ("{{not}}", "not", "param at index 0"),
+        ("{{len}}", "len", "param with name x"),
+    ] {
+        let e = render_error(src, json!({"items": []}));
+        assert!(e.contains(helper), "{src}: {e}");
+        assert!(e.contains(cause), "{src}: {e}");
+    }
 }
 
 #[test]

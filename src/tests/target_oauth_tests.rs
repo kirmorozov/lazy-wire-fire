@@ -212,6 +212,58 @@ fn target(api: &str, vars: &str, expect: Option<&str>) -> Arc<Target> {
     .unwrap()
 }
 
+fn target_with_allowed(api: &str, vars: &str, allowed: Option<&HostList>) -> Result<Arc<Target>> {
+    let def = TargetDef::from_row(&RawTarget {
+        name: "t-oauth-allowed".into(),
+        kind: Some("http".into()),
+        endpoints: Some(api.into()),
+        tls: None,
+        timeout_ms: Some(5000),
+        expect: None,
+        vars: Some(vars.into()),
+    })?;
+    Target::new(
+        def,
+        mysql_async::Pool::new("mysql://u:p@127.0.0.1:1/x"),
+        allowed,
+    )
+}
+
+#[tokio::test]
+async fn the_oauth_token_host_must_pass_the_allow_list() {
+    let _env = crate::secrets::ENV_LOCK.lock().await;
+    std::env::set_var("LWF_UNIT_OAUTH_SECRET", SECRET);
+    let token = Server::start(200, TOKEN_JSON).await;
+    let api = Server::start(200, "ok").await;
+    let api_url = api.url().replace("127.0.0.1", "localhost");
+    let vars = cc_vars(&format!("{}/token", token.url()));
+
+    // The API host is allowed, but the token host is not. Loading must stop before either
+    // server sees a request, and the refusal must identify the token setting and host.
+    let api_only = HostList::parse("localhost").unwrap().unwrap();
+    let e = match target_with_allowed(&api_url, &vars, Some(&api_only)) {
+        Ok(_) => panic!("the token host was allowed without being listed"),
+        Err(e) => e,
+    };
+    let message = chain(&e);
+    assert!(message.contains("vars.token_url"), "{message}");
+    assert!(message.contains("127.0.0.1"), "{message}");
+    assert!(message.contains("LAZYWF_ALLOWED_HOSTS"), "{message}");
+    assert_eq!(token.hits(), 0, "the token endpoint was contacted");
+    assert_eq!(api.hits(), 0, "the API endpoint was contacted");
+
+    // Allow both effective hosts and the same target completes the token flow.
+    let both = HostList::parse("localhost,127.0.0.1").unwrap().unwrap();
+    let t = target_with_allowed(&api_url, &vars, Some(&both)).unwrap();
+    assert_eq!(t.send(0, ACTION).await.unwrap(), Sent::Ok);
+    assert_eq!(token.hits(), 1);
+    assert!(
+        api.last().contains("Authorization: Bearer"),
+        "{}",
+        api.last()
+    );
+}
+
 /// The whole message of an error: the chain, as the log and `last_error` show it.
 fn chain(e: &anyhow::Error) -> String {
     format!("{e:#}")

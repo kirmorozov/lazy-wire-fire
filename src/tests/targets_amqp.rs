@@ -19,6 +19,15 @@ fn raw(endpoints: &str, tls: Option<&str>, vars: &str) -> RawTarget {
 
 const CREDS: &str = r#"{"username": "lwf", "password": "env://LWF_TEST_AMQP_PW"}"#;
 
+fn assert_refusal<T>(result: Result<T>, url: &str, expected: &str) {
+    let e = match result {
+        Ok(_) => panic!("accepted {url}"),
+        Err(e) => e,
+    };
+    let message = format!("{e:#}");
+    assert!(message.contains(expected), "{url}: {message}");
+}
+
 #[test]
 fn rendered_form() {
     let m = Message::parse(
@@ -121,16 +130,16 @@ fn endpoints() {
     );
     assert_eq!(Addr::parse("amqps://b").unwrap().port, 5671);
     assert_eq!(Addr::parse("amqp://h:5672/").unwrap().vhost, "/");
-    for bad in [
-        "http://h",
-        "amqp://u:p@h",
-        "amqp://h/x?heartbeat=1",
-        "amqp://h:x",
-        "amqp://[::1]",
-        "amqp:///x",
-        "amqp://h/%zz",
+    for (bad, expected) in [
+        ("http://h", "use amqp://host:port/vhost"),
+        ("amqp://u:p@h", "credentials belong in vars.username"),
+        ("amqp://h/x?heartbeat=1", "no query string or fragment"),
+        ("amqp://h:x", "port `x`"),
+        ("amqp://[::1]", "IPv6 addresses are not supported"),
+        ("amqp:///x", "no host"),
+        ("amqp://h/%zz", "bad percent-escape"),
     ] {
-        assert!(Addr::parse(bad).is_err(), "accepted {bad}");
+        assert_refusal(Addr::parse(bad), bad, expected);
     }
 }
 

@@ -6,6 +6,15 @@ fn vars(s: &str) -> Map<String, Value> {
     serde_json::from_str(s).unwrap()
 }
 
+fn assert_refusal<T>(result: Result<T>, url: &str, expected: &str) {
+    let e = match result {
+        Ok(_) => panic!("accepted {url}"),
+        Err(e) => e,
+    };
+    let message = format!("{e:#}");
+    assert!(message.contains(expected), "{url}: {message}");
+}
+
 #[test]
 fn endpoints() {
     let a = Addr::parse("sb://contoso.servicebus.windows.net/orders").unwrap();
@@ -34,28 +43,66 @@ fn endpoints() {
 #[test]
 fn endpoint_errors() {
     // A scheme that is not sb://.
-    assert!(Addr::parse("https://contoso.servicebus.windows.net/orders").is_err());
+    assert_refusal(
+        Addr::parse("https://contoso.servicebus.windows.net/orders"),
+        "https://contoso.servicebus.windows.net/orders",
+        "use sb://<namespace>.servicebus.windows.net/<queue-or-topic>",
+    );
     // Credentials in the URL are a load error.
-    let e = Addr::parse("sb://user:pw@contoso.servicebus.windows.net/orders").unwrap_err();
-    assert!(e.to_string().contains("not in the URL"), "{e}");
+    assert_refusal(
+        Addr::parse("sb://user:pw@contoso.servicebus.windows.net/orders"),
+        "sb://user:pw@contoso.servicebus.windows.net/orders",
+        "credentials belong in vars.key_name / vars.key",
+    );
     // No query string, no fragment.
-    assert!(Addr::parse("sb://contoso.servicebus.windows.net/orders?x=1").is_err());
-    assert!(Addr::parse("sb://contoso.servicebus.windows.net/orders#f").is_err());
+    for bad in [
+        "sb://contoso.servicebus.windows.net/orders?x=1",
+        "sb://contoso.servicebus.windows.net/orders#f",
+    ] {
+        assert_refusal(Addr::parse(bad), bad, "no query string or fragment");
+    }
     // No entity.
-    assert!(Addr::parse("sb://contoso.servicebus.windows.net/").is_err());
-    assert!(Addr::parse("sb://contoso.servicebus.windows.net").is_err());
+    for bad in [
+        "sb://contoso.servicebus.windows.net/",
+        "sb://contoso.servicebus.windows.net",
+    ] {
+        assert_refusal(Addr::parse(bad), bad, "no queue or topic in the path");
+    }
     // The system nodes are not entities of a target.
-    assert!(Addr::parse("sb://contoso.servicebus.windows.net/$cbs").is_err());
+    assert_refusal(
+        Addr::parse("sb://contoso.servicebus.windows.net/$cbs"),
+        "sb://contoso.servicebus.windows.net/$cbs",
+        "does not start with `$`",
+    );
     // A subscription is refused: send to the topic.
-    let e =
-        Addr::parse("sb://contoso.servicebus.windows.net/orders/Subscriptions/week").unwrap_err();
-    assert!(e.to_string().contains("subscription"), "{e}");
+    assert_refusal(
+        Addr::parse("sb://contoso.servicebus.windows.net/orders/Subscriptions/week"),
+        "sb://contoso.servicebus.windows.net/orders/Subscriptions/week",
+        "subscription",
+    );
     // Bad port, bad host, too long an entity.
-    assert!(Addr::parse("sb://contoso.servicebus.windows.net:notaport/orders").is_err());
-    assert!(Addr::parse("sb://[::1]:5671/orders").is_err());
-    assert!(Addr::parse("sb://bad host.servicebus.windows.net/orders").is_err());
+    assert_refusal(
+        Addr::parse("sb://contoso.servicebus.windows.net:notaport/orders"),
+        "sb://contoso.servicebus.windows.net:notaport/orders",
+        "port `notaport`",
+    );
+    assert_refusal(
+        Addr::parse("sb://[::1]:5671/orders"),
+        "sb://[::1]:5671/orders",
+        "IPv6 addresses are not supported",
+    );
+    assert_refusal(
+        Addr::parse("sb://bad host.servicebus.windows.net/orders"),
+        "sb://bad host.servicebus.windows.net/orders",
+        "the host is not a name",
+    );
     let long = "a".repeat(261);
-    assert!(Addr::parse(&format!("sb://x.servicebus.windows.net/{long}")).is_err());
+    let url = format!("sb://x.servicebus.windows.net/{long}");
+    assert_refusal(
+        Addr::parse(&url),
+        &url,
+        "entity path is 1 to 260 characters",
+    );
 }
 
 #[test]
