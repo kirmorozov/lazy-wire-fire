@@ -40,6 +40,12 @@ or `null` (no CA); a nonempty CA list changes an automatic mode to `verify-full`
 the kind-specific rules below. Unknown keys in the TLS object are ignored; only `mode`, `ca`
 and `server_name` are read.
 
+**Configuration value types.** For Kafka `vars.sasl` and `vars.compression`, gRPC
+`vars.compression`, and TLS object `mode`, `server_name`, and entries in a `ca` array, a present
+value of the wrong JSON type is refused at load, naming the setting and the JSON type found. On the
+four plain HTTP kinds, the same rule applies to `vars.oauth` and the HMAC signing settings
+`vars.sign_header` and `vars.sign_encoding`. JSON `null` remains accepted wherever it already meant unset.
+
 A credential in `vars` is a literal or a reference, and a reference is a URL: `env://NAME`, or
 `file:///absolute/path` (trailing newline dropped, read on every use so rotated secrets apply). The
 schemes are one registry (`env` and `file`, both in `src/secrets.rs`), so a value of any other
@@ -572,7 +578,8 @@ is per item, not per action.
 * **Batch limits.** With `fire_per = batch`, `batch_max_keys` is required and holds 1 to 10 (the
   most entries a `SendMessageBatch` takes); a rule without it, or with more, does not load.
   `batch_max_bytes` defaults to 262144 (256 KiB, the most a request takes) and cannot be set
-  higher. With `fire_per = key` each key is its own one-entry request, so no batch is sized.
+  higher with `fire_per = batch`. With `fire_per = key`, `batch_max_bytes` is accepted without a
+  batch-size refusal and has no effect; each key is its own one-entry request, so no batch is sized.
 * **Outcomes.** An entry in `Successful` whose `expect` is met is confirmed, and its key is never
   sent again. An entry in `Failed` with `SenderFault: true` is refused on its own (no bisection:
   the answer names the entry); five such refusals, while other keys went through, drop the key and
@@ -688,7 +695,8 @@ the request, so the kind's answer is per item, not per action.
 * **Batch limits.** With `fire_per = batch`, `batch_max_keys` is required and holds 1 to 10 (the
   most entries a `PutEvents` takes); a rule without it, or with more, does not load.
   `batch_max_bytes` defaults to 1048576 (1 MB, the most the entries of one request sum to, the
-  JSON around them counted) and cannot be set higher. With `fire_per = key` each key is its own
+  JSON around them counted) and cannot be set higher with `fire_per = batch`. With `fire_per = key`,
+  `batch_max_bytes` is accepted without a batch-size refusal and has no effect; each key is its own
   one-entry request, so no batch is sized.
 * **The rendered request.** The template renders the whole request (as for `sqs` and `kinesis`):
   the `POST /` line with `X-Amz-Target: AWSEvents.PutEvents`, `Content-Type:
@@ -741,12 +749,13 @@ the one used and tested (the emulator the tests run against answers the JSON for
   [AWS credentials](#aws-credentials).
 * **Batch limits.** With `fire_per = batch`, `batch_max_keys` is required and holds 1 to 10
   (the most entries a `PublishBatch` takes); a rule without it, or with more, does not load.
-  `batch_max_bytes` defaults to 262144 and cannot be set higher: that is the topic's
-  `MaximumMessageSize` by default, and the same number bounds one message and all the
+  `batch_max_bytes` defaults to 262144 and cannot be set higher with `fire_per = batch`: that is
+  the topic's `MaximumMessageSize` by default, and the same number bounds one message and all the
   messages of one request together. `vars.maximum_message_size` states the topic's value for
   the target, as kafka's `vars.message_max_bytes` states the broker's: 1 to 1048576 (1 MiB,
   the most AWS gives a topic), refused otherwise; a smaller value only tightens the check.
-  With `fire_per = key` each key is its own one-entry request, so no batch is sized.
+  With `fire_per = key`, `batch_max_bytes` is accepted without a batch-size refusal and has no
+  effect; each key is its own one-entry request, so no batch is sized.
 * **The rendered request.** The template renders the whole request (as for `sqs`, `kinesis`
   and `eventbridge`): the `POST /` line with `Content-Type: application/x-www-form-urlencoded`,
   and the form body — `Action=PublishBatch`, `Version=2010-03-31`, the topic
@@ -1382,12 +1391,12 @@ and verify modes as every other kind and the image grows no second libcrypto.
 | `snapshot_keys_sql` | returns every key (`_key`), for `for_each` reset steps |
 | `template` | the action, [below](#templates) |
 | `fire_per` | `batch` (one action per batch of keys; also the default for NULL or a blank value) or `key` (one per key; `docs` has one entry). The value is trimmed and case-insensitive. `amqp` and `smtp` take `key` only (one message / one mail per action: [AMQP targets](#amqp-targets), [SMTP targets](#smtp-targets)); `sqs`, `kinesis`, `lambda`, `eventbridge`, `sns`, `kafka`, `rabbitmq-stream`, `grpc` and `servicebus` answer per item ([SQS targets](#sqs-targets), [Kinesis targets](#kinesis-targets), [EventBridge targets](#eventbridge-targets), [SNS targets](#sns-targets), [Kafka targets](#kafka-targets), [RabbitMQ stream targets](#rabbitmq-stream-targets), [gRPC targets](#grpc-targets), [Service Bus targets](#service-bus-targets)) |
-| `batch_max_keys`, `batch_max_bytes` | split a flush above these limits; zero is treated as unset for both. Bytes count the rendered action. Without `batch_max_keys`, a batch holds at most 10000 keys. `sqs`: `batch_max_keys` is required with `fire_per = batch` and holds 1 to 10, and `batch_max_bytes` cannot exceed 262144 ([SQS targets](#sqs-targets)). `kinesis`: `batch_max_keys`
+| `batch_max_keys`, `batch_max_bytes` | split a flush above these limits; zero is treated as unset for both. Bytes count the rendered action. Without `batch_max_keys`, a batch holds at most 10000 keys. `sqs`: `batch_max_keys` is required with `fire_per = batch` and holds 1 to 10, and in batch mode `batch_max_bytes` cannot exceed 262144 ([SQS targets](#sqs-targets)). `kinesis`: `batch_max_keys`
 is required with `fire_per = batch` and holds 1 to 500, and `batch_max_bytes` cannot exceed
 5242880 ([Kinesis targets](#kinesis-targets)). `eventbridge`: `batch_max_keys` is required with
-`fire_per = batch` and holds 1 to 10, and `batch_max_bytes` cannot exceed 1048576
+`fire_per = batch` and holds 1 to 10, and in batch mode `batch_max_bytes` cannot exceed 1048576
 ([EventBridge targets](#eventbridge-targets)). `sns`: `batch_max_keys` is required with
-`fire_per = batch` and holds 1 to 10, and `batch_max_bytes` cannot exceed 262144, the topic's
+`fire_per = batch` and holds 1 to 10, and in batch mode `batch_max_bytes` cannot exceed 262144, the topic's
 `MaximumMessageSize`, which `vars.maximum_message_size` states up to 1048576
 ([SNS targets](#sns-targets)). `pubsub`: `batch_max_keys` is required with
 `fire_per = batch` and holds 1 to 1000, and `batch_max_bytes` cannot exceed 10000000
