@@ -352,6 +352,18 @@ The next release has these operator-facing changes:
   shorter than four bytes are left). HTTP parse errors name only the line and part; template-helper
   and `_path` warnings no longer echo values, and a mistaken credential literal's error names only
   its field and scheme ([Targets](docs/reference.md#targets)).
+* **configuration values are checked for their JSON type.** A present JSON value of the wrong type
+  is refused when a target or rule loads instead of being silently treated as unset or as a default.
+  The error names the setting and the JSON type found, for example
+  `vars.sasl must be a string, found a number`. This applies to Kafka `vars.sasl` and
+  `vars.compression`, gRPC `vars.compression`, and TLS object `mode`, `server_name`, and entries in
+  a `ca` array. On the four plain HTTP kinds, `vars.oauth` and the HMAC signing settings
+  `vars.sign_header` and `vars.sign_encoding` follow the same rule. Existing string spellings and
+  aliases are unchanged. JSON `null` remains accepted wherever it already meant unset.
+* **key-mode SQS, EventBridge and SNS rules accept `batch_max_bytes`.** With `fire_per = key`,
+  the setting now loads instead of being refused; there is no batch to size, so it has no effect.
+  lazywf logs one warning at load:
+  `batch_max_bytes has no effect with fire_per = key: each key is its own request`.
 * **each `/status` rule has `confirmed_through`.** This additive field is the live per-rule
   confirmation watermark; the existing `position` is unchanged and remains the saved and resume
   position. It can pass lazywf's own status and fence transactions after the rule's actions meet
