@@ -73,6 +73,17 @@ for an incoming webhook the URL below the host *is* the credential:
 load: it takes its address in plain text and
 keeps its credentials in `vars`.
 
+**Target error text is scrubbed before it is shown.** Every target error, per-item refusal or
+retry reason, the target-originated text in the rule's `last_error`, and the dead-letter event's
+`reason` passes through the target's common scrub. It removes resolved credential/reference values,
+a secret HTTP endpoint's path and query (including their components), and OAuth or Pub/Sub access
+tokens. Values shorter than four bytes are left unchanged. HTTP request-parse errors name the
+request or header line number and the failing part, never the line's contents. A credential literal
+that looks like a URL is refused with the field and scheme only; its value is not quoted. The
+dead-letter record's `key` is the separate exception: for a trigger key it is whatever the rule's
+key template renders, while `keys_sql`, snapshot and stray keys come from those configured sources.
+A template that renders a whole row puts that row in the key.
+
 **Order.** What lazywf promises is order per key and nothing else: a key's later state is never
 sent before its earlier one (each rule has one lane — one flush or reset batch at a time — and a key
 marked again while its action is in flight fires again afterwards), and a repeat of a key carries the
@@ -246,11 +257,13 @@ plain text and keeps its secrets in `vars`, so a reference there would only hide
 * **Resolved on every request**, so rewriting the file *is* the rotation: the next request uses
   the new URL, with no reload and no restart, and the value is not kept between requests (the
   keep-alive pool is keyed by the origin, never by the URL).
-* **Nothing below the origin gets out**: the log at every `RUST_LOG` level, `/status`, a rule's
-  `last_error` and the template's `endpoint.*` show the scheme, the host, the port and an
-  ellipsis — `https://hooks.example.test/…`. `endpoint.url` is that string; `endpoint.host` and
-  `endpoint.port` are the origin's. The path and the query reach only the bytes of the request
-  line, written as they are sent.
+* **Endpoint context and target error text keep the secret path and query out**: `endpoint.url` and
+  the template's `endpoint.*` show the scheme, the host, the port and an ellipsis —
+  `https://hooks.example.test/…`. `endpoint.host` and `endpoint.port` are the origin's. The common
+  scrub above also covers this endpoint's resolved path and query in every target error, per-item
+  reason, the target-originated text in `last_error` and dead-letter `reason`, with the same
+  OAuth/Pub/Sub token coverage and four-byte minimum. The path and query reach only the bytes of the
+  request line, written as they are sent.
 * **`LAZYWF_ALLOWED_HOSTS` checks the resolved host** of every request, not the reference
   ([Security](#security)): a rewritten file cannot move a target to a host the operator did not
   allow, and such a host is refused, not waited out.
@@ -500,12 +513,18 @@ kind's credential header goes, and the signature is still written last, over the
   an endpoint 401 is transient whatever `expect` says (it speaks about the credential, not about
   this message) and drops the cached token, so the next attempt presents a new one; every other
   status keeps the http rules ([above](#targets)).
-* **Nothing secret gets out**: the access token, the client secret, the service-account key and
-  the signed assertion never reach a log line at any `RUST_LOG` level, an error text, `/status`
-  or a URL. Each secret exists only as a reference resolved on use and dropped, `target.vars` and
-  `/status` hold the reference alone, an answer that echoes a credential or a token it handed out
-  is scrubbed and clipped to one short line, and messages name the token endpoint by its origin —
-  scheme, host, port — never its path.
+* **Nothing secret gets out in target errors or status**: the access token, the client secret, the
+  service-account key and the signed assertion never reach a log line through a target error at any
+  `RUST_LOG` level, a per-item reason, the target-originated text in `last_error`, `/status`'s error
+  text or a URL. The credential inputs are references resolved on use and dropped, `target.vars`
+  and `/status` hold the references alone, an answer that echoes a credential or a token it handed
+  out is scrubbed and clipped to one short line, and messages name the token endpoint by its origin
+  — scheme, host, port — never its path. The common scrub above covers every target error,
+  per-item reason, the target-originated text in `last_error` and dead-letter `reason`, including
+  OAuth and Pub/Sub tokens; values shorter than four bytes are left unchanged. HTTP parse errors
+  name only the line and part, and a mistaken credential literal's error names the field and scheme
+  only. The dead-letter `key` remains the full rendered key described under [Undelivered
+  keys](../README.md#undelivered-keys).
 * **The token host's TLS** is verified on the built-in roots, never on the target's `vars.tls`:
   a `server_name` pinned for the API host must not be reused to verify the token host (a private
   CA for a token host is not supported yet; a broker on `http://127.0.0.1` — plain http is
@@ -1523,7 +1542,7 @@ unreadable key's bytes
 are, and the rule carries the reason as its `last_error` (so on `/status` and in
 `lazy_wire_fire_status`):
 
-- a column the image leaves out, where its own bitmap says the gap is the generated columns: `trigger <id>: \`<schema>\`.\`<table>\` reads \`<column>\`; this server's row images of this table came up short — they hold fewer values than the table has columns, and the generated column \`<generated>\` (VIRTUAL or STORED) is what they leave out — so lazy-wire-fire cannot read that column of this row and marks nothing for it: no key, no \`keys_sql\` lookup and no delete goes out (move \`<generated>\` after every column this trigger reads, and the row is readable again)`
+- a column the image leaves out, where its own bitmap says the gap is the generated columns: `trigger <id>: \`<schema>.<table>\` reads \`<column>\`; this server's row images of this table came up short — they hold fewer values than the table has columns, and the generated column \`<generated>\` (VIRTUAL or STORED) is what they leave out — so lazy-wire-fire cannot read that column of this row and marks nothing for it: no key, no \`keys_sql\` lookup and no delete goes out (move \`<generated>\` after every column this trigger reads, and the row is readable again)`
 - the same sentence for a key that reaches for the row as a whole, which says `renders the whole row, so it may read any of its columns` where the one above says `reads \`<column>\`` — a bare `this`, `new`, `old` or `row` can name any column, so the whole row is what it cannot be given;
 - an image that cannot be accounted for at all — a `MINIMAL` image's subset, a partial update's changed columns, a table map that no longer matches the layout — which blames no generated column it was never told about: `… and their own bitmap leaves out columns other than the generated columns this table was told of, and so no value of this row can be read as the column it stands in — so lazy-wire-fire reads nothing of this row and marks nothing for it: no key, no \`keys_sql\` lookup and no delete goes out (write the whole row in its images, and the row is readable again)`
 
@@ -2140,7 +2159,7 @@ rendered by hand and the hot-path state is plain atomics.
 | `lazywf_source_silence_seconds` | gauge | — (the age in seconds of the last **answered** round trip to the **source**: a control statement, the instance-lock ping, a fence step, a key query, a document select, a binlog item the dump delivered, or a liveness probe the query account answered ([timeouts and what a half-open session costs](deployment.md#timeouts-and-what-a-half-open-session-costs)). It is `0` while the source is answering and rises while it is silent — the one surface that says "nothing behind these sockets has answered me for N seconds" when a peer accepts connections and serves nothing, the stream still holding its position, `lazywf_flush_total{outcome="retry"}` growing only at the retry cadence and `/livez` staying green. It ages from the stamp of the last answer when it is scraped, not from the last publish, so it climbs straight through any gap in the figures. It says nothing about the **targets**: a target that stopped answering ages nothing here. The series is left out of the exposition until the engine attaches it, so a process with no engine attached says nothing rather than a reassuring `0`) |
 | `lazywf_source_lag_seconds` | gauge | `rule` (how far behind the source the rule is, on the source's own clock; the same source as the `/status` `source_lag_seconds` field, and deliberately **not** `lazywf_binlog_lag_seconds`, which is the reader's own distance. A settled rule the reader cannot prove at the head is bounded by what the reader has in hand — the newer of the newest event it read and the last heartbeat — so a rule is never held to account for bytes the reader was never handed) |
 | `lazywf_flush_total` | counter | `rule`, `target`, `outcome` (`success`: expect met, `retry`: transient, kept pending, `refused`: permanent refusal) |
-| `lazywf_dropped_keys_total` | counter | `rule`, `target` (keys dropped after the fifth refusal; each drop also logs one WARN on the event target `lazywf::undelivered` with the full key — [Undelivered keys](../README.md#undelivered-keys)) |
+| `lazywf_dropped_keys_total` | counter | `rule`, `target` (keys dropped after the fifth refusal; each drop also logs one WARN on the event target `lazywf::undelivered` with the full key — the rule's rendered key, including a whole row when the template renders one — [Undelivered keys](../README.md#undelivered-keys)) |
 | `lazywf_flush_duration_seconds` | histogram | `rule` (the flush's wall time) |
 
 The only label values are names from the loaded config: a rule name, that rule's target names,
@@ -2327,10 +2346,13 @@ What the tool enforces on its own:
   answered: a transient failure on any endpoint makes the whole action transient, so the refused
   keys collect no strike. A key refused 5 times while others went through is dropped, named in
   `last_error` (short form, key cut at 200 characters), and logged on the event target
-  `lazywf::undelivered` with the full key ([the log event](../README.md#undelivered-keys)). This
-  is an exception to the general rule that a position advances only after its actions met
-  `expect`: the dropped key is given up and the rule's position moves on, so one poison key
-  cannot hold a rule forever. When everything is refused, nothing is dropped (the template or the
+  `lazywf::undelivered` with the full key. For a trigger key it is whatever the rule's key template
+  renders; `keys_sql`, snapshot and stray keys come from those configured sources. A whole-row
+  template puts that row in the key, and the dead-letter `reason` is scrubbed as described above
+  ([the log event](../README.md#undelivered-keys)). This is an exception to the general rule that
+  a position advances only after its actions met `expect`: the dropped key is given up and the
+  rule's position moves on, so one poison key cannot hold a rule forever. When everything is
+  refused, nothing is dropped (the template or the
   target is at fault) and the action is retried instead. Transient failures (connection, timeout,
   5xx, 429, Redis `LOADING`/`READONLY`/…) only wait.
 * **Bounded parsing**: response bodies, Redis replies and path indexes (`_path`, `a[n]`, at most

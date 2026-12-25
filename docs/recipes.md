@@ -557,11 +557,12 @@ origin reaches a template.
   the file holds the URL: it must sit inside `LAZYWF_SECRET_DIRS` (default
   `/run/secrets:/var/run/secrets`) and an `env://` reference may not name a `LAZYWF_*` variable.
   Rewriting the file **is** the rotation — the next request uses the new URL, with no reload and
-  no restart, and the value is not held between requests. The log at every `RUST_LOG` level,
-  `/status`, `last_error` and `endpoint.url` show `https://hooks.slack.com/…` and nothing below
-  the origin, and with `LAZYWF_ALLOWED_HOSTS=hooks.slack.com` a rewritten file cannot move the
-  target to a host the operator did not allow
-  ([reference → secret http endpoints](reference.md#secret-http-endpoints)).
+  no restart, and the value is not held between requests. The template's `endpoint.url` shows only
+  `https://hooks.slack.com/…`; target errors, `/status` `last_error` and dead-letter `reason` use
+  the secret-endpoint scrub described in
+  [reference → secret http endpoints](reference.md#secret-http-endpoints). With
+  `LAZYWF_ALLOWED_HOSTS=hooks.slack.com` a rewritten file cannot move the target to a host the
+  operator did not allow.
   Slack's own guidance is that it hunts for and revokes leaked webhook URLs; give each channel its
   own webhook rather than sharing one, and keep the tables admin-only all the same.
 * **The fallback is weaker.** Putting the origin in `endpoints` (`https://hooks.slack.com`) and the
