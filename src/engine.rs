@@ -3848,6 +3848,27 @@ impl Engine {
                     w.log(&name);
                 }
             }
+            // A key-mode SQS, EventBridge or SNS rule keeps its byte limit, but there is no batch
+            // to size. Say once at load (and when that warning changes) why the setting is inert.
+            let key_warns = rule
+                .target
+                .as_ref()
+                .map(|t| crate::rule::key_mode_warnings(&rule.def, &t.def))
+                .unwrap_or_default();
+            let key_changed = self.rules.get(&name).is_none_or(|s| {
+                let old = s
+                    .rule
+                    .target
+                    .as_ref()
+                    .map(|t| crate::rule::key_mode_warnings(&s.rule.def, &t.def))
+                    .unwrap_or_default();
+                old != key_warns
+            });
+            if key_changed {
+                for w in &key_warns {
+                    w.log(&name);
+                }
+            }
             if self.rules.contains_key(&name) {
                 self.update_rule(&name, rule);
             } else {

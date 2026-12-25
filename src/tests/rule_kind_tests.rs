@@ -161,6 +161,23 @@ fn warn_lines(rule: &str, warns: &[PurgeWarn]) -> Vec<serde_json::Value> {
         .collect()
 }
 
+fn key_mode_warn_line(warn: &KeyModeWarn) -> serde_json::Value {
+    let out = Captured::default();
+    let sub = tracing_subscriber::fmt()
+        .json()
+        .with_writer(out.clone())
+        .with_max_level(tracing::Level::WARN)
+        .finish();
+    log_capture::with_default(sub, || warn.log("orders"));
+    let text = String::from_utf8(out.0.lock().unwrap().clone()).unwrap();
+    let lines: Vec<serde_json::Value> = text
+        .lines()
+        .map(|l| serde_json::from_str(l).expect("one JSON line"))
+        .collect();
+    assert_eq!(lines.len(), 1, "the key-mode WARN appears once: {lines:?}");
+    lines.into_iter().next().unwrap()
+}
+
 /// A purge-like `once` step loads (the owner's ruling of 2026-11-29) and earns exactly one
 /// WARN at load, naming the rule, the step, the kind, the action and what it costs.
 #[test]
@@ -464,6 +481,48 @@ fn sns_needs_a_batch_key_count_and_sizes_bytes_by_the_topic_limit() {
     d.batch_max_keys = None;
     d.batch_max_bytes = None;
     assert!(kind_errors(&d, &sns("{}"), &[]).is_empty());
+}
+
+fn assert_key_mode_batch_bytes(kind: &str, endpoint: &str) {
+    let mut d = def();
+    d.fire_per = FirePer::Key;
+    d.batch_max_keys = None;
+    d.batch_max_bytes = Some(usize::MAX);
+    let target = target(kind, endpoint, "{}");
+    assert!(
+        kind_errors(&d, &target, &[]).is_empty(),
+        "key mode must not refuse an inert byte limit for {kind}"
+    );
+    let warns = key_mode_warnings(&d, &target);
+    assert_eq!(warns.len(), 1, "one load warning for {kind}: {warns:?}");
+    let line = key_mode_warn_line(&warns[0]);
+    assert_eq!(line["level"], "WARN");
+    assert_eq!(line["fields"]["rule"], "orders");
+    assert_eq!(line["fields"]["kind"], kind);
+    assert_eq!(
+        line["fields"]["message"],
+        "batch_max_bytes has no effect with fire_per = key: each key is its own request"
+    );
+
+    d.fire_per = FirePer::Batch;
+    d.batch_max_keys = Some(10);
+    d.batch_max_bytes = Some(1);
+    assert!(key_mode_warnings(&d, &target).is_empty());
+}
+
+#[test]
+fn sqs_key_mode_batch_bytes_loads_with_the_warning() {
+    assert_key_mode_batch_bytes("sqs", QUEUE);
+}
+
+#[test]
+fn eventbridge_key_mode_batch_bytes_loads_with_the_warning() {
+    assert_key_mode_batch_bytes("eventbridge", BUS);
+}
+
+#[test]
+fn sns_key_mode_batch_bytes_loads_with_the_warning() {
+    assert_key_mode_batch_bytes("sns", TOPIC);
 }
 
 #[test]

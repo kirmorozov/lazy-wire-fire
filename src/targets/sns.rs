@@ -101,7 +101,7 @@ pub fn rule_errors(
             Some(_) => {}
         }
     }
-    if def.batch_max_bytes.is_some_and(|n| n > limit) {
+    if def.fire_per == FirePer::Batch && def.batch_max_bytes.is_some_and(|n| n > limit) {
         out.push(format!(
             "`batch_max_bytes` is over {limit} bytes, the largest message and the largest batch the topic takes (its MaximumMessageSize, 262144 by default and at most 1048576; `vars.maximum_message_size` states it)"
         ));

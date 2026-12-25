@@ -87,9 +87,10 @@ pub fn rule_errors(def: &RuleDef) -> Vec<String> {
             Some(_) => {}
         }
     }
-    if def
-        .batch_max_bytes
-        .is_some_and(|n| n > EVENTBRIDGE_MAX_BYTES)
+    if def.fire_per == FirePer::Batch
+        && def
+            .batch_max_bytes
+            .is_some_and(|n| n > EVENTBRIDGE_MAX_BYTES)
     {
         out.push(
             "`batch_max_bytes` is over 1048576 (1 MB), the most a PutEvents request takes".into(),

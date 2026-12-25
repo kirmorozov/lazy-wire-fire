@@ -279,6 +279,41 @@ pub fn purge_warnings(def: &RuleDef, target: &crate::model::TargetDef) -> Vec<Pu
         .collect()
 }
 
+/// A `batch_max_bytes` setting on a key-mode SQS, EventBridge or SNS rule has no batch to size.
+/// It is accepted, but the load WARN says so rather than silently ignoring the setting.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KeyModeWarn {
+    pub kind: &'static str,
+}
+
+impl KeyModeWarn {
+    /// Log the one warning for this rule when it is loaded or its relevant configuration changes.
+    pub fn log(&self, rule: &str) {
+        tracing::warn!(
+            rule = %rule,
+            kind = self.kind,
+            "batch_max_bytes has no effect with fire_per = key: each key is its own request"
+        );
+    }
+}
+
+/// The key-mode byte-limit warning for `def` and `target`, if either applies.
+pub fn key_mode_warnings(def: &RuleDef, target: &crate::model::TargetDef) -> Vec<KeyModeWarn> {
+    if def.fire_per == FirePer::Key
+        && def.batch_max_bytes.is_some()
+        && matches!(
+            target.kind,
+            crate::model::Kind::Sqs | crate::model::Kind::EventBridge | crate::model::Kind::Sns
+        )
+    {
+        vec![KeyModeWarn {
+            kind: target.kind.name(),
+        }]
+    } else {
+        Vec::new()
+    }
+}
+
 /// Refusals that depend on the target's kind, checked when the rule loads (`columns`: every
 /// column the rule's selects return).
 ///

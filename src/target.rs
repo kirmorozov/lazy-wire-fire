@@ -178,6 +178,36 @@ pub(crate) fn var<'a>(vars: &'a Map<String, Value>, k: &str) -> Option<&'a str> 
         .filter(|s| !s.is_empty())
 }
 
+/// The JSON type name used in a configuration type error.
+pub(crate) fn json_type_name(v: &Value) -> &'static str {
+    match v {
+        Value::Null => "null",
+        Value::Bool(_) => "boolean",
+        Value::Number(_) => "number",
+        Value::String(_) => "string",
+        Value::Array(_) => "array",
+        Value::Object(_) => "object",
+    }
+}
+
+/// A present string setting, with missing and null retaining their unset meaning.
+///
+/// This is deliberately separate from [`var`]: `var` also hides wrong types, while load
+/// validation must say which JSON type was found. Empty strings are returned unchanged so each
+/// setting can keep its existing empty-string semantics.
+pub(crate) fn string_value<'a>(v: Option<&'a Value>, path: &str) -> Result<Option<&'a str>> {
+    match v {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(s)) => Ok(Some(s)),
+        Some(other) => bail!("{path} must be a string, found a {}", json_type_name(other)),
+    }
+}
+
+/// A `vars` string setting with the same missing/null and empty-string rules as above.
+pub(crate) fn string_var<'a>(vars: &'a Map<String, Value>, k: &str) -> Result<Option<&'a str>> {
+    string_value(vars.get(k), &format!("vars.{k}"))
+}
+
 pub(crate) fn def_var<'a>(def: &'a TargetDef, k: &str) -> Option<&'a str> {
     var(&def.vars, k)
 }

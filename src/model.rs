@@ -317,7 +317,7 @@ impl Kind {
             "mysql" | "mariadb" => Kind::MySql,
             "pgsql" | "postgres" | "postgresql" => Kind::PgSql,
             other => bail!(
-                "kind `{other}` (use http, http.basic, http.bearer, http.header, http.s3, sqs, kinesis, lambda, eventbridge, sns, amqp, smtp, pubsub, kafka, rabbitmq-stream, grpc, servicebus, redis, mysql or pgsql)"
+                "kind `{other}` (use http, https, http.basic, http.bearer, http.header, http.s3, sqs, kinesis, lambda, eventbridge, sns, amqp, smtp, pubsub, kafka, rabbitmq-stream, grpc, servicebus, redis, mysql, mariadb, pgsql, postgres or postgresql)"
             ),
         })
     }
@@ -1120,7 +1120,7 @@ impl TriggerDef {
                 });
                 if !ok {
                     bail!(
-                        "`keys_sql`: `:{}` is not `:old.<column>` or `:new.<column>`",
+                        "`keys_sql`: `:{}` is not `:old.<col>`, `:new.<col>` or `:row.<col>`",
                         p.name
                     );
                 }
@@ -1317,6 +1317,10 @@ mod target_debug_tests {
 #[cfg(test)]
 #[path = "tests/model_load_refusals_tests.rs"]
 mod load_refusals_tests;
+
+#[cfg(test)]
+#[path = "tests/config_type_refusals_tests.rs"]
+mod config_type_refusals_tests;
 
 /// The credential fields of `vars` are references only (0.3.0).
 #[cfg(test)]
