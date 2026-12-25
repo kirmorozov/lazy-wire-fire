@@ -1670,6 +1670,24 @@ fn assert_owed_pair(
     );
 }
 
+#[test]
+fn aws_profile_collision_warning_offers_a_repair() {
+    logs();
+    let text = "[default]\nregion = us-east-1\n\n[profile default]\nregion = us-east-2\n";
+    assert_eq!(
+        lazy_wire_fire::aws::config_region(text, "default"),
+        Some("us-east-2".into())
+    );
+    let logged = warnings();
+    assert!(
+        logged.iter().any(|line| {
+            line.contains("profile `[default]` ignored")
+                && line.contains("remove `[default]` or move its settings into `[profile default]`")
+        }),
+        "{logged:?}"
+    );
+}
+
 /// The other half of that bound, executed rather than argued: the tail is accepted in BOTH
 /// orders. The forward one is what every local run on this branch printed (MySQL 8.4 and five
 /// on MariaDB 10.11); the reversed one is what main's ci printed on the MariaDB 11.4 leg at

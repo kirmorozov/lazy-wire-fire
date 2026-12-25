@@ -258,7 +258,8 @@ fn the_mapping_line_names_the_position_and_quotes_the_decoder() {
 /// The one ERROR line of a refused rows event: the owner's ruling lazyview carries
 /// (`source/mod.rs`: a decode failure that exits the process stays fatal) makes this line the whole
 /// record the operator gets before the process dies, so it names kind, table, position and the
-/// decoder's own words — as fields an alert can filter on, and verbatim in the message.
+/// decoder's own words — as fields an alert can filter on, verbatim in the message, followed by
+/// the instruction to deploy a build that can decode the event.
 #[test]
 fn the_rows_line_is_the_whole_record() {
     let e = tagged_rows(&pos(31));
@@ -273,8 +274,8 @@ fn the_rows_line_is_the_whole_record() {
     assert_eq!(
         m,
         "cannot decode rows(UPDATE_ROWS_V1)(31) at binlog.000001:31: table shop.orders, \
-         no TABLE_MAP for the id",
-        "lazyview's own line, word for word"
+         no TABLE_MAP for the id; deploy a build that can decode this event",
+        "lazyview's own line, word for word, followed by the remediation"
     );
 
     // An undecodable failure the mapper raised names no table: the field says so rather than

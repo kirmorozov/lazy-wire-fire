@@ -548,7 +548,8 @@ pub fn config_region(text: &str, profile: &str) -> Option<String> {
     // `resolve_region` parses a file's text once, which makes this one line per file read.
     if has_section(text, "profile default") && has_section(text, "default") {
         tracing::warn!(
-            "profile `[default]` ignored because `[profile default]` was found which takes priority"
+            "profile `[default]` ignored because `[profile default]` was found which takes priority; \
+             remove `[default]` or move its settings into `[profile default]`"
         );
     }
     if profile == "default" {
