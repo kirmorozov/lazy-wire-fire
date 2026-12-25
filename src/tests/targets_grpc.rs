@@ -126,7 +126,10 @@ fn a_grpcs_endpoint_with_tls_disabled_is_refused() {
     r.tls = Some("disabled".into());
     let e = TargetDef::from_row(&r).err();
     let msg = format!("{:#}", e.unwrap_or_else(|| anyhow::anyhow!("not refused")));
-    assert!(msg.contains("tls") && msg.contains("grpcs://"), "{msg}");
+    assert!(
+        msg.contains("tls") && msg.contains("grpcs://") && msg.contains("disabled"),
+        "{msg}"
+    );
 }
 
 #[test]
