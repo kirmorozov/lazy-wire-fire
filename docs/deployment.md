@@ -139,7 +139,7 @@ but will never answer costs a running instance is bounded, and it is this:
   accepts the connection and completes no handshake); retrying on the heal cadence, one line per
   episode — the position stays where it is and nothing is fired while the lock is unconfirmed` —
   while a connect the server refuses has been answering all along and is told unthrottled as
-  `control connection: <error>`;
+  `control connection: <error>; check the database endpoint and retry on the heal cadence`;
 * **delivery waits**: while the control plane is stalled, or the lock has been replaced without
   being taken back, a due flush parks and its keys go back to the buffer — nothing is sent, no
   position moves and no strike is counted. It can park at either of the two gate reads, before its
@@ -166,7 +166,7 @@ but will never answer costs a running instance is bounded, and it is this:
   stall episode**, until a statement on that role answers again — `a trigger's \`keys_sql\` never got a
   connection within 10s: the endpoint behind it answers nothing (the flush ends as a retry: its keys stay
   in the buffer, the rule's position does not move, and no strike is counted; one line per stall episode,
-  so a growing gap here is the outage, not the number of flushes)` — and `a document \`select\`` and
+  so a growing gap here is the outage, not the number of flushes); restore or inspect the query role` — and `a document \`select\`` and
   `the \`expect\` check` name themselves the same way. What an operator reads is the gap between these
   lines, not the retries, which the flush's own `flush failed: …` line already counts. One statement of
   that account stands outside both bounds: a reset batch's key snapshot, which no delivery waits on
@@ -183,7 +183,7 @@ but will never answer costs a running instance is bounded, and it is this:
   `a trigger's \`keys_sql\` went silent: its statement ran 10s with no answer, and a fresh session of
   the same account got no answer within 10s either (the flush ends as a retry: its keys stay in the
   buffer, the rule's position does not move, and no strike is counted; one line per episode, so a
-  growing gap here is the outage, not the number of flushes)`. The verdict drops that statement's
+  growing gap here is the outage, not the number of flushes); restore or inspect the query role`. The verdict drops that statement's
   connection and waits for nothing, so a query the peer is still chewing on costs its own session and
   not the flush. A probe the role answered counts as an answered round trip to the source, so
   `lazywf_source_silence_seconds` falls back while a slow statement is being answered and rises while it
