@@ -543,6 +543,16 @@ fn warn_once(flag: &AtomicBool) -> bool {
     !flag.swap(true, Ordering::Relaxed)
 }
 
+/// lazywf's setup advice for a refused commit-fence table creation. lazyview deliberately keeps
+/// its shared error host-neutral; the DSN schema and the table name are lazywf's own setup facts.
+fn fence_setup_advice(e: &anyhow::Error) -> Option<String> {
+    let denied = e.downcast_ref::<fence::CreateDenied>()?;
+    Some(format!(
+        "; grant CREATE on the DSN schema to the lazywf account, or have an administrator create `{}` there",
+        denied.table
+    ))
+}
+
 /// One IO step of [`fence`] with the control connection's statement bound
 /// ([`crate::engine::CONTROL_STATEMENT_TIMEOUT`], because it is the same fault). The fence
 /// runs on the main account's pool (`LAZYWF_DSN`) — the role the control connection holds —
@@ -699,7 +709,10 @@ async fn commit_fence(env: &Env, conn: &mut Conn, pos: &Position) -> Result<bool
                 Ok(false) => Probe::Unordered,
                 Err(e) => {
                     if warn_once(&env.warned_probe) {
-                        warn!("commit fence probe failed: {e:#}; flushes wait LAZYWF_VISIBILITY_DELAY_MS instead");
+                        warn!(
+                            "commit fence probe failed: {e:#}; flushes wait LAZYWF_VISIBILITY_DELAY_MS instead{}",
+                            fence_setup_advice(&e).unwrap_or_default()
+                        );
                     }
                     Probe::Failed
                 }
@@ -725,7 +738,10 @@ async fn commit_fence(env: &Env, conn: &mut Conn, pos: &Position) -> Result<bool
         }
         Err(e) => {
             if warn_once(&env.warned_write) {
-                warn!("commit fence write failed: {e:#}; flushes wait LAZYWF_VISIBILITY_DELAY_MS instead");
+                warn!(
+                    "commit fence write failed: {e:#}; flushes wait LAZYWF_VISIBILITY_DELAY_MS instead{}",
+                    fence_setup_advice(&e).unwrap_or_default()
+                );
             }
             Ok(false)
         }
@@ -1780,6 +1796,29 @@ mod tests {
         probe_remember(&mut memo, 1000, Probe::Failed);
         assert_eq!(memo.len(), 1);
         assert_eq!(probe_cached(&memo, 1000), Some(Probe::Failed));
+    }
+
+    #[test]
+    fn fence_create_denied_gets_lazywf_setup_advice() {
+        let server = mysql_async::Error::Server(mysql_async::ServerError {
+            code: 1142,
+            message: "CREATE command denied to user 'x'@'host' for table 'db'.'t'".into(),
+            state: "42000".into(),
+        });
+        let err = anyhow::Error::from(server).context(fence::CreateDenied {
+            table: "lazy_wire_fire_fence",
+        });
+        let advice = fence_setup_advice(&err).expect("the typed refusal carries advice");
+        assert!(advice.contains("CREATE"), "{advice}");
+        assert!(advice.contains("DSN schema"), "{advice}");
+        assert!(advice.contains("lazy_wire_fire_fence"), "{advice}");
+        assert!(!advice.contains("lazyview setup"), "{advice}");
+    }
+
+    #[test]
+    fn other_fence_errors_do_not_get_create_advice() {
+        let err = anyhow!("probe failed");
+        assert_eq!(fence_setup_advice(&err), None);
     }
 
     #[test]
