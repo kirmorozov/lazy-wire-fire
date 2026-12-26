@@ -380,6 +380,13 @@ The next release has these operator-facing changes:
   at the last successful save and the next start resends the keys sent since
   ([Upgrades and restarts](docs/deployment.md#upgrades-and-restarts)).
 * **the flush allocation work needs no action.** Rendered output and delivery are unchanged.
+* **unknown keys in fixed-shape configuration objects are reported.** Loading still accepts and
+  ignores them; one WARN per unknown key names the rule or target, the `selects`, `reset_steps` or
+  `tls` field path, the unknown key and the keys that object accepts; open maps such as `vars` are
+  unrestricted by this check.
+* **operator WARN/ERROR lines now end with what to do.** Their existing prefixes are unchanged, so
+  alerts that match a prefix keep working. The control-character key warning and the rule's
+  `last_error` now name the trigger and the column or key template instead of carrying the key.
 
 ## Upgrading to 0.5.0
 
