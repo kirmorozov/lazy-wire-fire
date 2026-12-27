@@ -98,6 +98,46 @@ starts streaming. `/readyz` turns 200 at that point.
   one that lost its place stops
   ([the control connection](reference.md#the-control-connection)).
 
+### What to expect on failover
+
+With a responsive control connection, once the old lock is free (a clean release or a closed
+session), the standby takes it on its next `GET_LOCK(..., 0)` probe. Probes start at **250 ms** and
+back off to a **5 s** maximum, so the sleep between probes is at most **5 s**; a successful probe is
+followed by normal startup. The default `LAZYWF_HEARTBEAT_MS` is **5000 ms**, so the binlog reader's
+no-event/no-heartbeat watchdog is `max(3 × LAZYWF_HEARTBEAT_MS, 15 s)` — **15 s** by default; a
+silent dump is reconnected, while the control session's lock is separate. A half-open control session
+can wait until the server ends it through `wait_timeout` or `net_write_timeout`;
+`LAZYWF_NET_WRITE_TIMEOUT_MS` is unset by default and only configures the replication connection when
+set. `LAZYWF_STATUS_MS` defaults to **5000 ms** for the old active's lock-question cadence, whose
+control-statement bound is **10 s**; these timers do not make failover zero-gap or provide a single
+end-to-end bound. The new active loads the same instance's saved positions and, when file/position
+continuity is retained, resumes from their lowest available position; deliveries since the last
+successful save can therefore be sent again (**at-least-once**). Each rule has one flush/reset lane,
+so a slow target holds that rule's lane rather than serializing every rule; other rules are scheduled
+independently, although a target-level backoff is shared by rules using that target. Keep a **warm
+standby** for operators who need short gaps, and set and verify the server session timeouts for the
+gap you can tolerate.
+
+## Scaling
+
+To scale throughput, run more processes. For a scaling deployment, give each process its own
+`LAZYWF_INSTANCE`, its own control schema (and therefore its own rules), and its own binlog source DSN
+where the sources differ.
+
+The lock is server-local: on a given server, the code allows one active copy per schema and
+instance-name pair. Each process loads all rows from `lazy_wire_fire_target`, `lazy_wire_fire_rule`
+and `lazy_wire_fire_trigger` in its main DSN schema, and reads `lazy_wire_fire_status` only for its
+own instance name. The enabled rules and triggers determine which source tables are watched; the
+instance name does not select a subset. Two different names in the same schema therefore take
+different locks and use separate status rows, but load the same rules and watch the same source tables
+when they use the same binlog DSN.
+Both processes then deliver every change of those rules (duplicate delivery), so use one instance name per control
+schema unless duplicates are intended, and scale by giving each process its own control schema and rules.
+The binlog source is chosen by the main/binlog DSNs, not by the
+instance name; `LAZYWF_BINLOG_DSN` can select a different stream even when the control schema is
+shared. **There is no in-process sharding of one rule across instances** — each process runs the rules it
+loads itself.
+
 ## The source server
 
 The full list, with what is checked at start and the RDS and Aurora lines, is in
