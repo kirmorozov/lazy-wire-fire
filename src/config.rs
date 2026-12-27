@@ -264,6 +264,10 @@ impl Config {
             health_token: token_from_var(&get, "LAZYWF_HEALTH_TOKEN")?,
             otel_config_file,
         };
+        if cfg.health_token.is_none() {
+            warn_open_listener("LAZYWF_HEALTH_ADDR", cfg.health_addr, "/status");
+            warn_open_listener("LAZYWF_METRICS_ADDR", cfg.metrics_addr, "/metrics");
+        }
         if plain_remote {
             // One loud line, at startup, for the explicit opt-out: it must not scroll by
             // unnoticed, because the binlog behind it carries every watched row.
@@ -277,6 +281,17 @@ impl Config {
             );
         }
         Ok(cfg)
+    }
+}
+
+/// Warn once when a configured endpoint would be open beyond loopback. `None` is the
+/// disabled listener; the existing socket-address parser remains the only source of
+/// listener addresses, so this adds a warning without changing configuration or binding.
+fn warn_open_listener(var: &str, addr: Option<SocketAddr>, endpoint: &str) {
+    if let Some(addr) = addr.filter(|addr| !addr.ip().is_loopback()) {
+        tracing::warn!(
+            "{var}={addr} serves {endpoint} without authentication: set LAZYWF_HEALTH_TOKEN (or _FILE) or bind to 127.0.0.1"
+        );
     }
 }
 
@@ -755,3 +770,8 @@ mod otel_config_tests;
 #[cfg(test)]
 #[path = "tests/config_tls_default_tests.rs"]
 mod tls_default_tests;
+
+/// Startup warnings for an open health or metrics listener beyond loopback.
+#[cfg(test)]
+#[path = "tests/config_listener_warnings_tests.rs"]
+mod listener_warnings_tests;
