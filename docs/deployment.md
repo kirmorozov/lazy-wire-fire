@@ -361,7 +361,7 @@ control-statement bound; the positions stay at the last save; the instance lock 
 socket`. The positions stay at the last successful save, and the next start resends the keys sent
 since (at-least-once, nothing lost). Three things follow:
 
-* give a supervisor **more** than `LAZYWF_STOP_GRACE_MS` + 10 s + the exit tail: the drain of running
+* supervisors should allow at least `LAZYWF_STOP_GRACE_MS` + 10 s + 6 s: the drain of running
   actions is bounded by the grace, the final save and lock release then share one **10 s**
   control-statement bound, and the two connection disconnects and the runtime shutdown have a **2 s**
   bound each, so the exit tail is at most **6 s** with the current constants. With the defaults, that

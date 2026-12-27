@@ -338,14 +338,15 @@ reads as a URL the next config reload delivers that target's pending keys with n
 The next release has these operator-facing changes:
 
 * **dropped-key WARN records carry the full key.** The `lazywf::undelivered` event now records the
-  complete `key`, without the former 200-character cut. JSON and text logging escape control
-  characters and quotes so the record remains one safe event. For a trigger key it is whatever the
-  rule's key template renders; `keys_sql`, snapshot and stray keys come from those sources. A
-  whole-row template puts that row in the record, and the `reason` is scrubbed of the target's
-  secrets. The rule's `last_error` keeps its short form with the key cut at 200 characters; read the
-  WARN event when you need the complete key. The strikes remain in memory, so after a restart the
-  same key can be dropped and recorded again. No configuration migration is needed
-  ([Undelivered keys](#undelivered-keys)).
+  complete `key`, without the former 200-character cut; log consumers that imposed that limit must
+  accept longer keys. JSON and text logging escape control characters and quotes so the record
+  remains one safe event. For a trigger key it is whatever the rule's key template renders;
+  `keys_sql`, snapshot and stray keys come from those sources. A whole-row template puts that row in
+  the record: the rendered `key` itself is not scrubbed, and there is no separate payload field.
+  The `reason` is scrubbed of the target's secrets. The rule's `last_error` keeps its short form
+  with the key cut at 200 characters; read the WARN event when you need the complete key. The
+  strikes remain in memory, so after a restart the same key can be dropped and recorded again. No
+  configuration migration is needed ([Undelivered keys](#undelivered-keys)).
 * **target errors and credential, template and path diagnostics are scrubbed.** Target errors,
   per-item reasons, the target-originated text in `last_error` and dead-letter `reason` are scrubbed
   of resolved credentials, secret endpoint paths and queries, and OAuth/Pub/Sub tokens (values
@@ -359,7 +360,12 @@ The next release has these operator-facing changes:
   `vars.compression`, gRPC `vars.compression`, and TLS object `mode`, `server_name`, and entries in
   a `ca` array. On the four plain HTTP kinds, `vars.oauth` and the HMAC signing settings
   `vars.sign_header` and `vars.sign_encoding` follow the same rule. Existing string spellings and
-  aliases are unchanged. JSON `null` remains accepted wherever it already meant unset.
+  aliases are unchanged. JSON `null` remains accepted wherever it already meant unset. Existing
+  rows that relied on a wrong-typed value being ignored must correct the value or remove the setting.
+* **configuration refusal guidance is corrected.** Unknown-target-kind errors now list the
+  supported kind names and aliases, and `keys_sql` placeholder errors name `:old.<col>`,
+  `:new.<col>` and `:row.<col>` ([Targets](docs/reference.md#targets),
+  [Triggers](docs/reference.md#triggers)).
 * **key-mode SQS, EventBridge and SNS rules accept `batch_max_bytes`.** With `fire_per = key`,
   the setting now loads instead of being refused; there is no batch to size, so it has no effect.
   lazywf logs one warning at load:
@@ -374,21 +380,24 @@ The next release has these operator-facing changes:
 * **shutdown has one shared post-grace bound and a bounded exit tail.** After
   `LAZYWF_STOP_GRACE_MS` (10 s by default), the final position save and instance-lock release share
   one 10 s control-statement bound. Each connection disconnect and the runtime shutdown has a 2 s
-  bound; with the two disconnects, the exit tail is at most 6 s. Give a supervisor more than grace
-  + 10 s + 6 s: with the defaults that is 26 s, so a Kubernetes
+  bound; with the two disconnects, the exit tail is at most 6 s. Supervisors should allow at least
+  `LAZYWF_STOP_GRACE_MS` + 10 s + 6 s: with the defaults that is 26 s, so a Kubernetes
   `terminationGracePeriodSeconds` of 30 s is suitable. If the shared bound expires, positions stay
   at the last successful save and the next start resends the keys sent since
   ([Upgrades and restarts](docs/deployment.md#upgrades-and-restarts)).
-* **the flush allocation work needs no action.** Rendered output and delivery are unchanged.
 * **unknown keys in fixed-shape configuration objects are reported.** Loading still accepts and
   ignores them; one WARN per unknown key names the rule or target, the `selects`, `reset_steps` or
   `tls` field path, the unknown key and the keys that object accepts; open maps such as `vars` are
   unrestricted by this check.
-* **operator WARN/ERROR lines now end with what to do.** Their existing prefixes are unchanged, so
-  alerts that match a prefix keep working. The control-character key warning and the rule's
-  `last_error` now name the trigger and the column or key template instead of carrying the key; a
-  refused fence-table creation also ends the probe or write WARN with the `CREATE`-grant or
-  administrator-creation advice ([Commit fence](docs/server-setup.md#commit-fence)).
+* **selected operator WARN/ERROR lines now end with what to do.** The remediation includes query
+  retries, continuity and reset handling, missing columns, statement-format DML, decoder failures,
+  AWS profile selection, control-plane handling, key-source errors and gRPC stream warnings. Their
+  existing prefixes are unchanged, so alerts that match a prefix keep working. The
+  control-character key warning and the rule's `last_error` now name the trigger and the column or
+  key template instead of carrying the key; `keys_sql` and snapshot warnings identify their source
+  without logging key values. A refused fence-table creation also ends the probe or write WARN with
+  the `CREATE`-grant or administrator-creation advice and still falls back to
+  `LAZYWF_VISIBILITY_DELAY_MS` ([Commit fence](docs/server-setup.md#commit-fence)).
 
 ## Upgrading to 0.5.0
 
