@@ -3,6 +3,7 @@
 //! the one queue-emulator gate of [`queues`].
 #![allow(dead_code)]
 
+pub mod binlog_fault;
 pub mod fault;
 pub mod grpc_server;
 pub mod kafka_broker;
