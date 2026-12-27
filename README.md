@@ -173,6 +173,8 @@ timeouts, what to alert on, what a restart costs: [docs/deployment.md](docs/depl
 release may change without a new major version, and how the tool's tables are created at start:
 [docs/compatibility.md](docs/compatibility.md).
 
+For failover timing and multiple instances, see [What to expect on failover](docs/deployment.md#what-to-expect-on-failover) and [Scaling](docs/deployment.md#scaling).
+
 ## Upgrading to 0.3.0
 
 0.3.0 hardens four defaults. What each one changes, what you meet if you do nothing, and the
