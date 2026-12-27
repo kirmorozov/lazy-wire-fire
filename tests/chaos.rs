@@ -58,6 +58,7 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use common::binlog_fault::BinlogEventFaultProxy;
 use common::fault::{
     drain, environment_aborts, sweep_ran, sweep_xa_once, xa_recover_lwf, FaultLog, FaultProxy,
     Lazy, Sampler, Stop, XaGuard, XaPin, CONTROL_BOUND,
@@ -12517,4 +12518,189 @@ async fn q3_figures_move_while_the_control_role_hangs() {
         cp2.1,
     );
     drop(lazy);
+}
+
+/// A real child must die on undecodable rows of a watched table, and a restart must meet the
+/// same bytes instead of advancing past them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_child_exits_and_replays_undecodable_watched_rows() {
+    let root = need_db!();
+    let db = Db::fresh(&root, "chaos_undecodable_rows").await;
+    db.exec("CREATE TABLE orders (id INT PRIMARY KEY, payload VARCHAR(64))")
+        .await;
+    tables(&db).await;
+
+    let log = FaultLog::new();
+    let mock = Mock::start().await;
+    mock.set_fault_log(log.clone());
+    mock.tag("undecodable-rows-hook");
+    db.target("hook", "http", &mock.url(), None, "{}").await;
+    join_rule(&db, "o", "hook", "orders").await;
+
+    let marker = "proxy-makes-this-row-payload-undecodable";
+    let host = server_addr(&root);
+    let fault =
+        BinlogEventFaultProxy::start_rows(&host, marker.as_bytes(), Some(log.clone())).await;
+    let dsn_bin = via(&root, fault.addr(), &db.schema);
+    let extra = [("LAZYWF_BINLOG_DSN", dsn_bin.as_str())];
+    let name = "a_child_exits_and_replays_undecodable_watched_rows";
+    let mut first = Lazy::start(name, &db, &extra, Some(log.clone()));
+    ready_or_skip!(first, 60);
+    // The health endpoint can answer before the engine has chosen its starting position. Wait for
+    // the stream handshake so the baseline insert cannot be included in that initial position.
+    wait_for(
+        Duration::from_secs(30),
+        "the child to report streaming before the baseline insert",
+        || async { (!first.log_lines_matching("streaming the binlog").is_empty()).then_some(()) },
+    )
+    .await;
+
+    // Establish a delivered row and a saved position before the marked row exists.
+    db.exec("INSERT INTO orders VALUES (1, 'before the fault')")
+        .await;
+    db.tick().await;
+    let checkpoint = binlog_end(&db).await;
+    wait_row_past(&db, "o", &checkpoint, 30).await;
+    wait_for(
+        Duration::from_secs(30),
+        "the first row to reach the target",
+        || async { (mock.keys_received().contains("1")).then_some(()) },
+    )
+    .await;
+
+    db.exec_params("INSERT INTO orders VALUES (?, ?)", (2, marker))
+        .await;
+    let marked_checkpoint = binlog_end(&db).await;
+
+    let code = first
+        .wait_fatal(20, "undecodable rows of the watched orders table")
+        .await;
+    assert_eq!(code, 1, "the fatal path exits 1 by design");
+    assert!(
+        fault.mutations() >= 1,
+        "the proxy did not change a row event"
+    );
+
+    let error_record = |lazy: &Lazy| {
+        let records: Vec<serde_json::Value> = lazy
+            .log_text()
+            .lines()
+            .filter_map(|line| {
+                let value: serde_json::Value = serde_json::from_str(line).ok()?;
+                let fields = &value["fields"];
+                (value["level"] == "ERROR"
+                    && fields["kind"].is_string()
+                    && fields["message"]
+                        .as_str()
+                        .is_some_and(|m| m.contains("cannot decode rows")))
+                .then_some(value)
+            })
+            .collect();
+        assert_eq!(
+            records.len(),
+            1,
+            "expected one structured undecodable-row ERROR line, got {records:?}"
+        );
+        records.into_iter().next().unwrap()
+    };
+    let check_record = |record: &serde_json::Value| {
+        let fields = &record["fields"];
+        let kind = fields["kind"].as_str().expect("error kind");
+        assert!(
+            kind.starts_with("rows(") && kind.contains("WRITE_ROWS"),
+            "{kind}"
+        );
+        let table = fields["table"].as_str().expect("error table");
+        assert!(table.contains("orders"), "{table}");
+        let at = fields["at"].as_str().expect("error position");
+        assert!(parse_pos(at).is_some(), "{at}");
+        let message = fields["message"].as_str().expect("error message");
+        assert!(message.contains("decoding rows"), "{message}");
+        assert!(
+            message.contains("can't parse: buf doesn't have enough data"),
+            "the decoder's own words are missing: {message}"
+        );
+    };
+
+    let first_record = error_record(&first);
+    check_record(&first_record);
+    let first_at = first_record["fields"]["at"]
+        .as_str()
+        .expect("error position")
+        .to_string();
+    let saved_after_first = db.status("o").await.expect("the rule's status row");
+    assert!(
+        (saved_after_first.0.as_str(), saved_after_first.1)
+            < (marked_checkpoint.0.as_str(), marked_checkpoint.1),
+        "the saved position {}:{} passed the marked transaction ending at {}:{}",
+        saved_after_first.0,
+        saved_after_first.1,
+        marked_checkpoint.0,
+        marked_checkpoint.1,
+    );
+    let (at_file, at_pos) = parse_pos(&first_at).expect("error position");
+    assert!(
+        (at_file.as_str(), at_pos) > (saved_after_first.0.as_str(), saved_after_first.1),
+        "the error position {first_at} is not beyond the saved position {}:{}",
+        saved_after_first.0,
+        saved_after_first.1,
+    );
+    assert!(
+        !mock.keys_received().contains("2"),
+        "the marked row was delivered before the fatal exit"
+    );
+    drop(first);
+    wait_for_instance_lock_free(&db, name).await;
+
+    // The marker remains armed. This boot may meet the bad row before /readyz, so wait for its
+    // fatal exit directly rather than requiring a readiness probe that may never answer.
+    let second = Lazy::start(name, &db, &extra, Some(log.clone()));
+    let code = second
+        .wait_fatal(30, "the replay of the same undecodable watched row")
+        .await;
+    assert_eq!(code, 1, "the replay must fail in the same way");
+    assert!(
+        fault.mutations() >= 2,
+        "the restart did not meet the marked bytes"
+    );
+    let second_record = error_record(&second);
+    check_record(&second_record);
+    assert_eq!(second_record["fields"]["at"], first_record["fields"]["at"]);
+    assert_eq!(
+        second_record["fields"]["kind"],
+        first_record["fields"]["kind"]
+    );
+    assert_eq!(
+        second_record["fields"]["table"],
+        first_record["fields"]["table"]
+    );
+    assert_eq!(
+        second_record["fields"]["message"], first_record["fields"]["message"],
+        "the restart did not meet the same decoder failure"
+    );
+    let saved_after_second = db.status("o").await.expect("the rule's status row");
+    assert_eq!(
+        (saved_after_second.0.as_str(), saved_after_second.1),
+        (saved_after_first.0.as_str(), saved_after_first.1),
+        "the restart moved the saved position"
+    );
+    drop(second);
+    wait_for_instance_lock_free(&db, name).await;
+
+    // With the wire fault removed, the same saved position reads the row and the stream moves on.
+    fault.heal();
+    let mut recovered = Lazy::start(name, &db, &extra, Some(log.clone()));
+    ready_or_skip!(recovered, 60);
+    wait_for(
+        Duration::from_secs(30),
+        "the marked row to reach the target after the fault is removed",
+        || async { (mock.keys_received().contains("2")).then_some(()) },
+    )
+    .await;
+    wait_row_past(&db, "o", &marked_checkpoint, 30).await;
+    let stop = recovered.term().await;
+    assert!(
+        matches!(stop, Stop::Exited(0)),
+        "clean shutdown after recovery"
+    );
 }
