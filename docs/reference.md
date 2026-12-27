@@ -2185,7 +2185,11 @@ flushes, retries and drops touch nothing but the pre-resolved atomic handles. `/
 by the same token `/status` is — **one setting, both listeners**: with `LAZYWF_HEALTH_TOKEN` set
 it answers only to a request whose `Authorization: Bearer <token>` header matches (constant-time
 compare, 401 with `WWW-Authenticate: Bearer` otherwise, the index open either way), and unset it
-answers anyone, as it always did. Neither listener has **TLS**: expose them internally.
+answers anyone, as it always did. When either listener is configured with a non-loopback address and
+neither `LAZYWF_HEALTH_TOKEN` nor `LAZYWF_HEALTH_TOKEN_FILE` supplies a token, startup logs one WARN
+per listener in the form
+`<var>=<addr> serves <endpoint> without authentication: set LAZYWF_HEALTH_TOKEN (or _FILE) or bind to 127.0.0.1`.
+Neither listener has **TLS**: expose them internally.
 
 ### Telemetry
 
