@@ -48,12 +48,16 @@ while the table is missing (the probe creates it then; once it exists — for ex
 administrator — an account without `CREATE` works). The account in [the next section](#account)
 has all three.
 
+If the server refuses to create `lazy_wire_fire_fence` because the account lacks `CREATE`, the probe or write
+WARN ends with the advice to grant `CREATE` on the DSN schema to the lazywf account, or to have an administrator
+create the table there.
+
 When `binlog_order_commits` is `OFF`, or when the probe or the write fails, a flush waits
 `LAZYWF_VISIBILITY_DELAY_MS` instead; each cause is logged once per process, at WARN:
 
 - commits not in binlog order: `commit fence unavailable: binlog_order_commits is OFF; flushes wait LAZYWF_VISIBILITY_DELAY_MS instead (ON gives an exact fence)`
-- the probe failed (for example no `CREATE` on the schema while the table is missing): `commit fence probe failed: …; flushes wait LAZYWF_VISIBILITY_DELAY_MS instead`
-- the write failed: `commit fence write failed: …; flushes wait LAZYWF_VISIBILITY_DELAY_MS instead`
+- the probe failed (for example no `CREATE` on the schema while the table is missing): ``commit fence probe failed: …; flushes wait LAZYWF_VISIBILITY_DELAY_MS instead; grant CREATE on the DSN schema to the lazywf account, or have an administrator create `lazy_wire_fire_fence` there`` (other probe failures end after `instead`)
+- the write failed: ``commit fence write failed: …; flushes wait LAZYWF_VISIBILITY_DELAY_MS instead; grant CREATE on the DSN schema to the lazywf account, or have an administrator create `lazy_wire_fire_fence` there`` (other write failures end after `instead`)
 
 Those three are a step that answered and said no. A step that never answered is kept apart: the
 probe and the write are bounded statements like the control connection's (10 s each), and one
