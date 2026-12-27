@@ -386,7 +386,9 @@ The next release has these operator-facing changes:
   unrestricted by this check.
 * **operator WARN/ERROR lines now end with what to do.** Their existing prefixes are unchanged, so
   alerts that match a prefix keep working. The control-character key warning and the rule's
-  `last_error` now name the trigger and the column or key template instead of carrying the key.
+  `last_error` now name the trigger and the column or key template instead of carrying the key; a
+  refused fence-table creation also ends the probe or write WARN with the `CREATE`-grant or
+  administrator-creation advice ([Commit fence](docs/server-setup.md#commit-fence)).
 
 ## Upgrading to 0.5.0
 
