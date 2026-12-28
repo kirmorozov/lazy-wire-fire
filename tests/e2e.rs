@@ -213,6 +213,84 @@ async fn documents_follow_the_rows() {
     inst.stop().await;
 }
 
+/// MariaDB's per-statement setting can wrap a rule select without changing its documents.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn mariadb_statement_setting_select_delivers_plain_documents() {
+    let root = need_db!();
+    let db = Db::fresh(&root, "statementselect").await;
+    if server_flavor(&db).await != lazyview::source::Flavor::MariaDb {
+        eprintln!("the per-statement setting is MariaDB syntax: skipping");
+        return;
+    }
+    db.exec("CREATE TABLE orders (id INT PRIMARY KEY, status VARCHAR(20), total DECIMAL(10,2))")
+        .await;
+    tables(&db).await;
+
+    let mock = Mock::start().await;
+    mock.respond(|_| (200, r#"{"errors":false,"items":[]}"#.into()));
+    db.target(
+        "hook",
+        "http",
+        &mock.url(),
+        Some("JSON_CONTAINS(body, 'false', '$.errors')"),
+        "{}",
+    )
+    .await;
+
+    let plain = "SELECT id AS _key, status, total FROM orders WHERE id IN (:keys)";
+    let wrapped = "SET STATEMENT max_statement_time=5 FOR SELECT id AS _key, status, total FROM orders WHERE id IN (:keys)";
+    for (name, select, path) in [
+        ("plain", plain, "/plain"),
+        ("statement", wrapped, "/statement"),
+    ] {
+        let template = BULK.replace("/orders/_bulk", path);
+        db.exec_params(
+            "INSERT INTO lazy_wire_fire_rule (name, target, selects, template, debounce_ms) VALUES (?, 'hook', ?, ?, 100)",
+            (name, select, template),
+        )
+        .await;
+        db.trigger(name, "orders", Some("{{new.id}}"), None).await;
+    }
+    let inst = Instance::ready(config(&db, &[])).await;
+    db.exec("INSERT INTO orders VALUES (7, 'paid', 3.00), (8, 'new', 4.50)")
+        .await;
+
+    let (plain_docs, statement_docs) = wait_for(
+        Duration::from_secs(15),
+        "plain and per-statement documents",
+        || async {
+            let requests = mock.requests();
+            let plain_requests: Vec<Req> = requests
+                .iter()
+                .filter(|r| r.path == "/plain")
+                .cloned()
+                .collect();
+            let statement_requests: Vec<Req> = requests
+                .iter()
+                .filter(|r| r.path == "/statement")
+                .cloned()
+                .collect();
+            let plain = last_docs(&plain_requests);
+            let statement = last_docs(&statement_requests);
+            let complete = ["7", "8"].iter().all(|id| {
+                plain.get(*id).and_then(|v| v.as_ref()).is_some()
+                    && statement.get(*id).and_then(|v| v.as_ref()).is_some()
+            });
+            (complete && plain == statement).then_some((plain, statement))
+        },
+    )
+    .await;
+    assert_eq!(plain_docs, statement_docs);
+    assert_eq!(plain_docs.len(), 2);
+    assert_eq!(plain_docs["7"].as_ref().unwrap()["status"], json!("paid"));
+    assert_eq!(plain_docs["8"].as_ref().unwrap()["status"], json!("new"));
+    assert_eq!(
+        plain_docs["7"].as_ref().unwrap()["total"].to_string(),
+        "3.00"
+    );
+    inst.stop().await;
+}
+
 /// Where the server's binlog has reached *at this moment*. Other sessions (the engine's status
 /// writes, the tests running in parallel on this server) append to the same binlog, so this is a
 /// bound, never the start or end of someone else's transaction: use it as a lower bound after the
