@@ -12615,11 +12615,10 @@ async fn a_child_exits_and_replays_undecodable_watched_rows() {
         let at = fields["at"].as_str().expect("error position");
         assert!(parse_pos(at).is_some(), "{at}");
         let message = fields["message"].as_str().expect("error message");
-        assert!(message.contains("decoding rows"), "{message}");
-        assert!(
-            message.contains("can't parse: buf doesn't have enough data"),
-            "the decoder's own words are missing: {message}"
-        );
+        // ERROR carries typed numeric metadata; the arbitrary decoder chain is DEBUG-only.
+        assert!(message.contains("event type"), "{message}");
+        assert!(message.contains("table id"), "{message}");
+        assert!(message.contains("event size"), "{message}");
     };
 
     let first_record = error_record(&first);
