@@ -599,16 +599,22 @@ fn fake_vars(extra: &str) -> String {
     format!(r#"{{"key_name":"send","key":"env://{FAKE_KEY}"{extra}}}"#)
 }
 
+/// The upper bound for a scripted loopback exchange. A passing test never waits for
+/// this long; it keeps host scheduling from becoming a sub-second race.
+const FAKE_PEER_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// The deliberately short budget of tests which pin the target's timeout text. Tests
+/// that can establish the connection first do so with [`FAKE_PEER_TIMEOUT`]; silent-open
+/// tests use this from the start because their peer never answers.
+const FAKE_PEER_SHORT_TIMEOUT: Duration = Duration::from_millis(400);
+
 fn fake_def(json: &str) -> TargetDef {
-    // Short enough that a test which waits for nothing is a fast failure, long enough
-    // that a loopback frame round-trip never loses the race — on a plain build.
-    fake_def_budget(json, Duration::from_millis(400))
+    fake_def_budget(json, FAKE_PEER_TIMEOUT)
 }
 
-/// A target def with the per-action limit the test chooses. The 400 ms of [`fake_def`] suits a
-/// plain build; a send whose *success* the test asserts on a machine that may be running the
-/// instrumented (coverage) build derives its budget from a measured round trip instead —
-/// see [`measured_batch_budget`].
+/// A target def with the per-action limit the test chooses. The default is generous
+/// because the fake peer is local and scripted; a test which deliberately pins a timeout
+/// can choose [`FAKE_PEER_SHORT_TIMEOUT`] for the exchange under test.
 fn fake_def_budget(json: &str, timeout: Duration) -> TargetDef {
     TargetDef {
         name: "sb".into(),
@@ -622,44 +628,13 @@ fn fake_def_budget(json: &str, timeout: Duration) -> TargetDef {
 }
 
 fn fake_client(port: u16, json: &str) -> Client {
-    fake_client_budget(port, json, Duration::from_millis(400))
+    fake_client_budget(port, json, FAKE_PEER_TIMEOUT)
 }
 
 fn fake_client_budget(port: u16, json: &str, timeout: Duration) -> Client {
     let def = fake_def_budget(json, timeout);
     let (_ctx, client) = Client::new(&def, &format!("sb://127.0.0.1:{port}/orders")).unwrap();
     client
-}
-
-/// The per-action budget for a send whose success the test asserts, measured rather than
-/// guessed. `send_batch` gives the whole batch **one** deadline (a product decision, kept),
-/// so the later messages race what the earlier ones already took: on the instrumented
-/// (coverage) build the fake peer's answer path alone outgrew the fixed 400 ms and message
-/// 2 came back `Transient` once (flake F-5, coverage job of `48bbcbd`). So the budget is
-/// derived from the box: run the very same two-message batch once against a throwaway peer
-/// under a bound generous enough to be no race at all, and give the real send eight times
-/// what that took — floored at the plain build's 400 ms (a quiet machine keeps the old
-/// number exactly), capped so a send that truly never completes still fails. A probe that
-/// itself cannot finish falls back to the plain budget: a real defect then shows up in the
-/// real send, under the old bound, unchanged.
-async fn measured_batch_budget() -> Duration {
-    const PLAIN: Duration = Duration::from_millis(400);
-    const PROBE_BOUND: Duration = Duration::from_secs(10);
-    let p = Peer::start(Script::happy()).await;
-    let c = fake_client_budget(p.port(), &fake_vars(r#", "dedup": true"#), PROBE_BOUND);
-    let t = std::time::Instant::now();
-    let r = outcomes(&c, &msgs(&[msg("A"), msg("B")]), 2).await;
-    let took = t.elapsed();
-    let budget = match r {
-        Ok(out) if out.iter().all(|o| matches!(o, Outcome::Ok)) => {
-            (took * 8).clamp(PLAIN, PROBE_BOUND)
-        }
-        _ => PLAIN,
-    };
-    if budget != PLAIN {
-        eprintln!("measured batch budget: {budget:?} (two-message round trip {took:?})");
-    }
-    budget
 }
 
 /// One message of a distinguishable document.
@@ -685,6 +660,16 @@ async fn outcomes_in_session(client: &Client, body: &str, n: usize) -> Result<Ve
         .unwrap()
         .unwrap();
     client.send_batch(&keys, &mut action).await
+}
+
+/// Establish the fake connection without waiting for an entity disposition. This lets a
+/// test pin a short budget only for the exchange it is actually checking.
+async fn open_fake_connection(client: &Client) {
+    let inner = client
+        .open()
+        .await
+        .expect("the fake peer completes the connection open");
+    *client.inner.lock().await = Some(inner);
 }
 
 /// A send that is meant to work, with the peer's frame log at hand when it does not.
@@ -866,14 +851,10 @@ async fn the_peer_answers_a_raw_sasl_handshake() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_fake_peer_takes_the_token_and_the_messages() {
-    // The two messages ride the target's single per-batch deadline, so on a build that
-    // runs slow (the instrumented coverage one) the second disposition races the peer's
-    // own answer path: this lost once under coverage. The budget is therefore measured
-    // from this very path on this box, not raced against a fixed 400 ms — see
-    // [`measured_batch_budget`].
-    let budget = measured_batch_budget().await;
+    // The fake peer answers each frame immediately. The generous upper bound keeps host
+    // scheduling from consuming the single deadline shared by these two messages.
     let p = Peer::start(Script::happy()).await;
-    let c = fake_client_budget(p.port(), &fake_vars(r#", "dedup": true"#), budget);
+    let c = fake_client(p.port(), &fake_vars(r#", "dedup": true"#));
     let out = went_in(&p, outcomes(&c, &msgs(&[msg("A"), msg("B")]), 2).await);
     // The frame trace belongs to the failure message, not only to a failed `send_batch`:
     // a lost disposition (flake F-6) left the assert in CI with no trace at all.
@@ -980,7 +961,7 @@ async fn tls_front(
             // Let the client's first bytes (its AMQP header attempt) arrive, then end it:
             // the client fails later, over the transport, never over trust.
             let mut buf = [0u8; 8];
-            let _ = tokio::time::timeout(Duration::from_secs(2), tls.read(&mut buf)).await;
+            let _ = tokio::time::timeout(FAKE_PEER_TIMEOUT, tls.read(&mut buf)).await;
         }
     });
     (addr, done)
@@ -999,7 +980,7 @@ fn fake_client_tls(port: u16, tls: TlsSpec) -> Client {
         endpoints: vec![],
         tls,
         // Generous: this test asserts on the TLS outcome, and waits for nothing past it.
-        timeout: Duration::from_secs(2),
+        timeout: FAKE_PEER_TIMEOUT,
         expect: None,
         vars: vars("{}"),
     };
@@ -1241,9 +1222,12 @@ async fn a_cbs_node_that_stops_answering_times_the_refresh_out() {
     // the caller, naming no step (see
     // `a_cbs_node_that_never_answers_times_the_put_token_out`).
     let p = Peer::start(Script::happy().cbs_refresh(Cbs::Silent)).await;
-    let c = fake_client(p.port(), &fake_vars(""));
+    let mut c = fake_client(p.port(), &fake_vars(""));
     outcomes(&c, &msgs(&[msg("A")]), 1).await.unwrap();
     age_out_the_token(&c).await;
+    // The open and the first send already succeeded with the generous bound. Only the
+    // deliberately silent refresh gets the short budget pinned by this test.
+    c.timeout = FAKE_PEER_SHORT_TIMEOUT;
     let (e, rejected) = refused_whole(&p, outcomes(&c, &msgs(&[msg("B")]), 1).await);
     assert!(!rejected, "{e:#}");
     assert_eq!(
@@ -1389,7 +1373,10 @@ async fn an_answer_for_another_message_is_no_answer_for_this_one() {
     // The peer settles a delivery number this link never carried: nobody else's answer may
     // settle this message, so it is still unknown when the budget runs out.
     let p = Peer::start(Script::happy().answers(Answers::one(Answer::AcceptOther))).await;
-    let c = fake_client(p.port(), &fake_vars(""));
+    let mut c = fake_client(p.port(), &fake_vars(""));
+    open_fake_connection(&c).await;
+    // The open is complete; the short budget belongs only to the unanswered delivery.
+    c.timeout = FAKE_PEER_SHORT_TIMEOUT;
     let out = outcomes(&c, &msgs(&[msg("A")]), 1).await.unwrap();
     assert_eq!(
         out,
@@ -1404,7 +1391,10 @@ async fn an_answer_for_another_message_is_no_answer_for_this_one() {
 async fn a_message_the_peer_never_answers_waits() {
     // Silence is not a refusal either: everything about the message is unknown.
     let p = Peer::start(Script::happy().answers(Answers::one(Answer::Silence))).await;
-    let c = fake_client(p.port(), &fake_vars(""));
+    let mut c = fake_client(p.port(), &fake_vars(""));
+    open_fake_connection(&c).await;
+    // The open is complete; the short budget belongs only to the unanswered deliveries.
+    c.timeout = FAKE_PEER_SHORT_TIMEOUT;
     let out = outcomes(&c, &msgs(&[msg("A"), msg("B")]), 2).await.unwrap();
     assert_eq!(
         out,
@@ -1548,7 +1538,7 @@ async fn a_peer_that_never_talks_back_times_the_open_out() {
     // No answer to the header at all: the budget of the connect ends it, and a broker that
     // is stuck is not a reason to refuse anything.
     let p = Peer::start(Script::silent()).await;
-    let c = fake_client(p.port(), &fake_vars(""));
+    let c = fake_client_budget(p.port(), &fake_vars(""), FAKE_PEER_SHORT_TIMEOUT);
     let e = outcomes(&c, &msgs(&[msg("A")]), 1).await.unwrap_err();
     assert!(!crate::target::is_rejected(&e), "{e:#}");
     assert_eq!(
@@ -1575,8 +1565,9 @@ async fn a_broker_that_never_answers_the_cbs_session_begin_times_the_open_out() 
         e.to_string(),
         format!(
             "opening the session and sender link of sb://127.0.0.1:{}/orders timed out after \
-             400ms (the broker did not answer begin or attach)",
-            p.port()
+             {:?} (the broker did not answer begin or attach)",
+            p.port(),
+            FAKE_PEER_TIMEOUT
         )
     );
     // The begin was asked for and the put-token never got a session to travel on.
@@ -1601,8 +1592,9 @@ async fn a_broker_that_never_answers_the_entity_session_begin_times_the_open_out
         e.to_string(),
         format!(
             "opening the session and sender link of sb://127.0.0.1:{}/orders timed out after \
-             400ms (the broker did not answer begin or attach)",
-            p.port()
+             {:?} (the broker did not answer begin or attach)",
+            p.port(),
+            FAKE_PEER_TIMEOUT
         )
     );
     assert_eq!(
@@ -1625,8 +1617,9 @@ async fn a_broker_that_never_answers_the_sender_attach_times_the_open_out() {
         e.to_string(),
         format!(
             "opening the session and sender link of sb://127.0.0.1:{}/orders timed out after \
-             400ms (the broker did not answer begin or attach)",
-            p.port()
+             {:?} (the broker did not answer begin or attach)",
+            p.port(),
+            FAKE_PEER_TIMEOUT
         )
     );
     assert_eq!(
