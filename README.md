@@ -44,7 +44,7 @@ LAZYWF_DSN=mysql://lazywf:secret@db:3306/app LAZYWF_ALLOWED_HOSTS=opensearch laz
 
 Since 0.3.0 an unset `LAZYWF_ALLOWED_HOSTS` denies every target host, so the run lists the one
 host the search target below points at (`opensearch`); a target to an unlisted host fails at
-load with a refusal naming the setting. Upgrading? [Upgrading to the next release (unreleased)](#upgrading-to-the-next-release-unreleased),
+load with a refusal naming the setting. Upgrading? [Upgrading to 0.6.0](#upgrading-to-060),
 [Upgrading to 0.3.0](#upgrading-to-030), [Upgrading to 0.4.0](#upgrading-to-040) and
 [Upgrading to 0.5.0](#upgrading-to-050).
 
@@ -337,7 +337,11 @@ reads as a URL the next config reload delivers that target's pending keys with n
 
 ## Upgrading to the next release (unreleased)
 
-The next release has these operator-facing changes:
+There are no operator-facing changes since 0.6.0 yet.
+
+## Upgrading to 0.6.0
+
+0.6.0 has these operator-facing changes:
 
 * **dropped-key WARN records carry the full key.** The `lazywf::undelivered` event now records the
   complete `key`, without the former 200-character cut; log consumers that imposed that limit must
