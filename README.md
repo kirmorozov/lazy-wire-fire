@@ -337,7 +337,11 @@ reads as a URL the next config reload delivers that target's pending keys with n
 
 ## Upgrading to the next release (unreleased)
 
-There are no operator-facing changes since 0.6.0 yet.
+* **undecodable-row diagnostics use fixed guidance and numeric metadata.** The ERROR/WARN now name
+  the event type, table id (when known) and event size with fixed guidance instead of the decoder's
+  own text; the related `stream_error` carries the same metadata and position. The decoder's full
+  error chain is logged only at DEBUG (`RUST_LOG=lazyview::binlog=debug` enables the binlog target)
+  for anyone reporting a decode bug. Log matching on the old decoder text must change.
 
 ## Upgrading to 0.6.0
 
