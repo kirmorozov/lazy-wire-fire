@@ -10,7 +10,7 @@
 
 use super::*;
 use crate::log_capture;
-use lazyview::source::Undecodable;
+use lazyview::source::{DecodeRefusal, Undecodable};
 
 /// A `MakeWriter` into a shared buffer, for reading back what a subscriber wrote (the same device
 /// `tests/engine.rs` uses for its log lines).
@@ -63,7 +63,7 @@ fn pos(n: u64) -> Position {
 /// reader keeps coming back to, and the decoder's own words (compare `src/binlog/tests.rs` 1022).
 fn tagged_rows(at: &Position) -> anyhow::Error {
     Undecodable::tag(
-        anyhow!("no TABLE_MAP for the id"),
+        anyhow::Error::new(DecodeRefusal::new("no TABLE_MAP for the id", None)),
         "rows(UPDATE_ROWS_V1)(31)".into(),
         Some("shop.orders".into()),
         at,
@@ -74,7 +74,10 @@ fn tagged_rows(at: &Position) -> anyhow::Error {
 /// tags one — no table: the bytes name none (compare `src/binlog/tests.rs` 1070).
 fn tagged_mapping(at: &Position) -> anyhow::Error {
     Undecodable::tag(
-        anyhow!("compressed events need `binlog_commit_order_support`"),
+        anyhow::Error::new(DecodeRefusal::new(
+            "compressed events need `binlog_commit_order_support`",
+            None,
+        )),
         "QUERY(compressed)(165)".into(),
         None,
         at,
