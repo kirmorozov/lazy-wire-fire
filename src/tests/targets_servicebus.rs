@@ -603,9 +603,9 @@ fn fake_vars(extra: &str) -> String {
 /// this long; it keeps host scheduling from becoming a sub-second race.
 const FAKE_PEER_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// The deliberately short budget of tests which pin the target's timeout text. Those
-/// tests establish the connection with [`FAKE_PEER_TIMEOUT`] first, then use this only
-/// for the exchange whose timeout is the behavior under test.
+/// The deliberately short budget of tests which pin the target's timeout text. Tests
+/// that can establish the connection first do so with [`FAKE_PEER_TIMEOUT`]; silent-open
+/// tests use this from the start because their peer never answers.
 const FAKE_PEER_SHORT_TIMEOUT: Duration = Duration::from_millis(400);
 
 fn fake_def(json: &str) -> TargetDef {
@@ -614,7 +614,7 @@ fn fake_def(json: &str) -> TargetDef {
 
 /// A target def with the per-action limit the test chooses. The default is generous
 /// because the fake peer is local and scripted; a test which deliberately pins a timeout
-/// can choose [`FAKE_PEER_SHORT_TIMEOUT`] after establishing its connection.
+/// can choose [`FAKE_PEER_SHORT_TIMEOUT`] for the exchange under test.
 fn fake_def_budget(json: &str, timeout: Duration) -> TargetDef {
     TargetDef {
         name: "sb".into(),
@@ -1538,15 +1538,14 @@ async fn a_peer_that_never_talks_back_times_the_open_out() {
     // No answer to the header at all: the budget of the connect ends it, and a broker that
     // is stuck is not a reason to refuse anything.
     let p = Peer::start(Script::silent()).await;
-    let c = fake_client(p.port(), &fake_vars(""));
+    let c = fake_client_budget(p.port(), &fake_vars(""), FAKE_PEER_SHORT_TIMEOUT);
     let e = outcomes(&c, &msgs(&[msg("A")]), 1).await.unwrap_err();
     assert!(!crate::target::is_rejected(&e), "{e:#}");
     assert_eq!(
         e.to_string(),
         format!(
-            "connecting to sb://127.0.0.1:{}/orders timed out after {:?}",
-            p.port(),
-            FAKE_PEER_TIMEOUT
+            "connecting to sb://127.0.0.1:{}/orders timed out after 400ms",
+            p.port()
         )
     );
 }
@@ -1559,16 +1558,15 @@ async fn a_broker_that_never_answers_the_cbs_session_begin_times_the_open_out() 
     // restarts the clock, which is what the two equal-duration outer `timeout`s used to
     // allow.)
     let p = Peer::start(Script::happy().mute(Mute::Begin)).await;
-    let c = fake_client(p.port(), &fake_vars(""));
+    let c = fake_client_budget(p.port(), &fake_vars(""), FAKE_PEER_SHORT_TIMEOUT);
     let e = outcomes(&c, &msgs(&[msg("A")]), 1).await.unwrap_err();
     assert!(!crate::target::is_rejected(&e), "{e:#}");
     assert_eq!(
         e.to_string(),
         format!(
             "opening the session and sender link of sb://127.0.0.1:{}/orders timed out after \
-             {:?} (the broker did not answer begin or attach)",
-            p.port(),
-            FAKE_PEER_TIMEOUT
+             400ms (the broker did not answer begin or attach)",
+            p.port()
         )
     );
     // The begin was asked for and the put-token never got a session to travel on.
@@ -1586,16 +1584,15 @@ async fn a_broker_that_never_answers_the_entity_session_begin_times_the_open_out
     // unanswered: the same one budget, the same text, and the token stands proven good:
     // this is the peer owing a begin, not a credential complaint.
     let p = Peer::start(Script::happy().mute(Mute::EntityBegin)).await;
-    let c = fake_client(p.port(), &fake_vars(""));
+    let c = fake_client_budget(p.port(), &fake_vars(""), FAKE_PEER_SHORT_TIMEOUT);
     let e = outcomes(&c, &msgs(&[msg("A")]), 1).await.unwrap_err();
     assert!(!crate::target::is_rejected(&e), "{e:#}");
     assert_eq!(
         e.to_string(),
         format!(
             "opening the session and sender link of sb://127.0.0.1:{}/orders timed out after \
-             {:?} (the broker did not answer begin or attach)",
-            p.port(),
-            FAKE_PEER_TIMEOUT
+             400ms (the broker did not answer begin or attach)",
+            p.port()
         )
     );
     assert_eq!(
@@ -1611,16 +1608,15 @@ async fn a_broker_that_never_answers_the_sender_attach_times_the_open_out() {
     // silent. Same budget, same text — the peer's half of the attach is exactly what the
     // text names.
     let p = Peer::start(Script::happy().mute(Mute::EntityAttach)).await;
-    let c = fake_client(p.port(), &fake_vars(""));
+    let c = fake_client_budget(p.port(), &fake_vars(""), FAKE_PEER_SHORT_TIMEOUT);
     let e = outcomes(&c, &msgs(&[msg("A")]), 1).await.unwrap_err();
     assert!(!crate::target::is_rejected(&e), "{e:#}");
     assert_eq!(
         e.to_string(),
         format!(
             "opening the session and sender link of sb://127.0.0.1:{}/orders timed out after \
-             {:?} (the broker did not answer begin or attach)",
-            p.port(),
-            FAKE_PEER_TIMEOUT
+             400ms (the broker did not answer begin or attach)",
+            p.port()
         )
     );
     assert_eq!(
