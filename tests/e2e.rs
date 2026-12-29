@@ -25009,3 +25009,127 @@ async fn backpressure_pause_outlasts_the_server_timeout_when_the_session_value_i
     db.exec(&format!("DROP USER IF EXISTS '{user}'@'%'")).await;
     inst.stop().await;
 }
+
+fn http_batch_request_keys(req: &Req) -> Vec<String> {
+    let body: Value = serde_json::from_str(&req.body).unwrap();
+    body["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|item| item["key"].as_str().unwrap().to_string())
+        .collect()
+}
+
+/// A positional HTTP answer confirms its successful sibling, retries only the
+/// failed keys, and uses the ordinary five-refusal drop for the remaining key.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn http_batch_retries_only_failed_keys() {
+    let root = need_db!();
+    let db = Db::fresh(&root, "http_batch_retry").await;
+    db.exec("CREATE TABLE orders (id INT PRIMARY KEY, status VARCHAR(20))")
+        .await;
+    tables(&db).await;
+    let mock = Mock::start().await;
+    let seen = Arc::new(Mutex::new(std::collections::HashMap::<String, usize>::new()));
+    let handler_seen = seen.clone();
+    mock.respond(move |req| {
+        let request: Value = serde_json::from_str(&req.body).unwrap();
+        let mut seen = handler_seen.lock().unwrap();
+        let answer: Vec<Value> = request["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|entry| {
+                let key = entry["key"].as_str().unwrap().to_string();
+                let attempt = seen.entry(key.clone()).or_insert(0);
+                *attempt += 1;
+                let status = match key.as_str() {
+                    "2" => 400,
+                    "3" if *attempt == 1 => 429,
+                    _ => 201,
+                };
+                json!({"index": {"status": status}, "key": key})
+            })
+            .collect();
+        (200, json!({"items": answer}).to_string())
+    });
+    db.target(
+        "search",
+        "http",
+        &mock.url(),
+        None,
+        &json!({"batch_items": "/items", "batch_item_status": "/index/status"}).to_string(),
+    )
+    .await;
+    let template = r#"POST /items HTTP/1.1
+Content-Type: application/json
+
+{"items":[{{#each docs}}{"key":{{json key}},"doc":{{json doc}}}{{#unless @last}},{{/unless}}{{/each}}]}"#;
+    db.exec_params(
+        "INSERT INTO lazy_wire_fire_rule (name, target, selects, template, debounce_ms) VALUES ('http_batch_retry', 'search', ?, ?, 100)",
+        (
+            "SELECT id AS _key, status FROM orders WHERE id IN (:keys)",
+            template,
+        ),
+    )
+    .await;
+    db.trigger("http_batch_retry", "orders", Some("{{new.id}}"), None)
+        .await;
+    let inst = Instance::ready(config(&db, &[])).await;
+    db.exec("INSERT INTO orders VALUES (1, 'new'), (2, 'new'), (3, 'new')")
+        .await;
+
+    wait_for(
+        Duration::from_secs(120),
+        "the fifth counted HTTP item refusal to drop key 2",
+        || async {
+            let (_, _, _, last) = db.status("http_batch_retry").await?;
+            let last = last?;
+            last.contains("key `2` refused 5 times, dropped")
+                .then_some(last)
+        },
+    )
+    .await;
+    let dropped = warn_lines(&["undelivered", "rule=http_batch_retry", "key=2"]);
+    assert!(!dropped.is_empty(), "no undelivered record for key 2");
+    inst.stop().await;
+
+    let requests = mock.requests();
+    let keys = |req: &Req| {
+        let mut keys = http_batch_request_keys(req);
+        keys.sort();
+        keys
+    };
+    let first = requests
+        .iter()
+        .position(|req| keys(req) == ["1", "2", "3"])
+        .expect("the initial three-key request");
+    let second = requests
+        .iter()
+        .position(|req| keys(req) == ["2", "3"])
+        .expect("the retry containing only the two failed keys");
+    assert!(second > first, "the failed-key request was not a retry");
+    assert!(
+        !requests
+            .iter()
+            .skip(second + 1)
+            .any(|req| keys(req).contains(&"1".to_string())),
+        "confirmed key 1 was sent again"
+    );
+    assert_eq!(
+        requests
+            .iter()
+            .filter(|req| keys(req).contains(&"2".to_string()))
+            .count(),
+        5,
+        "key 2 must have five counted refusals"
+    );
+    assert_eq!(
+        requests
+            .iter()
+            .filter(|req| keys(req).contains(&"3".to_string()))
+            .count(),
+        2,
+        "key 3 was confirmed on its second answer and must not be sent again"
+    );
+}

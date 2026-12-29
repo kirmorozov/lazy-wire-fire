@@ -16,6 +16,7 @@ pub mod amqp;
 pub mod eventbridge;
 pub mod grpc;
 pub mod http;
+pub mod http_batch;
 pub mod kafka;
 pub mod kinesis;
 pub mod lambda;

@@ -1271,7 +1271,7 @@ async fn send_items_group(
         if a == b {
             continue;
         }
-        match send_batch_items(
+        let result = send_batch_items(
             rule,
             target,
             template,
@@ -1280,8 +1280,21 @@ async fn send_items_group(
             reset,
             only,
         )
-        .await
-        {
+        .await;
+        // Never let `book_items` zip a short or long answer: a positional
+        // mismatch is a transient failure of the whole request, before booking.
+        let result = match result {
+            Ok(items) if items.len() != b - a => Err((
+                anyhow!(
+                    "the target returned {} item results for {} keys; the whole request is transient",
+                    items.len(),
+                    b - a
+                ),
+                Fail::Transient,
+            )),
+            result => result,
+        };
+        match result {
             Ok(items) => {
                 f.ok += 1;
                 if book_items(&keys[a..b], items, f) {
