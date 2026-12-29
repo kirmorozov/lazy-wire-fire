@@ -660,6 +660,7 @@ impl TargetDef {
         // a value in a removed form names the field and the URL to write, and a value of a
         // reference scheme must hold what that scheme takes.
         check_setup_references(&vars, &endpoints)?;
+        crate::targets::http_batch::check(kind, &vars)?;
         // An endpoint that is a reference (`env://NAME` / `file:///path`) is for the plain http kinds:
         // there the URL itself can be the credential — the incoming webhook of Slack, Microsoft
         // Teams Workflows, Google Chat or Discord. Every other kind takes its address in plain

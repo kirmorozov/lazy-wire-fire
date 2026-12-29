@@ -83,6 +83,8 @@ pub struct Target {
     pub ctx: Value,
     pub endpoints: Vec<Endpoint>,
     pub expect: Expect,
+    /// Optional positional per-item results of a plain HTTP batch response.
+    batch: Option<crate::targets::http_batch::Config>,
     /// SigV4 signing for the AWS kinds (`http.s3`, `sqs`, `kinesis`, `lambda`, `eventbridge`,
     /// `sns`).
     aws: Option<AwsSign>,
@@ -351,6 +353,7 @@ impl Target {
     /// and is for tests that carry no operator setting.
     pub fn new(def: TargetDef, pool: Pool, allowed: Option<&HostList>) -> Result<Arc<Target>> {
         let expect = Expect::new(def.expect.as_deref()).context("`expect`")?;
+        let batch = crate::targets::http_batch::from_def(&def)?;
         let mut endpoints = Vec::new();
         let mut aws_rt = None;
         let mut lambda_url = None;
@@ -543,6 +546,7 @@ impl Target {
             ctx,
             endpoints,
             expect,
+            batch,
             aws: aws_rt,
             sign,
             oauth,
@@ -558,7 +562,7 @@ impl Target {
 
     /// Whether this kind's answer to a batch says per item what happened (see `send_items`).
     pub fn reports_items(&self) -> bool {
-        self.def.kind.reports_items()
+        self.def.kind.reports_items() || self.batch.is_some()
     }
 
     /// The largest rendered action this target takes, when it has one: the kind's own limit, the
@@ -911,7 +915,9 @@ impl Target {
         let Some(endpoint) = self.endpoints.get(ep) else {
             bail!("endpoint {ep} of target `{}` is gone", self.def.name);
         };
-        if !matches!(endpoint.transport, Transport::Http { .. }) {
+        let secret_http =
+            self.batch.is_some() && matches!(&endpoint.transport, Transport::HttpSecret { .. });
+        if !matches!(&endpoint.transport, Transport::Http { .. }) && !secret_http {
             bail!("target `{}` does not answer per item", self.def.name);
         }
         let req = match RawRequest::parse(rendered) {
@@ -949,6 +955,18 @@ impl Target {
             } else {
                 rejected(msg)
             });
+        }
+        if let Some(config) = &self.batch {
+            return crate::targets::http_batch::items(
+                &resp.body,
+                n,
+                config,
+                &self.expect,
+                &self.pool,
+                &resp.headers,
+                &h.url,
+            )
+            .await;
         }
         let answer: Value = if self.def.kind == Kind::Sns {
             // `PublishBatch` is the query protocol, whose answer is XML: read into the same
@@ -1335,6 +1353,10 @@ mod kinesis_verdict_tests {
         assert_eq!(decoded, doc);
     }
 }
+
+#[cfg(test)]
+#[path = "tests/http_batch_tests.rs"]
+mod http_batch_tests;
 
 #[cfg(test)]
 #[path = "tests/target_eventbridge_verdict_tests.rs"]
