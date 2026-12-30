@@ -1,7 +1,7 @@
 use super::*;
 use crate::model::{Kind, RawTarget, TargetDef};
 use crate::response::Expect;
-use crate::targets::http_batch::{items, Config, ITEMS_VAR, ITEM_STATUS_VAR};
+use crate::targets::http_batch::{items, Config, StatusPointers, ITEMS_VAR, ITEM_STATUS_VAR};
 use mysql_async::Pool;
 use serde_json::{json, Value};
 
@@ -23,24 +23,48 @@ fn pool() -> Pool {
     Pool::new("mysql://u:p@127.0.0.1:1/x")
 }
 
-fn config() -> Config {
+fn config_with_status(item_status: StatusPointers) -> Config {
     Config {
         items: "/items".into(),
-        item_status: "/index/status".into(),
+        item_status,
     }
 }
 
-async fn parse(body: &str, n: usize, expect: &Expect, pool: &Pool) -> anyhow::Result<Vec<Item>> {
+fn config() -> Config {
+    config_with_status("/index/status".into())
+}
+
+fn action_statuses() -> StatusPointers {
+    vec![
+        "/index/status".to_string(),
+        "/create/status".to_string(),
+        "/update/status".to_string(),
+        "/delete/status".to_string(),
+    ]
+    .into()
+}
+
+async fn parse_with_config(
+    body: &str,
+    n: usize,
+    config: &Config,
+    expect: &Expect,
+    pool: &Pool,
+) -> anyhow::Result<Vec<Item>> {
     items(
         body.as_bytes(),
         n,
-        &config(),
+        config,
         expect,
         pool,
         &[],
         "http://example.test/items",
     )
     .await
+}
+
+async fn parse(body: &str, n: usize, expect: &Expect, pool: &Pool) -> anyhow::Result<Vec<Item>> {
+    parse_with_config(body, n, &config(), expect, pool).await
 }
 
 fn with_batch(mut vars: Value) -> Value {
@@ -138,6 +162,33 @@ fn batch_variables_have_types_and_pointer_syntax_checked_at_load() {
     .is_ok());
 }
 
+#[test]
+fn batch_item_status_accepts_an_ordered_pointer_array() {
+    let endpoint = "https://example.test/hook";
+    let valid = json!({
+        "batch_items": "/items",
+        "batch_item_status": [
+            "/index/status",
+            "/create/status",
+            "/update/status",
+            "/delete/status"
+        ]
+    });
+    assert!(load("http", endpoint, valid).is_ok());
+
+    for (bad, cause) in [
+        (json!([]), "non-empty"),
+        (json!(["/index/status", 1]), "must be a string"),
+        (json!(["/index/status", "items"]), "JSON Pointer"),
+        (json!(["/index/status", "/items/~2"]), "JSON Pointer"),
+    ] {
+        let vars = json!({"batch_items": "/items", "batch_item_status": bad});
+        let e = load("http", endpoint, vars).expect_err("an invalid pointer list loaded");
+        let text = format!("{e:#}");
+        assert!(text.contains(cause), "expected {cause:?} in {text}");
+    }
+}
+
 #[tokio::test]
 async fn statuses_are_mapped_positionally_before_expect() {
     let body = json!({"items": [
@@ -164,6 +215,87 @@ async fn statuses_are_mapped_positionally_before_expect() {
         .enumerate()
         .skip(4)
         .all(|(_, item)| matches!(item, Item::Rejected(_))));
+}
+
+#[tokio::test]
+async fn mixed_action_items_resolve_through_the_pointer_list() {
+    let body = json!({"items": [
+        {"update": {"status": 200}},
+        {"delete": {"status": 200}},
+        {"index": {"status": 201}},
+        {"create": {"status": 202}}
+    ]})
+    .to_string();
+    let got = parse_with_config(
+        &body,
+        4,
+        &config_with_status(action_statuses()),
+        &Expect::new(None).unwrap(),
+        &pool(),
+    )
+    .await
+    .unwrap();
+    assert!(got.iter().all(|item| matches!(item, Item::Ok)), "{got:?}");
+}
+
+#[tokio::test]
+async fn an_absent_delete_is_ok_only_when_expect_accepts_it() {
+    let Some(dsn) = crate::test_dsn::dsn_or_skip("the HTTP batch delete tests") else {
+        return;
+    };
+    let pool = Pool::new(dsn.as_str());
+    let body = json!({"items": [
+        {"update": {"status": 200}},
+        {"delete": {"status": 404, "result": "not_found"}}
+    ]})
+    .to_string();
+    let config = config_with_status(action_statuses());
+    let expect = Expect::new(Some("status BETWEEN 200 AND 299 OR status = 404")).unwrap();
+    let got = parse_with_config(&body, 2, &config, &expect, &pool)
+        .await
+        .unwrap();
+    assert!(got.iter().all(|item| matches!(item, Item::Ok)), "{got:?}");
+
+    let without = parse_with_config(&body, 2, &config, &Expect::new(None).unwrap(), &pool)
+        .await
+        .unwrap();
+    assert!(matches!(without[0], Item::Ok));
+    assert!(
+        matches!(&without[1], Item::Rejected(why) if why.contains("404")),
+        "{:?}",
+        without[1]
+    );
+}
+
+#[tokio::test]
+async fn transient_statuses_are_decided_before_expect() {
+    let Some(dsn) = crate::test_dsn::dsn_or_skip("the HTTP batch transient tests") else {
+        return;
+    };
+    let pool = Pool::new(dsn.as_str());
+    let body = json!({"items": [
+        {"update": {"status": 408}},
+        {"delete": {"status": 429}},
+        {"update": {"status": 500}},
+        {"update": {"status": 400}}
+    ]})
+    .to_string();
+    let got = parse_with_config(
+        &body,
+        4,
+        &config_with_status(action_statuses()),
+        &Expect::new(Some("status = 200")).unwrap(),
+        &pool,
+    )
+    .await
+    .unwrap();
+    assert!(
+        got.iter()
+            .take(3)
+            .all(|item| matches!(item, Item::Transient(_))),
+        "{got:?}"
+    );
+    assert!(matches!(got[3], Item::Rejected(_)), "{got:?}");
 }
 
 #[tokio::test]

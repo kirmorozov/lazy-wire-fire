@@ -25010,6 +25010,23 @@ async fn backpressure_pause_outlasts_the_server_timeout_when_the_session_value_i
     inst.stop().await;
 }
 
+fn http_ndjson_actions(req: &Req) -> Vec<String> {
+    let lines = req.ndjson();
+    let mut actions = Vec::new();
+    let mut i = 0;
+    while i < lines.len() {
+        if let Some(delete) = lines[i].get("delete") {
+            actions.push(format!("delete:{}", delete["_id"].as_str().unwrap()));
+            i += 1;
+        } else {
+            let update = &lines[i]["update"];
+            actions.push(format!("update:{}", update["_id"].as_str().unwrap()));
+            i += 2;
+        }
+    }
+    actions
+}
+
 fn http_batch_request_keys(req: &Req) -> Vec<String> {
     let body: Value = serde_json::from_str(&req.body).unwrap();
     body["items"]
@@ -25131,5 +25148,132 @@ Content-Type: application/json
             .count(),
         2,
         "key 3 was confirmed on its second answer and must not be sent again"
+    );
+}
+
+/// A mixed NDJSON bulk answer confirms each action, accepts an absent delete,
+/// and retries only the item whose first answer was transient.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn http_batch_mixed_actions_retry_only_the_transient_key() {
+    let root = need_db!();
+    let db = Db::fresh(&root, "http_batch_mixed").await;
+    db.exec("CREATE TABLE orders (id INT PRIMARY KEY, status VARCHAR(20))")
+        .await;
+    tables(&db).await;
+    let mock = Mock::start().await;
+    let seen = Arc::new(Mutex::new(std::collections::HashMap::<String, usize>::new()));
+    let handler_seen = seen.clone();
+    mock.respond(move |req| {
+        let lines = req.ndjson();
+        let mut answer = Vec::new();
+        let mut i = 0;
+        while i < lines.len() {
+            if let Some(delete) = lines[i].get("delete") {
+                let key = delete["_id"].as_str().unwrap().to_string();
+                answer.push(json!({"delete": {"status": 404}, "key": key}));
+                i += 1;
+                continue;
+            }
+            let update = &lines[i]["update"];
+            let key = update["_id"].as_str().unwrap().to_string();
+            let attempt = {
+                let mut seen = handler_seen.lock().unwrap();
+                let attempt = seen.entry(key.clone()).or_insert(0);
+                *attempt += 1;
+                *attempt
+            };
+            let status = if key == "3" && attempt == 1 { 503 } else { 200 };
+            answer.push(json!({"update": {"status": status}, "key": key}));
+            i += 2;
+        }
+        (200, json!({"items": answer}).to_string())
+    });
+    db.target(
+        "search",
+        "http",
+        &mock.url(),
+        Some("status BETWEEN 200 AND 299 OR status = 404"),
+        &json!({
+            "batch_items": "/items",
+            "batch_item_status": [
+                "/index/status",
+                "/create/status",
+                "/update/status",
+                "/delete/status"
+            ]
+        })
+        .to_string(),
+    )
+    .await;
+    let selects = "SELECT id AS _key, status, IF(status = 'cancelled', 'delete', NULL) AS _op FROM orders WHERE id IN (:keys)";
+    db.exec_params(
+        "INSERT INTO lazy_wire_fire_rule (name, target, selects, template, debounce_ms) VALUES ('http_batch_mixed', 'search', ?, ?, 100)",
+        (selects, BULK),
+    )
+    .await;
+    db.trigger("http_batch_mixed", "orders", Some("{{new.id}}"), None)
+        .await;
+    let inst = Instance::ready(config(&db, &[])).await;
+    db.exec("INSERT INTO orders VALUES (1, 'new'), (2, 'cancelled'), (3, 'new')")
+        .await;
+
+    inst.quiet().await;
+    inst.stop().await;
+
+    let requests = mock.requests();
+    let action_key = |req: &Req| {
+        let mut actions = http_ndjson_actions(req);
+        actions.sort();
+        actions.join(",")
+    };
+    let has_action = |req: &Req, action: &str| {
+        http_ndjson_actions(req)
+            .iter()
+            .any(|candidate| candidate == action)
+    };
+    let first = requests
+        .iter()
+        .position(|req| action_key(req) == "delete:2,update:1,update:3")
+        .expect("the initial mixed update/delete request");
+    let second = requests
+        .iter()
+        .position(|req| action_key(req) == "update:3")
+        .expect("the retry containing only the transient key");
+    assert!(second > first, "the failed-key request was not a retry");
+    assert_eq!(
+        requests[first].header("content-type"),
+        Some("application/x-ndjson")
+    );
+    assert_eq!(requests[first].path, "/orders/_bulk");
+    assert!(
+        !requests
+            .iter()
+            .skip(second + 1)
+            .any(|req| has_action(req, "update:1") || has_action(req, "delete:2")),
+        "a confirmed key was sent again"
+    );
+    assert_eq!(
+        requests
+            .iter()
+            .filter(|req| has_action(req, "update:1"))
+            .count(),
+        1,
+        "the successful update must not be sent again"
+    );
+    assert_eq!(
+        requests
+            .iter()
+            .filter(|req| has_action(req, "delete:2"))
+            .count(),
+        1,
+        "the accepted absent delete must not be sent again"
+    );
+    assert_eq!(
+        requests
+            .iter()
+            .filter(|req| has_action(req, "update:3"))
+            .count(),
+        2,
+        "only the transient update should be sent twice"
     );
 }

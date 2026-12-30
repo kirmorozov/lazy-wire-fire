@@ -2,8 +2,9 @@
 //!
 //! A batch answer is positional: item `i` answers request item `i`. The two target
 //! variables select the response array and each item's numeric status with JSON
-//! Pointers. The complete answer is validated before any item is judged, so a
-//! malformed or mismatched answer cannot confirm a prefix of a batch.
+//! Pointers; the status variable also accepts an ordered list for answers whose
+//! action names differ. The complete answer is validated before any item is judged,
+//! so a malformed or mismatched answer cannot confirm a prefix of a batch.
 
 use anyhow::{anyhow, bail, Result};
 use mysql_async::Pool;
@@ -17,11 +18,45 @@ pub const ITEMS_VAR: &str = "batch_items";
 pub const ITEM_STATUS_VAR: &str = "batch_item_status";
 const ACCEPTED_KINDS: &str = "http, http.basic, http.bearer and http.header";
 
+/// The status pointers of one item, in the order in which they are tried.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum StatusPointers {
+    One(String),
+    Many(Vec<String>),
+}
+
+impl StatusPointers {
+    fn as_slice(&self) -> &[String] {
+        match self {
+            Self::One(pointer) => std::slice::from_ref(pointer),
+            Self::Many(pointers) => pointers,
+        }
+    }
+}
+
+impl From<&str> for StatusPointers {
+    fn from(pointer: &str) -> Self {
+        Self::One(pointer.to_string())
+    }
+}
+
+impl From<String> for StatusPointers {
+    fn from(pointer: String) -> Self {
+        Self::One(pointer)
+    }
+}
+
+impl From<Vec<String>> for StatusPointers {
+    fn from(pointers: Vec<String>) -> Self {
+        Self::Many(pointers)
+    }
+}
+
 /// The parsed opt-in, kept for the lifetime of a target.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Config {
     pub items: String,
-    pub item_status: String,
+    pub item_status: StatusPointers,
 }
 
 fn plain_http(kind: Kind) -> bool {
@@ -64,22 +99,51 @@ fn parse(vars: &Map<String, Value>) -> Result<Option<Config>> {
         .get(ITEMS_VAR)
         .map(|value| string(value, ITEMS_VAR))
         .transpose()?;
-    let status = vars
-        .get(ITEM_STATUS_VAR)
-        .map(|value| string(value, ITEM_STATUS_VAR))
-        .transpose()?;
+    let status = vars.get(ITEM_STATUS_VAR).map(status_pointers).transpose()?;
     match (items, status) {
         (None, None) => Ok(None),
         (Some(_), None) => bail!("`vars.{ITEM_STATUS_VAR}` is required with `vars.{ITEMS_VAR}`"),
         (None, Some(_)) => bail!("`vars.{ITEMS_VAR}` is required with `vars.{ITEM_STATUS_VAR}`"),
         (Some(items), Some(status)) => {
             pointer(items, ITEMS_VAR)?;
-            pointer(status, ITEM_STATUS_VAR)?;
             Ok(Some(Config {
                 items: items.to_string(),
-                item_status: status.to_string(),
+                item_status: status,
             }))
         }
+    }
+}
+
+/// Parse either the original single pointer or an ordered list of pointers.
+fn status_pointers(value: &Value) -> Result<StatusPointers> {
+    match value {
+        Value::String(pointer_value) => {
+            pointer(pointer_value, ITEM_STATUS_VAR)?;
+            Ok(StatusPointers::One(pointer_value.clone()))
+        }
+        Value::Array(values) => {
+            if values.is_empty() {
+                bail!(
+                    "`vars.{ITEM_STATUS_VAR}` must be a string or a non-empty array of pointer strings"
+                );
+            }
+            let mut pointers = Vec::with_capacity(values.len());
+            for (i, value) in values.iter().enumerate() {
+                let Some(pointer_value) = value.as_str() else {
+                    bail!(
+                        "`vars.{ITEM_STATUS_VAR}` entry {i} must be a string, found a {}",
+                        json_type_name(value)
+                    );
+                };
+                pointer(pointer_value, ITEM_STATUS_VAR)?;
+                pointers.push(pointer_value.to_string());
+            }
+            Ok(StatusPointers::Many(pointers))
+        }
+        other => bail!(
+            "`vars.{ITEM_STATUS_VAR}` must be a string or a non-empty array of pointer strings, found a {}",
+            json_type_name(other)
+        ),
     }
 }
 
@@ -110,7 +174,7 @@ fn pointer(value: &str, name: &str) -> Result<()> {
     Ok(())
 }
 
-fn item_status(value: &Value) -> std::result::Result<u16, &'static str> {
+fn status_code(value: &Value) -> std::result::Result<u16, &'static str> {
     if !value.is_number() {
         return Err("is not numeric");
     }
@@ -127,8 +191,8 @@ fn item_status(value: &Value) -> std::result::Result<u16, &'static str> {
 /// Convert one complete outer HTTP answer into positional item outcomes.
 ///
 /// All JSON, pointer, array, object, and status checks happen before the first
-/// `expect` evaluation. A 2xx item is judged with its own JSON as `body` and its
-/// own status as `status`; other statuses are classified before `expect`.
+/// `expect` evaluation. Transient statuses are classified before `expect`; every
+/// other item is judged with its own JSON as `body` and its own status as `status`.
 pub(crate) async fn items(
     body: &[u8],
     n: usize,
@@ -166,16 +230,28 @@ pub(crate) async fn items(
         if !item.is_object() {
             bail!("{url}: batch item {i} is not an object");
         }
-        let raw_status = item.pointer(&config.item_status).ok_or_else(|| {
+        let mut selected = None;
+        for pointer in config.item_status.as_slice() {
+            if let Some(raw_status) = item.pointer(pointer) {
+                selected = Some((pointer, raw_status));
+                break;
+            }
+        }
+        let (pointer, raw_status) = selected.ok_or_else(|| {
+            let pointers = config
+                .item_status
+                .as_slice()
+                .iter()
+                .map(|pointer| format!("`{pointer}`"))
+                .collect::<Vec<_>>()
+                .join(", ");
             anyhow!(
-                "{url}: batch item {i} has no status at `vars.{ITEM_STATUS_VAR}` pointer `{}`",
-                config.item_status
+                "{url}: batch item {i} has no status at `vars.{ITEM_STATUS_VAR}` pointer(s) [{pointers}]"
             )
         })?;
-        let status = item_status(raw_status).map_err(|why| {
+        let status = status_code(raw_status).map_err(|why| {
             anyhow!(
-                "{url}: batch item {i} status at `vars.{ITEM_STATUS_VAR}` pointer `{}` {why}",
-                config.item_status
+                "{url}: batch item {i} status at `vars.{ITEM_STATUS_VAR}` pointer `{pointer}` {why}"
             )
         })?;
         validated.push((item, status));
@@ -183,13 +259,11 @@ pub(crate) async fn items(
 
     let mut out = Vec::with_capacity(n);
     for (i, (item, status)) in validated.into_iter().enumerate() {
-        if !(200..300).contains(&status) {
-            let why = format!("item {i}: status {status}");
-            out.push(if status >= 500 || matches!(status, 408 | 429) {
-                Item::Transient(why)
-            } else {
-                Item::Rejected(why)
-            });
+        // Throttling and server failures are retried without spending a strike,
+        // whatever the rule's expectation says. Every other status is judged by
+        // `expect`, including a non-2xx response such as an idempotent delete.
+        if status >= 500 || matches!(status, 408 | 429) {
+            out.push(Item::Transient(format!("item {i}: status {status}")));
             continue;
         }
         let item_body = serde_json::to_vec(item)
