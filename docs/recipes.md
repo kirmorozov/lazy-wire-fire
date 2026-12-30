@@ -18,6 +18,7 @@ credentials and the check, `lazy_wire_fire_rule` for the select and the template
 [rules](reference.md#rules), [triggers](reference.md#triggers)).
 
 * [How the http kinds work](#how-the-http-kinds-work)
+* [Search _bulk with per-item results](#search-_bulk-with-per-item-results)
 * [Meilisearch](#meilisearch-index-and-delete-documents)
 * [Typesense](#typesense-import-documents)
 * [ClickHouse](#clickhouse-insert-rows)
@@ -112,6 +113,68 @@ the request line, as below.
 bad syntax, an unknown column or (on MySQL) an invalid JSON path is reported as the rule's error
 in the log, in `/status`, and in `last_error` as soon as it fires. Send one change and read
 `last_error` and `/status` (`actions_ok`, `actions_failed`) before sending a thousand.
+
+## Search _bulk with per-item results
+
+For a keyed batch to a generic `_bulk` API, opt in with both target variables. The status pointer
+list handles responses whose items are keyed by action. The pointers are tried in order for each
+item; the first resolving pointer supplies its status, and if none resolves the whole answer fails
+without confirming any item. The `expect` below applies to each non-transient item, not to the
+outer response:
+
+```sql
+INSERT INTO lazy_wire_fire_target
+    (name, kind, endpoints, expect, vars)
+VALUES (
+    'search',
+    'http',
+    'https://search.example.test',
+    'status BETWEEN 200 AND 299 OR (status = 404 AND JSON_CONTAINS_PATH(body, ''one'', ''$.delete''))',
+    '{"batch_items":"/items","batch_item_status":["/index/status","/create/status","/update/status","/delete/status"]}'
+);
+```
+
+The rule uses NDJSON, with an update and `doc_as_upsert` for a normal row and a delete when `op` is
+`"delete"`:
+
+```sql
+INSERT INTO lazy_wire_fire_rule (name, target, selects, template) VALUES (
+    'orders_index',
+    'search',
+    'SELECT o.id AS _key, o.status AS status, IF(o.status = ''cancelled'', ''delete'', NULL) AS _op
+       FROM orders o WHERE o.id IN (:keys)',
+    'POST /orders/_bulk HTTP/1.1
+Content-Type: application/x-ndjson
+
+{{#each docs}}{{#if (eq op "delete")}}{"delete":{"_id":{{json key}}}}
+{{else}}{"update":{"_id":{{json key}}}}
+{"doc":{{json doc}},"doc_as_upsert":true}
+{{/if}}{{/each}}'
+);
+
+INSERT INTO lazy_wire_fire_trigger (rule, source_table, `key`, keys_sql) VALUES
+    ('orders_index', 'orders', '{{new.id}}', NULL);
+```
+
+A response can mix action-specific results:
+
+```json
+{
+  "items": [
+    {"update": {"status": 200, "result": "updated"}},
+    {"update": {"status": 429, "error": {"type": "throttled"}}},
+    {"delete": {"status": 404, "result": "not_found"}}
+  ]
+}
+```
+
+The updated item meets the 2xx branch and is confirmed. The throttled item is transient: it is
+retried without a strike whatever `expect` says. The absent delete meets the explicit
+`status = 404` branch and is confirmed as an idempotent delete. The 404 acceptance is limited to
+delete items because `body` is the item JSON (for example `{"delete":{...}}`) and the
+`JSON_CONTAINS_PATH` check requires `$.delete`; an update or index 404 stays a refusal. Without that
+acceptance—such as with no `expect` or one that does not name `status`—the 404 item is refused.
+Confirmed items are not sent again.
 
 ## Meilisearch: index and delete documents
 
