@@ -342,6 +342,15 @@ reads as a URL the next config reload delivers that target's pending keys with n
   own text; the related `stream_error` carries the same metadata and position. The decoder's full
   error chain is logged only at DEBUG (`RUST_LOG=lazyview::binlog=debug` enables the binlog target)
   for anyone reporting a decode bug. Log matching on the old decoder text must change.
+* **plain HTTP targets can opt into positional per-item batch results.** Set both
+  `vars.batch_items` and `vars.batch_item_status` to select the response array and each item's
+  status. The status variable accepts either one JSON Pointer string or a non-empty array of
+  pointer strings, tried in order for each item; the first pointer that resolves supplies the
+  status. Per-item `expect` checks and selective retries of unconfirmed keys are then available,
+  without resending confirmed keys. A 404 delete is accepted only when `expect` accepts that
+  status, for example
+  `status BETWEEN 200 AND 299 OR (status = 404 AND JSON_CONTAINS_PATH(body, 'one', '$.delete'))`.
+  Setting neither variable leaves behavior unchanged; setting only one is a load error.
 
 ## Upgrading to 0.6.0
 

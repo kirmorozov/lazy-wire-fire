@@ -401,6 +401,7 @@ when it returns the row. It is MySQL / MariaDB SQL: operators, `JSON_*` function
 | target | `expect` |
 |---|---|
 | search `_bulk` | `JSON_CONTAINS(body, 'false', '$.errors')` |
+| search `_bulk` (per item with `vars.batch_items` and `vars.batch_item_status`) | `status BETWEEN 200 AND 299 OR (status = 404 AND JSON_CONTAINS_PATH(body, 'one', '$.delete'))` |
 | S3 `PUT` / `DELETE` | `status IN (200, 204)` |
 | SQS `SendMessageBatch` (per entry) | `JSON_EXTRACT(body, '$.MessageId') IS NOT NULL` |
 | Kinesis `PutRecords` (per record) | `JSON_EXTRACT(body, '$.SequenceNumber') IS NOT NULL` |
@@ -418,6 +419,57 @@ when it returns the row. It is MySQL / MariaDB SQL: operators, `JSON_*` function
 | a header | `JSON_UNQUOTE(JSON_EXTRACT(headers, '$."x-ack"')) = 'yes'` |
 | redis `SET` | `text = 'OK'` |
 | SQL targets | `affected_rows > 0` |
+
+### HTTP batch responses
+
+The plain HTTP kinds `http` (including the `https` alias), `http.basic`, `http.bearer`, and
+`http.header` accept two optional target variables for positional per-item batch results:
+
+| `vars` | meaning |
+|---|---|
+| `vars.batch_items` | JSON Pointer string selecting the array in the outer HTTP response, such as `/items` |
+| `vars.batch_item_status` | JSON Pointer string or a non-empty array of pointer strings within each array element; the first pointer that resolves supplies the item's integer HTTP status |
+
+`vars.batch_items` must be a string. `vars.batch_item_status` must be a pointer string or a
+non-empty array of pointer strings. The pointers are tried in order for each item, and the first
+one that resolves supplies its status. The array form lets one bulk response use action-specific
+objects such as `{"update":{...}}` and `{"delete":{...}}`, so one target can handle items keyed by
+different actions. If none of the pointers resolves for an item, the whole answer fails and
+confirms none of its items. Both variables must be supplied together. Wrong types, an empty status
+array, an unpaired variable, or invalid JSON Pointer syntax is refused when the target loads;
+either variable on any other kind is also a load error naming the variable and the kinds that
+accept it. JSON Pointer escaping follows RFC 6901 (`~0` for `~` and `~1` for `/`).
+With neither variable, the existing whole-action HTTP behavior is unchanged. A keyless `once`
+action also keeps that behavior when the pair is set.
+
+For a keyed batch with both variables set, the outer HTTP response must be 2xx for per-item
+parsing; otherwise the ordinary whole-request HTTP error handling applies. The selected array must
+contain exactly one object per request key, in request order: item *i* answers request item *i*,
+and the API must answer items in request order. For a 2xx outer response in this mode, the
+top-level `errors` member is not a whole-action verdict.
+
+During per-item parsing, all structural checks are completed before any item is judged. Bad JSON,
+the `batch_items` pointer not selecting a value, a selected value that is not an array, an array
+length different from the number of keys, a non-object item, or a missing, non-numeric, non-integer,
+or out-of-range (`100` through `599`) item status makes the whole request transient and confirms
+none of its items. Thus these structural errors cannot confirm a prefix of the batch.
+
+Item statuses 408, 429, and 5xx are transient and are retried without a strike, whatever `expect`
+says. Every other item is judged by the target's `expect`, with that item's JSON as `body`, its
+status as `status`, and the outer response's headers as `headers`: a met condition confirms the
+item and an unmet condition refuses it. With no `expect`, only 2xx is ok; every other non-transient
+status is refused. An `expect` that does not name `status` still refuses a non-2xx item. To accept
+an idempotent delete, include the status explicitly, for example
+`status BETWEEN 200 AND 299 OR (status = 404 AND JSON_CONTAINS_PATH(body, 'one', '$.delete'))`.
+The 404 acceptance is limited to delete items because `body` is the item JSON (for example
+`{"delete":{...}}`) and the `JSON_CONTAINS_PATH` check requires `$.delete`; an update or index 404
+stays a refusal. An `expect` evaluation error makes that item and every later item transient; items
+already judged keep their verdicts.
+
+Only keys that were not confirmed and remain retryable are sent again; confirmed keys are not sent
+again. In this mode, a whole-envelope `expect` such as one on `$.errors` must be rewritten per
+item: the verdict uses each non-transient item's JSON as `body` and its status as `status`, not the
+outer envelope.
 
 ### Webhook signing
 
