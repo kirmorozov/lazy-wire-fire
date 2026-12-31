@@ -44,7 +44,7 @@ LAZYWF_DSN=mysql://lazywf:secret@db:3306/app LAZYWF_ALLOWED_HOSTS=opensearch laz
 
 Since 0.3.0 an unset `LAZYWF_ALLOWED_HOSTS` denies every target host, so the run lists the one
 host the search target below points at (`opensearch`); a target to an unlisted host fails at
-load with a refusal naming the setting. Upgrading? [Upgrading to 0.6.0](#upgrading-to-060),
+load with a refusal naming the setting. Upgrading? [Upgrading to 0.6.1](#upgrading-to-061),
 [Upgrading to 0.3.0](#upgrading-to-030), [Upgrading to 0.4.0](#upgrading-to-040) and
 [Upgrading to 0.5.0](#upgrading-to-050).
 
@@ -336,6 +336,10 @@ reads as a URL the next config reload delivers that target's pending keys with n
   rule going on with what its other triggers mark.
 
 ## Upgrading to the next release (unreleased)
+
+There are no operator-facing changes since 0.6.1 yet.
+
+## Upgrading to 0.6.1
 
 * **undecodable-row diagnostics use fixed guidance and numeric metadata.** The ERROR/WARN now name
   the event type, table id (when known) and event size with fixed guidance instead of the decoder's
