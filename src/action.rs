@@ -2,6 +2,8 @@
 //! keys (`keys_sql`), read the documents (all `selects` concurrently), render and send.
 
 use std::collections::HashMap;
+#[cfg(test)]
+use std::sync::atomic::AtomicU64;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::Arc;
 use std::sync::Mutex as StdMutex;
@@ -90,6 +92,9 @@ pub struct Env {
     warned_unordered: AtomicBool,
     warned_probe: AtomicBool,
     warned_write: AtomicBool,
+    /// Test-only count of the statements handed to the server by `resolve_keys`.
+    #[cfg(test)]
+    key_sql_executions: Arc<AtomicU64>,
 }
 
 impl Env {
@@ -117,6 +122,8 @@ impl Env {
             warned_unordered: AtomicBool::new(false),
             warned_probe: AtomicBool::new(false),
             warned_write: AtomicBool::new(false),
+            #[cfg(test)]
+            key_sql_executions: Arc::new(AtomicU64::new(0)),
         }
     }
 
@@ -158,6 +165,12 @@ impl Env {
     #[cfg(test)]
     pub(crate) fn query_liveness(&self) -> (Duration, Duration) {
         (self.query_liveness_period, self.query_probe_bound)
+    }
+
+    /// How many key lookups this environment handed to the server in the current test.
+    #[cfg(test)]
+    pub(crate) fn key_sql_executions(&self) -> u64 {
+        self.key_sql_executions.load(Ordering::Relaxed)
     }
 
     /// Records that the source answered something: it moves
@@ -749,28 +762,63 @@ async fn commit_fence(env: &Env, conn: &mut Conn, pos: &Position) -> Result<bool
 }
 
 /// A trigger's `keys_sql` with the values of one row image. It carries the statement it was
-/// marked with, so a trigger edited or removed before the flush does not strand or drop it.
+/// marked with, so a trigger edited or removed before the flush does not strand or drop it. When
+/// identical statements meet, the additional trigger ids are retained for diagnostics. Keeping the
+/// first id beside an empty vector avoids an allocation for the usual single-trigger query.
 #[derive(Debug, Clone, PartialEq)]
 pub struct KeyQuery {
     pub trigger: u64,
+    pub additional_triggers: Vec<u64>,
     pub sql: Arc<str>,
     pub params: Vec<Value>,
 }
 
 impl KeyQuery {
-    /// The dedup key of this query: `trigger:sql:<params json>`. The parameters are
-    /// serialized by reference — `Value`'s `Display` and `serde_json::to_string` share the
-    /// serializer, so the string is byte-identical to the old
-    /// `format!("{}:{}:{}", trigger, sql, Value::Array(params.clone()))` without the deep
-    /// clone. Ids are in-memory map keys only, never persisted.
+    /// The dedup key of this query: `sql:<params json>`. The parameters are serialized by
+    /// reference — `Value`'s `Display` and `serde_json::to_string` share the serializer, so the
+    /// string is byte-identical to `format!("{}:{}", sql, Value::Array(params.clone()))` without
+    /// the deep clone. Ids are in-memory map keys only, never persisted.
     pub fn id(&self) -> String {
         format!(
-            "{}:{}:{}",
-            self.trigger,
+            "{}:{}",
             self.sql,
             // A `Vec<Value>` always serializes (only NaN/Infinity or non-string map keys
             // fail, and a `Value` cannot hold either); the fallback keeps `id` infallible.
             serde_json::to_string(&self.params).unwrap_or_else(|_| "[]".into())
+        )
+    }
+
+    fn add_trigger(&mut self, trigger: u64) {
+        if trigger != self.trigger && !self.additional_triggers.contains(&trigger) {
+            self.additional_triggers.push(trigger);
+        }
+    }
+
+    /// Adds another contributor to this identical lookup. The documented keys_sql use is
+    /// deterministic, read-only SQL: within one taken flush, identical compiled SQL and ordered
+    /// values return the same key set. Merging avoids duplicate executions without changing the
+    /// final key dedup or the position item; every trigger id remains available to diagnostics.
+    pub(crate) fn merge(&mut self, other: &KeyQuery) {
+        self.add_trigger(other.trigger);
+        for &trigger in &other.additional_triggers {
+            self.add_trigger(trigger);
+        }
+    }
+
+    /// The trigger wording shared by query errors and key warnings. A single trigger keeps the
+    /// established wording; a merged lookup names every contributor.
+    fn trigger_label(&self) -> String {
+        if self.additional_triggers.is_empty() {
+            return format!("trigger {}", self.trigger);
+        }
+        let mut ids = vec![self.trigger];
+        ids.extend(self.additional_triggers.iter().copied());
+        format!(
+            "triggers {}",
+            ids.iter()
+                .map(u64::to_string)
+                .collect::<Vec<_>>()
+                .join(", ")
         )
     }
 }
@@ -826,9 +874,9 @@ fn keys_of(rows: Vec<Row>, query: Option<&KeyQuery>, rule_name: Option<&str>) ->
     if bad > 0 {
         match (query, rule_name) {
             (Some(q), _) => tracing::warn!(
-                "trigger {} keys_sql: {bad} `_key` values hold control characters and are ignored; \
+                "{} keys_sql: {bad} `_key` values hold control characters and are ignored; \
                  use a one-line text key or repair the key template",
-                q.trigger
+                q.trigger_label()
             ),
             (None, Some(name)) => tracing::warn!(
                 "rule {name} snapshot_keys_sql: {bad} `_key` values hold control characters and are \
@@ -861,9 +909,11 @@ pub async fn resolve_keys<'a>(
             // answer and no error of its own.
             let rows: Vec<Row> = query_io(env, "a trigger's `keys_sql`", async move {
                 let mut conn = conn;
+                #[cfg(test)]
+                env.key_sql_executions.fetch_add(1, Ordering::Relaxed);
                 conn.exec(&*q.sql, Params::Positional(params))
                     .await
-                    .with_context(|| format!("trigger {} keys_sql", q.trigger))
+                    .with_context(|| format!("{} keys_sql", q.trigger_label()))
             })
             .await?;
             env.note_query_answered();

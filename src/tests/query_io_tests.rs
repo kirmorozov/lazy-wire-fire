@@ -274,6 +274,7 @@ async fn resolve_keys_ends_transient_when_the_statement_goes_silent() {
     .with_query_liveness(PERIOD, BOUND);
     let q = KeyQuery {
         trigger: 1,
+        additional_triggers: Vec::new(),
         // Three seconds of server work, which is the statement being alive; the probe is what is
         // silent. The verdict is due at a period plus a bound (~140 ms), so the statement is
         // abandoned with most of its sleep still to go — which is the point.
@@ -323,6 +324,7 @@ async fn resolve_keys_of_a_slow_statement_on_an_answering_peer_completes() {
     .with_query_liveness(PERIOD, BOUND);
     let q = KeyQuery {
         trigger: 1,
+        additional_triggers: Vec::new(),
         sql: Arc::from("SELECT 'k1' AS _key, SLEEP(3) AS liveness_wait"),
         params: Vec::new(),
     };

@@ -444,6 +444,7 @@ fn queries_hold_their_position_and_ride_the_flush() {
     let mut b = Buffer::default();
     let q = KeyQuery {
         trigger: 1,
+        additional_triggers: Vec::new(),
         sql: "SELECT 1".into(),
         params: vec![],
     };
@@ -457,7 +458,7 @@ fn queries_hold_their_position_and_ride_the_flush() {
     let out = b.take_query_payloads(taken.items);
     assert_eq!(
         out,
-        vec![("1:SELECT 1:[]".to_string(), q.clone())],
+        vec![("SELECT 1:[]".to_string(), q.clone())],
         "the payload rides the flush, keyed by the same id"
     );
     assert!(b.queries.is_empty());
@@ -467,8 +468,8 @@ fn queries_hold_their_position_and_ride_the_flush() {
         "a flushed query releases the floor"
     );
     // A failed flush puts payload and item back (the `keep_queries` retry).
-    b.put_back_queries(vec![("1:SELECT 1:[]".to_string(), q)]);
-    b.core.item(key::Item::User("1:SELECT 1:[]".into()), &p(20));
+    b.put_back_queries(vec![("SELECT 1:[]".to_string(), q)]);
+    b.core.item(key::Item::User("SELECT 1:[]".into()), &p(20));
     assert!(!b.is_empty());
     assert_eq!(b.core.pinned(), Some(&p(20)));
     assert_eq!(b.pending_keys(), 0);

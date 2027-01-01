@@ -76,6 +76,76 @@ async fn order_rule(db: &Db, mock: &Mock) {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn shared_keys_sql_preserves_fired_keys() {
+    let root = need_db!();
+    let db = Db::fresh(&root, "keysql_dedup").await;
+    tables(&db).await;
+    const TABLES: [&str; 5] = [
+        "value_one",
+        "value_two",
+        "value_three",
+        "value_four",
+        "value_five",
+    ];
+    for table in TABLES {
+        db.exec(&format!(
+            "CREATE TABLE {table} (entity_id INT PRIMARY KEY, note VARCHAR(20))"
+        ))
+        .await;
+        db.exec(&format!(
+            "INSERT INTO {table} VALUES (1, 'a'), (2, 'b'), (3, 'c')"
+        ))
+        .await;
+    }
+    let mock = Mock::start().await;
+    mock.respond(|_| (200, "ok".into()));
+    db.target("search", "http", &mock.url(), None, "{}").await;
+    db.exec_params(
+        "INSERT INTO lazy_wire_fire_rule (name, target, template, debounce_ms, max_delay_ms) VALUES ('dedup', 'search', ?, 100, 1000)",
+        ("POST /hook HTTP/1.1\n\n{{join keys \",\"}}",),
+    )
+    .await;
+    for table in TABLES {
+        db.trigger(
+            "dedup",
+            table,
+            None,
+            Some("SELECT :new.entity_id AS _key UNION SELECT :new.entity_id AS _key"),
+        )
+        .await;
+    }
+    let inst = Instance::ready(config(&db, &[])).await;
+    inst.quiet().await;
+    let mut c = db.conn().await;
+    c.query_drop("START TRANSACTION").await.unwrap();
+    for table in TABLES {
+        c.query_drop(format!(
+            "UPDATE {table} SET note = 'changed' WHERE entity_id IN (1, 2, 3)"
+        ))
+        .await
+        .unwrap();
+    }
+    c.query_drop("COMMIT").await.unwrap();
+    quit(c).await;
+    let keys = wait_for(
+        Duration::from_secs(15),
+        "the three keys from the shared lookup",
+        || async {
+            let keys = fired(&mock.requests(), "/hook");
+            (keys.len() == 3).then_some(keys)
+        },
+    )
+    .await;
+    for key in ["1", "2", "3"] {
+        assert!(
+            keys.iter().any(|candidate| candidate == key),
+            "missing key {key}: {keys:?}"
+        );
+    }
+    inst.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn documents_follow_the_rows() {
     let root = need_db!();
     let db = Db::fresh(&root, "docs").await;

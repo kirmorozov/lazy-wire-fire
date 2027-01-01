@@ -68,6 +68,7 @@ async fn deaf_env() -> (Env, tokio::net::TcpListener) {
 fn key_query() -> KeyQuery {
     KeyQuery {
         trigger: 1,
+        additional_triggers: Vec::new(),
         sql: Arc::from("SELECT id FROM orders WHERE state = 'new'"),
         params: Vec::new(),
     }

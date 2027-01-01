@@ -31,6 +31,7 @@ fn flush_queries(n: usize) -> Vec<KeyQuery> {
     (0..n)
         .map(|i| KeyQuery {
             trigger: 7,
+            additional_triggers: Vec::new(),
             sql: format!("SELECT k FROM orders WHERE customer = ? AND n = {i}").into(),
             params: vec![
                 json!(i as i64),
