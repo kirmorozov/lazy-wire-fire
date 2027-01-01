@@ -12,7 +12,7 @@
 # tag@digest the digest wins). The FROM lines are literal so Dependabot can bump them;
 # `make image-digests` prints the current digests. CI publishes ghcr.io/kirmorozov/lazy-wire-fire.
 
-FROM --platform=$BUILDPLATFORM rust:1.100.1-slim-bookworm@sha256:e7e97f5b70b6b2ddad4aa07a235d2cf56863618ea254483aebf9e93fbac6f3bc AS toolchain
+FROM --platform=$BUILDPLATFORM rust:1.101.0-slim-bookworm@sha256:caa025454039d15b7ee1b7b546feda744fd691614fb9a9299c92b33459e0d7de AS toolchain
 ARG ZIG_VERSION=0.17.0
 ARG CARGO_ZIGBUILD_VERSION=0.23.4
 ARG BUILDARCH
