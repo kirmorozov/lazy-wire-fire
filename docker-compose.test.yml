@@ -190,7 +190,7 @@ services:
   # queue emulators hold; 34572 is 5552 of the stream plugin for the `rabbitmq-stream`
   # tests (`LAZYWF_TEST_RABBITMQ_STREAM`), also outside that block.
   rabbitmq:
-    image: rabbitmq:4.3.8@sha256:335b9d0e1a570d821234c325633af8c58859c991f4d3196c2cbd913f260a52cc
+    image: rabbitmq:4.3.9@sha256:c753a7f0ff877ef3239894284932331d120dc09845b02c452408dd3ce49c2a17
     network_mode: bridge
     profiles: ["amqp"]
     command: sh -c "rabbitmq-plugins enable --offline rabbitmq_stream && exec rabbitmq-server"
@@ -216,7 +216,7 @@ services:
   # pinned by digest; ~1.1 GB). Not started by `make servers`:
   # `scripts/compose-suite.sh --profile pubsub up -d --wait pubsub-emulator`. REST and gRPC on 8085.
   pubsub-emulator:
-    image: gcr.io/google.com/cloudsdktool/google-cloud-cli@sha256:cbf24b0c0020dc5cf5583bd2acc1cfebcd8166d3899efab017e08332c707c69a
+    image: gcr.io/google.com/cloudsdktool/google-cloud-cli@sha256:b70178d4dcebde00d0036890205b902ec6b6623f5c42dba4de592e2a36e979be
     network_mode: bridge
     profiles: ["pubsub"]
     command: ["gcloud", "beta", "emulators", "pubsub", "start", "--host-port=0.0.0.0:8085", "--project=lwf-test"]
