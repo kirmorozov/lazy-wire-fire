@@ -842,6 +842,16 @@ fn rule_settled(st: &RuleState, target_blocked: bool, now: Instant) -> bool {
 /// will not answer costs one statement per tick and not one per loop turn.
 const CLOCK_REFRESH: Duration = Duration::from_secs(30);
 
+/// Inserts one executable lookup, retaining every trigger that contributed to an existing id.
+/// The map keeps the first item's position and insertion order; only the payload is extended.
+fn merge_query(queries: &mut IndexMap<String, KeyQuery>, id: String, query: KeyQuery) {
+    if let Some(existing) = queries.get_mut(&id) {
+        existing.merge(&query);
+    } else {
+        queries.insert(id, query);
+    }
+}
+
 /// Keys one transaction marked for one rule.
 #[derive(Debug, Default)]
 struct Marks {
@@ -875,9 +885,10 @@ struct Marks {
 struct Buffer {
     core: buffer::Buffer<Position, String>,
     keys: KeySpaces,
-    /// `keys_sql` to run at flush time, deduplicated by parameters. The core holds a pending
-    /// query as `Item::User` under its id (which pins the position floor exactly like a
-    /// marked key does); this map holds the payload itself, 1:1 with the pending items.
+    /// `keys_sql` to run at flush time, deduplicated by compiled SQL and ordered values across
+    /// triggers. The core holds a pending query as `Item::User` under its id (which pins the
+    /// position floor exactly like a marked key does); this map holds the payload itself, 1:1 with
+    /// the pending items.
     queries: IndexMap<String, KeyQuery>,
     /// Commit time (unix seconds) of the oldest transaction that marked something here.
     since_ts: u32,
@@ -932,7 +943,7 @@ impl Buffer {
     /// position floor like a marked key). The id is computed once at the insert site and
     /// passed in (it keys this map and names the item).
     fn add_query(&mut self, id: String, q: KeyQuery, origin: &Position) {
-        self.queries.insert(id.clone(), q);
+        merge_query(&mut self.queries, id.clone(), q);
         self.core.item(key::Item::User(id), origin);
     }
 
@@ -940,7 +951,7 @@ impl Buffer {
     /// carries them when the generation is still there), under the ids they were taken with.
     fn put_back_queries(&mut self, queries: Vec<(String, KeyQuery)>) {
         for (id, q) in queries {
-            self.queries.entry(id).or_insert(q);
+            merge_query(&mut self.queries, id, q);
         }
     }
 
@@ -6004,10 +6015,11 @@ impl Engine {
                     }
                     let q = KeyQuery {
                         trigger: t.def.id,
+                        additional_triggers: Vec::new(),
                         sql: hex_sql.clone().unwrap_or_else(|| ks.sql.clone()),
                         params,
                     };
-                    marks.queries.insert(q.id(), q);
+                    merge_query(&mut marks.queries, q.id(), q);
                 }
             }
         }
@@ -7939,7 +7951,9 @@ fn carried_reset_resume(
 
 fn merge_marks(into: &mut Marks, m: Marks) {
     into.ids.extend(m.ids);
-    into.queries.extend(m.queries);
+    for (id, query) in m.queries {
+        merge_query(&mut into.queries, id, query);
+    }
     into.rows += m.rows;
     into.request |= m.request;
 }
@@ -8476,6 +8490,10 @@ mod test_images;
 #[cfg(test)]
 #[path = "tests/engine.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "tests/engine_keysql_dedup_tests.rs"]
+mod keysql_dedup_tests;
 
 #[cfg(test)]
 #[path = "tests/engine_batch_tests.rs"]

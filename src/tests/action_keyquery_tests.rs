@@ -1,27 +1,31 @@
-//! `KeyQuery::id` (hot-path audit finding 5): byte-identical to the old deep-clone
-//! format, and no longer deep-clones the parameters.
+//! The executable identity of a key lookup and the trigger ids retained for diagnostics.
 
 use super::KeyQuery;
 use crate::alloc_measure;
 use serde_json::{json, Value};
 
-/// The implementation that shipped before this fix, kept verbatim as the reference for
-/// byte-equality and for the before/after allocation count: it deep-clones every param
-/// into a `Value::Array` and formats it (`Value`'s `Display` is `serde_json`'s serializer).
-fn old_id(q: &KeyQuery) -> String {
-    format!("{}:{}:{}", q.trigger, q.sql, Value::Array(q.params.clone()))
+/// The deep-clone form used as an allocation and byte-equality reference for the new id.
+fn reference_id(q: &KeyQuery) -> String {
+    format!("{}:{}", q.sql, Value::Array(q.params.clone()))
 }
 
 fn q(trigger: u64, sql: &str, params: Vec<Value>) -> KeyQuery {
     KeyQuery {
         trigger,
+        additional_triggers: Vec::new(),
         sql: sql.into(),
         params,
     }
 }
 
+fn all_triggers(q: &KeyQuery) -> Vec<u64> {
+    std::iter::once(q.trigger)
+        .chain(q.additional_triggers.iter().copied())
+        .collect()
+}
+
 #[test]
-fn id_is_byte_identical_to_the_old_format_for_every_params_shape() {
+fn id_uses_sql_and_params_for_every_params_shape() {
     let cases: Vec<Vec<Value>> = vec![
         vec![],                                      // empty params
         vec![Value::Null],                           // Null
@@ -58,15 +62,46 @@ fn id_is_byte_identical_to_the_old_format_for_every_params_shape() {
             "SELECT k FROM orders WHERE a = ? AND b = ?",
             params.clone(),
         );
-        assert_eq!(query.id(), old_id(&query), "params shape {i}");
+        assert_eq!(query.id(), reference_id(&query), "params shape {i}");
     }
-    // The id's other two fields stay faithful too: ':' and quotes in the sql, max trigger.
     let query = q(
         u64::MAX,
         "SELECT ':' AS \"?\" FROM t WHERE x = ?",
         vec![json!({"a": 1})],
     );
-    assert_eq!(query.id(), old_id(&query), "sql holding the separators");
+    assert_eq!(query.id(), reference_id(&query), "sql holding separators");
+}
+
+#[test]
+fn identity_is_sql_and_ordered_values_not_the_trigger() {
+    let sql = "SELECT ? AS _key UNION SELECT ? AS _key";
+    let first = q(1, sql, vec![Value::from(7), Value::from(7)]);
+    let other_trigger = q(9, sql, vec![Value::from(7), Value::from(7)]);
+    assert_eq!(first.id(), other_trigger.id());
+
+    let different_value = q(1, sql, vec![Value::from(8), Value::from(8)]);
+    assert_ne!(first.id(), different_value.id());
+    let different_sql = q(1, "SELECT ? AS _key", vec![Value::from(7)]);
+    assert_ne!(first.id(), different_sql.id());
+    let different_order = q(1, sql, vec![Value::from(7), Value::from(8)]);
+    assert_ne!(first.id(), different_order.id());
+}
+
+#[test]
+fn merging_retains_every_contributing_trigger() {
+    let mut merged = q(3, "SELECT ? AS _key", vec![Value::from(7)]);
+    let other = KeyQuery {
+        trigger: 5,
+        additional_triggers: vec![8],
+        sql: merged.sql.clone(),
+        params: merged.params.clone(),
+    };
+    merged.merge(&other);
+    merged.merge(&other);
+    assert_eq!(all_triggers(&merged), vec![3, 5, 8]);
+    assert_eq!(merged.trigger_label(), "triggers 3, 5, 8");
+    assert_eq!(merged.id(), reference_id(&merged));
+    assert_eq!(q(7, "SELECT 1", vec![]).trigger_label(), "trigger 7");
 }
 
 #[test]
@@ -82,18 +117,15 @@ fn id_no_longer_deep_clones_the_params() {
             Value::Null,
         ],
     );
-    // Warm both paths up, then count one computation of each on this thread only.
-    let _ = old_id(&query);
+    let _ = reference_id(&query);
     let _ = query.id();
-    let (a, n_old) = alloc_measure::count(|| old_id(&query));
+    let (a, n_old) = alloc_measure::count(|| reference_id(&query));
     let (b, n_new) = alloc_measure::count(|| query.id());
     assert_eq!(a, b, "the same bytes");
-    eprintln!("allocations for one id: old {n_old}, new {n_new}");
-    // The difference is the deep clone of the params (the Vec, both Strings, the
-    // nested map, array and String): the new path only serializes by reference.
+    eprintln!("allocations for one id: reference {n_old}, new {n_new}");
     assert!(
         n_old >= n_new + 4,
-        "the old id cost {n_old} allocations, the new one {n_new}: no deep clone left",
+        "the reference id cost {n_old} allocations, the new one {n_new}: no deep clone left",
     );
 }
 
