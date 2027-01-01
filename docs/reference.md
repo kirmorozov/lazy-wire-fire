@@ -1507,9 +1507,10 @@ others get `old`, `new`, `row`, `op` and `table`.
 
 The same holds for `keys_sql`: `:old.<col>`, `:new.<col>` and `:row.<col>` all bind the image
 being looked at, so on a delete they bind the old row's values, and an update runs the query with
-the old image and with the new one. `keys_sql` runs at flush time, once per distinct set of
-parameters, after the changes are visible. It reads the current state: for a delete, rows already
-gone are not found (have a trigger on that table too).
+the old image and with the new one. `keys_sql` runs at flush time, once per distinct statement and
+ordered parameter set within the rule's flush, across the rule's triggers, after the changes are
+visible. Several triggers sharing one lookup statement and parameters cost one query. It reads the
+current state: for a delete, rows already gone are not found (have a trigger on that table too).
 
 A key names one document at the target, so the columns it is built from must be ones lazywf can
 read exactly: `CHAR`/`VARCHAR`/`TEXT` in the utf8mb4 family or `ascii` (their bytes are valid
@@ -1675,6 +1676,9 @@ The rows of all selects for a batch are merged by `_key`:
 | `_op` | `delete` marks the key deleted. When any select has an `_op` column, a key no select returns is deleted too |
 | `name:json` | the value is JSON text and is parsed (MySQL `JSON` columns always are) |
 
+* A select row whose `_key` is not one of the batch's keys is ignored: a select cannot add keys.
+  To update a parent when a child row changes, map the child to the parent key on the trigger side
+  with `keys_sql`.
 * One owner per path: a path written by two selects is a registration error.
 * NULL means empty: a scalar becomes `null`; a NULL collect value is dropped, so an empty set is
   `[]`. To report "nothing left", return one row of NULLs for the key (a `LEFT JOIN`).
@@ -2409,8 +2413,10 @@ What the tool enforces on its own:
   `last_error` use
   `trigger {trigger}: {source} holds control characters and is ignored; use a one-line text key or repair the key template`,
   where `{source}` names the column or key template; they never carry the key value. The
-  `keys_sql` and snapshot WARNs name their trigger or rule and give the same remediation. A key
-  template is rendered line by line, so a newline in a value cannot mark extra keys.
+  `keys_sql` and snapshot WARNs name their trigger or rule and give the same remediation. When a
+  `keys_sql` lookup is shared by several triggers, its error or warning names every contributor as
+  `triggers 3, 5 keys_sql: ...`. A key template is rendered line by line, so a newline in a value
+  cannot mark extra keys.
 * **Interpolated values hold no control characters**: `{{x}}` turns them into spaces, so data
   never starts a new header, request, NDJSON line or command (`{{{x}}}` opts out, and
   `{{yaml doc}}` is exempt the same way: its line breaks are the document's own structure and

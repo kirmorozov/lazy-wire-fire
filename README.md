@@ -337,7 +337,9 @@ reads as a URL the next config reload delivers that target's pending keys with n
 
 ## Upgrading to the next release (unreleased)
 
-There are no operator-facing changes since 0.6.1 yet.
+* **shared `keys_sql` lookups run once per flush.** Triggers of one rule sharing a lookup statement
+  and parameters now cost one query, and an error from a shared lookup names every trigger
+  (`triggers 3, 5 keys_sql: ...`); adjust log or alert patterns that match `trigger <id> keys_sql`.
 
 ## Upgrading to 0.6.1
 
